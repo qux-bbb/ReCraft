@@ -13,6 +13,7 @@
 
 mod app;
 mod i18n;
+mod mcp;
 
 use std::path::PathBuf;
 use std::sync::Arc;

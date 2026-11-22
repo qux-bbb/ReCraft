@@ -89,8 +89,9 @@ mod write;
 
 #[cfg(test)]
 pub(crate) use http::serve_http_listener_mode;
-pub use http::{serve_http, serve_http_writable};
+pub use http::{serve_http, serve_http_listener_until, serve_http_writable};
 pub(crate) use instances::is_instance_tool;
+pub use schema::catalog;
 pub(crate) use schema::tools;
 pub(crate) use write::is_write_tool;
 
@@ -670,6 +671,34 @@ mod tests {
             let _ = serve_http_listener_mode(listener, None, "stateful".to_owned(), false);
         });
         (addr, "stateful")
+    }
+
+    /// A window hosts its own server: it binds the port and stops it from a button. The
+    /// accept loop must return and release the port, or restarting on the same port would
+    /// fail with "address in use".
+    #[test]
+    fn a_hosted_listener_stops_and_releases_its_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&shutdown);
+        let join = std::thread::spawn(move || {
+            serve_http_listener_until(listener, None, "gui-token", false, flag).unwrap();
+        });
+
+        let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        assert_eq!(
+            http_request(addr, "/mcp", None, ping).0,
+            401,
+            "a hosted server still requires the bearer token"
+        );
+        let (status, body) = http_request(addr, "/mcp", Some("gui-token"), ping);
+        assert_eq!(status, 200);
+        assert!(body.contains("\"result\""), "{body}");
+
+        shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
+        join.join().expect("the accept loop returns when stopped");
+        std::net::TcpListener::bind(addr).expect("a stopped server must release its port");
     }
 
     fn http_delete(addr: std::net::SocketAddr, token: &str, session: &str) -> (u16, String) {

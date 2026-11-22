@@ -28,6 +28,7 @@ use recraft_core::{
 use recraft_decompile::PseudoLine;
 
 use crate::i18n::{I18n, Lang};
+use crate::mcp::{self, Settings as McpSettings, Transport as McpTransport};
 
 const DISASM_ROWS: usize = 400;
 /// Instructions loaded per page when the wheel runs off the end of the disassembly window.
@@ -1021,6 +1022,25 @@ struct AiJob {
     started: Instant,
 }
 
+/// The MCP server this window started: its stop flag, the accept loop, and the endpoint the
+/// panel prints. Dropping it without [`ReCraftApp::stop_mcp_server`] would leave the thread
+/// running, which is why stopping and taking are the same operation.
+struct McpRun {
+    shutdown: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+    endpoint: String,
+}
+
+impl McpRun {
+    /// `true` once the accept loop has returned on its own (the port died, or the thread
+    /// panicked), so the panel stops claiming the server is up.
+    fn finished(&self) -> bool {
+        self.join
+            .as_ref()
+            .is_none_or(std::thread::JoinHandle::is_finished)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EditKind {
     Rename,
@@ -1103,6 +1123,9 @@ struct SavedLayout {
     /// Whether the listing shows IDA's opcode-bytes column.
     #[serde(default)]
     show_bytes: bool,
+    /// MCP server panel settings (transport, port, token, auto-start, write tools).
+    #[serde(default)]
+    mcp: McpSettings,
 }
 
 fn layout_store_path() -> Option<PathBuf> {
@@ -1463,6 +1486,8 @@ enum Action {
     FocusPane(Pane),
     ToggleAiSidebar,
     OpenAiSettings,
+    /// Open the MCP server panel (menu → MCP → MCP server…).
+    OpenMcpPanel,
     ResetLayout,
     SetTheme(ThemeMode),
     ToggleTheme,
@@ -1663,6 +1688,14 @@ pub struct ReCraftApp {
     ai_settings_open: bool,
     /// The About window (Help → About): icon, version, license, project link.
     about_open: bool,
+    /// The MCP server panel: transport/port/token settings, kept with the layout.
+    mcp: McpSettings,
+    mcp_open: bool,
+    /// The server this window hosts, while it runs.
+    mcp_server: Option<McpRun>,
+    /// Auto-start runs once per session: a port that is busy must not be retried every
+    /// frame, or the failure message would never stop scrolling.
+    mcp_auto_start_tried: bool,
     /// Lazily uploaded 64×64 icon texture for the About window.
     about_icon: Option<egui::TextureHandle>,
     /// Editors for the four system prompts, loaded when the settings window opens.
@@ -1789,6 +1822,10 @@ impl Default for ReCraftApp {
             ai_fab_pos: None,
             ai_settings_open: false,
             about_open: false,
+            mcp: McpSettings::default(),
+            mcp_open: false,
+            mcp_server: None,
+            mcp_auto_start_tried: false,
             about_icon: None,
             prompt_drafts: Vec::new(),
             prompt_drafts_language: recraft_ai::PromptLanguage::En,
@@ -4324,6 +4361,7 @@ impl ReCraftApp {
         let view_menu = self.t("menu_view");
         let options_menu = self.t("menu_options");
         let windows_menu = self.t("menu_windows");
+        let mcp_menu = self.t("menu_mcp");
         let help_menu = self.t("menu_help");
         let theme_menu = self.t("menu_theme");
         let dark_label = self.t("theme_dark");
@@ -4506,6 +4544,14 @@ impl ReCraftApp {
                         }
                         if ui.button(reset_label.as_str()).clicked() {
                             *action = Action::ResetLayout;
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(mcp_menu.as_str(), |ui| {
+                        // One entry: the panel is the whole feature (server, port, token and
+                        // the client entry), and a second menu item would only duplicate it.
+                        if ui.button(self.t("ui_mcp_server")).clicked() {
+                            *action = Action::OpenMcpPanel;
                             ui.close();
                         }
                     });
@@ -5099,6 +5145,7 @@ impl ReCraftApp {
             ai_sidebar_width: self.ai_sidebar_width,
             ai_fab_pos: self.ai_fab_pos.map(|pos| [pos.x, pos.y]),
             show_bytes: self.show_bytes,
+            mcp: self.mcp.clone(),
         };
         let Ok(text) = serde_json::to_string(&saved) else {
             return;
@@ -5126,6 +5173,10 @@ impl ReCraftApp {
             self.ai_sidebar_width = saved.ai_sidebar_width.clamp(300.0, 620.0);
             self.ai_fab_pos = saved.ai_fab_pos.map(|[x, y]| egui::pos2(x, y));
             self.show_bytes = saved.show_bytes;
+            self.mcp = saved.mcp;
+            if self.mcp.token.trim().is_empty() {
+                self.mcp.token = mcp::new_token();
+            }
             self.dock = Some(saved.dock);
         }
         self.ensure_current_window();
@@ -6972,6 +7023,290 @@ impl ReCraftApp {
                 );
             });
         self.about_open = open;
+    }
+
+    /// MCP → MCP server…: start/stop the server this window hosts and hand the user the
+    /// client entry for it.
+    fn mcp_window(&mut self, ctx: &egui::Context) {
+        if !self.mcp_open {
+            return;
+        }
+        let mut open = self.mcp_open;
+        let title = self.t("ui_mcp_title");
+        egui::Window::new(title)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .fade_in(false)
+            .default_width(760.0)
+            .default_height(620.0)
+            .min_width(560.0)
+            .min_height(320.0)
+            .show(ctx, |ui| {
+                let height = (ui.available_height() - 4.0).max(240.0);
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.mcp_panel_ui(ui));
+            });
+        self.mcp_open = open;
+    }
+
+    fn mcp_panel_ui(&mut self, ui: &mut egui::Ui) {
+        let pal = self.palette();
+        let standard_port_label = self.t("ui_mcp_standard_port");
+        let auto_start_label = self.t("ui_mcp_auto_start");
+        let write_label = self.t("ui_mcp_write");
+        let http_label = self.t("ui_mcp_transport_http");
+        let stdio_label = self.t("ui_mcp_transport_stdio");
+        let port_hint = self.t("ui_mcp_port_hint");
+        let standard_port_hint = self.t("ui_mcp_standard_port_hint");
+        let token_hint = self.t("ui_mcp_token_hint");
+        let write_hint = self.t("ui_mcp_write_hint");
+
+        ui.hyperlink_to(self.t("ui_mcp_protocol"), "https://modelcontextprotocol.io");
+        ui.label(self.t("ui_mcp_intro"));
+        ui.weak(self.t("ui_mcp_intro_stored"));
+        ui.add_space(8.0);
+
+        ui.strong(self.t("ui_mcp_section_server"));
+        ui.horizontal(|ui| {
+            let running = self.mcp_server.is_some();
+            let label = if running {
+                self.t("ui_mcp_stop_server")
+            } else {
+                self.t("ui_mcp_start_server")
+            };
+            if ui.button(label).clicked() {
+                if running {
+                    self.stop_mcp_server();
+                } else {
+                    self.start_mcp_server();
+                }
+            }
+            match self.mcp_server.as_ref() {
+                Some(run) => {
+                    let endpoint = run.endpoint.clone();
+                    ui.label(self.t_args("ui_mcp_running", &[("url", &endpoint)]));
+                }
+                None => {
+                    ui.weak(self.t("ui_mcp_stopped"));
+                }
+            };
+        });
+        ui.horizontal(|ui| {
+            ui.label(self.t("ui_mcp_port"));
+            ui.add_enabled(
+                !self.mcp.standard_port,
+                egui::DragValue::new(&mut self.mcp.port)
+                    .range(1..=65535)
+                    .speed(1),
+            )
+            .on_hover_text(port_hint);
+            ui.checkbox(&mut self.mcp.standard_port, standard_port_label)
+                .on_hover_text(standard_port_hint);
+            ui.checkbox(&mut self.mcp.auto_start, auto_start_label);
+        });
+        ui.horizontal(|ui| {
+            ui.label(self.t("ui_mcp_token"));
+            // The token is shown, never typed: rotating it is one button, and a half-typed
+            // token would strand every client that already copied the entry.
+            ui.add(
+                egui::Label::new(RichText::new(self.mcp.token.as_str()).monospace())
+                    .selectable(true),
+            )
+            .on_hover_text(token_hint);
+            if ui.button(self.t("ui_mcp_copy")).clicked() {
+                let token = self.mcp.token.clone();
+                ui.ctx().copy_text(token);
+                self.set_status(self.t("ui_mcp_copied"));
+            }
+            if ui.button(self.t("ui_mcp_new_token")).clicked() {
+                self.mcp.token = mcp::new_token();
+                // A running server keeps the token it was started with; say so instead of
+                // letting the panel imply the old clients still work.
+                if self.mcp_server.is_some() {
+                    self.set_status(self.t("ui_mcp_token_needs_restart"));
+                }
+            }
+        });
+        ui.checkbox(&mut self.mcp.write, write_label)
+            .on_hover_text(write_hint);
+        if let Some(run) = self.mcp_server.as_ref() {
+            let endpoint = run.endpoint.clone();
+            ui.weak(self.t_args("ui_mcp_listening", &[("url", &endpoint)]));
+        }
+
+        ui.add_space(8.0);
+        ui.strong(self.t("ui_mcp_section_config"));
+        ui.label(self.t("ui_mcp_config_hint"));
+        ui.weak(self.t("ui_mcp_config_reload"));
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut self.mcp.transport, McpTransport::Http, http_label);
+            ui.radio_value(&mut self.mcp.transport, McpTransport::Stdio, stdio_label);
+        });
+
+        let cli = mcp::cli_path();
+        let snippet = self.mcp.config_json(&cli);
+        let command = self.mcp.opencode_command(&cli);
+        // Reserve the button column before the code block claims the row: a wrapping label
+        // inside a frame otherwise takes every pixel and squeezes the buttons into a
+        // vertical "复制 / 命令" stack.
+        let code_width = (ui.available_width() - 96.0).max(240.0);
+        let code = |ui: &mut egui::Ui, text: &str| {
+            egui::Frame::new()
+                .fill(pal.surface_2)
+                .stroke(egui::Stroke::new(1.0, pal.border))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_max_width(code_width);
+                    ui.add(
+                        egui::Label::new(RichText::new(text).monospace().size(11.0))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                });
+        };
+        ui.horizontal_top(|ui| {
+            code(ui, &snippet);
+            ui.vertical(|ui| {
+                if ui.button(self.t("ui_mcp_copy")).clicked() {
+                    ui.ctx().copy_text(snippet.clone());
+                    self.set_status(self.t("ui_mcp_copied"));
+                }
+                if ui.button(self.t("ui_mcp_save")).clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("opencode.json")
+                        .add_filter("JSON", &["json"])
+                        .save_file()
+                {
+                    match std::fs::write(&path, &snippet) {
+                        Ok(()) => {
+                            let shown = path.display().to_string();
+                            self.set_status(self.t_args("ui_mcp_saved", &[("path", &shown)]));
+                        }
+                        Err(error) => self.set_error(error),
+                    }
+                }
+            });
+        });
+
+        ui.add_space(4.0);
+        ui.weak(self.t("ui_mcp_or_opencode"));
+        ui.horizontal_top(|ui| {
+            code(ui, &command);
+            ui.vertical(|ui| {
+                if ui.button(self.t("ui_mcp_copy_command")).clicked() {
+                    ui.ctx().copy_text(command.clone());
+                    self.set_status(self.t("ui_mcp_copied"));
+                }
+            });
+        });
+        match self.mcp.transport {
+            McpTransport::Http => {
+                let endpoint = self.mcp.endpoint();
+                ui.weak(self.t_args("ui_mcp_endpoint_http", &[("url", &endpoint)]));
+            }
+            McpTransport::Stdio => {
+                let invocation = self.mcp.stdio_invocation(&cli);
+                ui.weak(self.t_args("ui_mcp_endpoint_stdio", &[("command", &invocation)]));
+            }
+        }
+        ui.weak(self.t("ui_mcp_clients"));
+
+        ui.add_space(8.0);
+        ui.strong(self.t("ui_mcp_section_tools"));
+        let tools = recraft_mcp::catalog(self.mcp.write);
+        egui::Grid::new("mcp_tool_grid")
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                for (name, description) in &tools {
+                    ui.label(RichText::new(name).monospace().color(pal.name));
+                    ui.add(egui::Label::new(RichText::new(description).weak()).wrap());
+                    ui.end_row();
+                }
+            });
+        let count = tools.len().to_string();
+        ui.weak(self.t_args("ui_mcp_tool_count", &[("count", &count)]));
+    }
+
+    /// Start the server this window hosts. The port is bound here, not inside the worker, so
+    /// "port already in use" is reported at the button that asked for it.
+    fn start_mcp_server(&mut self) {
+        if self.mcp_server.is_some() {
+            return;
+        }
+        if self.mcp.token.trim().is_empty() {
+            self.mcp.token = mcp::new_token();
+        }
+        let bind = self.mcp.bind_address();
+        let listener = match std::net::TcpListener::bind(bind.as_str()) {
+            Ok(listener) => listener,
+            Err(error) => {
+                let detail = error.to_string();
+                let message =
+                    self.t_args("ui_mcp_bind_failed", &[("addr", &bind), ("error", &detail)]);
+                self.set_error(message);
+                return;
+            }
+        };
+        let token = self.mcp.token.trim().to_owned();
+        let write = self.mcp.write;
+        let endpoint = self.mcp.endpoint();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&shutdown);
+        let join = std::thread::spawn(move || {
+            // Everything the panel could report lives in the window; if this thread dies
+            // with an error there is nobody left to read it, so leave the same stderr
+            // breadcrumb the CLI prints.
+            if let Err(error) =
+                recraft_mcp::serve_http_listener_until(listener, None, &token, write, flag)
+            {
+                eprintln!("[mcp] {error}");
+            }
+        });
+        self.mcp_server = Some(McpRun {
+            shutdown,
+            join: Some(join),
+            endpoint: endpoint.clone(),
+        });
+        self.set_status(self.t_args("ui_mcp_started", &[("url", &endpoint)]));
+    }
+
+    /// Stop the hosted server and wait for the accept loop to return, so a restart on the
+    /// same port cannot race the old listener.
+    fn stop_mcp_server(&mut self) {
+        let Some(mut run) = self.mcp_server.take() else {
+            return;
+        };
+        run.shutdown.store(true, Ordering::Relaxed);
+        if let Some(join) = run.join.take() {
+            let _ = join.join();
+        }
+        self.set_status(self.t("ui_mcp_stopped_status"));
+    }
+
+    /// Start the server at launch when the panel was left with "start with ReCraft" on.
+    fn maybe_auto_start_mcp(&mut self) {
+        if self.mcp_auto_start_tried || !self.mcp.auto_start || cfg!(test) {
+            return;
+        }
+        self.mcp_auto_start_tried = true;
+        self.start_mcp_server();
+    }
+
+    /// A server that stopped on its own (the listener died) must not leave the panel showing
+    /// "running" for the rest of the session.
+    fn poll_mcp_server(&mut self) {
+        let stopped = self.mcp_server.as_ref().is_some_and(McpRun::finished);
+        if stopped {
+            let mut run = self.mcp_server.take().expect("checked above");
+            if let Some(join) = run.join.take() {
+                let _ = join.join();
+            }
+            self.set_error(self.t("ui_mcp_died"));
+        }
     }
 
     /// The 64×64 application icon as an egui texture (created once, then reused).
@@ -10075,6 +10410,9 @@ impl ReCraftApp {
             Action::OpenAiSettings => {
                 self.ai_settings_open = true;
             }
+            Action::OpenMcpPanel => {
+                self.mcp_open = true;
+            }
             Action::ResetLayout => {
                 self.dock = None;
                 self.ensure_dock();
@@ -10336,6 +10674,8 @@ impl ReCraftApp {
         // menu bar instead of the app's binding. Drop the move before any widget runs.
         self.claim_tab_from_focus_navigation(&ctx);
         self.tick();
+        self.maybe_auto_start_mcp();
+        self.poll_mcp_server();
         // `PRAGMA data_version` is cheap, but polling it every frame is needless: a burst
         // of external edits only needs one reload, and ~5 checks per second is plenty for
         // an IDE-style workbench.
@@ -10369,6 +10709,7 @@ impl ReCraftApp {
         self.list_scroll_to = None;
         self.ai_settings_window(&ctx);
         self.about_window(&ctx);
+        self.mcp_window(&ctx);
         self.edit_window(&ctx, &mut action);
         self.var_rename_window(&ctx);
         self.goto_window(&ctx, &mut action);
@@ -16771,6 +17112,14 @@ mod tests {
                 ai_sidebar_width: 360.0,
                 ai_fab_pos: Some([100.0, 200.0]),
                 show_bytes: true,
+                mcp: McpSettings {
+                    transport: McpTransport::Stdio,
+                    port: 9000,
+                    standard_port: false,
+                    auto_start: true,
+                    write: true,
+                    token: "feedface".to_owned(),
+                },
             },
         )
         .unwrap();
@@ -16793,6 +17142,15 @@ mod tests {
             "zoom must persist"
         );
         assert_eq!(loaded.view_mode, ViewMode::Text, "view mode must persist");
+        assert_eq!(
+            loaded.mcp.transport,
+            McpTransport::Stdio,
+            "MCP transport must persist"
+        );
+        assert_eq!(loaded.mcp.port, 9000, "MCP port must persist");
+        assert!(loaded.mcp.auto_start, "MCP auto-start must persist");
+        assert!(loaded.mcp.write, "MCP write switch must persist");
+        assert_eq!(loaded.mcp.token, "feedface", "MCP token must persist");
         assert!(
             loaded.dock.find_tab(&Pane::View).is_some(),
             "primary view must survive a layout reload"

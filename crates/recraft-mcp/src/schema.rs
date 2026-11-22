@@ -19,6 +19,20 @@ pub(crate) fn tools(write: bool) -> Vec<Value> {
     tools
 }
 
+/// `(name, description)` of every tool advertised with this write setting, in advertisement
+/// order. The GUI's MCP panel lists this, so it cannot drift from what a client sees.
+pub fn catalog(write: bool) -> Vec<(String, String)> {
+    tools(write)
+        .iter()
+        .map(|tool| {
+            (
+                tool["name"].as_str().unwrap_or_default().to_owned(),
+                tool["description"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
 /// Registry tools: which projects are open, how to add one, and how to save one.
 ///
 /// They are always advertised, read-only server or not: opening a sample is how a client

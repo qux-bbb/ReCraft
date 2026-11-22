@@ -3176,6 +3176,7 @@ dependencies = [
  "recraft-common",
  "recraft-core",
  "recraft-decompile",
+ "recraft-mcp",
  "rfd",
  "serde",
  "serde_json",

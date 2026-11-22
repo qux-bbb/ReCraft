@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,47 @@ fn serve_http_mode(project: Option<&Path>, bind: &str, token: &str, write: bool)
         write,
     )
 }
+
+/// Serve an already bound listener until `shutdown` is raised.
+///
+/// The GUI hosts its own server: it binds the port itself (so a busy port is reported before
+/// it starts a thread) and later needs a way to stop accepting. The accept loop is polled, so
+/// the thread returns within about [`SHUTDOWN_POLL`] of the flag being set; connections that
+/// are already being served finish on their own.
+pub fn serve_http_listener_until(
+    listener: TcpListener,
+    project: Option<&Path>,
+    token: &str,
+    write: bool,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    let state = http_state(project, token, write)?;
+    listener.set_nonblocking(true).map_err(Error::from)?;
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                // A socket accepted from a non-blocking listener may inherit that mode, and
+                // the connection handler expects to block while it reads one request.
+                let _ = stream.set_nonblocking(false);
+                let state = Arc::clone(&state);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let _ = handle_http_connection(&mut stream, &state);
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(SHUTDOWN_POLL);
+            }
+            // A failed accept is not fatal for this transport, but retrying it without a
+            // pause would spin a core; sleep the same way the empty poll does.
+            Err(_) => std::thread::sleep(SHUTDOWN_POLL),
+        }
+    }
+    Ok(())
+}
+
+/// How long the stoppable accept loop sleeps between polls.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
 
 /// Maximum number of requests handled at the same time; each one owns a `Session`.
 const MAX_HTTP_CONNECTIONS: usize = 32;
@@ -196,17 +237,7 @@ pub(crate) fn serve_http_listener_mode(
     token: String,
     write: bool,
 ) -> Result<()> {
-    // Fail fast when a seeded project cannot be opened at all instead of answering 500 on
-    // every initialize.
-    if let Some(project) = &project {
-        drop(McpServer::open_http(project, write)?);
-    }
-    let state = Arc::new(HttpState {
-        sessions: Mutex::new(HashMap::new()),
-        seed: project,
-        token,
-        write,
-    });
+    let state = http_state_owned(project, token, write)?;
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             continue;
@@ -219,6 +250,28 @@ pub(crate) fn serve_http_listener_mode(
         });
     }
     Ok(())
+}
+
+/// Build the shared state, failing fast when a seeded project cannot be opened at all
+/// instead of answering 500 on every `initialize`.
+fn http_state(project: Option<&Path>, token: &str, write: bool) -> Result<Arc<HttpState>> {
+    http_state_owned(project.map(Path::to_path_buf), token.to_owned(), write)
+}
+
+fn http_state_owned(
+    project: Option<PathBuf>,
+    token: String,
+    write: bool,
+) -> Result<Arc<HttpState>> {
+    if let Some(project) = &project {
+        drop(McpServer::open_http(project, write)?);
+    }
+    Ok(Arc::new(HttpState {
+        sessions: Mutex::new(HashMap::new()),
+        seed: project,
+        token,
+        write,
+    }))
 }
 
 struct HttpRequest {

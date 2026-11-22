@@ -11,6 +11,20 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **GUI 里直接开 MCP 服务器（菜单 `MCP → MCP 服务器…`）。** 面板在 GUI 进程内监听
+  `127.0.0.1:8765/mcp`：`启动服务器` / `停止服务器` 即时生效，端口默认固定为标准端口
+  （取消勾选可自行输入，0 等同空着不填），`随 ReCraft 启动` 让窗口一打开就监听，端口被占用
+  时错误直接进状态栏。HTTP 传输沿用 CLI 的 Bearer 令牌、状态化会话与 Origin 校验，令牌可
+  复制/重新生成；默认只读，勾选 `允许写工具` 后额外注册 `rename`/`set_comment`/… 等可撤销的
+  写工具（下次启动生效）。面板按 `本地 HTTP` / `标准输入/输出` 给出对应的 `opencode.json`
+  条目（`mcp.servers.recraft`，HTTP 带 `oauth: false` 与 Authorization 头）和一行
+  `opencode mcp add …` 命令，可复制或另存；下方列出当前会注册的全部工具，与 `tools/list`
+  同源。设置随布局保存在 `%LOCALAPPDATA%\ReCraft\layout.json`。为此 `recraft-mcp` 新增可停止的
+  `serve_http_listener_until`，面板托管的服务器与 `serve-mcp --http` 共用同一套会话、令牌与
+  协议校验（空注册表启动，客户端用 `open_program` 打开任意程序）。
+
 ## [0.3.0] - 2026-11-22
 
 这一版把反汇编、数据区、列表窗口与图形视图按 IDA 的实机行为重做，并把行的构建从 UI 搬进

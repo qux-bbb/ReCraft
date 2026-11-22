@@ -148,6 +148,33 @@ opencode mcp add recraft-http --url http://127.0.0.1:8765/mcp --header Authoriza
   “No MCP servers configured”——list 连的是后台常驻服务、异步重载配置，等几秒或重开客户端
   再跑（`--standalone` 读不到项目配置，别用它排查）。
 
+## GUI 面板（MCP → MCP 服务器…）
+
+菜单栏的 **MCP → MCP 服务器…** 打开面板：它既是服务器的启动器，也是客户端配置的出处。
+
+![MCP 服务器面板](images/mcp-panel.png)
+
+- **服务器**：`启动服务器` / `停止服务器` 在 GUI 进程内监听 `127.0.0.1:<端口>/mcp`，按钮右侧
+  给出状态（`已停止` / `正在运行： http://…`），下面一行重复实际监听地址。`端口` 默认固定为
+  8765（勾选 `使用标准端口` 时输入框禁用；取消勾选可自行输入，**0 等同于空着不填**）；
+  `随 ReCraft 启动` 让窗口一打开就启动；端口被占用时错误直接显示在状态栏，不会起一个坏掉的线程。
+- **令牌**：HTTP 传输必须带 `Authorization: Bearer <令牌>`。面板显示当前令牌，`复制` 取走，
+  `重新生成` 换一个（**重启服务器后才生效**，旧客户端配置里的令牌随之失效）。令牌随布局按用户
+  保存在 `%LOCALAPPDATA%\ReCraft\layout.json`。
+- **允许写工具（可撤销）**：默认关闭，服务器只读；打开后注册 `rename`/`set_comment`/… 等写工具
+  （与 `serve-mcp --write` 相同），**下次启动生效**。
+- **OpenCode 配置**：`本地 HTTP` / `标准输入/输出` 二选一，面板给出对应的 `opencode.json` 条目
+  （`mcp.servers.recraft`）、一行可直接运行的 `opencode mcp add …` 命令，以及 `复制` / `保存…`。
+  HTTP 条目带 `oauth: false` 和 Authorization 头；stdio 条目指向与本窗口同目录的
+  `recraft-cli.exe serve-mcp`（找不到就写裸名字，由客户端按 PATH 解析）。
+- **工具**：列出当前会注册的全部工具（开写工具时含写工具），与 `tools/list` 同源。
+
+面板托管的服务器和 `serve-mcp --http` 是**同一份实现**：空注册表启动、客户端用 `open_program`
+打开任意程序，状态化会话、令牌校验、Origin 校验、协议版本校验都一样。唯一的区别是数据库连接
+来自 GUI 进程——客户端用 `open_program` 打开 GUI 正在看的同一个 `.rcraft` 时，两边靠 SQLite WAL
+共存，GUI 照常通过 `data_version` 轮询看到对方的提交。只有一个 HTTP 端点，所以 `resources/subscribe`
+不可用（与命令行 HTTP 相同）。
+
 ## 协议
 
 支持的方法：
