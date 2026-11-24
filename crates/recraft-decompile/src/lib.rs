@@ -1212,6 +1212,111 @@ impl Pseudocode {
     }
 }
 
+/// Names a rendered listing declares as its own locals.
+///
+/// The printer declares every local it introduces: the parameters of the signature line
+/// (`int32 sub_1400030a8(int32* arg1, …) {`) and one row per local in the declaration block
+/// above the body (`    uint64 v1;  // rax`, `    uint8 var_50[0x10];  // [rsp+50h]`). Views
+/// use the set to tell a local variable — whose references are the listing's own rows —
+/// from a function or a global, whose references are address cross-references.
+///
+/// User renames are not part of it: the printer substitutes them for the `var_XX` slots
+/// after the declaration block is built, so the caller has to add the session's own names.
+pub fn declared_locals(lines: &[PseudoLine]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in lines {
+        if let Some(name) = local_declaration_name(&line.text) {
+            names.insert(name);
+        }
+    }
+    if let Some(params) = lines.iter().find_map(|line| signature_params(&line.text)) {
+        names.extend(params);
+    }
+    names
+}
+
+/// Whether a rendered row declares the local `name` (`uint64 v1;`, `uint8 var_50[0x10];`).
+///
+/// A declaration introduces the storage rather than using it, so a view that lists a
+/// local's references shows it as the write that defines the variable.
+pub fn declares_local(text: &str, name: &str) -> bool {
+    local_declaration_name(text).is_some_and(|local| local == name)
+}
+
+/// The local a declaration row introduces: `uint64 v1;  // rax` → `v1`,
+/// `uint8 var_50[0x10];` → `var_50`.
+fn local_declaration_name(text: &str) -> Option<String> {
+    if let Some(name) = variables::declaration_name(text) {
+        return Some(name);
+    }
+    // An aggregate carries its extent in the declarator (`uint8 var_50[0x10];`), which the
+    // scalar parser rejects; drop the brackets and retry with the bare name.
+    let code = text.split("//").next().unwrap_or(text).trim_end();
+    let code = code.strip_suffix(';')?;
+    let (head, extent) = code.rsplit_once('[')?;
+    extent.strip_suffix(']')?;
+    variables::declaration_name(&format!("{};", head.trim()))
+}
+
+/// Parameter names of a rendered signature line, or `None` when the row is not one.
+fn signature_params(text: &str) -> Option<Vec<String>> {
+    // A `// L2 structure recovery` or `// prototype: …` row is not the signature.
+    let code = text.split("//").next().unwrap_or(text).trim_end();
+    let head = code.strip_suffix('{')?.trim_end();
+    let open = head.find('(')?;
+    let close = head.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let mut names = Vec::new();
+    for param in head[open + 1..close].split(',') {
+        // The name is the last identifier of the declarator (`int32* arg1` → `arg1`,
+        // `const char **argv` → `argv`); a type alone or `...` names nothing, and an
+        // array extent (`char buf[4]`) is not a name.
+        let Some(name) = param
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .rfind(|token| !token.is_empty() && !token.as_bytes()[0].is_ascii_digit())
+        else {
+            continue;
+        };
+        if is_c_type_word(name) {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    Some(names)
+}
+
+/// C type keywords, as they appear in a parameter list that names no parameter.
+fn is_c_type_word(word: &str) -> bool {
+    matches!(
+        word,
+        "void"
+            | "char"
+            | "short"
+            | "int"
+            | "long"
+            | "float"
+            | "double"
+            | "signed"
+            | "unsigned"
+            | "const"
+            | "volatile"
+            | "struct"
+            | "union"
+            | "enum"
+            | "__m128"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+    )
+}
+
 /// Render L0 pseudo-C for the function starting at `start`.
 pub fn pseudocode_l0(
     session: &dyn SessionView,
@@ -2916,6 +3021,51 @@ mod tests {
             "\"a\\\"b\\\\c\\n\\t\"",
             "quotes, backslashes and control characters must be escaped"
         );
+    }
+
+    /// The Decompile view asks this set whether `X` on a name means "a local variable of
+    /// this listing" (rows) or "a function/global" (address xrefs), so it has to cover
+    /// every way the printer introduces a local.
+    #[test]
+    fn a_listing_declares_its_parameters_and_declarations() {
+        let lines = |texts: &[&str]| -> Vec<PseudoLine> {
+            texts
+                .iter()
+                .map(|text| PseudoLine {
+                    addr: Address::new(0x140001000),
+                    text: (*text).to_owned(),
+                })
+                .collect()
+        };
+
+        let listing = lines(&[
+            "// L2 structure recovery (1 blocks)",
+            "// L2 params: arg1, arg2",
+            "int32 sub_1400030a8(int32* arg1, int64 arg2, void* arg3) {",
+            "    uint64 v1;                                    // rax",
+            "    uint8 var_50[0x10];                           // [rsp+50h]",
+            "    uint32 var_64;                                // [rsp+64h]",
+            "    v1 = sub_14000217c(arg1);",
+            "}",
+        ]);
+        let names = declared_locals(&listing);
+        assert_eq!(
+            names,
+            ["arg1", "arg2", "arg3", "v1", "var_50", "var_64"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>()
+        );
+
+        // A parameter list that names nothing must not turn types into locals, and a body
+        // statement that happens to end in `;` is not a declaration.
+        let empty = lines(&[
+            "void sub_140002000(void) {",
+            "    return;",
+            "    v1 = 5;",
+            "}",
+        ]);
+        assert!(declared_locals(&empty).is_empty(), "{empty:?}");
     }
 
     /// `[rbp + disp]` names a frame slot only while `rbp` really is the frame base. A

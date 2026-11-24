@@ -723,22 +723,108 @@ struct XrefRow {
     up: bool,
     /// Single-letter xref type (`c` call, `j` jump, `o` offset, `r` read, `w` write).
     kind: char,
-    /// Spelled-out kind (`call`, `jump`, `data`) for the tooltip.
+    /// Spelled-out kind (`call`, `jump`, `data`, `read`, …) for the tooltip.
     kind_name: &'static str,
     /// The other end of the reference; following the row navigates here.
     addr: Address,
+    /// Decompile row the reference is printed on (`None` for an address in the listing).
+    /// Following a row that has one jumps to that line of the Decompile view.
+    line: Option<usize>,
     /// `main:loc_1400010b9`-style label for the address column.
     label: String,
     /// Instruction (or data) text of the referencing site.
     text: String,
+    /// The reference is made where the cursor stood when the dialog opened. The list draws
+    /// an arrow in front of it, so the row the user was reading is identifiable among the
+    /// others (and Enter starts there instead of on the first row).
+    current: bool,
+}
+
+/// What the Decompile view found at a character position: the name `X` looks references
+/// up for, or a name nothing in the project knows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PseudoHit {
+    Xref(PseudoXref),
+    /// An identifier that is neither a function, a global, a label nor a local: a struct
+    /// field or a name the printer coined, with nothing to list.
+    Unknown(String),
+}
+
+/// A look-up target resolved from the Decompile view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PseudoXref {
+    /// A function, a global or a label: the name spells an address the xref table has rows
+    /// for.
+    Address { name: String, addr: Address },
+    /// A local variable of the listing on screen: its references are the listing's own rows.
+    Local { name: String },
+    /// A quoted string literal: references to the string's data.
+    Literal { addr: Address },
+    /// A number printed as an address (`*(u64*)(0x140036648) = …`): references to that
+    /// address, exactly as a global's name would list them.
+    Number { addr: Address },
+}
+
+/// What an open `xrefs to …` dialog is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum XrefTarget {
+    /// `X` over the listing (or a list row's menu): references to one address.
+    Address(Address),
+    /// `X` over a name in the Decompile view. `addr` is the address the name spells, or
+    /// `None` for a local variable, whose references are lines of the listing on screen.
+    Symbol { name: String, addr: Option<Address> },
+}
+
+/// Where an `xrefs to …` dialog was opened from. Following a row goes back to the view the
+/// question was asked in: IDA's pseudocode keeps the pseudocode in front, and only a
+/// target with no pseudo-C row of its own (data) falls back to the listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XrefOrigin {
+    /// `X` over the disassembly listing, or a list row's menu.
+    Listing,
+    /// `X` over a name in the Decompile view.
+    Decompile,
+}
+
+/// Where the cursor stood when the dialog opened: the reference made there is the one the
+/// list marks as current.
+///
+/// A listing cursor names exactly one instruction. A Decompile caret names a *statement*
+/// instead, and the instruction that makes a reference can sit anywhere inside it (a call
+/// folded into a larger expression is not the statement's first instruction), so the caret
+/// is kept as an address range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XrefAnchor {
+    /// The instruction under the listing cursor.
+    Instruction(Address),
+    /// The statement under the Decompile caret, covering `start..end` (`None` when the
+    /// statement runs to the end of the function).
+    Statement {
+        start: Address,
+        end: Option<Address>,
+    },
+}
+
+impl XrefAnchor {
+    /// Whether a reference made at `site` is the one the caret was on.
+    fn matches(self, site: Address) -> bool {
+        match self {
+            Self::Instruction(addr) => site == addr,
+            Self::Statement { start, end } => site >= start && end.is_none_or(|end| site < end),
+        }
+    }
 }
 
 /// State of the open `xrefs to …` dialog. Like IDA's dialog it is a snapshot: the rows
 /// are built when it opens (and again when an edit makes them stale) and stay put while
 /// the listing behind it is navigated.
 struct XrefDialog {
-    /// Address the dialog was opened for (`xrefs to <target>`).
-    target: Address,
+    /// Item the dialog was opened for (`xrefs to <target>`).
+    target: XrefTarget,
+    /// View the dialog was opened from; a followed row returns there.
+    origin: XrefOrigin,
+    /// Where the cursor was; the row made there is marked as the current reference.
+    anchor: Option<XrefAnchor>,
     rows: Vec<XrefRow>,
     /// Cursor into `rows`, moved with the arrow keys or a click.
     selected: usize,
@@ -752,6 +838,9 @@ struct XrefDialog {
     help: bool,
     /// Rows must be rebuilt (analysis or an edit changed the project).
     dirty: bool,
+    /// Scroll the list to the current row on the next frame (set when the rows are built,
+    /// so the marked reference is in view even when it is far down the list).
+    reveal: bool,
 }
 
 /// Lines IDA draws around an instruction that are not instructions themselves: the
@@ -1314,13 +1403,196 @@ fn pseudo_string_literal_at(text: &str, char_index: usize) -> Option<&str> {
     })
 }
 
-/// Address encoded in an IDA-style `sub_<hex>` auto name.
-fn sub_symbol_address(symbol: &str) -> Option<Address> {
-    let hex = symbol.strip_prefix("sub_")?;
+/// Address encoded in an IDA-style auto name, whatever item the prefix names:
+/// `sub_140001000`, `loc_1400010b9`, `qword_140036648`, `off_140034670`, `byte_…`.
+///
+/// The decompiler coins these names from the address they stand for (`name_global_data`,
+/// `resolve_name`), so the hex suffix is the only thing that has to be parsed: the xref
+/// table has the references either way.
+fn labelled_address(symbol: &str) -> Option<Address> {
+    const PREFIXES: [&str; 17] = [
+        "sub", "loc", "locret", "unk", "byte", "word", "dword", "qword", "xmmword", "ymmword",
+        "zmmword", "flt", "dbl", "off", "stru", "asc", "ord",
+    ];
+    let (prefix, hex) = symbol.split_once('_')?;
+    if !PREFIXES.contains(&prefix) {
+        return None;
+    }
     if hex.is_empty() || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
         return None;
     }
     u64::from_str_radix(hex, 16).ok().map(Address::new)
+}
+
+/// Address encoded in an IDA-style `sub_<hex>` auto name.
+fn sub_symbol_address(symbol: &str) -> Option<Address> {
+    symbol
+        .strip_prefix("sub_")
+        .and_then(|_| labelled_address(symbol))
+}
+
+/// Address a numeric literal of the pseudo-C listing spells: `0x140036648`, the way the
+/// printer writes an absolute address. Only that spelling counts — a bare decimal is a
+/// constant (an index, a size, a count), never an address.
+fn pseudo_address_literal(text: &str) -> Option<Address> {
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?
+        .replace('_', "");
+    if hex.is_empty() || hex.len() > 16 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(&hex, 16).ok().map(Address::new)
+}
+
+/// Row of a pseudo-C listing that covers `addr`: the row starting there when one does,
+/// otherwise the statement that starts just before it (a call site is not always the first
+/// instruction of the statement the decompiler folded it into). Rows are emitted in address
+/// order, so the last row at or before the address is the covering one.
+fn pseudo_line_at(lines: &[PseudoLine], addr: Address) -> Option<usize> {
+    lines
+        .iter()
+        .position(|line| line.addr == addr)
+        .or_else(|| lines.iter().rposition(|line| line.addr <= addr))
+}
+
+/// Byte ranges of a pseudo-C row that are code, plus the byte offset a `//` comment
+/// starts at. Quoted literals are cut out, so `"v1 = %d"` is not a mention of `v1`.
+fn pseudo_code_ranges(text: &str) -> (Vec<(usize, usize)>, Option<usize>) {
+    let mut ranges = Vec::new();
+    let mut code = Some(0);
+    let mut literal = false;
+    let mut escaped = false;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if literal {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                literal = false;
+                code = Some(index + 1);
+            }
+            continue;
+        }
+        if ch == '"' {
+            if let Some(from) = code.take() {
+                ranges.push((from, index));
+            }
+            literal = true;
+        } else if ch == '/' && chars.peek().is_some_and(|(_, next)| *next == '/') {
+            if let Some(from) = code.take() {
+                ranges.push((from, index));
+            }
+            return (ranges, Some(index));
+        }
+    }
+    if let Some(from) = code {
+        ranges.push((from, text.len()));
+    }
+    (ranges, None)
+}
+
+/// Identifier tokens of a pseudo-C row that are code: quoted literals and comments are
+/// skipped, so a name spelled inside `"v1 = %d"` or in a trailing comment is not a use.
+fn pseudo_code_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    for (from, to) in pseudo_code_ranges(text).0 {
+        tokens.extend(
+            text[from..to]
+                .split(|ch: char| !is_pseudo_symbol_char(ch))
+                .filter(|token| !token.is_empty()),
+        );
+    }
+    tokens
+}
+
+/// Whether character `char` of a pseudo-C row sits inside a comment: the row is a comment
+/// row, a trailing view comment was appended at `column`, or the printed text itself has a
+/// `//` comment (`uint64 v1;  // rax`).
+fn pseudo_comment_at(text: &str, column: Option<usize>, char: usize) -> bool {
+    if text.trim_start().starts_with("//") {
+        return true;
+    }
+    let printed = pseudo_code_ranges(text)
+        .1
+        .map(|byte| text[..byte].chars().count());
+    let start = match (column, printed) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
+    };
+    start.is_some_and(|start| char >= start)
+}
+
+/// Byte offset of the first occurrence of `name` as a whole token, or `None`.
+fn token_position(text: &str, name: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = text[from..].find(name) {
+        let start = from + at;
+        let end = start + name.len();
+        let before = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_pseudo_symbol_char(ch));
+        let after = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !is_pseudo_symbol_char(ch));
+        if before && after {
+            return Some(start);
+        }
+        from = end;
+    }
+    None
+}
+
+/// Byte offset of the first assignment operator of a row, outside its literals and
+/// comments. A comparison (`==`, `!=`, `<=`, `>=`) or a compound operator's tail does not
+/// count: only the `=` that stores is a write.
+fn assignment_position(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let (ranges, _) = pseudo_code_ranges(text);
+    for (from, to) in ranges {
+        for index in from..to {
+            if bytes[index] != b'=' {
+                continue;
+            }
+            if bytes.get(index + 1) == Some(&b'=') {
+                continue;
+            }
+            let previous = index.checked_sub(1).and_then(|at| bytes.get(at)).copied();
+            if matches!(previous, Some(b'=' | b'!' | b'<' | b'>')) {
+                continue;
+            }
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// Type letter of a local variable's reference, as IDA's xrefs dialog shows it: `w` when
+/// the row stores into the variable, `o` when it takes its address, `r` when it reads it.
+fn pseudo_use_letter(text: &str, name: &str) -> char {
+    let Some(at) = token_position(text, name) else {
+        return 'r';
+    };
+    let before = text[..at].trim_end();
+    if before.ends_with('&') {
+        return 'o';
+    }
+    let after = text[at + name.len()..].trim_start();
+    if after.starts_with("++")
+        || after.starts_with("--")
+        || before.ends_with("++")
+        || before.ends_with("--")
+    {
+        return 'w';
+    }
+    match assignment_position(text) {
+        Some(operator) if at < operator => 'w',
+        _ => 'r',
+    }
 }
 
 /// Addresses a prose answer quotes (`0x...` with at least four hex digits, de-duplicated).
@@ -1475,6 +1747,22 @@ enum Action {
         addr: Address,
         line: usize,
     },
+    /// Look up the name at character `char` of pseudo-C row `line`: IDA's `X` in the
+    /// Decompile view, and the row's context-menu entry.
+    ShowPseudoXrefs {
+        line: usize,
+        char: usize,
+    },
+    /// Bring the Decompile view to the front on row `line` and centre it (following a local
+    /// variable's use from the xrefs dialog).
+    ShowPseudoLine {
+        line: usize,
+        addr: Address,
+    },
+    /// Follow a reference into the Decompile view: decompile the function containing `addr`
+    /// (when it is not the one on screen) and put the view on the statement that covers it.
+    /// Data has no pseudo-C row, so the listing is the fallback there.
+    ShowDecompiledAddress(Address),
     Forward,
     ApplyData(DataOp),
     /// Put the focused pane's current selection (or current row) on the clipboard.
@@ -1562,6 +1850,10 @@ pub struct ReCraftApp {
     /// Quoted string literals of the current listing, with the data address each names.
     /// A double-click on one follows the literal instead of its instruction.
     pseudo_literals: Vec<(String, Address)>,
+    /// Names the current listing declares as its own locals: the signature's parameters,
+    /// the declaration block's rows and the user renames of the function's stack slots.
+    /// `X` on one of them lists the listing's rows (a local has no address to xref).
+    pseudo_locals: BTreeSet<String>,
     /// Literals reached from the decompile view, keyed by data address. Kept separately
     /// because a later refresh re-anchors the listing and drops `pseudo_literals`, while
     /// short literals (`"\r\n"`, `")"`) still need a data row.
@@ -1572,6 +1864,10 @@ pub struct ReCraftApp {
     /// Address the Decompile view should centre on the next time it renders. `F5` sets it,
     /// mirroring IDA's decompile shortcut, which keeps the cursor's line in sight.
     pseudo_scroll_to: Option<Address>,
+    /// Address the Decompile view should put its cursor on as soon as the listing that
+    /// covers it exists (an xref followed from the Decompile view to another function).
+    /// Resolved by `refresh_pseudo`, because the row index needs the new listing.
+    pseudo_cursor_to: Option<Address>,
     pseudo_dirty: bool,
     /// Pane that owns Ctrl+C, set by the last click or drag inside that pane.
     copy_focus: CopyFocus,
@@ -1755,9 +2051,11 @@ impl Default for ReCraftApp {
             pseudo_comments: BTreeMap::new(),
             pseudo_comment_cols: Vec::new(),
             pseudo_literals: Vec::new(),
+            pseudo_locals: BTreeSet::new(),
             literal_data: Vec::new(),
             pseudo_selected_line: None,
             pseudo_scroll_to: None,
+            pseudo_cursor_to: None,
             pseudo_dirty: false,
             copy_focus: CopyFocus::None,
             disasm_sel: None,
@@ -2064,9 +2362,11 @@ impl ReCraftApp {
         self.pseudo_comments.clear();
         self.pseudo_comment_cols.clear();
         self.pseudo_literals.clear();
+        self.pseudo_locals.clear();
         self.literal_data.clear();
         self.pseudo_selected_line = None;
         self.pseudo_scroll_to = None;
+        self.pseudo_cursor_to = None;
         self.pseudo_dirty = false;
         self.pseudo_sel = None;
         self.pseudo_drag = false;
@@ -2225,6 +2525,166 @@ impl ReCraftApp {
         }
     }
 
+    /// Caret of the Decompile view's text selection, if the user placed one. `X` looks up
+    /// the name under it, the way IDA resolves the item under the pseudocode cursor.
+    fn pseudo_caret(&self) -> Option<TextPoint> {
+        self.pseudo_sel.map(|selection| selection.focus)
+    }
+
+    /// Make the statement covering `addr` the current row of the listing on screen.
+    ///
+    /// A followed address is usually a statement's own address, but a call site can sit in
+    /// the middle of a folded statement, so the row that *covers* it wins over an exact
+    /// match. Returns `false` when the listing does not hold that address at all.
+    fn select_pseudo_address(&mut self, addr: Address) -> bool {
+        let Some(index) = self
+            .pseudo
+            .as_ref()
+            .and_then(|lines| pseudo_line_at(lines, addr))
+        else {
+            return false;
+        };
+        let row_addr = self
+            .pseudo
+            .as_ref()
+            .and_then(|lines| lines.get(index))
+            .map(|line| line.addr)
+            .unwrap_or(addr);
+        self.pseudo_selected_line = Some(index);
+        self.pseudo_scroll_to = Some(row_addr);
+        // The listing's selection is what the Decompile view highlights, so it follows too.
+        self.disasm_start = row_addr;
+        self.selected = 0;
+        self.disasm_dirty = true;
+        self.disasm_scroll_to = Some(0.0);
+        true
+    }
+
+    /// Show `addr` in the Decompile view, which is where an xref followed from it belongs.
+    ///
+    /// `start` is the function containing `addr`. Another function moves the Decompile view
+    /// there (with a history entry, like entering a function); within the function already
+    /// on screen only the cursor moves.
+    fn show_decompiled_address(&mut self, addr: Address, start: Address) {
+        if self.pseudo.is_some()
+            && self.pseudo_function_start() == Some(start)
+            && self.select_pseudo_address(addr)
+        {
+            self.tab = Tab::Pseudo;
+            self.focus_pane(Pane::Pseudo);
+            return;
+        }
+        // The listing that covers the address does not exist yet: decompile around it and
+        // put the cursor on its statement once `refresh_pseudo` has the rows.
+        self.navigate(addr);
+        self.pseudo_cursor_to = Some(addr);
+        self.tab = Tab::Pseudo;
+        self.focus_pane(Pane::Pseudo);
+    }
+
+    /// Jump to `addr` in the disassembly listing (the destination for data, which has no
+    /// pseudo-C row of its own).
+    fn go_to_listing(&mut self, addr: Address) {
+        self.navigate(addr);
+        self.tab = Tab::Disasm;
+        self.view_mode = ViewMode::Text;
+        self.focus_pane(Pane::View);
+    }
+
+    /// What the name (or quoted literal) at character `char` of pseudo-C row `line` stands
+    /// for. `None` means the position holds nothing to look up — whitespace, punctuation,
+    /// a keyword, a type or a register — and the caller keeps its address behaviour.
+    fn pseudo_xref_at(&self, line: usize, char: usize) -> Option<PseudoHit> {
+        let rows = self.pseudo.as_ref()?;
+        let row = rows.get(line)?;
+        if pseudo_comment_at(
+            row.text.as_str(),
+            self.pseudo_comment_cols.get(line).copied().flatten(),
+            char,
+        ) {
+            return None;
+        }
+        if let Some(literal) = pseudo_string_literal_at(&row.text, char) {
+            if let Some(addr) = self.pseudo_literal_address(literal, row.addr) {
+                return Some(PseudoHit::Xref(PseudoXref::Literal { addr }));
+            }
+            // An inline `__asm("… [0x140023b38] …")` names no string data, but the address
+            // written inside it is still a target; a *name* spelled inside a literal is not
+            // (that is why the fall-through below only accepts numbers).
+            if let Some(addr) = pseudo_symbol_at(&row.text, char)
+                .and_then(pseudo_address_literal)
+                .filter(|addr| self.is_mapped(*addr))
+            {
+                return Some(PseudoHit::Xref(PseudoXref::Number { addr }));
+            }
+            return None;
+        }
+        let name = pseudo_symbol_at(&row.text, char)?;
+        self.pseudo_name_xref(name)
+    }
+
+    /// Whether `addr` belongs to a mapped segment of the open image.
+    fn is_mapped(&self, addr: Address) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.segment_containing(addr).is_some())
+    }
+
+    /// What a name printed by the decompiler denotes.
+    fn pseudo_name_xref(&self, name: &str) -> Option<PseudoHit> {
+        // A function first: its auto name encodes the address, which stays unambiguous even
+        // if the user renamed something else to the same text (see `pseudo_function_named`).
+        if let Some(addr) = self.pseudo_function_named(name) {
+            return Some(PseudoHit::Xref(PseudoXref::Address {
+                name: name.to_owned(),
+                addr,
+            }));
+        }
+        // A local shadows everything else: the listing on screen declares it.
+        if self.pseudo_locals.contains(name) {
+            return Some(PseudoHit::Xref(PseudoXref::Local {
+                name: name.to_owned(),
+            }));
+        }
+        // Auto names spell their own address (`qword_140036648`, `loc_1400010b9`).
+        if let Some(addr) = labelled_address(name) {
+            if self.is_mapped(addr) {
+                return Some(PseudoHit::Xref(PseudoXref::Address {
+                    name: name.to_owned(),
+                    addr,
+                }));
+            }
+        }
+        // A number that spells an address (`*(u64*)(0x140036648) = …`): the printer puts no
+        // name on it, but the xref table still has the references, so `X` follows it like a
+        // global. A number that is *not* mapped stays a constant: offsets (`+ 0x30`), sizes
+        // and indexes are not addresses.
+        if let Some(addr) = pseudo_address_literal(name) {
+            if self.is_mapped(addr) {
+                return Some(PseudoHit::Xref(PseudoXref::Number { addr }));
+            }
+        }
+        // Keywords, types and registers are never symbols, so the name table is not asked
+        // about them (the view calls this for every hovered row).
+        if matches!(
+            pseudo_word_kind(name),
+            Some(PseudoKind::Keyword | PseudoKind::Type | PseudoKind::Register)
+        ) {
+            return None;
+        }
+        match self
+            .session
+            .as_ref()
+            .and_then(|session| session.addr_of_name(name).ok().flatten())
+        {
+            Some(addr) => Some(PseudoHit::Xref(PseudoXref::Address {
+                name: name.to_owned(),
+                addr,
+            })),
+            None => Some(PseudoHit::Unknown(name.to_owned())),
+        }
+    }
+
     /// Character index of `pointer` inside one laid-out pseudo-C row. Returns `None` when
     /// the pointer is outside the code area (the line-number gutter or past the text), so
     /// those clicks keep their old meaning.
@@ -2264,7 +2724,9 @@ impl ReCraftApp {
         self.pseudo_start = entry;
         self.pseudo_dirty = true;
         self.pseudo_scroll_to = None;
+        self.pseudo_cursor_to = None;
         self.pseudo_literals.clear();
+        self.pseudo_locals.clear();
         self.literal_data.clear();
         self.functions_dirty = true;
         self.strings_dirty = true;
@@ -3901,16 +4363,41 @@ impl ReCraftApp {
                     .map(|comments| comments.into_iter().collect())
                     .unwrap_or_default();
                 let (rows, cols) = Self::with_pseudo_comments(code.lines, &self.pseudo_comments);
+                // A local's references are this listing's rows, so the view has to know which
+                // names the listing declares. The printer only writes the generated slot
+                // names; user renames replace them afterwards, which is why the session's
+                // own names are added on top.
+                let mut locals = recraft_decompile::declared_locals(&rows);
+                locals.extend(
+                    session
+                        .var_names(function_start)
+                        .unwrap_or_default()
+                        .into_values(),
+                );
+                self.pseudo_locals = locals;
                 self.pseudo = Some(rows);
                 self.pseudo_comment_cols = cols;
                 self.pseudo_literals = code.literals;
                 self.pseudo_dirty = false;
+                // Local-variable rows name line indices of the listing that just went away,
+                // so an open local xrefs dialog has to be rebuilt against the new one.
+                if let Some(dialog) = self.xref_dialog.as_mut()
+                    && matches!(dialog.target, XrefTarget::Symbol { addr: None, .. })
+                {
+                    dialog.dirty = true;
+                }
+                // A followed xref waits for exactly this: the row that covers its address
+                // now exists, so the cursor can land on it.
+                if let Some(addr) = self.pseudo_cursor_to.take() {
+                    self.select_pseudo_address(addr);
+                }
             }
             Err(error) => {
                 self.pseudo = None;
                 self.pseudo_comments.clear();
                 self.pseudo_comment_cols.clear();
                 self.pseudo_literals.clear();
+                self.pseudo_locals.clear();
                 self.pseudo_dirty = false;
                 self.set_status(
                     self.t_args("ui_decompile_error", &[("error", &error.to_string())]),
@@ -4146,13 +4633,96 @@ impl ReCraftApp {
         self.imports_dirty = false;
     }
 
-    /// Open IDA's `xrefs to …` dialog on `addr` (the `X` shortcut, or a list row's menu).
+    /// Open IDA's `xrefs to …` dialog on `addr` (a list row's menu).
     fn open_xrefs(&mut self, addr: Address) {
+        self.open_xref_target(XrefTarget::Address(addr), XrefOrigin::Listing, None);
+    }
+
+    /// Open the dialog on `addr` where the listing cursor stands: the reference the
+    /// instruction under the cursor makes is marked as the current one.
+    fn open_xrefs_here(&mut self, addr: Address) {
+        self.open_xref_target(
+            XrefTarget::Address(addr),
+            XrefOrigin::Listing,
+            Some(XrefAnchor::Instruction(addr)),
+        );
+    }
+
+    /// Open the dialog on a name picked in the Decompile view. `addr` is the address the
+    /// name spells; `None` means a local variable, whose references are listing rows.
+    fn open_symbol_xrefs(&mut self, name: String, addr: Option<Address>, anchor: XrefAnchor) {
+        self.open_xref_target(
+            XrefTarget::Symbol { name, addr },
+            XrefOrigin::Decompile,
+            Some(anchor),
+        );
+    }
+
+    /// Open whatever the Decompile view resolved at the row `line` of its listing. A name
+    /// nothing knows reports itself on the status line instead of opening an empty dialog.
+    fn open_pseudo_hit(&mut self, hit: PseudoHit, line: usize) {
+        let Some(anchor) = self.pseudo_statement_anchor(line) else {
+            return;
+        };
+        match hit {
+            PseudoHit::Xref(PseudoXref::Address { name, addr }) => {
+                self.open_symbol_xrefs(name, Some(addr), anchor);
+            }
+            PseudoHit::Xref(PseudoXref::Local { name }) => {
+                self.open_symbol_xrefs(name, None, anchor);
+            }
+            // A literal or a printed address is data, but its references are mostly the code
+            // that loads it, and those belong in the Decompile view like every other name
+            // resolved there. The window names the item the way the listing does.
+            PseudoHit::Xref(PseudoXref::Literal { addr } | PseudoXref::Number { addr }) => {
+                self.open_xref_target(
+                    XrefTarget::Address(addr),
+                    XrefOrigin::Decompile,
+                    Some(anchor),
+                );
+            }
+            PseudoHit::Unknown(name) => {
+                let status = self.t_args("ui_no_xrefs_for_name", &[("name", &name)]);
+                self.set_status(status);
+            }
+        }
+    }
+
+    /// The Decompile statement at `line`, as the address range the marker looks for: a
+    /// statement is labelled with its first instruction, and a reference can be made
+    /// anywhere inside it.
+    ///
+    /// Structured rows (`if (…) {`, `}`, a label) repeat their block's entry address rather
+    /// than an instruction of their own, so rows are not in address order and the *next row
+    /// in the list* is not necessarily the next statement: the statement ends at the closest
+    /// row below it that starts at a larger address (the function's end after the last one).
+    fn pseudo_statement_anchor(&self, line: usize) -> Option<XrefAnchor> {
+        let lines = self.pseudo.as_ref()?;
+        let start = lines.get(line)?.addr;
+        let end = lines
+            .get(line + 1..)
+            .unwrap_or_default()
+            .iter()
+            .map(|next| next.addr)
+            .filter(|addr| *addr > start)
+            .min()
+            .or_else(|| self.function_containing(start).map(|function| function.end));
+        Some(XrefAnchor::Statement { start, end })
+    }
+
+    fn open_xref_target(
+        &mut self,
+        target: XrefTarget,
+        origin: XrefOrigin,
+        anchor: Option<XrefAnchor>,
+    ) {
         if self.session.is_none() {
             return;
         }
         self.xref_dialog = Some(XrefDialog {
-            target: addr,
+            target,
+            origin,
+            anchor,
             rows: Vec::new(),
             selected: 0,
             filter: String::new(),
@@ -4160,27 +4730,53 @@ impl ReCraftApp {
             search_focus: false,
             help: false,
             dirty: true,
+            reveal: false,
         });
         self.refresh_xrefs();
     }
 
     /// Rebuild the open dialog's rows when they are missing or stale.
     fn refresh_xrefs(&mut self) {
-        let Some(target) = self.xref_dialog.as_ref().map(|dialog| dialog.target) else {
+        let Some((target, anchor)) = self
+            .xref_dialog
+            .as_ref()
+            .map(|dialog| (dialog.target.clone(), dialog.anchor))
+        else {
             return;
         };
         if !self.xref_dialog.as_ref().is_some_and(|dialog| dialog.dirty) {
             return;
         }
+        let rows = match &target {
+            XrefTarget::Address(addr) => self.address_xref_rows(*addr, anchor),
+            XrefTarget::Symbol {
+                addr: Some(addr), ..
+            } => self.address_xref_rows(*addr, anchor),
+            XrefTarget::Symbol { name, addr: None } => self.local_xref_rows(name, anchor),
+        };
+        if let Some(dialog) = self.xref_dialog.as_mut() {
+            // The cursor opens on the reference it was on, not on the first row; a window
+            // that has no current row (a list row's menu) keeps its old position.
+            dialog.selected = rows
+                .iter()
+                .position(|row| row.current)
+                .unwrap_or_else(|| dialog.selected.min(rows.len().saturating_sub(1)));
+            dialog.rows = rows;
+            dialog.dirty = false;
+            dialog.reveal = true;
+        }
+    }
+
+    /// The xref table's rows around `target`: incoming references first (`Up`), then the
+    /// ones leaving it (`Down`), exactly like IDA's xrefs dialog.
+    fn address_xref_rows(&mut self, target: Address, anchor: Option<XrefAnchor>) -> Vec<XrefRow> {
         let (rows, failure) = {
             let Some(session) = self.session.as_mut() else {
                 self.xref_dialog = None;
-                return;
+                return Vec::new();
             };
             let mut rows: Vec<XrefRow> = Vec::new();
             let mut failure = None;
-            // Incoming references first (`Up`), then the ones leaving the target
-            // (`Down`), exactly like IDA's xrefs dialog.
             for (up, entries) in [
                 (true, session.xrefs_to(target)),
                 (false, session.xrefs_from(target)),
@@ -4188,7 +4784,7 @@ impl ReCraftApp {
                 match entries {
                     Ok(entries) => {
                         for xref in entries {
-                            rows.push(xref_row(
+                            let mut row = xref_row(
                                 session,
                                 &self.functions,
                                 &self.function_labels,
@@ -4196,7 +4792,12 @@ impl ReCraftApp {
                                 target,
                                 xref,
                                 up,
-                            ));
+                            );
+                            // The reference the cursor was on is marked: `Up` rows are made
+                            // where they point from, `Down` rows by the dialog's target.
+                            let origin = if up { xref.from } else { target };
+                            row.current = anchor.is_some_and(|anchor| anchor.matches(origin));
+                            rows.push(row);
                         }
                     }
                     Err(error) => failure = Some(error),
@@ -4207,11 +4808,50 @@ impl ReCraftApp {
         if let Some(error) = failure {
             self.set_error(error);
         }
-        if let Some(dialog) = self.xref_dialog.as_mut() {
-            dialog.selected = dialog.selected.min(rows.len().saturating_sub(1));
-            dialog.rows = rows;
-            dialog.dirty = false;
+        rows
+    }
+
+    /// The rows of the listing on screen that use the local variable `name`.
+    ///
+    /// A local has no address, so IDA lists its uses inside the function instead of xrefs:
+    /// one row per line that names it, with `r`/`w`/`o` for how the line touches it.
+    /// Following one of those rows lands on that line of the Decompile view.
+    fn local_xref_rows(&self, name: &str, anchor: Option<XrefAnchor>) -> Vec<XrefRow> {
+        let Some(lines) = self.pseudo.as_ref() else {
+            return Vec::new();
+        };
+        let function = self.pseudo_function_start().and_then(|start| {
+            let index = self.functions.iter().position(|f| f.start == start)?;
+            let label = self.function_labels.get(index)?;
+            Some((label.as_str(), start))
+        });
+        let mut rows = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if !pseudo_code_tokens(&line.text).contains(&name) {
+                continue;
+            }
+            let (kind, kind_name) = if recraft_decompile::declares_local(&line.text, name) {
+                // The declaration introduces the storage: it is the variable's definition.
+                ('w', "define")
+            } else {
+                match pseudo_use_letter(&line.text, name) {
+                    'w' => ('w', "write"),
+                    'o' => ('o', "offset"),
+                    _ => ('r', "read"),
+                }
+            };
+            rows.push(XrefRow {
+                up: true,
+                kind,
+                kind_name,
+                addr: line.addr,
+                line: Some(index),
+                label: xref_label(line.addr, None, function, true),
+                text: line.text.trim().to_owned(),
+                current: anchor.is_some_and(|anchor| anchor.matches(line.addr)),
+            });
         }
+        rows
     }
 
     fn current_function(&self) -> Option<(Address, Address)> {
@@ -9119,10 +9759,16 @@ impl ReCraftApp {
         // Function whose body this listing shows: its own name is not a jump target.
         let current_function = self.pseudo_function_start();
         // F5 asks for the cursor's line to be centred. Row indices belong to one listing, so
-        // the pending address is resolved here, once the rows it names exist.
-        let scroll_line = self
-            .pseudo_scroll_to
-            .and_then(|addr| lines.iter().position(|line| line.addr == addr));
+        // the pending address is resolved here, once the rows it names exist. The row the
+        // selected line names wins: several rows can share one address (the declaration
+        // block sits at the function start), and the xref dialog points at one of them. A
+        // followed call site can also sit inside a statement that starts earlier, so the
+        // row that covers the address is the target.
+        let scroll_line = self.pseudo_scroll_to.and_then(|addr| {
+            self.pseudo_selected_line
+                .filter(|&index| lines.get(index).is_some_and(|line| line.addr == addr))
+                .or_else(|| pseudo_line_at(lines, addr))
+        });
         // Fixed line-number gutter. The listing scrolls horizontally underneath the
         // gutter (the text is clipped at its right edge), while the numbers stay put.
         let digits = lines.len().max(1).to_string().len().max(2);
@@ -9138,6 +9784,7 @@ impl ReCraftApp {
         let copy_menu = self.t("ui_copy");
         let comment_menu = self.t("ui_edit_pseudo_comment");
         let rename_var_menu = self.t("ui_rename_variable");
+        let xrefs_menu = self.t("ui_cross_references");
         // Editor-style text selection over the pseudo-C rows (the gutter stays out of it).
         let mut text_sel = self.pseudo_sel;
         let mut dragging = self.pseudo_drag;
@@ -9286,6 +9933,10 @@ impl ReCraftApp {
                         char_index.and_then(|char_index| pseudo_symbol_at(&line.text, char_index))
                     };
                     let callee = symbol.and_then(|symbol| self.pseudo_function_named(symbol));
+                    // The context menu offers IDA's cross references for the name under the
+                    // pointer, so it appears only where a name (or literal) is resolvable.
+                    let xref_char = char_index
+                        .filter(|&char_index| self.pseudo_xref_at(index, char_index).is_some());
                     let response = match (callee, symbol) {
                         (Some(start), Some(name)) if Some(start) != current_function => {
                             let addr = format!("{:#x}", start.get());
@@ -9324,6 +9975,15 @@ impl ReCraftApp {
                     let _ = response.context_menu(|ui| {
                         if ui.button(copy_menu.as_str()).clicked() {
                             *action = Action::Copy;
+                            ui.close();
+                        }
+                        if let Some(char_index) = xref_char
+                            && ui.button(xrefs_menu.as_str()).clicked()
+                        {
+                            *action = Action::ShowPseudoXrefs {
+                                line: index,
+                                char: char_index,
+                            };
                             ui.close();
                         }
                         if ui.button(comment_menu.as_str()).clicked() {
@@ -9701,18 +10361,29 @@ impl ReCraftApp {
         }
     }
 
-    /// IDA's dialog title: `xrefs to <name>`, falling back to the bare address.
-    fn xrefs_title(&self, target: Address) -> String {
-        let name = self
-            .session
-            .as_ref()
-            .and_then(|session| session.name_at(target).ok().flatten())
-            .or_else(|| {
-                string_literal_at(&self.strings, target).map(|text| quote_literal(&text, 40))
-            });
-        match name {
-            Some(name) => format!("{} {name} ({:#x})", self.t("ui_xrefs_to"), target.get()),
-            None => format!("{} {:#x}", self.t("ui_xrefs_to"), target.get()),
+    /// IDA's dialog title: `xrefs to <name>`, falling back to the bare address. A name
+    /// resolved in the Decompile view keeps the text the user clicked.
+    fn xrefs_title(&self, target: &XrefTarget) -> String {
+        let prefix = self.t("ui_xrefs_to");
+        match target {
+            XrefTarget::Symbol { name, addr } => match addr {
+                Some(addr) => format!("{prefix} {name} ({:#x})", addr.get()),
+                None => format!("{prefix} {name}"),
+            },
+            XrefTarget::Address(target) => {
+                let name = self
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.name_at(*target).ok().flatten())
+                    .or_else(|| {
+                        string_literal_at(&self.strings, *target)
+                            .map(|text| quote_literal(&text, 40))
+                    });
+                match name {
+                    Some(name) => format!("{prefix} {name} ({:#x})", target.get()),
+                    None => format!("{prefix} {:#x}", target.get()),
+                }
+            }
         }
     }
 
@@ -9727,11 +10398,16 @@ impl ReCraftApp {
         let mono = FontId::monospace(self.mono_size());
         let scale = self.mono_size() / MONO_SIZE;
         let row_h = self.row_height().max(16.0);
+        // Left gutter for the arrow that marks the reference the cursor came from.
+        let mark_w = 14.0 * scale;
         let dir_w = 72.0 * scale;
         let type_w = 40.0 * scale;
         let addr_w = 300.0 * scale;
-        let text_x = dir_w + type_w + addr_w;
-        let title = self.xrefs_title(dialog.target);
+        let dir_x = mark_w + 4.0;
+        let type_x = mark_w + dir_w;
+        let addr_x = mark_w + dir_w + type_w;
+        let text_x = addr_x + addr_w;
+        let title = self.xrefs_title(&dialog.target);
         let up_label = self.t("ui_up");
         let down_label = self.t("ui_down");
         let dir_head = self.t("ui_direction");
@@ -9746,6 +10422,7 @@ impl ReCraftApp {
         let no_match = self.t("ui_no_match");
         let search_hint = self.t("ui_xrefs_search_hint");
         let help_text = self.t("ui_xrefs_help");
+        let current_hint = self.t("ui_xrefs_current");
         let mut open = true;
         let mut close = false;
         let mut follow = None;
@@ -9802,7 +10479,10 @@ impl ReCraftApp {
                 // IDA's keys: arrows move the cursor, Enter is OK, Esc is Cancel. The
                 // search box owns the arrows/Enter while it is being typed into.
                 let mut move_by = 0i32;
-                let mut scroll_to_selected = false;
+                // A fresh list opens on the current reference; bring that row into view
+                // (and after an edit rebuilds the rows, again).
+                let mut scroll_to_selected = dialog.reveal;
+                dialog.reveal = false;
                 if !typing {
                     if ui.input(|input| input.key_pressed(Key::ArrowDown)) {
                         move_by = 1;
@@ -9813,7 +10493,7 @@ impl ReCraftApp {
                     if ui.input(|input| input.key_pressed(Key::Enter))
                         && let Some(row) = dialog.rows.get(dialog.selected)
                     {
-                        follow = Some(row.addr);
+                        follow = Some((row.addr, row.line));
                     }
                 }
                 if ui.input(|input| input.key_pressed(Key::Escape)) {
@@ -9871,7 +10551,7 @@ impl ReCraftApp {
                                     if ui.button(ok_label.as_str()).clicked()
                                         && let Some(row) = dialog.rows.get(dialog.selected)
                                     {
-                                        follow = Some(row.addr);
+                                        follow = Some((row.addr, row.line));
                                     }
                                 },
                             );
@@ -9890,9 +10570,9 @@ impl ReCraftApp {
                 let (header, _) = ui.allocate_exact_size(egui::vec2(width, row_h), Sense::hover());
                 let painter = ui.painter_at(header);
                 for (x, text) in [
-                    (4.0, dir_head.as_str()),
-                    (dir_w, type_head.as_str()),
-                    (dir_w + type_w, addr_head.as_str()),
+                    (dir_x, dir_head.as_str()),
+                    (type_x, type_head.as_str()),
+                    (addr_x, addr_head.as_str()),
                     (text_x, text_head.as_str()),
                 ] {
                     painter.text(
@@ -9936,8 +10616,11 @@ impl ReCraftApp {
                             }
                             let painter = ui.painter_at(rect);
                             let y = rect.center().y;
+                            if row.current {
+                                paint_xref_marker(&painter, rect, scale, pal.accent);
+                            }
                             painter.text(
-                                egui::pos2(rect.left() + 4.0, y),
+                                egui::pos2(rect.left() + dir_x, y),
                                 egui::Align2::LEFT_CENTER,
                                 if row.up {
                                     up_label.as_str()
@@ -9948,14 +10631,14 @@ impl ReCraftApp {
                                 pal.line_number,
                             );
                             painter.text(
-                                egui::pos2(rect.left() + dir_w, y),
+                                egui::pos2(rect.left() + type_x, y),
                                 egui::Align2::LEFT_CENTER,
                                 row.kind.to_string(),
                                 mono.clone(),
                                 pal.mnemonic,
                             );
                             painter.text(
-                                egui::pos2(rect.left() + dir_w + type_w, y),
+                                egui::pos2(rect.left() + addr_x, y),
                                 egui::Align2::LEFT_CENTER,
                                 elide_chars(&row.label, label_chars),
                                 mono.clone(),
@@ -9974,7 +10657,7 @@ impl ReCraftApp {
                                 galley,
                                 pal.text,
                             );
-                            let response = response.on_hover_text(format!(
+                            let mut hover = format!(
                                 "{} {}\n{}\n{}",
                                 if row.up {
                                     up_label.as_str()
@@ -9984,13 +10667,18 @@ impl ReCraftApp {
                                 row.kind_name,
                                 row.label,
                                 row.text,
-                            ));
+                            );
+                            if row.current {
+                                hover.push('\n');
+                                hover.push_str(current_hint.as_str());
+                            }
+                            let response = response.on_hover_text(hover);
                             if response.clicked() {
                                 clicked_row = Some(index);
                             }
                             if response.double_clicked() {
                                 clicked_row = Some(index);
-                                follow = Some(row.addr);
+                                follow = Some((row.addr, row.line));
                             }
                         }
                     });
@@ -9998,8 +10686,15 @@ impl ReCraftApp {
                     dialog.selected = index;
                 }
             });
-        if let Some(addr) = follow {
-            *action = Action::NavigateToDisasm(addr);
+        if let Some((addr, line)) = follow {
+            // IDA's rule: the reference opens where the dialog was asked from. A local
+            // variable's rows are listing lines; a name resolved in the Decompile view
+            // follows into the Decompile view; the listing's own dialog stays in the listing.
+            *action = match (line, dialog.origin) {
+                (Some(line), _) => Action::ShowPseudoLine { line, addr },
+                (None, XrefOrigin::Decompile) => Action::ShowDecompiledAddress(addr),
+                (None, XrefOrigin::Listing) => Action::NavigateToDisasm(addr),
+            };
             self.xref_dialog = None;
         } else if open && !close {
             self.xref_dialog = Some(dialog);
@@ -10336,10 +11031,7 @@ impl ReCraftApp {
                 }
             }
             Action::NavigateToDisasm(addr) => {
-                self.navigate(addr);
-                self.tab = Tab::Disasm;
-                self.view_mode = ViewMode::Text;
-                self.focus_pane(Pane::View);
+                self.go_to_listing(addr);
             }
             Action::GraphGoTo(addr) => {
                 // IDA's overview is a navigation aid for the graph, not a way out of it:
@@ -10386,6 +11078,34 @@ impl ReCraftApp {
                 self.selected = 0;
                 self.disasm_dirty = true;
                 self.disasm_scroll_to = Some(0.0);
+            }
+            Action::ShowPseudoXrefs { line, char } => {
+                if let Some(hit) = self.pseudo_xref_at(line, char) {
+                    self.open_pseudo_hit(hit, line);
+                }
+            }
+            Action::ShowPseudoLine { line, addr } => {
+                // Following a local variable's use lands on that line of the Decompile
+                // view, which stays in front (IDA's pseudocode xrefs behave the same way).
+                self.tab = Tab::Pseudo;
+                self.focus_pane(Pane::Pseudo);
+                self.pseudo_selected_line = Some(line);
+                self.pseudo_scroll_to = Some(addr);
+                self.disasm_start = addr;
+                self.selected = 0;
+                self.disasm_dirty = true;
+                self.disasm_scroll_to = Some(0.0);
+            }
+            Action::ShowDecompiledAddress(addr) => {
+                let start = self
+                    .function_containing(addr)
+                    .map(|function| function.start);
+                match start {
+                    Some(start) => self.show_decompiled_address(addr, start),
+                    // Data (`qword_…`, a string) has no pseudo-C row: the listing is where
+                    // it appears, so that is the only place a reference can land.
+                    None => self.go_to_listing(addr),
+                }
             }
             Action::ShowStructs => {
                 self.focus_pane(Pane::Structs);
@@ -10575,10 +11295,24 @@ impl ReCraftApp {
                 }
             }
             Action::ShowXrefs => {
+                // In the Decompile view `X` resolves the name under the caret first, the way
+                // IDA looks up the item under the pseudocode cursor; a position that names
+                // nothing falls back to the address of the listing's row.
+                let caret = if self.tab == Tab::Pseudo {
+                    self.pseudo_caret()
+                } else {
+                    None
+                };
+                if let Some(caret) = caret
+                    && let Some(hit) = self.pseudo_xref_at(caret.row, caret.char)
+                {
+                    self.open_pseudo_hit(hit, caret.row);
+                    return;
+                }
                 let Some(addr) = self.disasm_rows.get(self.selected).map(|line| line.addr) else {
                     return;
                 };
-                self.open_xrefs(addr);
+                self.open_xrefs_here(addr);
             }
             Action::EditName | Action::EditComment => {
                 let Some(line) = self.disasm_rows.get(self.selected) else {
@@ -11807,14 +12541,16 @@ fn xref_label(
     }
 }
 
-/// Build one row of the Xrefs table. `current` is the selected address (the item whose
-/// references are listed); `xref` points into it for `up` rows and out of it otherwise.
+/// Build one row of the Xrefs table. `target` is the address the dialog was opened for
+/// (the item whose references are listed); `xref` points into it for `up` rows and out of
+/// it otherwise. The caller marks the current reference (see `address_xref_rows`): which
+/// row is "the one the cursor was on" depends on the dialog's anchor, not on the row.
 fn xref_row(
     session: &mut Session,
     functions: &[FunctionInfo],
     function_labels: &[String],
     strings: &[StringRow],
-    current: Address,
+    target: Address,
     xref: XrefEntry,
     up: bool,
 ) -> XrefRow {
@@ -11834,12 +12570,12 @@ fn xref_row(
     let letter = if up {
         xref_type_letter(xref.kind, &text)
     } else {
-        let referencing = site_text(session, strings, current).unwrap_or_default();
+        let referencing = site_text(session, strings, target).unwrap_or_default();
         xref_type_letter(xref.kind, &referencing)
     };
     // IDA appends the referenced string to the referencing line:
     // `lea rdx, Str2  ; 'flag{...}'`.
-    if up && let Some(literal) = string_literal_at(strings, current) {
+    if up && let Some(literal) = string_literal_at(strings, target) {
         text.push_str("  ; ");
         text.push_str(&quote_literal(&literal, 64));
     }
@@ -11848,8 +12584,10 @@ fn xref_row(
         kind: letter,
         kind_name: xref_kind_name(xref.kind),
         addr: site,
+        line: None,
         label,
         text,
+        current: false,
     }
 }
 
@@ -11926,6 +12664,24 @@ fn elide_chars(text: &str, max_chars: usize) -> String {
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// Arrow in the xrefs dialog's left gutter, in front of the reference the cursor was on.
+/// The row cursor (arrow keys, clicks) is free to move away from it, so the marker stays
+/// put: it answers "which of these is the one I was looking at", not "which is selected".
+fn paint_xref_marker(painter: &egui::Painter, rect: egui::Rect, scale: f32, color: Color32) {
+    let y = rect.center().y;
+    let left = rect.left() + 3.0 * scale;
+    let half = 4.0 * scale;
+    painter.add(egui::epaint::PathShape::convex_polygon(
+        vec![
+            egui::pos2(left, y - half),
+            egui::pos2(left, y + half),
+            egui::pos2(left + half * 1.6, y),
+        ],
+        color,
+        egui::Stroke::NONE,
+    ));
 }
 
 /// One xref row as Ctrl+C copies it: direction, type, address label and the text at the
@@ -12555,10 +13311,107 @@ mod tests {
             .as_ref()
             .expect("X should open the xrefs dialog");
         assert_eq!(
-            Some(dialog.target),
-            app.disasm_rows.get(app.selected).map(|line| line.addr),
+            dialog.target,
+            XrefTarget::Address(app.disasm_rows[app.selected].addr),
             "the dialog must open on the selected address"
         );
+        assert_eq!(
+            dialog.origin,
+            XrefOrigin::Listing,
+            "the listing's dialog follows into the listing"
+        );
+    }
+
+    /// `X` over a listing instruction marks the reference that instruction makes: the
+    /// window is about the instruction itself, so its own reference is the current row.
+    #[test]
+    fn x_over_a_call_marks_the_reference_the_instruction_makes() {
+        let Some(bytes) = sample_pe() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("ui-xrefs-current.rcraft");
+        let mut session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false).unwrap();
+        let result = recraft_analysis::analyze(&mut session).unwrap();
+        recraft_analysis::persist(&mut session, &result).unwrap();
+        let mut app = ReCraftApp {
+            session: Some(session),
+            ..ReCraftApp::default()
+        };
+        app.after_open();
+        app.refresh_functions();
+        app.refresh_disasm();
+        let index = app
+            .disasm_rows
+            .iter()
+            .position(|line| line.mnemonic == "call")
+            .expect("the entry point calls a function");
+        app.selected = index;
+        let call = app.disasm_rows[index].addr;
+        let ctx = egui::Context::default();
+        app.apply_action(&ctx, Action::ShowXrefs);
+
+        let dialog = app.xref_dialog.as_ref().expect("X must open the dialog");
+        assert_eq!(dialog.target, XrefTarget::Address(call));
+        let current: Vec<&XrefRow> = dialog.rows.iter().filter(|row| row.current).collect();
+        assert_eq!(
+            current.len(),
+            1,
+            "the call's own reference: {:?}",
+            dialog.rows
+        );
+        assert!(
+            !current[0].up,
+            "what the instruction references is a `Down` row"
+        );
+        let marked = dialog.rows.iter().position(|row| row.current).unwrap();
+        assert_eq!(
+            dialog.selected, marked,
+            "the row cursor starts on the current reference"
+        );
+        assert!(dialog.reveal, "the marked row is scrolled into view once");
+
+        // A list row's menu asks about that row, not about where the cursor stands: nothing
+        // is marked, and the list keeps its first row selected.
+        app.xref_dialog = None;
+        app.open_xrefs(call);
+        let plain = app.xref_dialog.as_ref().expect("the row menu opens it too");
+        assert!(
+            plain.rows.iter().all(|row| !row.current),
+            "a list row is not a cursor position in the listing"
+        );
+        assert_eq!(plain.selected, 0);
+
+        // The marked row is the one that draws the gutter arrow: a small filled triangle in
+        // the accent colour (the other rows draw none).
+        app.xref_dialog = None;
+        app.open_xrefs_here(call);
+        let accent = app.palette().accent;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 900.0),
+            )),
+            ..egui::RawInput::default()
+        };
+        let mut arrowed = false;
+        for frame in 0..3 {
+            let mut output = ctx.run_ui(input.clone(), |ui| app.update_inner(ui));
+            output.textures_delta.clear();
+            arrowed |= output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape,
+                    egui::epaint::Shape::Path(path)
+                        if path.points.len() == 3 && path.fill == accent)
+            });
+            if arrowed {
+                break;
+            }
+            assert!(
+                frame < 2,
+                "the xrefs dialog drew no current-reference arrow"
+            );
+        }
+        app.xref_dialog = None;
     }
 
     #[test]
@@ -12670,16 +13523,20 @@ mod tests {
                 kind: 'o',
                 kind_name: "data",
                 addr: Address::new(0x140001321),
+                line: None,
                 label: "sub_1400012dc:loc_140001321".to_owned(),
                 text: "lea rcx, [0x14002e7f0]  ; 'ETW0'".to_owned(),
+                current: false,
             },
             XrefRow {
                 up: false,
                 kind: 'c',
                 kind_name: "call",
                 addr: Address::new(0x140001000),
+                line: None,
                 label: "sub_140001000".to_owned(),
                 text: "push rbp".to_owned(),
+                current: false,
             },
         ];
         assert_eq!(xref_matches(&rows, ""), vec![0, 1]);
@@ -12752,7 +13609,11 @@ mod tests {
         app.apply_action(&ctx, Action::ShowXrefs);
 
         let dialog = app.xref_dialog.as_ref().expect("X did not open the dialog");
-        assert_eq!(dialog.target, target, "dialog must freeze on the selection");
+        assert_eq!(
+            dialog.target,
+            XrefTarget::Address(target),
+            "dialog must freeze on the selection"
+        );
         let row = dialog
             .rows
             .iter()
@@ -12781,7 +13642,7 @@ mod tests {
             .xref_dialog
             .as_ref()
             .expect("reopening the dialog failed");
-        assert_eq!(dialog.target, xref.from);
+        assert_eq!(dialog.target, XrefTarget::Address(xref.from));
         let down = dialog
             .rows
             .iter()
@@ -15383,8 +16244,8 @@ mod tests {
             &ctx,
         );
         assert_eq!(
-            app.xref_dialog.as_ref().map(|dialog| dialog.target),
-            Some(outside)
+            app.xref_dialog.as_ref().map(|dialog| &dialog.target),
+            Some(&XrefTarget::Address(outside))
         );
         app.xref_dialog = None;
 
@@ -15686,6 +16547,761 @@ mod tests {
             ..ReCraftApp::default()
         };
         assert_eq!(app.pseudo_function_named("sub_140001100"), Some(real));
+    }
+
+    #[test]
+    fn labelled_names_spell_their_own_address() {
+        // Every auto name the decompiler coins from an address is a look-up target.
+        for (name, expected) in [
+            ("sub_140001100", Some(0x140001100)),
+            ("loc_1400010b9", Some(0x1400010b9)),
+            ("qword_140036648", Some(0x140036648)),
+            ("dword_140034460", Some(0x140034460)),
+            ("off_140034670", Some(0x140034670)),
+            ("xmmword_140038000", Some(0x140038000)),
+        ] {
+            assert_eq!(
+                labelled_address(name).map(|addr| addr.get()),
+                expected,
+                "{name}"
+            );
+        }
+        // Locals, user names and malformed auto names name no address.
+        for name in [
+            "v12", "var_20", "arg2", "main", "qword_", "qword_zz", "sub_",
+        ] {
+            assert_eq!(labelled_address(name), None, "{name}");
+        }
+        assert_eq!(
+            sub_symbol_address("sub_140001100").map(|addr| addr.get()),
+            Some(0x140001100)
+        );
+    }
+
+    #[test]
+    fn pseudo_code_tokens_skip_literals_and_comments() {
+        // A name spelled inside a literal, or in a trailing comment, is not a use of it.
+        assert_eq!(
+            pseudo_code_tokens("    v1 = printf(\"v1 = %d\", v2);  // v3 is not a use"),
+            vec!["v1", "printf", "v2"]
+        );
+        // `//` inside a literal is part of the literal, not the start of a comment.
+        assert_eq!(
+            pseudo_code_tokens("    puts(\"http://x/v1\"); v2 = 0;"),
+            vec!["puts", "v2", "0"]
+        );
+        assert!(
+            pseudo_comment_at("uint64 v1;  // rax", None, 17),
+            "the printed location comment starts at its `//`"
+        );
+        assert!(!pseudo_comment_at("uint64 v1;  // rax", None, 3));
+        // A view comment appended at a recorded column counts from that column.
+        assert!(pseudo_comment_at("v1 = 0;  // note", Some(8), 9));
+        assert!(!pseudo_comment_at("v1 = 0;  // note", Some(8), 1));
+    }
+
+    #[test]
+    fn a_local_reference_letter_says_read_write_or_offset() {
+        assert_eq!(pseudo_use_letter("    var_20 = 0;", "var_20"), 'w');
+        assert_eq!(pseudo_use_letter("    var_20 += 1;", "var_20"), 'w');
+        assert_eq!(pseudo_use_letter("    v1 = v2;", "v1"), 'w');
+        assert_eq!(pseudo_use_letter("    v1 = v2;", "v2"), 'r');
+        assert_eq!(pseudo_use_letter("    if (var_20 == 0) {", "var_20"), 'r');
+        assert_eq!(pseudo_use_letter("    f(&var_20);", "var_20"), 'o');
+        assert_eq!(pseudo_use_letter("    *p = v1;", "v1"), 'r');
+        // A whole-token check: `v1x` is not a mention of `v1`.
+        assert_eq!(pseudo_use_letter("    v1x = 0;", "v1"), 'r');
+        assert_eq!(token_position("    v1x = v1;", "v1"), Some(10));
+    }
+
+    #[test]
+    fn x_resolves_the_name_under_the_caret() {
+        let caller = Address::new(0x140001000);
+        let callee = Address::new(0x140001100);
+        let app = ReCraftApp {
+            pseudo_start: caller,
+            functions: vec![
+                FunctionInfo {
+                    start: caller,
+                    end: callee,
+                },
+                FunctionInfo {
+                    start: callee,
+                    end: Address::new(0x140001200),
+                },
+            ],
+            function_labels: vec!["main".to_owned(), "sub_140001100".to_owned()],
+            pseudo_locals: ["v1".to_owned(), "var_20".to_owned()].into_iter().collect(),
+            pseudo: Some(vec![
+                PseudoLine {
+                    addr: caller,
+                    text: "    v1 = sub_140001100(&var_20);".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140001004),
+                    text: "    if (v1 == 0) return 0;".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140001008),
+                    text: "    msg.wParam = 0;".to_owned(),
+                },
+            ]),
+            ..ReCraftApp::default()
+        };
+
+        // A callee name: the function's address, which the xref table has rows for.
+        assert_eq!(
+            app.pseudo_xref_at(0, 11),
+            Some(PseudoHit::Xref(PseudoXref::Address {
+                name: "sub_140001100".to_owned(),
+                addr: callee,
+            }))
+        );
+        // A declared local: the listing's own rows.
+        assert_eq!(
+            app.pseudo_xref_at(0, 4),
+            Some(PseudoHit::Xref(PseudoXref::Local {
+                name: "v1".to_owned(),
+            }))
+        );
+        assert_eq!(
+            app.pseudo_xref_at(0, 24),
+            Some(PseudoHit::Xref(PseudoXref::Local {
+                name: "var_20".to_owned(),
+            })),
+            "a slot's address (`&var_20`) still names the local"
+        );
+        // A keyword or a register has nothing to look up.
+        assert_eq!(app.pseudo_xref_at(1, 5), None, "`if` is not a name");
+        assert_eq!(app.pseudo_xref_at(0, 7), None, "`=` is not a name");
+        // An identifier nothing knows reports itself.
+        assert_eq!(
+            app.pseudo_xref_at(2, 8),
+            Some(PseudoHit::Unknown("wParam".to_owned())),
+            "a name outside the listing's declared set is unknown"
+        );
+    }
+
+    #[test]
+    fn x_ignores_names_inside_literals_and_comments() {
+        let start = Address::new(0x140001000);
+        let app = ReCraftApp {
+            pseudo_start: start,
+            pseudo_locals: ["v1".to_owned()].into_iter().collect(),
+            pseudo: Some(vec![
+                PseudoLine {
+                    addr: start,
+                    text: "    puts(\"v1 is zero\");".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140001004),
+                    text: "    v1 = 0;  // v1 was checked by hand".to_owned(),
+                },
+            ]),
+            ..ReCraftApp::default()
+        };
+        // The literal is data, so no local is resolved there (and no literal address is
+        // recorded, so there is nothing to follow either).
+        assert_eq!(app.pseudo_xref_at(0, 12), None);
+        // The printed comment is annotation, not a use.
+        assert_eq!(app.pseudo_xref_at(1, 18), None);
+        assert_eq!(
+            app.pseudo_xref_at(1, 4),
+            Some(PseudoHit::Xref(PseudoXref::Local {
+                name: "v1".to_owned(),
+            }))
+        );
+    }
+
+    #[test]
+    fn local_xrefs_list_the_rows_that_use_the_variable() {
+        let start = Address::new(0x140001000);
+        let app = ReCraftApp {
+            pseudo_start: start,
+            functions: vec![FunctionInfo {
+                start,
+                end: Address::new(0x140001100),
+            }],
+            function_labels: vec!["sub_140001000".to_owned()],
+            pseudo: Some(vec![
+                PseudoLine {
+                    addr: start,
+                    text: "    uint64 v1;                                    // rax".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140001004),
+                    text: "    v1 = sub_140001234(0);".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140001008),
+                    text: "    if (v1 == 0) return 0;".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x14000100c),
+                    text: "    rax = f(&v1);".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140001010),
+                    text: "    puts(\"v1\");".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140001014),
+                    text: "    v1x = 1;".to_owned(),
+                },
+            ]),
+            ..ReCraftApp::default()
+        };
+        let rows = app.local_xref_rows("v1", None);
+        assert_eq!(
+            rows.len(),
+            4,
+            "the literal and `v1x` are not uses: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.line).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(2), Some(3)]
+        );
+        // The declaration defines the storage, the store and the comparison read it, and
+        // `f(&v1)` takes its address.
+        assert_eq!(
+            rows.iter().map(|row| row.kind).collect::<Vec<_>>(),
+            vec!['w', 'w', 'r', 'o']
+        );
+        assert!(
+            rows.iter().all(|row| row.up),
+            "a local's uses are all Up rows"
+        );
+        assert_eq!(rows[1].addr, Address::new(0x140001004));
+        assert!(
+            rows[1].label.starts_with("sub_140001000"),
+            "the address column names the function: {:?}",
+            rows[1].label
+        );
+        assert_eq!(rows[1].text, "v1 = sub_140001234(0);");
+    }
+
+    #[test]
+    fn x_in_the_decompile_view_lists_a_local_and_follows_it() {
+        let Some(bytes) = sample_pe() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("pseudo-local-xrefs.rcraft");
+        let session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false).unwrap();
+        let start = Address::new(0x140001000);
+        let mut app = ReCraftApp {
+            session: Some(session),
+            pseudo_start: start,
+            functions: vec![FunctionInfo {
+                start,
+                end: Address::new(0x140001100),
+            }],
+            function_labels: vec!["sub_140001000".to_owned()],
+            pseudo_locals: ["v1".to_owned()].into_iter().collect(),
+            pseudo: Some(vec![
+                PseudoLine {
+                    addr: start,
+                    text: "    uint64 v1;                                    // rax".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140001004),
+                    text: "    v1 = 0;".to_owned(),
+                },
+            ]),
+            ..ReCraftApp::default()
+        };
+        app.tab = Tab::Pseudo;
+        // A click on the variable leaves the caret inside the token.
+        app.pseudo_sel = Some(TextSelection::collapsed(TextPoint { row: 1, char: 4 }));
+        let ctx = egui::Context::default();
+
+        app.apply_action(&ctx, Action::ShowXrefs);
+        let dialog = app
+            .xref_dialog
+            .as_ref()
+            .expect("X must open the dialog on the local variable");
+        assert_eq!(
+            dialog.target,
+            XrefTarget::Symbol {
+                name: "v1".to_owned(),
+                addr: None,
+            }
+        );
+        assert_eq!(
+            dialog.origin,
+            XrefOrigin::Decompile,
+            "a name picked in the decompiler follows back into it"
+        );
+        assert_eq!(
+            dialog.rows.len(),
+            2,
+            "the declaration and the store: {:?}",
+            dialog.rows
+        );
+        assert!(
+            dialog.rows.iter().all(|row| row.line.is_some()),
+            "a local's rows point at listing lines"
+        );
+        // The window opens on the row the caret was on (the store, line 1), not on the
+        // declaration at the top, and that row carries the "current reference" arrow.
+        assert_eq!(
+            dialog.selected, 1,
+            "the cursor starts on the current reference"
+        );
+        assert_eq!(
+            dialog.rows.iter().filter(|row| row.current).count(),
+            1,
+            "exactly one row is the current reference: {:?}",
+            dialog.rows
+        );
+        assert!(
+            dialog.rows[1].current,
+            "the clicked line's row is the current one"
+        );
+        assert!(dialog.reveal, "the marked row is scrolled into view once");
+
+        // Following a row lands on that line of the Decompile view.
+        let addr = dialog.rows[1].addr;
+        app.apply_action(&ctx, Action::ShowPseudoLine { line: 1, addr });
+        assert!(matches!(app.tab, Tab::Pseudo), "stays in the decompiler");
+        assert_eq!(app.pseudo_selected_line, Some(1));
+        assert_eq!(app.pseudo_scroll_to, Some(addr));
+        assert_eq!(app.disasm_start, addr, "the listing follows the line");
+    }
+
+    /// A number the printer wrote as an address (`*(u64*)(0x140001000) = …`) is a target too:
+    /// `X` lists the references to that address, and the window names the item the way the
+    /// listing does instead of spelling the address twice.
+    #[test]
+    fn x_on_a_printed_address_lists_its_references() {
+        let Some(bytes) = sample_pe() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("pseudo-number-xrefs.rcraft");
+        let session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false).unwrap();
+        let entry = session.entry_point();
+        let printed = format!("{:#x}", entry.get());
+        let text = format!("    if (*(u64*)({printed}) == 1) {{");
+        let mut app = ReCraftApp {
+            session: Some(session),
+            pseudo_start: entry,
+            functions: vec![FunctionInfo {
+                start: entry,
+                end: Address::new(entry.get() + 0x100),
+            }],
+            function_labels: vec!["sub_140001000".to_owned()],
+            pseudo: Some(vec![
+                PseudoLine {
+                    addr: entry,
+                    text: text.clone(),
+                },
+                PseudoLine {
+                    addr: Address::new(entry.get() + 4),
+                    text: "    v1 = v2 + 0x30;".to_owned(),
+                },
+            ]),
+            tab: Tab::Pseudo,
+            ..ReCraftApp::default()
+        };
+        let char = text.find(&printed).unwrap() + 3;
+        assert_eq!(
+            app.pseudo_xref_at(0, char),
+            Some(PseudoHit::Xref(PseudoXref::Number { addr: entry })),
+            "a printed address is a look-up target"
+        );
+        // An offset is a constant, not an address: it reports itself instead of offering a
+        // window about address 0x30.
+        let offset_line = "    v1 = v2 + 0x30;";
+        let offset_char = offset_line.find("0x30").unwrap() + 2;
+        assert_eq!(
+            app.pseudo_xref_at(1, offset_char),
+            Some(PseudoHit::Unknown("0x30".to_owned()))
+        );
+        // Inline asm spells its operands as text: the address inside the literal still is
+        // one, while a name inside a plain string is not (handled by the literal test above).
+        let asm = format!("    __asm(\"lock cmpxchg [{printed}], rcx\");");
+        app.pseudo = Some(vec![
+            PseudoLine {
+                addr: entry,
+                text: text.clone(),
+            },
+            PseudoLine {
+                addr: Address::new(entry.get() + 4),
+                text: "    v1 = v2 + 0x30;".to_owned(),
+            },
+            PseudoLine {
+                addr: Address::new(entry.get() + 8),
+                text: asm.clone(),
+            },
+        ]);
+        let asm_char = asm.find(&printed).unwrap() + 2;
+        assert_eq!(
+            app.pseudo_xref_at(2, asm_char),
+            Some(PseudoHit::Xref(PseudoXref::Number { addr: entry })),
+            "an address written inside an asm string is a target"
+        );
+
+        app.pseudo_sel = Some(TextSelection::collapsed(TextPoint { row: 0, char }));
+        let ctx = egui::Context::default();
+        app.apply_action(&ctx, Action::ShowXrefs);
+        let dialog = app.xref_dialog.as_ref().expect("X must open the dialog");
+        assert_eq!(dialog.target, XrefTarget::Address(entry));
+        assert_eq!(dialog.origin, XrefOrigin::Decompile);
+        let title = app.xrefs_title(&XrefTarget::Address(entry));
+        assert_eq!(
+            title.matches(&printed).count(),
+            1,
+            "the address is spelled once, in the title: {title}"
+        );
+    }
+
+    #[test]
+    fn x_on_a_callee_name_lists_its_call_sites_in_a_real_project() {
+        // The corpus project ships analysed: 58 direct calls land on `sub_14000217c`, and
+        // `sub_140002b70` calls it from its decompiled body.
+        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/real/crackme/crackme.rcraft");
+        if !source.exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("crackme.rcraft");
+        std::fs::copy(source, &project).unwrap();
+        let session = Session::open(&project).unwrap();
+        let caller = Address::new(0x140002b70);
+        let callee = Address::new(0x14000217c);
+        let mut app = ReCraftApp {
+            session: Some(session),
+            pseudo_start: caller,
+            pseudo_dirty: true,
+            tab: Tab::Pseudo,
+            ..ReCraftApp::default()
+        };
+        app.after_open();
+        app.pseudo_start = caller;
+        app.pseudo_dirty = true;
+        app.tick();
+        let rows = app.pseudo.as_ref().expect("the function must decompile");
+        let (line, char) = rows
+            .iter()
+            .enumerate()
+            .find_map(|(index, row)| {
+                let at = row.text.find("sub_14000217c")?;
+                Some((index, row.text[..at].chars().count()))
+            })
+            .expect("the body must call the callee");
+
+        // `X` with the caret inside the callee's name lists the calls to it.
+        app.pseudo_sel = Some(TextSelection::collapsed(TextPoint {
+            row: line,
+            char: char + 2,
+        }));
+        let ctx = egui::Context::default();
+        app.apply_action(&ctx, Action::ShowXrefs);
+        let dialog = app.xref_dialog.as_ref().expect("X must open the dialog");
+        assert_eq!(
+            dialog.target,
+            XrefTarget::Symbol {
+                name: "sub_14000217c".to_owned(),
+                addr: Some(callee),
+            }
+        );
+        let calls: Vec<&XrefRow> = dialog
+            .rows
+            .iter()
+            .filter(|row| row.up && row.kind == 'c')
+            .collect();
+        assert!(
+            calls.len() > 1,
+            "expected the call sites of {:#x}, got {:?}",
+            callee.get(),
+            dialog.rows
+        );
+        assert_eq!(
+            dialog.origin,
+            XrefOrigin::Decompile,
+            "the dialog remembers it was asked from the decompiler"
+        );
+        // The call on the statement the caret was on is marked as the current reference,
+        // and the row cursor opens there instead of on the first call of the list.
+        let marked: Vec<&XrefRow> = dialog.rows.iter().filter(|row| row.current).collect();
+        assert_eq!(marked.len(), 1, "one current reference: {:?}", dialog.rows);
+        let start = app.pseudo.as_ref().unwrap()[line].addr;
+        let end = app
+            .pseudo
+            .as_ref()
+            .unwrap()
+            .get(line + 1)
+            .map(|next| next.addr);
+        assert!(
+            marked[0].addr >= start && end.is_none_or(|end| marked[0].addr < end),
+            "the marked row is the call printed on that statement: {:#x} not in {:#x}..",
+            marked[0].addr.get(),
+            start.get()
+        );
+        assert_eq!(
+            dialog.selected,
+            dialog.rows.iter().position(|row| row.current).unwrap()
+        );
+
+        // Following a call site in another function stays in the Decompile view: the view
+        // moves to that function and puts the cursor on the statement that covers the call.
+        let on_screen = app.pseudo_function_start();
+        let outside = calls
+            .iter()
+            .map(|row| row.addr)
+            .find(|addr| app.function_containing(*addr).map(|f| f.start) != on_screen)
+            .expect("a call site outside the function on screen");
+        app.apply_action(&ctx, Action::ShowDecompiledAddress(outside));
+        assert!(
+            matches!(app.tab, Tab::Pseudo),
+            "a reference followed from the decompiler must stay in the decompiler"
+        );
+        app.tick();
+        let rows = app
+            .pseudo
+            .as_ref()
+            .expect("the caller's function must decompile");
+        let index = rows
+            .iter()
+            .position(|line| line.addr == outside)
+            .or_else(|| rows.iter().rposition(|line| line.addr <= outside))
+            .expect("the listing must cover the call site");
+        assert_eq!(
+            app.pseudo_selected_line,
+            Some(index),
+            "the statement that covers the call site becomes the current row"
+        );
+    }
+
+    #[test]
+    fn a_statement_row_covers_addresses_between_rows() {
+        let lines = [
+            PseudoLine {
+                addr: Address::new(0x1000),
+                text: "void f(void) {".to_owned(),
+            },
+            PseudoLine {
+                addr: Address::new(0x1004),
+                text: "    v1 = 0;".to_owned(),
+            },
+            PseudoLine {
+                addr: Address::new(0x1010),
+                text: "    g();".to_owned(),
+            },
+        ];
+        assert_eq!(pseudo_line_at(&lines, Address::new(0x1004)), Some(1));
+        // A call site can sit inside the statement the decompiler folded it into.
+        assert_eq!(pseudo_line_at(&lines, Address::new(0x1016)), Some(2));
+        assert_eq!(pseudo_line_at(&lines, Address::new(0x1000)), Some(0));
+        assert_eq!(
+            pseudo_line_at(&lines, Address::new(0xff0)),
+            None,
+            "an address before the listing covers no row"
+        );
+    }
+
+    /// The marker anchors on a statement, not on one address: a call folded into a larger
+    /// statement makes its reference somewhere inside the row's address range.
+    #[test]
+    fn the_current_reference_anchor_covers_a_whole_statement() {
+        let statement = XrefAnchor::Statement {
+            start: Address::new(0x1004),
+            end: Some(Address::new(0x1010)),
+        };
+        assert!(
+            statement.matches(Address::new(0x1004)),
+            "the row's own address"
+        );
+        assert!(
+            statement.matches(Address::new(0x100c)),
+            "an instruction inside the statement"
+        );
+        assert!(
+            !statement.matches(Address::new(0xff8)),
+            "an address before the statement is another row"
+        );
+        assert!(
+            !statement.matches(Address::new(0x1010)),
+            "the next statement's first instruction is not this row"
+        );
+        // The last row of a listing runs to the end of its function.
+        let tail = XrefAnchor::Statement {
+            start: Address::new(0x1010),
+            end: None,
+        };
+        assert!(tail.matches(Address::new(0x1014)));
+        // A listing cursor names one instruction exactly.
+        let instruction = XrefAnchor::Instruction(Address::new(0x2000));
+        assert!(instruction.matches(Address::new(0x2000)));
+        assert!(!instruction.matches(Address::new(0x2004)));
+    }
+
+    /// Structured rows (`if (…) {`, `}`, a label) repeat their block's entry address, so the
+    /// row below a statement is not always the next address: the anchor still has to cover
+    /// the statement's own instruction and stop before the next statement.
+    #[test]
+    fn an_anchor_skips_structural_rows_that_repeat_an_address() {
+        let start = Address::new(0x140002020);
+        let app = ReCraftApp {
+            pseudo_start: start,
+            functions: vec![FunctionInfo {
+                start,
+                end: Address::new(0x140002100),
+            }],
+            function_labels: vec!["sub_140002020".to_owned()],
+            pseudo: Some(vec![
+                PseudoLine {
+                    addr: start,
+                    text: "    uint64 v5;                                    // rax".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140002038),
+                    text: "    v5 = sub_14000217c(arg1);".to_owned(),
+                },
+                PseudoLine {
+                    addr: start,
+                    text: "    if (v5 == 0) {".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x14000204a),
+                    text: "        sub_14000217c(arg1);".to_owned(),
+                },
+                PseudoLine {
+                    addr: start,
+                    text: "    }".to_owned(),
+                },
+            ]),
+            ..ReCraftApp::default()
+        };
+        assert_eq!(
+            app.pseudo_statement_anchor(1),
+            Some(XrefAnchor::Statement {
+                start: Address::new(0x140002038),
+                end: Some(Address::new(0x14000204a)),
+            }),
+            "the call's statement ends at the next larger address, not at the `if` row below it"
+        );
+        // The last statement has nothing above it: it runs to the end of the function.
+        assert_eq!(
+            app.pseudo_statement_anchor(3),
+            Some(XrefAnchor::Statement {
+                start: Address::new(0x14000204a),
+                end: Some(Address::new(0x140002100)),
+            })
+        );
+    }
+
+    #[test]
+    fn following_a_reference_keeps_the_decompile_view() {
+        let Some(bytes) = sample_pe() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("follow-decompiled.rcraft");
+        let session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false).unwrap();
+        let start = Address::new(0x140001000);
+        let body = Address::new(0x140001004);
+        let data = Address::new(0x140036648);
+        let mut app = ReCraftApp {
+            session: Some(session),
+            pseudo_start: start,
+            functions: vec![FunctionInfo {
+                start,
+                end: Address::new(0x140001100),
+            }],
+            function_labels: vec!["sub_140001000".to_owned()],
+            pseudo: Some(vec![
+                PseudoLine {
+                    addr: start,
+                    text: "    uint64 v1;  // rax".to_owned(),
+                },
+                PseudoLine {
+                    addr: body,
+                    text: "    v1 = qword_140036648;".to_owned(),
+                },
+            ]),
+            ..ReCraftApp::default()
+        };
+        app.tab = Tab::Pseudo;
+        let ctx = egui::Context::default();
+
+        // A reference inside the function on screen only moves the cursor: no jump, and the
+        // Decompile view stays in front.
+        let history = app.history.len();
+        app.apply_action(&ctx, Action::ShowDecompiledAddress(body));
+        assert!(matches!(app.tab, Tab::Pseudo));
+        assert_eq!(app.pseudo_selected_line, Some(1));
+        assert_eq!(app.pseudo_scroll_to, Some(body));
+        assert_eq!(app.disasm_start, body, "the listing follows the row");
+        assert_eq!(app.history.len(), history, "staying put is not a jump");
+
+        // Data has no pseudo-C row, so its references land in the listing — the only place
+        // the item appears.
+        app.apply_action(&ctx, Action::ShowDecompiledAddress(data));
+        assert!(matches!(app.tab, Tab::Disasm));
+        assert_eq!(app.disasm_start, data);
+    }
+
+    #[test]
+    fn the_decompile_context_menu_looks_up_names() {
+        let Some(bytes) = sample_pe() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("pseudo-menu-xrefs.rcraft");
+        let session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false).unwrap();
+        let caller = Address::new(0x140001000);
+        let callee = Address::new(0x140001100);
+        let mut app = ReCraftApp {
+            session: Some(session),
+            pseudo_start: caller,
+            functions: vec![
+                FunctionInfo {
+                    start: caller,
+                    end: callee,
+                },
+                FunctionInfo {
+                    start: callee,
+                    end: Address::new(0x140001200),
+                },
+            ],
+            function_labels: vec!["main".to_owned(), "sub_140001100".to_owned()],
+            pseudo: Some(vec![
+                PseudoLine {
+                    addr: caller,
+                    text: "    sub_140001100();".to_owned(),
+                },
+                PseudoLine {
+                    addr: Address::new(0x140001004),
+                    text: "    msg.wParam = 0;".to_owned(),
+                },
+            ]),
+            ..ReCraftApp::default()
+        };
+        app.tab = Tab::Pseudo;
+        let ctx = egui::Context::default();
+
+        // A callee name lists the references to the function's address.
+        app.apply_action(&ctx, Action::ShowPseudoXrefs { line: 0, char: 4 });
+        assert_eq!(
+            app.xref_dialog.as_ref().map(|dialog| dialog.target.clone()),
+            Some(XrefTarget::Symbol {
+                name: "sub_140001100".to_owned(),
+                addr: Some(callee),
+            })
+        );
+        app.xref_dialog = None;
+
+        // A name nothing knows reports itself instead of opening an empty dialog.
+        app.apply_action(&ctx, Action::ShowPseudoXrefs { line: 1, char: 8 });
+        assert!(app.xref_dialog.is_none(), "no dialog for an unknown name");
+        assert!(
+            app.status.contains("wParam"),
+            "the status line must name it, got {:?}",
+            app.status
+        );
     }
 
     #[test]
@@ -20461,8 +22077,9 @@ mod tests {
             .xref_dialog
             .as_ref()
             .expect("xrefs dialog did not open")
-            .target;
-        let title = app.xrefs_title(target);
+            .target
+            .clone();
+        let title = app.xrefs_title(&target);
         // egui measures a new window for one frame before painting it, so the title shape
         // shows up on frame 1 at the latest; from then on it has to be fully opaque.
         let mut first_paint = None;
