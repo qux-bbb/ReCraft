@@ -82,6 +82,11 @@ pub(crate) struct BlockLift {
     /// Condition text for a conditional branch terminating the block.
     pub condition: Option<String>,
     pub flow: Flow,
+    /// Address of the instruction that produced `flow`: the branch, jump or return the
+    /// block ends with. Lines that print that transfer (`if (…) {`, `break;`, `return x;`)
+    /// are labelled with it instead of the block's first instruction, so a reader (and the
+    /// UI's xref dialog) can tell which instruction a line stands for.
+    pub term: Address,
     /// Registers written anywhere in the block (for cross-block argument tracking).
     pub written: BTreeSet<Reg>,
     /// Direct call targets seen in the block (for one-pass signature inference).
@@ -192,6 +197,7 @@ pub(crate) fn lift_block(
             statements: Vec::new(),
             condition: None,
             flow: Flow::Fallthrough,
+            term: start,
             written: BTreeSet::new(),
             calls: BTreeSet::new(),
             pushes: Vec::new(),
@@ -238,6 +244,7 @@ pub(crate) fn lift_block(
             statements: Vec::new(),
             condition: None,
             flow: Flow::Fallthrough,
+            term: start,
             written: BTreeSet::new(),
             calls: BTreeSet::new(),
             pushes: Vec::new(),
@@ -619,6 +626,7 @@ pub(crate) fn lift_block(
         statements,
         condition,
         flow: last.flow,
+        term: last.addr,
         written,
         calls,
         pushes,

@@ -25,6 +25,18 @@
   `serve_http_listener_until`，面板托管的服务器与 `serve-mcp --http` 共用同一套会话、令牌与
   协议校验（空注册表启动，客户端用 `open_program` 打开任意程序）。
 
+### 变更
+
+- **反编译器里每行的地址现在指向它真正打印的那条指令。** 以前结构化输出把 `if (…) {`、`}`、
+  `break;`、`continue;`、`return …;` 这些结构行标在所在块的**入口地址**上，一段代码里好几行共用
+  一个地址；现在 `BlockLift` 记下块的终止指令（新增 `term`），结构行用它、`loc_` 标签仍用块的入口。
+  复制尾巴的几个文本处理（`split_shared_tail_into_branches`、`fold_sibling_tail_gotos`、
+  `fold_terminal_tail_jumps`、`fold_return_tail_labels`、`fold_last_label_tails`）改成沿用被复制行
+  自己的地址；`materialize_missing_labels` 改成插在「离目标地址最近」的那条语句前（行不再按地址
+  单调，按文本顺序找会插错地方）。对读者的效果是 `X` 的「当前引用」箭头更准：crackme 语料 403 个
+  调用点上从 94% 精确到 97.8%（另有 2 个多标）；剩下的 9 个是 `return sub_…();` 尾跳——分析侧本来
+  就没记这类跳转 xref，不是行地址的问题。789 个 golden 快照、`lint`、`metrics` 全部不变。
+
 ## [0.3.0] - 2026-11-22
 
 这一版把反汇编、数据区、列表窗口与图形视图按 IDA 的实机行为重做，并把行的构建从 UI 搬进

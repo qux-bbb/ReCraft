@@ -688,6 +688,7 @@ fn structure(
         )?);
     }
     bodies = seeded;
+
     mark("seeded lift");
     // Stack slots the body names, with the widths and uses the printer recorded while
     // rendering: a direct slot access prints as a bare name, so the declaration list above
@@ -920,8 +921,7 @@ fn structure(
             break;
         }
     }
-    fill_cross_block_arguments(&mut lines);
-    // A function whose every exit is a bare `return;` returns nothing, so the signature says
+    fill_cross_block_arguments(&mut lines); // A function whose every exit is a bare `return;` returns nothing, so the signature says
     // `void` instead of keeping the register-width type the ABI would suggest. A body that
     // ends with a call is left alone: `f(); ret` may be `return f();` in the source.
     if let Some(signature) = lines.iter().position(|line| line.text.ends_with(") {")) {
@@ -3359,6 +3359,10 @@ fn entry_written(cfg: &Cfg, written: &[BTreeSet<Reg>]) -> Vec<BTreeSet<Reg>> {
 
 struct Block {
     entry: Address,
+    /// Address of the instruction that ends the block (its branch, jump or return). Lines
+    /// that print that transfer are labelled with it, not with `entry`: a reader of the
+    /// listing, and the UI's xref dialog, can then tell which instruction a line stands for.
+    term: Address,
     flow: Flow,
     condition: Option<String>,
     taken: Option<usize>,
@@ -3472,6 +3476,7 @@ impl Structurer {
             };
             blocks.push(Block {
                 entry: block.start,
+                term: lifted.term,
                 flow: lifted.flow,
                 condition: lifted.condition.clone(),
                 taken,
@@ -3847,6 +3852,15 @@ impl Structurer {
 
     // -------------------------------------------------------------- emission --
 
+    /// Address a structural line of `block` stands for: the instruction that performs the
+    /// block's control transfer (its branch, jump or return), not the block's first
+    /// instruction. A line's address is a handle back to the listing — the Decompile view's
+    /// `X` and "follow a reference" both map a line to the instruction it prints — so each
+    /// line names its own instruction instead of repeating the block's entry.
+    fn term(&self, block: usize) -> Address {
+        self.blocks[block].term
+    }
+
     fn emit_all(&mut self, lines: &mut Vec<PseudoLine>) {
         self.flat_headers = self.flat_loop_headers();
         if !self.flat_headers.is_empty() {
@@ -3959,7 +3973,7 @@ impl Structurer {
                     && self.infinite_headers.contains(&loop_header)
                 {
                     lines.push(PseudoLine {
-                        addr: self.blocks[current].entry,
+                        addr: self.term(current),
                         text: format!("{}break;", indent(level)),
                     });
                 }
@@ -4027,7 +4041,7 @@ impl Structurer {
             match self.blocks[current].flow {
                 Flow::Return => {
                     lines.push(PseudoLine {
-                        addr: self.blocks[current].entry,
+                        addr: self.term(current),
                         text: format!("{}return;", indent(level)),
                     });
                     return;
@@ -4054,7 +4068,7 @@ impl Structurer {
                             )
                         };
                         lines.push(PseudoLine {
-                            addr: self.blocks[current].entry,
+                            addr: self.term(current),
                             text: call,
                         });
                         return;
@@ -4066,14 +4080,14 @@ impl Structurer {
                     if let Some(&(loop_header, loop_exit)) = self.loop_stack.last() {
                         if target == loop_exit {
                             lines.push(PseudoLine {
-                                addr: self.blocks[current].entry,
+                                addr: self.term(current),
                                 text: format!("{}break;", indent(level)),
                             });
                             return;
                         }
                         if target == loop_header {
                             lines.push(PseudoLine {
-                                addr: self.blocks[current].entry,
+                                addr: self.term(current),
                                 text: format!("{}continue;", indent(level)),
                             });
                             return;
@@ -4126,7 +4140,7 @@ impl Structurer {
                     // next function; the CFG may have followed that jump.
                     if self.blocks[taken].entry.get() >= self.end.get() {
                         lines.push(PseudoLine {
-                            addr: self.blocks[current].entry,
+                            addr: self.term(current),
                             text: format!(
                                 "{}if ({condition}) return sub_{:x}();",
                                 indent(level),
@@ -4138,7 +4152,7 @@ impl Structurer {
                     }
                     if self.blocks[not_taken].entry.get() >= self.end.get() {
                         lines.push(PseudoLine {
-                            addr: self.blocks[current].entry,
+                            addr: self.term(current),
                             text: format!(
                                 "{}if ({}) return sub_{:x}();",
                                 indent(level),
@@ -4154,7 +4168,7 @@ impl Structurer {
                     if let Some(&(loop_header, loop_exit)) = self.loop_stack.last() {
                         if taken == loop_exit {
                             lines.push(PseudoLine {
-                                addr: self.blocks[current].entry,
+                                addr: self.term(current),
                                 text: format!("{}if ({condition}) break;", indent(level)),
                             });
                             current = not_taken;
@@ -4162,7 +4176,7 @@ impl Structurer {
                         }
                         if not_taken == loop_exit {
                             lines.push(PseudoLine {
-                                addr: self.blocks[current].entry,
+                                addr: self.term(current),
                                 text: format!(
                                     "{}if ({}) break;",
                                     indent(level),
@@ -4174,7 +4188,7 @@ impl Structurer {
                         }
                         if taken == loop_header {
                             lines.push(PseudoLine {
-                                addr: self.blocks[current].entry,
+                                addr: self.term(current),
                                 text: format!("{}if ({condition}) continue;", indent(level)),
                             });
                             current = not_taken;
@@ -4182,7 +4196,7 @@ impl Structurer {
                         }
                         if not_taken == loop_header {
                             lines.push(PseudoLine {
-                                addr: self.blocks[current].entry,
+                                addr: self.term(current),
                                 text: format!(
                                     "{}if ({}) continue;",
                                     indent(level),
@@ -4208,19 +4222,19 @@ impl Structurer {
                             if self.escape_to_return(taken).is_none() {
                                 let mut then_lines = Vec::new();
                                 self.emit_linear(&mut then_lines, taken, level + 1, stop);
-                                let entry = self.blocks[current].entry;
+                                let term = self.term(current);
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}if ({condition}) {{", indent(level)),
                                 });
                                 lines.extend(then_lines);
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}}} else {{", indent(level)),
                                 });
                                 self.emit_escape_chain(lines, &escape, level + 1);
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}}}", indent(level)),
                                 });
                                 return;
@@ -4229,21 +4243,21 @@ impl Structurer {
                             if self.escape_to_return(not_taken).is_none() {
                                 let mut else_lines = Vec::new();
                                 self.emit_linear(&mut else_lines, not_taken, level + 1, stop);
-                                let entry = self.blocks[current].entry;
+                                let term = self.term(current);
                                 // The escape chain is the *taken* arm here, so the branch
                                 // keeps the condition as-is; only the arm order flips.
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}if ({condition}) {{", indent(level)),
                                 });
                                 self.emit_escape_chain(lines, &escape, level + 1);
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}}} else {{", indent(level)),
                                 });
                                 lines.extend(else_lines);
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}}}", indent(level)),
                                 });
                                 return;
@@ -4303,12 +4317,12 @@ impl Structurer {
                             let mut arm_lines = Vec::new();
                             if self.duplicate_leaf(&mut arm_lines, taken, level + 1) {
                                 lines.push(PseudoLine {
-                                    addr: self.blocks[current].entry,
+                                    addr: self.term(current),
                                     text: format!("{}if ({condition}) {{", indent(level)),
                                 });
                                 lines.extend(arm_lines);
                                 lines.push(PseudoLine {
-                                    addr: self.blocks[current].entry,
+                                    addr: self.term(current),
                                     text: format!("{}}}", indent(level)),
                                 });
                                 current = not_taken;
@@ -4317,12 +4331,12 @@ impl Structurer {
                             let mut else_lines = Vec::new();
                             if self.duplicate_leaf(&mut else_lines, not_taken, level + 1) {
                                 lines.push(PseudoLine {
-                                    addr: self.blocks[current].entry,
+                                    addr: self.term(current),
                                     text: format!("{}if (!{condition}) {{", indent(level)),
                                 });
                                 lines.extend(else_lines);
                                 lines.push(PseudoLine {
-                                    addr: self.blocks[current].entry,
+                                    addr: self.term(current),
                                     text: format!("{}}}", indent(level)),
                                 });
                                 current = taken;
@@ -4347,44 +4361,44 @@ impl Structurer {
                         } else {
                             self.duplicate_leaf(&mut else_lines, not_taken, level + 1);
                         }
-                        let entry = self.blocks[current].entry;
+                        let term = self.term(current);
                         match (then_lines.is_empty(), else_lines.is_empty()) {
                             (true, true) => {}
                             (true, false) => {
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}if (!{condition}) {{", indent(level)),
                                 });
                                 lines.extend(else_lines);
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}}}", indent(level)),
                                 });
                             }
                             (false, true) => {
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}if ({condition}) {{", indent(level)),
                                 });
                                 lines.extend(then_lines);
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}}}", indent(level)),
                                 });
                             }
                             (false, false) => {
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}if ({condition}) {{", indent(level)),
                                 });
                                 lines.extend(then_lines);
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}}} else {{", indent(level)),
                                 });
                                 lines.extend(else_lines);
                                 lines.push(PseudoLine {
-                                    addr: entry,
+                                    addr: term,
                                     text: format!("{}}}", indent(level)),
                                 });
                             }
@@ -4411,7 +4425,7 @@ impl Structurer {
                         && self.predecessors[taken].len() > 1
                     {
                         lines.push(PseudoLine {
-                            addr: self.blocks[current].entry,
+                            addr: self.term(current),
                             text: format!(
                                 "{}if ({condition}) goto loc_{:x};",
                                 indent(level),
@@ -4423,12 +4437,12 @@ impl Structurer {
                     }
                     if !self.emitted[taken] && taken != not_taken {
                         lines.push(PseudoLine {
-                            addr: self.blocks[current].entry,
+                            addr: self.term(current),
                             text: format!("{}if ({condition}) {{", indent(level)),
                         });
                         self.emit_linear(lines, taken, level + 1, stop);
                         lines.push(PseudoLine {
-                            addr: self.blocks[current].entry,
+                            addr: self.term(current),
                             text: format!("{}}}", indent(level)),
                         });
                         current = not_taken;
@@ -4438,12 +4452,12 @@ impl Structurer {
                         let mut arm_lines = Vec::new();
                         if self.duplicate_leaf(&mut arm_lines, taken, level + 1) {
                             lines.push(PseudoLine {
-                                addr: self.blocks[current].entry,
+                                addr: self.term(current),
                                 text: format!("{}if ({condition}) {{", indent(level)),
                             });
                             lines.extend(arm_lines);
                             lines.push(PseudoLine {
-                                addr: self.blocks[current].entry,
+                                addr: self.term(current),
                                 text: format!("{}}}", indent(level)),
                             });
                             current = not_taken;
@@ -4525,13 +4539,13 @@ impl Structurer {
         if body.len() == 1 {
             self.loop_stack.push((header, exit));
             lines.push(PseudoLine {
-                addr: self.blocks[header].entry,
+                addr: self.term(header),
                 text: format!("{}do {{", indent(level)),
             });
             self.emitted[header] = true;
             self.emit_simple(lines, header, level + 1);
             lines.push(PseudoLine {
-                addr: self.blocks[header].entry,
+                addr: self.term(header),
                 text: format!("{}}} while ({condition});", indent(level)),
             });
             self.loop_stack.pop();
@@ -4543,7 +4557,7 @@ impl Structurer {
         self.loop_stack.push((header, exit));
         self.infinite_headers.insert(header);
         lines.push(PseudoLine {
-            addr: self.blocks[header].entry,
+            addr: self.term(header),
             text: format!("{}while (1) {{", indent(level)),
         });
         self.emitted[header] = true;
@@ -4553,17 +4567,17 @@ impl Structurer {
         match latch {
             Some((_, arm)) => {
                 lines.push(PseudoLine {
-                    addr: self.blocks[header].entry,
+                    addr: self.term(header),
                     text: format!("{}if ({}) {{", indent(level + 1), negate(&condition)),
                 });
                 lines.extend(arm);
                 lines.push(PseudoLine {
-                    addr: self.blocks[header].entry,
+                    addr: self.term(header),
                     text: format!("{}}}", indent(level + 1)),
                 });
             }
             None => lines.push(PseudoLine {
-                addr: self.blocks[header].entry,
+                addr: self.term(header),
                 text: format!("{}if ({}) break;", indent(level + 1), negate(&condition)),
             }),
         }
@@ -4578,7 +4592,7 @@ impl Structurer {
             self.emit_linear(lines, inside, level + 1, &stop);
         }
         lines.push(PseudoLine {
-            addr: self.blocks[header].entry,
+            addr: self.term(header),
             text: format!("{}}}", indent(level)),
         });
         // The leftovers are emitted after the loop's closing brace, so they are no longer
@@ -4746,7 +4760,7 @@ impl Structurer {
             self.emit_simple(lines, block, level);
         }
         lines.push(PseudoLine {
-            addr: self.blocks[start].entry,
+            addr: self.term(start),
             text: format!("{}break;", indent(level)),
         });
         true
@@ -4785,7 +4799,7 @@ impl Structurer {
             }
         }
         lines.push(PseudoLine {
-            addr: self.blocks[header].entry,
+            addr: self.term(header),
             text: format!("{}while (1) {{", indent(level)),
         });
         self.loop_stack.push((header, exit));
@@ -4795,7 +4809,7 @@ impl Structurer {
         self.fallback_headers.remove(&header);
         self.loop_stack.pop();
         lines.push(PseudoLine {
-            addr: self.blocks[header].entry,
+            addr: self.term(header),
             text: format!("{}}}", indent(level)),
         });
         self.emit_leftovers(lines, body, level + 1);
@@ -4847,7 +4861,7 @@ impl Structurer {
         body_stop.insert(latch);
 
         lines.push(PseudoLine {
-            addr: self.blocks[header].entry,
+            addr: self.term(header),
             text: format!("{}do {{", indent(level)),
         });
         self.emitted[header] = true;
@@ -4868,7 +4882,7 @@ impl Structurer {
             self.emit_simple(lines, latch, level + 1);
         }
         lines.push(PseudoLine {
-            addr: self.blocks[latch].entry,
+            addr: self.term(latch),
             text: format!("{}}} while ({continue_condition});", indent(level)),
         });
         // Any body blocks that were not reached linearly stay as labelled leftovers. They
@@ -4899,7 +4913,7 @@ impl Structurer {
         if is_dispatch_only(&lines[block_statements..]) {
             lines.truncate(block_statements);
         }
-        let entry = self.blocks[block].entry;
+        let term = self.term(block);
         // Prefer a traced selector: map argument registers back to `argN` when intact.
         let selector = self.blocks[block]
             .table_selector
@@ -4913,7 +4927,7 @@ impl Structurer {
             })
             .unwrap_or_else(|| "index".to_owned());
         lines.push(PseudoLine {
-            addr: entry,
+            addr: term,
             text: format!(
                 "{}/* jump table: {} targets, selector={selector} */",
                 indent(level),
@@ -4921,7 +4935,7 @@ impl Structurer {
             ),
         });
         lines.push(PseudoLine {
-            addr: entry,
+            addr: term,
             text: format!("{}switch ({selector}) {{", indent(level)),
         });
         let join = self.ipdom[block];
@@ -4930,43 +4944,43 @@ impl Structurer {
             for (case, &target) in targets.iter().enumerate() {
                 if previous == Some(target) {
                     lines.push(PseudoLine {
-                        addr: entry,
+                        addr: term,
                         text: format!("{}case {case}:", indent(level + 1)),
                     });
                     continue;
                 }
                 previous = Some(target);
                 lines.push(PseudoLine {
-                    addr: self.blocks[target].entry,
+                    addr: self.term(target),
                     text: format!("{}case {case}: {{", indent(level + 1)),
                 });
                 self.emitted[target] = true;
                 self.emit_simple(lines, target, level + 2);
                 match &self.blocks[target].flow {
                     Flow::Return => lines.push(PseudoLine {
-                        addr: self.blocks[target].entry,
+                        addr: self.term(target),
                         text: format!("{}return;", indent(level + 2)),
                     }),
                     Flow::Goto(_) => lines.push(PseudoLine {
-                        addr: self.blocks[target].entry,
+                        addr: self.term(target),
                         text: format!("{}break;", indent(level + 2)),
                     }),
                     _ => {}
                 }
                 lines.push(PseudoLine {
-                    addr: self.blocks[target].entry,
+                    addr: self.term(target),
                     text: format!("{}}}", indent(level + 1)),
                 });
             }
             lines.push(PseudoLine {
-                addr: entry,
+                addr: term,
                 text: format!("{}}}", indent(level)),
             });
             return;
         }
         for (case, target) in targets.iter().enumerate() {
             lines.push(PseudoLine {
-                addr: self.blocks[*target].entry,
+                addr: self.term(*target),
                 text: format!(
                     "{}case {case}: goto loc_{:x};",
                     indent(level + 1),
@@ -4975,7 +4989,7 @@ impl Structurer {
             });
         }
         lines.push(PseudoLine {
-            addr: entry,
+            addr: term,
             text: format!("{}}}", indent(level)),
         });
         // Case bodies are emitted as labelled regions by the unvisited-block pass.
@@ -5079,7 +5093,7 @@ impl Structurer {
         }
         if matches!(self.blocks[last].flow, Flow::Return) || self.successors[last].is_empty() {
             lines.push(PseudoLine {
-                addr: self.blocks[last].entry,
+                addr: self.term(last),
                 text: format!("{}return;", indent(level)),
             });
         } else {
@@ -5136,7 +5150,7 @@ impl Structurer {
         }
         let last = *chain.last().expect("chain is never empty");
         lines.push(PseudoLine {
-            addr: self.blocks[last].entry,
+            addr: self.term(last),
             text: format!("{}return;", indent(level)),
         });
         true
@@ -5223,7 +5237,7 @@ impl Structurer {
             self.forced_labels[not_taken] = true;
         }
         lines.push(PseudoLine {
-            addr: self.blocks[block].entry,
+            addr: self.term(block),
             text: format!(
                 "{}goto loc_{:x};",
                 indent(level),
@@ -5233,16 +5247,16 @@ impl Structurer {
     }
 
     fn emit_raw_flow(&mut self, lines: &mut Vec<PseudoLine>, block: usize, level: usize) {
-        let entry = self.blocks[block].entry;
+        let term = self.term(block);
         match &self.blocks[block].flow {
             Flow::Return => lines.push(PseudoLine {
-                addr: entry,
+                addr: term,
                 text: format!("{}return;", indent(level)),
             }),
             Flow::Goto(target) => {
                 if target.get() >= self.end.get() {
                     lines.push(PseudoLine {
-                        addr: entry,
+                        addr: term,
                         text: format!("{}return sub_{:x}();", indent(level), target.get()),
                     });
                 } else if self.blocks[block].goto_target.is_some() {
@@ -5251,21 +5265,21 @@ impl Structurer {
                     if let Some(&(header, exit)) = self.loop_stack.last() {
                         if Some(header) == self.blocks[block].goto_target {
                             lines.push(PseudoLine {
-                                addr: entry,
+                                addr: term,
                                 text: format!("{}continue;", indent(level)),
                             });
                             return;
                         }
                         if Some(exit) == self.blocks[block].goto_target {
                             lines.push(PseudoLine {
-                                addr: entry,
+                                addr: term,
                                 text: format!("{}break;", indent(level)),
                             });
                             return;
                         }
                     }
                     if let Some(next) = self.blocks[block].goto_target
-                        && self.blocks[next].entry < entry
+                        && self.blocks[next].entry < self.blocks[block].entry
                     {
                         let mut copied = Vec::new();
                         if self.copy_return_tail(&mut copied, next, level) {
@@ -5274,12 +5288,12 @@ impl Structurer {
                         }
                     }
                     lines.push(PseudoLine {
-                        addr: entry,
+                        addr: term,
                         text: format!("{}goto loc_{:x};", indent(level), target.get()),
                     });
                 } else {
                     lines.push(PseudoLine {
-                        addr: entry,
+                        addr: term,
                         text: format!("{}return sub_{:x}();", indent(level), target.get()),
                     });
                 }
@@ -5291,7 +5305,7 @@ impl Structurer {
                     .unwrap_or_else(|| "/* cond */".to_owned());
                 if target.get() >= self.end.get() {
                     lines.push(PseudoLine {
-                        addr: entry,
+                        addr: term,
                         text: format!(
                             "{}if ({condition}) return sub_{:x}();",
                             indent(level),
@@ -5303,52 +5317,52 @@ impl Structurer {
                 if let Some(&(header, exit)) = self.loop_stack.last() {
                     if Some(header) == self.blocks[block].taken {
                         lines.push(PseudoLine {
-                            addr: entry,
+                            addr: term,
                             text: format!("{}if ({condition}) continue;", indent(level)),
                         });
                         return;
                     }
                     if Some(header) == self.blocks[block].not_taken {
                         lines.push(PseudoLine {
-                            addr: entry,
+                            addr: term,
                             text: format!("{}if ({}) continue;", indent(level), negate(&condition)),
                         });
                         return;
                     }
                     if Some(exit) == self.blocks[block].taken {
                         lines.push(PseudoLine {
-                            addr: entry,
+                            addr: term,
                             text: format!("{}if ({condition}) break;", indent(level)),
                         });
                         return;
                     }
                     if Some(exit) == self.blocks[block].not_taken {
                         lines.push(PseudoLine {
-                            addr: entry,
+                            addr: term,
                             text: format!("{}if ({}) break;", indent(level), negate(&condition)),
                         });
                         return;
                     }
                 }
                 if let Some(next) = self.blocks[block].taken
-                    && self.blocks[next].entry < entry
+                    && self.blocks[next].entry < self.blocks[block].entry
                 {
                     let mut copied = Vec::new();
                     if self.copy_return_tail(&mut copied, next, level + 1) {
                         lines.push(PseudoLine {
-                            addr: entry,
+                            addr: term,
                             text: format!("{}if ({condition}) {{", indent(level)),
                         });
                         lines.extend(copied);
                         lines.push(PseudoLine {
-                            addr: entry,
+                            addr: term,
                             text: format!("{}}}", indent(level)),
                         });
                         return;
                     }
                 }
                 lines.push(PseudoLine {
-                    addr: entry,
+                    addr: term,
                     text: format!(
                         "{}if ({condition}) goto loc_{:x};",
                         indent(level),
@@ -5805,7 +5819,11 @@ fn materialize_missing_labels(lines: &mut Vec<PseudoLine>) {
         for target in missing {
             let statement_at = |line: &PseudoLine| {
                 let text = line.text.trim();
-                line.addr.get() == target
+                // A statement, not a structural row (`if (…) {`, `}`): those carry the
+                // address of the branch that terminates their block now, and a label has to
+                // land on the statement that starts the target.
+                text.ends_with(';')
+                    && line.addr.get() == target
                     && !text.is_empty()
                     && text != "}"
                     && !text.starts_with("//")
@@ -5818,15 +5836,20 @@ fn materialize_missing_labels(lines: &mut Vec<PseudoLine>) {
                 .find(|(_, line)| statement_at(line))
                 .map(|(index, _)| index)
                 .or_else(|| {
+                    // Otherwise the label belongs in front of the *closest* statement after
+                    // the target. Lines are not in address order (structured rows carry the
+                    // branch that ends their block, and copied tails keep their original
+                    // addresses), so the nearest address wins over the first one found.
                     lines
                         .iter()
                         .enumerate()
                         .skip(body_start)
-                        .find(|(_, line)| {
+                        .filter(|(_, line)| {
                             line.addr.get() > target
                                 && !line.text.trim().is_empty()
                                 && line.text.trim() != "}"
                         })
+                        .min_by_key(|(_, line)| line.addr.get())
                         .map(|(index, _)| index)
                 });
             if let Some(index) = index {
@@ -6573,14 +6596,14 @@ fn fold_terminal_tail_jumps(lines: &mut Vec<PseudoLine>) -> usize {
         if lines[label - 1].text.trim() != "return;" {
             break;
         }
-        let tail: Vec<String> = lines[label + 1..close]
+        let tail: Vec<(Address, String)> = lines[label + 1..close]
             .iter()
-            .map(|line| line.text.clone())
+            .map(|line| (line.addr, line.text.clone()))
             .collect();
         if tail.is_empty() || tail.len() > MAX_TAIL {
             break;
         }
-        let copyable = tail.iter().all(|text| {
+        let copyable = tail.iter().all(|(_, text)| {
             let trimmed = text.trim();
             // Jumps are fine: their labels live elsewhere in the same function.
             !(trimmed.starts_with("loc_") && trimmed.ends_with(':'))
@@ -6617,25 +6640,28 @@ fn fold_terminal_tail_jumps(lines: &mut Vec<PseudoLine>) -> usize {
                 text: format!("{}if ({condition}) {{", " ".repeat(indent)),
             });
         }
-        for line in &tail {
+        for (addr, text) in &tail {
             replacement.push(PseudoLine {
-                addr: lines[site].addr,
-                text: format!("{body_indent}{}", line.trim_start()),
+                // The copy stands for the same instructions as the original tail, so it
+                // keeps their addresses instead of borrowing the jump site's.
+                addr: *addr,
+                text: format!("{body_indent}{}", text.trim_start()),
             });
         }
-        let ends = tail.last().is_some_and(|text| {
+        let tail_addr = tail.last().map_or(lines[site].addr, |(addr, _)| *addr);
+        let ends = tail.last().is_some_and(|(_, text)| {
             let text = text.trim();
             text.starts_with("return") || text.starts_with("goto ")
         });
         if !ends {
             replacement.push(PseudoLine {
-                addr: lines[site].addr,
+                addr: tail_addr,
                 text: format!("{body_indent}return;"),
             });
         }
         if condition.is_some() {
             replacement.push(PseudoLine {
-                addr: lines[site].addr,
+                addr: tail_addr,
                 text: format!("{}}}", " ".repeat(indent)),
             });
         }
@@ -6845,11 +6871,11 @@ fn split_shared_tail_into_branches(lines: &mut Vec<PseudoLine>) -> usize {
         if end <= label + 1 || end - label - 1 > MAX_TAIL || sites.iter().any(|site| *site < end) {
             break;
         }
-        let tail: Vec<String> = lines[label + 1..end]
+        let tail: Vec<(Address, String)> = lines[label + 1..end]
             .iter()
-            .map(|line| line.text.clone())
+            .map(|line| (line.addr, line.text.clone()))
             .collect();
-        let copyable = tail.iter().all(|text| {
+        let copyable = tail.iter().all(|(_, text)| {
             let trimmed = text.trim();
             !trimmed.starts_with("goto ")
                 && !trimmed.starts_with("loc_")
@@ -6863,7 +6889,7 @@ fn split_shared_tail_into_branches(lines: &mut Vec<PseudoLine>) -> usize {
         }
         // A conditional jump only copies as `if (c) { tail }`, which needs the tail to end
         // the path itself: otherwise the arm falls through where the jump did not.
-        let ends_path = tail.last().is_some_and(|text| {
+        let ends_path = tail.last().is_some_and(|(_, text)| {
             let trimmed = text.trim();
             trimmed.starts_with("return") || trimmed.starts_with("goto ")
         });
@@ -6908,9 +6934,9 @@ fn split_shared_tail_into_branches(lines: &mut Vec<PseudoLine>) -> usize {
                 target_indent
             };
             // Keep the tail's own nesting: shift every line by the same amount.
-            let base = leading_spaces(&tail[0]);
+            let base = leading_spaces(&tail[0].1);
             let shift = body_indent as isize - base as isize;
-            for text in &tail {
+            for (addr, text) in &tail {
                 let text = if shift > 0 {
                     format!("{}{text}", " ".repeat(shift as usize))
                 } else if shift < 0 {
@@ -6921,7 +6947,10 @@ fn split_shared_tail_into_branches(lines: &mut Vec<PseudoLine>) -> usize {
                     text.clone()
                 };
                 inserted.push(PseudoLine {
-                    addr: lines[*site].addr,
+                    // The copy stands for the same instructions as the original tail, so it
+                    // keeps their addresses instead of borrowing the jump site's: a line's
+                    // address is how a view maps it back to the listing.
+                    addr: *addr,
                     text,
                 });
             }
@@ -7285,7 +7314,7 @@ fn fold_sibling_tail_gotos(lines: &mut Vec<PseudoLine>) {
             index += 1;
             continue;
         }
-        let mut tail = Vec::new();
+        let mut tail: Vec<(Address, String)> = Vec::new();
         let mut cursor = label_index + 1;
         let mut valid = false;
         while cursor < lines.len() {
@@ -7309,7 +7338,7 @@ fn fold_sibling_tail_gotos(lines: &mut Vec<PseudoLine>) {
             {
                 break;
             }
-            tail.push(text.to_owned());
+            tail.push((lines[cursor].addr, text.to_owned()));
             cursor += 1;
         }
         if !valid || tail.is_empty() || tail.len() > 8 {
@@ -7323,9 +7352,11 @@ fn fold_sibling_tail_gotos(lines: &mut Vec<PseudoLine>) {
                 addr: lines[index].addr,
                 text: format!("{indent}if ({condition}) {{"),
             });
-            for body in &tail {
+            for (addr, body) in &tail {
                 replacement.push(PseudoLine {
-                    addr: lines[index].addr,
+                    // The copy prints the same instructions as the sibling tail, so it keeps
+                    // their addresses: a line is mapped back to the listing by its address.
+                    addr: *addr,
                     text: format!("{indent}    {body}"),
                 });
             }
@@ -7334,9 +7365,9 @@ fn fold_sibling_tail_gotos(lines: &mut Vec<PseudoLine>) {
                 text: format!("{indent}}}"),
             });
         } else {
-            for body in &tail {
+            for (addr, body) in &tail {
                 replacement.push(PseudoLine {
-                    addr: lines[index].addr,
+                    addr: *addr,
                     text: format!("{indent}{body}"),
                 });
             }
@@ -7378,7 +7409,7 @@ fn fold_return_tail_labels(lines: &mut Vec<PseudoLine>) {
         if !label.starts_with("loc_") {
             continue;
         }
-        let mut tail = Vec::new();
+        let mut tail: Vec<(Address, String)> = Vec::new();
         let mut depth = 0usize;
         for line in &lines[index + 1..] {
             let text = line.text.trim();
@@ -7417,7 +7448,7 @@ fn fold_return_tail_labels(lines: &mut Vec<PseudoLine>) {
                     .saturating_sub(usize::from(text.starts_with('}'))),
             );
             let terminates = depth == 0 && (text == "return;" || text.ends_with(" return;"));
-            tail.push(text.to_owned());
+            tail.push((line.addr, text.to_owned()));
             // A return ends the straight-line tail; anything after it is unreachable from
             // this label and belongs to the next block.
             if terminates {
@@ -7433,10 +7464,10 @@ fn fold_return_tail_labels(lines: &mut Vec<PseudoLine>) {
             // loop (or none at all) when the tail leaves the branch it came from.
             && !tail
                 .iter()
-                .any(|line| line.ends_with("break;") || line.ends_with("continue;"))
+                .any(|(_, line)| line.ends_with("break;") || line.ends_with("continue;"))
             && tail
                 .last()
-                .is_some_and(|line| line.starts_with("return ") || line == "return;")
+                .is_some_and(|(_, line)| line.starts_with("return ") || line == "return;")
         {
             tails.insert(label.to_owned(), tail);
         }
@@ -7464,18 +7495,13 @@ fn fold_return_tail_labels(lines: &mut Vec<PseudoLine>) {
                 addr: line.addr,
                 text: format!("{indent}if ({condition}) {{"),
             });
-            append_indented_tail(
-                &mut output,
-                line.addr,
-                &format!("{indent}    "),
-                tail.as_slice(),
-            );
+            append_indented_tail(&mut output, &format!("{indent}    "), tail.as_slice());
             output.push(PseudoLine {
                 addr: line.addr,
                 text: format!("{indent}}}"),
             });
         } else {
-            append_indented_tail(&mut output, line.addr, &indent, tail.as_slice());
+            append_indented_tail(&mut output, &indent, tail.as_slice());
         }
     }
     *lines = output;
@@ -9383,7 +9409,7 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
     }) else {
         return;
     };
-    let mut tail = Vec::new();
+    let mut tail: Vec<(Address, String)> = Vec::new();
     let mut depth = 0usize;
     for line in &lines[label_index + 1..] {
         let text = line.text.trim();
@@ -9410,7 +9436,7 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
                 .count()
                 .saturating_sub(usize::from(text.starts_with('}'))),
         );
-        tail.push(text.to_owned());
+        tail.push((line.addr, text.to_owned()));
         if depth == 0 && tail.len() > 16 {
             break;
         }
@@ -9421,13 +9447,13 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
     // `break`/`continue` bind to the loop at the copy site, not the one they came from.
     if tail
         .iter()
-        .any(|line| line.ends_with("break;") || line.ends_with("continue;"))
+        .any(|(_, line)| line.ends_with("break;") || line.ends_with("continue;"))
     {
         return;
     }
     // The target exits every enclosing branch and runs the function epilogue. Copy that
     // epilogue too; otherwise a bare `return` would skip stack/cookie restoration.
-    if tail.last().is_none_or(|line| line != "return;") {
+    if tail.last().is_none_or(|(_, line)| line != "return;") {
         let Some(return_index) = lines.iter().rposition(|line| line.text.trim() == "return;")
         else {
             return;
@@ -9447,9 +9473,9 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
             }
             epilogue_start -= 1;
         }
-        let epilogue: Vec<String> = lines[epilogue_start..=return_index]
+        let epilogue: Vec<(Address, String)> = lines[epilogue_start..=return_index]
             .iter()
-            .map(|line| line.text.trim().to_owned())
+            .map(|line| (line.addr, line.text.trim().to_owned()))
             .collect();
         if epilogue.len() > 32 {
             return;
@@ -9477,12 +9503,7 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
                 addr: line.addr,
                 text: format!("{indent}if ({condition}) {{"),
             });
-            append_indented_tail(
-                &mut output,
-                line.addr,
-                &format!("{indent}    "),
-                tail.as_slice(),
-            );
+            append_indented_tail(&mut output, &format!("{indent}    "), tail.as_slice());
             if needs_return {
                 output.push(PseudoLine {
                     addr: line.addr,
@@ -9494,7 +9515,7 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
                 text: format!("{indent}}}"),
             });
         } else {
-            append_indented_tail(&mut output, line.addr, &indent, tail.as_slice());
+            append_indented_tail(&mut output, &indent, tail.as_slice());
             if needs_return {
                 output.push(PseudoLine {
                     addr: line.addr,
@@ -9507,16 +9528,17 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
 }
 
 /// Copy a balanced tail while restoring one indentation level per brace. The source lines
-/// are trimmed, so nested `if`/`else` bodies would otherwise collapse to one column.
-fn append_indented_tail(output: &mut Vec<PseudoLine>, addr: Address, base: &str, tail: &[String]) {
+/// are trimmed, so nested `if`/`else` bodies would otherwise collapse to one column. Each
+/// copied line keeps the address of the instruction it stands for.
+fn append_indented_tail(output: &mut Vec<PseudoLine>, base: &str, tail: &[(Address, String)]) {
     let mut depth = 0usize;
-    for body in tail {
+    for (addr, body) in tail {
         let text = body.trim();
         if text.starts_with('}') {
             depth = depth.saturating_sub(1);
         }
         output.push(PseudoLine {
-            addr,
+            addr: *addr,
             text: format!("{base}{}{text}", "    ".repeat(depth)),
         });
         if text.ends_with('{') {
@@ -11590,6 +11612,7 @@ mod tests {
                 statements: Vec::new(),
                 condition: None,
                 flow: Flow::Fallthrough,
+                term: Address(0x1000),
                 written: BTreeSet::new(),
                 calls: BTreeSet::new(),
                 pushes,
@@ -11888,6 +11911,7 @@ mod tests {
                 statements: Vec::new(),
                 condition: None,
                 flow: Flow::Fallthrough,
+                term: Address(0x1000),
                 written: BTreeSet::from([written]),
                 calls: BTreeSet::new(),
                 pushes: Vec::new(),
@@ -12564,6 +12588,7 @@ mod tests {
             }],
             condition: condition.map(str::to_owned),
             flow,
+            term: Address(0x1000),
             written: BTreeSet::new(),
             calls: BTreeSet::new(),
             pushes: Vec::new(),
