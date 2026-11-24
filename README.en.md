@@ -40,8 +40,6 @@ IDA Pro, and does not use IDA's SDK, database format, or signature libraries.
 - **MCP-native**: OpenCode and other agents can query functions, pseudocode, xrefs,
   strings, imports and call graphs through an MCP server; `--write` also renames, comments
   and sets prototypes, each step undoable.
-- **Built for triage**: API behaviour tagging, strings/xrefs, runtime symbol recovery
-  (Go/Rust/C++), one-command triage with suspicious-function ranking.
 - **Honest engineering**: documented limitations, measured quality gates, reproducible
   corpus (MSVC, no CRT, linker map as ground truth).
 
