@@ -718,8 +718,10 @@ struct StringRow {
 /// type letter, address and the text at the other end of the reference.
 #[derive(Debug)]
 struct XrefRow {
-    /// `true` for a reference into the selected item (`Up`), `false` for one leaving it
-    /// (`Down`).
+    /// IDA's direction: `true` when the other end of the reference sits at a lower address
+    /// than the dialog's address (`Up`: you scroll up to reach it), `false` when it sits
+    /// higher (`Down`). It is the address order, not "into/out of the item" — the title of
+    /// the window says which list this is.
     up: bool,
     /// Single-letter xref type (`c` call, `j` jump, `o` offset, `r` read, `w` write).
     kind: char,
@@ -738,6 +740,27 @@ struct XrefRow {
     /// an arrow in front of it, so the row the user was reading is identifiable among the
     /// others (and Enter starts there instead of on the first row).
     current: bool,
+}
+
+/// Which list an `xrefs …` window shows. IDA splits the two directions into two commands
+/// and ReCraft follows: `X` (IDA's `Ctrl+X`) lists the references *to* the item
+/// (`xrefs to …`), `Ctrl+J` the references the address itself makes (`xrefs from …`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XrefDirection {
+    /// References that point at the item (`Session::xrefs_to`).
+    To,
+    /// References the item makes (`Session::xrefs_from`).
+    From,
+}
+
+/// What one row of an `xrefs …` window describes: the item the window lists (`target`),
+/// where the question was asked from (`cursor`, the reference point IDA measures the
+/// direction against) and which of the two lists this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct XrefSubject {
+    target: Address,
+    cursor: Address,
+    direction: XrefDirection,
 }
 
 /// What the Decompile view found at a character position: the name `X` looks references
@@ -806,6 +829,16 @@ enum XrefAnchor {
 }
 
 impl XrefAnchor {
+    /// The address the question was asked from. IDA computes a row's Up/Down against the
+    /// *current* address, not against the item the window lists, so a name picked in the
+    /// Decompile view splits the call sites around the caret's statement.
+    fn address(self) -> Address {
+        match self {
+            Self::Instruction(addr) => addr,
+            Self::Statement { start, .. } => start,
+        }
+    }
+
     /// Whether a reference made at `site` is the one the caret was on.
     fn matches(self, site: Address) -> bool {
         match self {
@@ -815,15 +848,19 @@ impl XrefAnchor {
     }
 }
 
-/// State of the open `xrefs to …` dialog. Like IDA's dialog it is a snapshot: the rows
+/// State of the open `xrefs …` dialog. Like IDA's dialog it is a snapshot: the rows
 /// are built when it opens (and again when an edit makes them stale) and stay put while
 /// the listing behind it is navigated.
 struct XrefDialog {
-    /// Item the dialog was opened for (`xrefs to <target>`).
+    /// Item the dialog was opened for (`xrefs to <target>` / `xrefs from <target>`).
     target: XrefTarget,
+    /// Which of the two lists this window is: `to` or `from`.
+    direction: XrefDirection,
     /// View the dialog was opened from; a followed row returns there.
     origin: XrefOrigin,
-    /// Where the cursor was; the row made there is marked as the current reference.
+    /// Where the cursor was; the row made there is marked as the current reference. A `to`
+    /// list marks the row the cursor's own instruction makes among the callers; a `from`
+    /// list is made up of exactly those references, so every row is current there.
     anchor: Option<XrefAnchor>,
     rows: Vec<XrefRow>,
     /// Cursor into `rows`, moved with the arrow keys or a click.
@@ -1689,6 +1726,7 @@ const PALETTE_COMMANDS: &[(&str, Action)] = &[
         Action::EditPseudoComment { addr: None },
     ),
     ("palette_cross_references", Action::ShowXrefs),
+    ("palette_cross_references_from", Action::ShowXrefsFrom),
     ("palette_toggle_language", Action::ToggleLang),
 ];
 
@@ -1723,6 +1761,8 @@ enum Action {
         offset: i64,
     },
     ShowXrefs,
+    /// IDA's `Ctrl+J`: `xrefs from …`, the references the address itself makes.
+    ShowXrefsFrom,
     MoveSelection(i32),
     Page(i32),
     Back,
@@ -4635,7 +4675,12 @@ impl ReCraftApp {
 
     /// Open IDA's `xrefs to …` dialog on `addr` (a list row's menu).
     fn open_xrefs(&mut self, addr: Address) {
-        self.open_xref_target(XrefTarget::Address(addr), XrefOrigin::Listing, None);
+        self.open_xref_target(
+            XrefTarget::Address(addr),
+            XrefOrigin::Listing,
+            None,
+            XrefDirection::To,
+        );
     }
 
     /// Open the dialog on `addr` where the listing cursor stands: the reference the
@@ -4645,6 +4690,17 @@ impl ReCraftApp {
             XrefTarget::Address(addr),
             XrefOrigin::Listing,
             Some(XrefAnchor::Instruction(addr)),
+            XrefDirection::To,
+        );
+    }
+
+    /// IDA's `Ctrl+J`: the references `addr` itself makes (`xrefs from …`).
+    fn open_xrefs_from(&mut self, addr: Address, origin: XrefOrigin) {
+        self.open_xref_target(
+            XrefTarget::Address(addr),
+            origin,
+            Some(XrefAnchor::Instruction(addr)),
+            XrefDirection::From,
         );
     }
 
@@ -4655,6 +4711,7 @@ impl ReCraftApp {
             XrefTarget::Symbol { name, addr },
             XrefOrigin::Decompile,
             Some(anchor),
+            XrefDirection::To,
         );
     }
 
@@ -4679,6 +4736,7 @@ impl ReCraftApp {
                     XrefTarget::Address(addr),
                     XrefOrigin::Decompile,
                     Some(anchor),
+                    XrefDirection::To,
                 );
             }
             PseudoHit::Unknown(name) => {
@@ -4715,12 +4773,14 @@ impl ReCraftApp {
         target: XrefTarget,
         origin: XrefOrigin,
         anchor: Option<XrefAnchor>,
+        direction: XrefDirection,
     ) {
         if self.session.is_none() {
             return;
         }
         self.xref_dialog = Some(XrefDialog {
             target,
+            direction,
             origin,
             anchor,
             rows: Vec::new(),
@@ -4737,10 +4797,10 @@ impl ReCraftApp {
 
     /// Rebuild the open dialog's rows when they are missing or stale.
     fn refresh_xrefs(&mut self) {
-        let Some((target, anchor)) = self
+        let Some((target, anchor, direction)) = self
             .xref_dialog
             .as_ref()
-            .map(|dialog| (dialog.target.clone(), dialog.anchor))
+            .map(|dialog| (dialog.target.clone(), dialog.anchor, dialog.direction))
         else {
             return;
         };
@@ -4748,10 +4808,10 @@ impl ReCraftApp {
             return;
         }
         let rows = match &target {
-            XrefTarget::Address(addr) => self.address_xref_rows(*addr, anchor),
+            XrefTarget::Address(addr) => self.address_xref_rows(*addr, anchor, direction),
             XrefTarget::Symbol {
                 addr: Some(addr), ..
-            } => self.address_xref_rows(*addr, anchor),
+            } => self.address_xref_rows(*addr, anchor, direction),
             XrefTarget::Symbol { name, addr: None } => self.local_xref_rows(name, anchor),
         };
         if let Some(dialog) = self.xref_dialog.as_mut() {
@@ -4767,41 +4827,54 @@ impl ReCraftApp {
         }
     }
 
-    /// The xref table's rows around `target`: incoming references first (`Up`), then the
-    /// ones leaving it (`Down`), exactly like IDA's xrefs dialog.
-    fn address_xref_rows(&mut self, target: Address, anchor: Option<XrefAnchor>) -> Vec<XrefRow> {
+    /// The rows of one `xrefs …` window: the references into `target` (`To`) or the ones
+    /// `target` itself makes (`From`), exactly like IDA's two dialogs.
+    ///
+    /// The Up/Down column is measured from `anchor` (where the question was asked), not
+    /// from `target`: IDA splits a callee's call sites around the caret, so a name picked in
+    /// the Decompile view shows the calls above the caret as `Up` and the ones below it as
+    /// `Down` even though they all reference the same address.
+    fn address_xref_rows(
+        &mut self,
+        target: Address,
+        anchor: Option<XrefAnchor>,
+        direction: XrefDirection,
+    ) -> Vec<XrefRow> {
+        let subject = XrefSubject {
+            target,
+            cursor: anchor.map(XrefAnchor::address).unwrap_or(target),
+            direction,
+        };
         let (rows, failure) = {
             let Some(session) = self.session.as_mut() else {
                 self.xref_dialog = None;
                 return Vec::new();
             };
+            let entries = match direction {
+                XrefDirection::To => session.xrefs_to(target),
+                XrefDirection::From => session.xrefs_from(target),
+            };
             let mut rows: Vec<XrefRow> = Vec::new();
             let mut failure = None;
-            for (up, entries) in [
-                (true, session.xrefs_to(target)),
-                (false, session.xrefs_from(target)),
-            ] {
-                match entries {
-                    Ok(entries) => {
-                        for xref in entries {
-                            let mut row = xref_row(
-                                session,
-                                &self.functions,
-                                &self.function_labels,
-                                &self.strings,
-                                target,
-                                xref,
-                                up,
-                            );
-                            // The reference the cursor was on is marked: `Up` rows are made
-                            // where they point from, `Down` rows by the dialog's target.
-                            let origin = if up { xref.from } else { target };
-                            row.current = anchor.is_some_and(|anchor| anchor.matches(origin));
-                            rows.push(row);
-                        }
+            match entries {
+                Ok(entries) => {
+                    for xref in entries {
+                        let mut row =
+                            xref_row(session, &self.functions, &self.strings, subject, xref);
+                        // The reference the cursor was on is marked `当前`. In a `to` list
+                        // that is the row the cursor's own instruction makes among the
+                        // callers; in a `from` list every row *is* a reference the cursor's
+                        // instruction makes, so they all carry it.
+                        row.current = match direction {
+                            XrefDirection::To => {
+                                anchor.is_some_and(|anchor| anchor.matches(xref.from))
+                            }
+                            XrefDirection::From => anchor.is_some(),
+                        };
+                        rows.push(row);
                     }
-                    Err(error) => failure = Some(error),
                 }
+                Err(error) => failure = Some(error),
             }
             (rows, failure)
         };
@@ -4820,12 +4893,11 @@ impl ReCraftApp {
         let Some(lines) = self.pseudo.as_ref() else {
             return Vec::new();
         };
-        let function = self.pseudo_function_start().and_then(|start| {
-            let index = self.functions.iter().position(|f| f.start == start)?;
-            let label = self.function_labels.get(index)?;
-            Some((label.as_str(), start))
-        });
+        let function_start = self.pseudo_function_start();
         let mut rows = Vec::new();
+        // A local has no address of its own, so its rows are measured against where the
+        // question was asked: the statement the caret stood on (else the function entry).
+        let subject = anchor.map(XrefAnchor::address).or(function_start);
         for (index, line) in lines.iter().enumerate() {
             if !pseudo_code_tokens(&line.text).contains(&name) {
                 continue;
@@ -4841,12 +4913,25 @@ impl ReCraftApp {
                 }
             };
             rows.push(XrefRow {
-                up: true,
+                up: subject.is_none_or(|subject| line.addr < subject),
                 kind,
                 kind_name,
                 addr: line.addr,
                 line: Some(index),
-                label: xref_label(line.addr, None, function, true),
+                label: self
+                    .session
+                    .as_ref()
+                    .and_then(|session| {
+                        recraft_core::site_label(session, &self.functions, line.addr).ok()
+                    })
+                    .unwrap_or_else(|| {
+                        local_site_label(
+                            line.addr,
+                            function_start,
+                            &self.functions,
+                            &self.function_labels,
+                        )
+                    }),
                 text: line.text.trim().to_owned(),
                 current: anchor.is_some_and(|anchor| anchor.matches(line.addr)),
             });
@@ -4988,6 +5073,7 @@ impl ReCraftApp {
         let redo_label = self.t("ui_redo");
         let goto_label = self.t("ui_go_to_address");
         let xrefs_label = self.t("ui_cross_references");
+        let xrefs_from_label = self.t("ui_cross_references_from");
         let back_label = self.t("ui_back");
         let forward_label = self.t("ui_forward");
         let reset_label = self.t("ui_reset_layout");
@@ -5058,6 +5144,10 @@ impl ReCraftApp {
                         }
                         if ui.button(xrefs_label).clicked() {
                             *action = Action::ShowXrefs;
+                            ui.close();
+                        }
+                        if ui.button(xrefs_from_label.as_str()).clicked() {
+                            *action = Action::ShowXrefsFrom;
                             ui.close();
                         }
                         ui.separator();
@@ -9008,6 +9098,7 @@ impl ReCraftApp {
         let rename_menu = self.t("ui_rename");
         let comment_menu = self.t("ui_comment");
         let xrefs_menu = self.t("ui_cross_references");
+        let xrefs_from_menu = self.t("ui_cross_references_from");
         let copy_menu = self.t("ui_copy_address");
         let copy_text_menu = self.t("ui_copy");
         let undo_menu = self.t("ui_undo");
@@ -9273,6 +9364,10 @@ impl ReCraftApp {
                     }
                     if ui.button(xrefs_menu.as_str()).clicked() {
                         *action = Action::ShowXrefs;
+                        ui.close();
+                    }
+                    if ui.button(xrefs_from_menu.as_str()).clicked() {
+                        *action = Action::ShowXrefsFrom;
                         ui.close();
                     }
                     ui.separator();
@@ -10361,10 +10456,13 @@ impl ReCraftApp {
         }
     }
 
-    /// IDA's dialog title: `xrefs to <name>`, falling back to the bare address. A name
-    /// resolved in the Decompile view keeps the text the user clicked.
-    fn xrefs_title(&self, target: &XrefTarget) -> String {
-        let prefix = self.t("ui_xrefs_to");
+    /// IDA's dialog title: `xrefs to <name>` or `xrefs from <name>`, falling back to the
+    /// bare address. A name resolved in the Decompile view keeps the text the user clicked.
+    fn xrefs_title(&self, target: &XrefTarget, direction: XrefDirection) -> String {
+        let prefix = match direction {
+            XrefDirection::To => self.t("ui_xrefs_to"),
+            XrefDirection::From => self.t("ui_xrefs_from"),
+        };
         match target {
             XrefTarget::Symbol { name, addr } => match addr {
                 Some(addr) => format!("{prefix} {name} ({:#x})", addr.get()),
@@ -10387,9 +10485,10 @@ impl ReCraftApp {
         }
     }
 
-    /// IDA-style `xrefs to …` dialog (`X`): a snapshot of the references around the address
-    /// it was opened on. `OK`/Enter follows the selected row, `Cancel`/Esc closes,
-    /// `Search` filters the columns and `Help` explains the type letters.
+    /// IDA-style `xrefs to …` / `xrefs from …` dialog (`X` / `Ctrl+J`): a snapshot of one
+    /// direction's references around the address it was opened on. `OK`/Enter follows the
+    /// selected row, `Cancel`/Esc closes, `Search` filters the columns and `Help` explains
+    /// the type letters.
     fn xrefs_window(&mut self, ctx: &egui::Context, action: &mut Action) {
         let Some(mut dialog) = self.xref_dialog.take() else {
             return;
@@ -10407,9 +10506,12 @@ impl ReCraftApp {
         let type_x = mark_w + dir_w;
         let addr_x = mark_w + dir_w + type_w;
         let text_x = addr_x + addr_w;
-        let title = self.xrefs_title(&dialog.target);
+        let title = self.xrefs_title(&dialog.target, dialog.direction);
         let up_label = self.t("ui_up");
         let down_label = self.t("ui_down");
+        // The row the caret came from is marked `current`: the arrow in the gutter already
+        // says where it is, and its Up/Down would only repeat that.
+        let current_label = self.t("ui_current");
         let dir_head = self.t("ui_direction");
         let type_head = self.t("ui_type");
         let addr_head = self.t("ui_address");
@@ -10473,7 +10575,12 @@ impl ReCraftApp {
                     })
                     && let Some(row) = dialog.rows.get(dialog.selected)
                 {
-                    ctx.copy_text(xref_row_text(row, up_label.as_str(), down_label.as_str()));
+                    ctx.copy_text(xref_row_text(
+                        row,
+                        up_label.as_str(),
+                        down_label.as_str(),
+                        current_label.as_str(),
+                    ));
                     copied = true;
                 }
                 // IDA's keys: arrows move the cursor, Enter is OK, Esc is Cancel. The
@@ -10622,7 +10729,9 @@ impl ReCraftApp {
                             painter.text(
                                 egui::pos2(rect.left() + dir_x, y),
                                 egui::Align2::LEFT_CENTER,
-                                if row.up {
+                                if row.current {
+                                    current_label.as_str()
+                                } else if row.up {
                                     up_label.as_str()
                                 } else {
                                     down_label.as_str()
@@ -10659,7 +10768,9 @@ impl ReCraftApp {
                             );
                             let mut hover = format!(
                                 "{} {}\n{}\n{}",
-                                if row.up {
+                                if row.current {
+                                    current_label.as_str()
+                                } else if row.up {
                                     up_label.as_str()
                                 } else {
                                     down_label.as_str()
@@ -10940,7 +11051,10 @@ impl ReCraftApp {
                 // side lists) leave it alone; the toolbar button and the palette entry can
                 // still bring the graph/text switch back to the front from anywhere.
                 action = Action::ToggleViewMode;
-            } else if input.key_pressed(Key::X) {
+            } else if input.modifiers.command && input.key_pressed(Key::J) {
+                // IDA's Ctrl+J: the references the address under the cursor itself makes.
+                action = Action::ShowXrefsFrom;
+            } else if !input.modifiers.any() && input.key_pressed(Key::X) {
                 action = Action::ShowXrefs;
             } else if input.modifiers.command {
                 // leave Ctrl/Cmd chords (copy, paste, …) to the platform.
@@ -11313,6 +11427,28 @@ impl ReCraftApp {
                     return;
                 };
                 self.open_xrefs_here(addr);
+            }
+            Action::ShowXrefsFrom => {
+                // IDA's `Ctrl+J` asks about the current address, not about a name under a
+                // caret, so both views answer with the address the cursor stands on — the
+                // same address `X` would ask about.
+                let (addr, origin) = if self.tab == Tab::Pseudo {
+                    (
+                        self.pseudo_cursor_address()
+                            .or_else(|| self.disasm_rows.get(self.selected).map(|line| line.addr))
+                            .or(Some(self.pseudo_start)),
+                        XrefOrigin::Decompile,
+                    )
+                } else {
+                    (
+                        self.disasm_rows.get(self.selected).map(|line| line.addr),
+                        XrefOrigin::Listing,
+                    )
+                };
+                let Some(addr) = addr else {
+                    return;
+                };
+                self.open_xrefs_from(addr, origin);
             }
             Action::EditName | Action::EditComment => {
                 let Some(line) = self.disasm_rows.get(self.selected) else {
@@ -12484,7 +12620,7 @@ fn xref_kind_name(kind: i64) -> &'static str {
 /// from the instruction text at the referencing site.
 fn xref_type_letter(kind: i64, site_text: &str) -> char {
     match kind {
-        recraft_analysis::XREF_CALL => 'c',
+        recraft_analysis::XREF_CALL => 'p',
         recraft_analysis::XREF_JUMP => 'j',
         recraft_analysis::XREF_DATA => data_xref_letter(site_text),
         _ => '?',
@@ -12522,60 +12658,61 @@ fn function_at(functions: &[FunctionInfo], addr: Address) -> Option<usize> {
     (addr < functions[index].end).then_some(index)
 }
 
-/// Address-column label the way IDA writes xrefs: the symbol at a function or data
-/// start, `main:loc_1400010b9` for an unnamed location inside a function, and
-/// `loc_`/`unk_` for anything else.
-fn xref_label(
-    addr: Address,
-    name: Option<&str>,
-    function: Option<(&str, Address)>,
-    code: bool,
-) -> String {
-    match (function, name) {
-        (Some((function, start)), _) if addr == start => name.unwrap_or(function).to_owned(),
-        (Some((function, _)), Some(name)) => format!("{function}:{name}"),
-        (Some((function, _)), None) => format!("{function}:loc_{:x}", addr.get()),
-        (None, Some(name)) => name.to_owned(),
-        (None, None) if code => format!("loc_{:x}", addr.get()),
-        (None, None) => format!("unk_{:x}", addr.get()),
-    }
-}
-
-/// Build one row of the Xrefs table. `target` is the address the dialog was opened for
-/// (the item whose references are listed); `xref` points into it for `up` rows and out of
-/// it otherwise. The caller marks the current reference (see `address_xref_rows`): which
-/// row is "the one the cursor was on" depends on the dialog's anchor, not on the row.
+/// Build one row of the Xrefs table. IDA computes the direction against where the question
+/// was asked (`subject.cursor`), not against the listed item, so a name picked in the
+/// Decompile view splits around the caret. The caller marks the current reference (see
+/// `address_xref_rows`).
 fn xref_row(
     session: &mut Session,
     functions: &[FunctionInfo],
-    function_labels: &[String],
     strings: &[StringRow],
-    target: Address,
+    subject: XrefSubject,
     xref: XrefEntry,
-    up: bool,
 ) -> XrefRow {
-    // The other end: the referencing instruction for `Up`, the referenced item for `Down`.
-    let site = if up { xref.from } else { xref.to };
-    let name = session.name_at(site).ok().flatten();
-    let function = function_at(functions, site).and_then(|index| {
-        function_labels
-            .get(index)
-            .map(|label| (label.as_str(), functions[index].start))
-    });
-    let code = is_code_at(session, site);
-    let label = xref_label(site, name.as_deref(), function, code);
-    let mut text = site_text(session, strings, site).unwrap_or_else(|| label.clone());
+    // The other end: the referencing instruction for a `to` list, the referenced item for
+    // a `from` list.
+    let site = match subject.direction {
+        XrefDirection::To => xref.from,
+        XrefDirection::From => xref.to,
+    };
+    // IDA's Direction column is the address order: `Up` when the other end sits below the
+    // address the question was asked from (scroll up to reach it), `Down` when it sits
+    // above. It is not "into/out of the item".
+    let up = site < subject.cursor;
+    // IDA spells the Address column `main+14` / `.pdata:0000000140002500`, the same way its
+    // listing comments do; core owns that spelling so both views agree.
+    let label = recraft_core::site_label(session, functions, site)
+        .unwrap_or_else(|_| format!("{:#x}", site.get()));
+    let pdata = session
+        .image()
+        .pdata_entries
+        .iter()
+        .find(|entry| entry.entry == site)
+        .copied();
+    let mut text = match pdata {
+        Some(entry) => runtime_function_text(session, entry),
+        None => site_text(session, strings, site).unwrap_or_else(|| label.clone()),
+    };
     // The type letter describes how the *referencing* instruction touches the target:
-    // for `Down` rows that is the selected address, not the target shown in `addr`.
-    let letter = if up {
-        xref_type_letter(xref.kind, &text)
+    // in a `from` list the row's own address is the dialog's address, so the instruction
+    // there is the one that makes the reference. A `.pdata` entry is an offset reference
+    // (it holds the function's address), like IDA's `o`.
+    let letter = if pdata.is_some() {
+        'o'
     } else {
-        let referencing = site_text(session, strings, target).unwrap_or_default();
-        xref_type_letter(xref.kind, &referencing)
+        match subject.direction {
+            XrefDirection::To => xref_type_letter(xref.kind, &text),
+            XrefDirection::From => {
+                let referencing = site_text(session, strings, subject.target).unwrap_or_default();
+                xref_type_letter(xref.kind, &referencing)
+            }
+        }
     };
     // IDA appends the referenced string to the referencing line:
     // `lea rdx, Str2  ; 'flag{...}'`.
-    if up && let Some(literal) = string_literal_at(strings, target) {
+    if subject.direction == XrefDirection::To
+        && let Some(literal) = string_literal_at(strings, subject.target)
+    {
         text.push_str("  ; ");
         text.push_str(&quote_literal(&literal, 64));
     }
@@ -12588,6 +12725,45 @@ fn xref_row(
         label,
         text,
         current: false,
+    }
+}
+
+/// IDA renders a `.pdata` entry as `RUNTIME_FUNCTION <rva begin, rva end, rva unwind>`,
+/// spelling each RVA with the name the project has for that address.
+fn runtime_function_text(session: &Session, entry: recraft_core::PdataEntry) -> String {
+    let label = |addr: Address| {
+        session
+            .name_at(addr)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| format!("loc_{:x}", addr.get()))
+    };
+    format!(
+        "RUNTIME_FUNCTION <rva {}, rva {}, rva {}>",
+        label(entry.begin),
+        label(entry.end),
+        label(entry.unwind)
+    )
+}
+
+/// IDA spelling for a listing row when there is no project to ask (headless tests):
+/// `sub_140001000+4`, the way `site_label` writes it.
+fn local_site_label(
+    addr: Address,
+    function: Option<Address>,
+    functions: &[FunctionInfo],
+    labels: &[String],
+) -> String {
+    let name = function.and_then(|start| {
+        let index = functions.iter().position(|f| f.start == start)?;
+        Some((labels.get(index)?.as_str(), start))
+    });
+    match name {
+        Some((label, start)) if addr == start => label.to_owned(),
+        Some((label, start)) => {
+            format!("{label}+{:x}", addr.get().saturating_sub(start.get()))
+        }
+        None => format!("loc_{:x}", addr.get()),
     }
 }
 
@@ -12685,11 +12861,18 @@ fn paint_xref_marker(painter: &egui::Painter, rect: egui::Rect, scale: f32, colo
 }
 
 /// One xref row as Ctrl+C copies it: direction, type, address label and the text at the
-/// other end, tab separated like IDA's dialog columns.
-fn xref_row_text(row: &XrefRow, up: &str, down: &str) -> String {
+/// other end, tab separated like IDA's dialog columns. The row the caret came from reads
+/// `current` instead of a direction.
+fn xref_row_text(row: &XrefRow, up: &str, down: &str, current: &str) -> String {
     format!(
         "{}\t{}\t{}\t{}",
-        if row.up { up } else { down },
+        if row.current {
+            current
+        } else if row.up {
+            up
+        } else {
+            down
+        },
         row.kind,
         row.label,
         row.text
@@ -13322,10 +13505,11 @@ mod tests {
         );
     }
 
-    /// `X` over a listing instruction marks the reference that instruction makes: the
-    /// window is about the instruction itself, so its own reference is the current row.
+    /// `X` and `Ctrl+J` are IDA's two windows: `X` asks who references the instruction
+    /// (`xrefs to …`), `Ctrl+J` what the instruction references (`xrefs from …`). A name
+    /// resolved in the Decompile view still marks the reference its statement makes.
     #[test]
-    fn x_over_a_call_marks_the_reference_the_instruction_makes() {
+    fn x_and_ctrl_j_open_the_two_ida_lists() {
         let Some(bytes) = sample_pe() else {
             return;
         };
@@ -13348,44 +13532,106 @@ mod tests {
             .expect("the entry point calls a function");
         app.selected = index;
         let call = app.disasm_rows[index].addr;
+        let callee = app
+            .session
+            .as_mut()
+            .unwrap()
+            .xrefs_from(call)
+            .unwrap()
+            .into_iter()
+            .find(|xref| xref.kind == recraft_analysis::XREF_CALL)
+            .expect("the call must reference a callee")
+            .to;
         let ctx = egui::Context::default();
-        app.apply_action(&ctx, Action::ShowXrefs);
 
-        let dialog = app.xref_dialog.as_ref().expect("X must open the dialog");
-        assert_eq!(dialog.target, XrefTarget::Address(call));
-        let current: Vec<&XrefRow> = dialog.rows.iter().filter(|row| row.current).collect();
-        assert_eq!(
-            current.len(),
-            1,
-            "the call's own reference: {:?}",
-            dialog.rows
+        // `X`: the references *to* the instruction. It is not a branch target, so the list
+        // is empty and nothing is marked — the instruction's own reference is the other
+        // window now.
+        app.apply_action(&ctx, Action::ShowXrefs);
+        let to = app.xref_dialog.as_ref().expect("X must open the dialog");
+        assert_eq!(to.target, XrefTarget::Address(call));
+        assert_eq!(to.direction, XrefDirection::To);
+        assert!(
+            app.xrefs_title(&to.target, to.direction)
+                .starts_with(&app.t("ui_xrefs_to")),
+            "the `to` window is titled `xrefs to …`"
         );
         assert!(
-            !current[0].up,
-            "what the instruction references is a `Down` row"
+            to.rows.iter().all(|row| !row.current),
+            "a `to` list has nothing to mark here: {:?}",
+            to.rows
         );
-        let marked = dialog.rows.iter().position(|row| row.current).unwrap();
-        assert_eq!(
-            dialog.selected, marked,
-            "the row cursor starts on the current reference"
-        );
-        assert!(dialog.reveal, "the marked row is scrolled into view once");
 
-        // A list row's menu asks about that row, not about where the cursor stands: nothing
-        // is marked, and the list keeps its first row selected.
+        // `Ctrl+J`: the references the instruction makes, one `from` row onto the callee,
+        // whose Up/Down follows the address order and not the reference direction.
+        app.xref_dialog = None;
+        app.apply_action(&ctx, Action::ShowXrefsFrom);
+        let from = app
+            .xref_dialog
+            .as_ref()
+            .expect("Ctrl+J must open the dialog");
+        assert_eq!(from.target, XrefTarget::Address(call));
+        assert_eq!(from.direction, XrefDirection::From);
+        assert!(
+            app.xrefs_title(&from.target, from.direction)
+                .starts_with(&app.t("ui_xrefs_from")),
+            "the `from` window is titled `xrefs from …`"
+        );
+        let row = from
+            .rows
+            .iter()
+            .find(|row| row.addr == callee)
+            .expect("the call must list its callee");
+        assert_eq!(row.kind, 'p');
+        assert_eq!(row.up, callee < call, "direction is the address order");
+        assert!(
+            from.rows.iter().all(|row| row.current),
+            "a `from` list is exactly what the cursor's instruction references, so every row \
+             reads `current`"
+        );
+        assert_eq!(
+            from.selected, 0,
+            "the row cursor opens on the first of them"
+        );
+
+        // A list row's menu asks about that row's address, in the `to` direction, with the
+        // first row selected and nothing marked.
         app.xref_dialog = None;
         app.open_xrefs(call);
         let plain = app.xref_dialog.as_ref().expect("the row menu opens it too");
+        assert_eq!(plain.direction, XrefDirection::To);
         assert!(
             plain.rows.iter().all(|row| !row.current),
             "a list row is not a cursor position in the listing"
         );
         assert_eq!(plain.selected, 0);
 
-        // The marked row is the one that draws the gutter arrow: a small filled triangle in
-        // the accent colour (the other rows draw none).
+        // A `to` list opened on a name from the Decompile view marks the reference the
+        // caret's statement makes and opens the list on it.
         app.xref_dialog = None;
-        app.open_xrefs_here(call);
+        app.open_symbol_xrefs(
+            "callee".to_owned(),
+            Some(callee),
+            XrefAnchor::Instruction(call),
+        );
+        {
+            let marked = app.xref_dialog.as_ref().expect("the name opens the dialog");
+            assert_eq!(marked.direction, XrefDirection::To);
+            let current: Vec<&XrefRow> = marked.rows.iter().filter(|row| row.current).collect();
+            assert_eq!(current.len(), 1, "one current reference: {:?}", marked.rows);
+            assert_eq!(
+                current[0].addr, call,
+                "the call is the reference made there"
+            );
+            assert_eq!(
+                marked.selected,
+                marked.rows.iter().position(|row| row.current).unwrap(),
+                "the row cursor starts on the current reference"
+            );
+            assert!(marked.reveal, "the marked row is scrolled into view once");
+        }
+
+        // That row draws the gutter arrow: a small filled triangle in the accent colour.
         let accent = app.palette().accent;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -13475,32 +13721,6 @@ mod tests {
     }
 
     #[test]
-    fn xref_labels_follow_ida_style() {
-        let main = Address::new(0x140001000);
-        let inside = Address::new(0x1400010b9);
-        assert_eq!(
-            xref_label(main, Some("main"), Some(("main", main)), true),
-            "main"
-        );
-        assert_eq!(
-            xref_label(inside, None, Some(("main", main)), true),
-            "main:loc_1400010b9"
-        );
-        assert_eq!(
-            xref_label(inside, Some("decode_loop"), Some(("main", main)), true),
-            "main:decode_loop"
-        );
-        assert_eq!(
-            xref_label(Address::new(0x140003000), None, None, false),
-            "unk_140003000"
-        );
-        assert_eq!(
-            xref_label(Address::new(0x140003000), Some("g_flag"), None, false),
-            "g_flag"
-        );
-    }
-
-    #[test]
     fn data_xref_letters_split_offsets_reads_and_writes() {
         assert_eq!(data_xref_letter("lea rdx, [rip+0x3000]"), 'o');
         assert_eq!(data_xref_letter("mov rax, [rbx]"), 'r');
@@ -13513,6 +13733,33 @@ mod tests {
     fn elide_chars_keeps_short_text() {
         assert_eq!(elide_chars("flag{abc}", 32), "flag{abc}");
         assert_eq!(elide_chars("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn a_current_row_copies_as_current_not_a_direction() {
+        let row = XrefRow {
+            up: true,
+            kind: 'p',
+            kind_name: "call",
+            addr: Address::new(0x140001024),
+            line: None,
+            label: "main+14".to_owned(),
+            text: "call puts".to_owned(),
+            current: true,
+        };
+        assert_eq!(
+            xref_row_text(&row, "向上", "向下", "当前"),
+            "当前\tp\tmain+14\tcall puts"
+        );
+        let other = XrefRow {
+            up: false,
+            current: false,
+            ..row
+        };
+        assert_eq!(
+            xref_row_text(&other, "向上", "向下", "当前"),
+            "向下\tp\tmain+14\tcall puts"
+        );
     }
 
     #[test]
@@ -13617,12 +13864,17 @@ mod tests {
         let row = dialog
             .rows
             .iter()
-            .find(|row| row.up && row.addr == xref.from)
-            .expect("missing Up row for the lea reference");
+            .find(|row| row.addr == xref.from)
+            .expect("missing row for the lea reference");
         assert_eq!(row.kind, 'o', "lea references are offsets: {row:?}");
+        assert_eq!(
+            row.up,
+            xref.from < target,
+            "direction is the address order, not the reference direction"
+        );
         assert!(
-            row.label.contains(':'),
-            "address label should be `func:loc_…`, got {:?}",
+            row.label.contains('+'),
+            "an unlabeled site inside a function should read `func+offset`, got {:?}",
             row.label
         );
         assert!(row.text.starts_with("lea"), "text: {:?}", row.text);
@@ -13632,30 +13884,51 @@ mod tests {
             row.text
         );
 
-        // The same reference seen from the instruction: a `Down` row onto the literal.
+        // The same reference seen from the instruction is the other list, `xrefs from …`
+        // (`Ctrl+J`); a `to` list on the instruction must not carry it.
         app.disasm_start = xref.from;
         app.disasm_dirty = true;
         app.refresh_disasm();
         app.selected = 0;
         app.apply_action(&ctx, Action::ShowXrefs);
-        let dialog = app
+        let to = app
             .xref_dialog
             .as_ref()
             .expect("reopening the dialog failed");
+        assert_eq!(to.direction, XrefDirection::To);
+        assert_eq!(to.target, XrefTarget::Address(xref.from));
+        assert!(
+            to.rows.iter().all(|row| row.addr != target),
+            "a `to` list must not hold what the instruction references: {:?}",
+            to.rows
+        );
+
+        app.xref_dialog = None;
+        app.apply_action(&ctx, Action::ShowXrefsFrom);
+        let dialog = app
+            .xref_dialog
+            .as_ref()
+            .expect("Ctrl+J must open the from dialog");
+        assert_eq!(dialog.direction, XrefDirection::From);
         assert_eq!(dialog.target, XrefTarget::Address(xref.from));
         let down = dialog
             .rows
             .iter()
-            .find(|row| !row.up && row.addr == target)
-            .expect("missing Down row for the lea target");
+            .find(|row| row.addr == target)
+            .expect("missing row for the lea target");
+        assert_eq!(
+            down.up,
+            target < xref.from,
+            "the other end above the dialog's address is `Down`"
+        );
         assert_eq!(down.kind, 'o', "lea is still an offset: {down:?}");
         assert!(
             down.text.starts_with("db '"),
-            "Down text should show the literal: {:?}",
+            "from text should show the literal: {:?}",
             down.text
         );
 
-        // `Down` rows point at the callee and describe it.
+        // A call's `from` row points at the callee and describes it.
         let call = app
             .session
             .as_ref()
@@ -13669,15 +13942,17 @@ mod tests {
             app.session.as_mut().unwrap(),
             &[],
             &[],
-            &[],
-            call.from,
+            XrefSubject {
+                target: call.from,
+                cursor: call.from,
+                direction: XrefDirection::From,
+            },
             call,
-            false,
         );
-        assert!(!down.up);
-        assert_eq!(down.kind, 'c');
+        assert_eq!(down.up, call.to < call.from);
+        assert_eq!(down.kind, 'p');
         assert_eq!(down.addr, call.to);
-        assert!(!down.text.is_empty(), "Down row has no text");
+        assert!(!down.text.is_empty(), "from row has no text");
 
         // The dialog is a window over the listing, not a dock tab.
         let mut input = egui::RawInput {
@@ -16767,9 +17042,23 @@ mod tests {
             rows.iter().map(|row| row.kind).collect::<Vec<_>>(),
             vec!['w', 'w', 'r', 'o']
         );
+        // Direction follows the address order around the place the question was asked: with
+        // no anchor that is the function entry, so every use below it is `Down`.
         assert!(
-            rows.iter().all(|row| row.up),
-            "a local's uses are all Up rows"
+            rows.iter().all(|row| !row.up),
+            "asked from the function entry everything lies below it"
+        );
+        let anchored = app.local_xref_rows(
+            "v1",
+            Some(XrefAnchor::Statement {
+                start: Address::new(0x140001008),
+                end: None,
+            }),
+        );
+        assert_eq!(
+            anchored.iter().map(|row| row.up).collect::<Vec<_>>(),
+            vec![true, true, false, false],
+            "uses above the statement are `Up`, the ones below it `Down`"
         );
         assert_eq!(rows[1].addr, Address::new(0x140001004));
         assert!(
@@ -16948,7 +17237,7 @@ mod tests {
         let dialog = app.xref_dialog.as_ref().expect("X must open the dialog");
         assert_eq!(dialog.target, XrefTarget::Address(entry));
         assert_eq!(dialog.origin, XrefOrigin::Decompile);
-        let title = app.xrefs_title(&XrefTarget::Address(entry));
+        let title = app.xrefs_title(&XrefTarget::Address(entry), XrefDirection::To);
         assert_eq!(
             title.matches(&printed).count(),
             1,
@@ -17007,11 +17296,7 @@ mod tests {
                 addr: Some(callee),
             }
         );
-        let calls: Vec<&XrefRow> = dialog
-            .rows
-            .iter()
-            .filter(|row| row.up && row.kind == 'c')
-            .collect();
+        let calls: Vec<&XrefRow> = dialog.rows.iter().filter(|row| row.kind == 'p').collect();
         assert!(
             calls.len() > 1,
             "expected the call sites of {:#x}, got {:?}",
@@ -17044,6 +17329,17 @@ mod tests {
             dialog.selected,
             dialog.rows.iter().position(|row| row.current).unwrap()
         );
+        // IDA measures the direction from where the question was asked, so the callee's
+        // call sites split around the caret's statement instead of all reading `Up`.
+        assert!(
+            dialog.rows.iter().all(|row| row.up == (row.addr < start)),
+            "directions must be measured from the caret's statement: {:?}",
+            dialog.rows
+        );
+        assert!(
+            dialog.rows.iter().any(|row| row.up) && dialog.rows.iter().any(|row| !row.up),
+            "the corpus has call sites on both sides of the caret"
+        );
 
         // Following a call site in another function stays in the Decompile view: the view
         // moves to that function and puts the cursor on the statement that covers the call.
@@ -17072,6 +17368,58 @@ mod tests {
             app.pseudo_selected_line,
             Some(index),
             "the statement that covers the call site becomes the current row"
+        );
+    }
+
+    /// IDA computes a row's Up/Down against the current address, not against the listed
+    /// item: the same callee's call sites split around the cursor. (IDA 8.3 on the sample
+    /// crackme shows `xrefs to puts` as four `Up` calls before the caret and three `Down`
+    /// ones after it, although every call sits below `puts`.)
+    #[test]
+    fn xref_direction_is_measured_from_the_cursor() {
+        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/real/crackme/crackme.rcraft");
+        if !source.exists() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("crackme.rcraft");
+        std::fs::copy(source, &project).unwrap();
+        let session = Session::open(&project).unwrap();
+        let callee = Address::new(0x14000217c);
+        let mut app = ReCraftApp {
+            session: Some(session),
+            ..ReCraftApp::default()
+        };
+        app.refresh_functions();
+        // A caret in the middle of the call sites: some calls above it (`Up`), some below.
+        let cursor = Address::new(0x140002b70);
+        let rows = app.address_xref_rows(
+            callee,
+            Some(XrefAnchor::Statement {
+                start: cursor,
+                end: None,
+            }),
+            XrefDirection::To,
+        );
+        assert!(
+            rows.len() > 20,
+            "expected the callee's call sites, got {}",
+            rows.len()
+        );
+        assert!(
+            rows.iter().all(|row| row.up == (row.addr < cursor)),
+            "`Up` means the other end sits above the address the question was asked from"
+        );
+        assert!(
+            rows.iter().any(|row| row.up) && rows.iter().any(|row| !row.up),
+            "the corpus has call sites on both sides of the cursor"
+        );
+        // Without a cursor the direction falls back to the listed address.
+        let fallback = app.address_xref_rows(callee, None, XrefDirection::To);
+        assert!(
+            fallback.iter().all(|row| row.up == (row.addr < callee)),
+            "with no cursor the listed address is the reference point"
         );
     }
 
@@ -22073,13 +22421,11 @@ mod tests {
         }
 
         app.apply_action(&ctx, Action::ShowXrefs);
-        let target = app
-            .xref_dialog
-            .as_ref()
-            .expect("xrefs dialog did not open")
-            .target
-            .clone();
-        let title = app.xrefs_title(&target);
+        let (target, direction) = {
+            let dialog = app.xref_dialog.as_ref().expect("xrefs dialog did not open");
+            (dialog.target.clone(), dialog.direction)
+        };
+        let title = app.xrefs_title(&target, direction);
         // egui measures a new window for one frame before painting it, so the title shape
         // shows up on frame 1 at the latest; from then on it has to be fully opaque.
         let mut first_paint = None;

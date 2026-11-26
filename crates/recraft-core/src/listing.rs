@@ -405,7 +405,7 @@ pub(crate) fn attach_xref_comments(session: &Session, lines: &mut [DisasmLine]) 
         let site = match sites.get(&xref.from.get()) {
             Some(site) => site.clone(),
             None => {
-                let site = site_label(session, &functions, *xref)?;
+                let site = site_label(session, &functions, xref.from)?;
                 sites.insert(xref.from.get(), site.clone());
                 site
             }
@@ -429,11 +429,13 @@ pub(crate) fn attach_xref_comments(session: &Session, lines: &mut [DisasmLine]) 
     Ok(())
 }
 
-/// How IDA names the referencing instruction: its symbol, `function+offset`,
-/// `function:loc_<hex>` for a location that is itself a jump target, or `segment:offset`
-/// for an address that is none of those.
-fn site_label(session: &Session, functions: &[FunctionInfo], xref: XrefEntry) -> Result<String> {
-    let from = xref.from;
+/// How IDA names a referencing instruction or a referenced item: its symbol,
+/// `function+offset`, `function:loc_<hex>` for a location that is itself a jump target, or
+/// `segment:offset` for an address that is none of those.
+///
+/// The GUI's `xrefs …` window uses the same spelling for its Address column, so `main+14`
+/// and `.pdata:0000000140002500` read the way IDA prints them.
+pub fn site_label(session: &Session, functions: &[FunctionInfo], from: Address) -> Result<String> {
     if let Some(name) = session.name_at(from)? {
         return Ok(name);
     }
@@ -464,15 +466,25 @@ fn site_label(session: &Session, functions: &[FunctionInfo], xref: XrefEntry) ->
     Ok(format!("{segment}:{:016x}", from.get()))
 }
 
-/// Single-letter reference type: IDA's `j` jump, `c` call, `o` address taken, `r` read,
-/// `w` write.
+/// Single-letter reference type: IDA's `p` near call, `j` jump, `o` address taken, `r`
+/// read, `w` write.
 fn xref_letter(session: &Session, xref: XrefEntry) -> Result<char> {
     if xref.kind != XREF_DATA {
         return Ok(match xref.kind {
-            XREF_CALL => 'c',
+            XREF_CALL => 'p',
             XREF_JUMP => 'j',
             _ => '?',
         });
+    }
+    // A `.pdata` RUNTIME_FUNCTION holds the function's address: an offset, not a read (and
+    // the entry's bytes are data, so there is no instruction to ask).
+    if session
+        .image()
+        .pdata_entries
+        .iter()
+        .any(|entry| entry.entry == xref.from)
+    {
+        return Ok('o');
     }
     let Some(insn) = session.insn_at(xref.from)? else {
         return Ok('r');

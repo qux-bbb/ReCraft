@@ -21,7 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use recraft_common::{Address, AddressRange, Error, Result};
 use recraft_decode::{DecodeCache, Formatter, Insn, Mode, decode};
-use recraft_format::{Arch, Format, Image};
+use recraft_format::{Arch, Format, Image, PdataEntry};
 use recraft_storage::{JournalEntry, Project};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -245,6 +245,20 @@ impl Session {
         // in the stored image answers it without re-reading the image.
         if !image.is_dll {
             image.is_dll = stored_image_is_dll(&project).unwrap_or(false);
+        }
+        // Projects imported before the `.pdata` entry addresses were stored: rebuild them
+        // from the original file, so a re-run of analysis can persist the
+        // `; DATA XREF: .pdata:…o` references IDA shows. The bytes are the original file,
+        // so the loader reads them exactly like an import would; the refreshed metadata is
+        // written back, making this a one-time cost per old project.
+        if image.pdata_entries.is_empty()
+            && !image.pdata_functions.is_empty()
+            && let Some(entries) = reload_pdata_entries(&project)
+        {
+            image.pdata_entries = entries;
+            if let Ok(json) = serde_json::to_string(&image) {
+                let _ = project.set_meta_string(IMAGE_META_KEY, &json);
+            }
         }
         let format = project
             .meta_string("format")?
@@ -2069,6 +2083,15 @@ fn stored_image_is_dll(project: &Project) -> Result<bool> {
         return Ok(false);
     }
     Ok(u16::from_le_bytes([header[22], header[23]]) & recraft_format::IMAGE_FILE_DLL != 0)
+}
+
+/// Re-parse the stored image for its `.pdata` entries (projects imported before the entry
+/// addresses were kept). `None` when the image has none or cannot be re-parsed.
+fn reload_pdata_entries(project: &Project) -> Option<Vec<PdataEntry>> {
+    let len = project.image_len().ok()?;
+    let bytes = project.read_image(0, usize::try_from(len).ok()?).ok()?;
+    let loaded = recraft_format::load(&bytes).ok()?;
+    (!loaded.image.pdata_entries.is_empty()).then_some(loaded.image.pdata_entries)
 }
 
 /// Re-label the entry point of a project imported before DLLs were named the way IDA names

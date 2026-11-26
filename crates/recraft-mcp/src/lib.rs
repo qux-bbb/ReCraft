@@ -1200,7 +1200,18 @@ mod tests {
         let Some(mut server) = notepad_project() else {
             return;
         };
-        let empty = tool_json(&mut server, "xrefs_to", json!({"addr": "entry"}));
+        // An entry point is named by `.pdata`, so the list is no longer empty: it carries
+        // the RUNTIME_FUNCTION data reference IDA prints as `; DATA XREF: .pdata:…o`.
+        let pdata = tool_json(&mut server, "xrefs_to", json!({"addr": "entry"}));
+        assert_eq!(pdata["count"], 1, "{pdata}");
+        assert_eq!(pdata["xrefs"][0]["kind"], "data", "{pdata}");
+
+        // Nothing references the entry table itself: an empty list keeps its shape.
+        let empty = tool_json(
+            &mut server,
+            "xrefs_to",
+            json!({"addr": pdata["xrefs"][0]["from"].clone()}),
+        );
         assert_eq!(empty["count"], 0, "{empty}");
         assert_eq!(empty["total"], 0, "{empty}");
         assert_eq!(empty["truncated"], false, "{empty}");

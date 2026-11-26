@@ -29,13 +29,13 @@ pub use flags::{CodeData, Flags, FlagsStore, PAGE_BYTES};
 // listing from them.
 pub use listing::{
     ListingHints, ListingString, align_operand, c_literal_bytes, data_name_for_literal,
-    data_offset_target, db_byte_operand, format_db_bytes, hex_value, short_literal_len,
+    data_offset_target, db_byte_operand, format_db_bytes, hex_value, short_literal_len, site_label,
     string_terminator_len, typed_item_kind,
 };
 // Loaders live in `recraft-format`; front ends and the decompiler read them through
 // the session, so the vocabulary is re-exported here.
 pub use plt::PltStub;
-pub use recraft_format::{Arch, Format, Image, LoadedImage};
+pub use recraft_format::{Arch, Format, Image, LoadedImage, PdataEntry};
 pub use script::{COMMAND_TYPES, parse_command, resolve_address};
 pub use segments::{Perm, Segment, SegmentKind};
 pub use session::{FUNC_FLAG_AUTO, Session, UndoRecord, UndoReport};

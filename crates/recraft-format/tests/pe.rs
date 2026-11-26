@@ -452,6 +452,16 @@ fn parses_pe32_plus_image() {
             end: Address(IMAGE_BASE_64 + 0x1030),
         }]
     );
+    // The entry address is kept too: the GUI lists it as the function's data reference.
+    assert_eq!(
+        image.pdata_entries,
+        vec![recraft_format::PdataEntry {
+            entry: Address(IMAGE_BASE_64 + 0x1500),
+            begin: Address(IMAGE_BASE_64 + 0x1010),
+            end: Address(IMAGE_BASE_64 + 0x1030),
+            unwind: Address(IMAGE_BASE_64),
+        }]
+    );
     assert_eq!(image.overlay_file_offset, None);
 }
 

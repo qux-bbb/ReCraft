@@ -184,6 +184,7 @@ mod tests {
             exports: Vec::new(),
             tls_callbacks: Vec::new(),
             pdata_functions: Vec::new(),
+            pdata_entries: Vec::new(),
             symbols: Vec::new(),
             debug_lines: Vec::new(),
             overlay_file_offset: None,

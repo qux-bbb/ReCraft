@@ -650,6 +650,14 @@ pub fn analyze_with_options(
         function.end = end;
     }
 
+    // A `.pdata` entry is a data reference into the function it describes: IDA lists it
+    // among the function's xrefs (`; DATA XREF: .pdata:…o`) and shows a
+    // `RUNTIME_FUNCTION` row in the xref window, so persist it like any other data
+    // reference. The entries live outside code, so range reanalysis leaves them alone.
+    for entry in &session.image().pdata_entries {
+        data_refs.push((entry.entry, entry.begin));
+    }
+
     Ok(AnalysisResult {
         functions,
         calls,
@@ -1227,6 +1235,33 @@ mod tests {
                 .find(|function| function.start == *start)
                 .expect("pdata function missing");
             assert_eq!(found.end, *end, "boundary mismatch at {:#x}", start.get());
+        }
+    }
+
+    /// A `.pdata` entry is a data reference into the function it describes: IDA prints it
+    /// as `; DATA XREF: .pdata:…o` and lists a `RUNTIME_FUNCTION` row in the xref window,
+    /// so analysis persists one reference per entry.
+    #[test]
+    fn pdata_entries_become_data_xrefs_into_their_functions() {
+        let Some(path) = corpus_path() else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let (result, session, _dir) = analyze_bytes(&bytes);
+        let entries = session.image().pdata_entries.clone();
+        assert!(
+            !entries.is_empty(),
+            "the corpus image should carry .pdata entries"
+        );
+        for entry in &entries {
+            assert!(
+                result
+                    .data_refs
+                    .iter()
+                    .any(|(from, to)| *from == entry.entry && *to == entry.begin),
+                "missing .pdata data xref at {:#x}",
+                entry.entry.get()
+            );
         }
     }
 

@@ -170,6 +170,10 @@ pub struct Image {
     pub exports: Vec<Export>,
     pub tls_callbacks: Vec<Address>,
     pub pdata_functions: Vec<FunctionRange>,
+    /// The `.pdata` entries `pdata_functions` was built from (empty for formats and
+    /// architectures without x64 unwind tables).
+    #[serde(default)]
+    pub pdata_entries: Vec<PdataEntry>,
     /// Names the container itself carries beyond exports/imports (ELF symbol
     /// tables today; PE leaves this empty and relies on exports plus linker maps).
     #[serde(default)]
@@ -276,6 +280,24 @@ pub struct Export {
 pub struct FunctionRange {
     pub start: Address,
     pub end: Address,
+}
+
+/// One x64 `.pdata` `RUNTIME_FUNCTION` entry: where the 12-byte entry itself lives, and the
+/// function range and unwind info it describes.
+///
+/// IDA treats the entry as a *data* reference to the function (`; DATA XREF:
+/// .pdata:…o`), and the xref window lists it among the function's references, so the
+/// entry address is kept and not just the range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdataEntry {
+    /// Virtual address of the entry.
+    pub entry: Address,
+    /// Function start it describes.
+    pub begin: Address,
+    /// Function end (exclusive) it describes.
+    pub end: Address,
+    /// Virtual address of the unwind info structure.
+    pub unwind: Address,
 }
 
 /// A named address from the container (ELF `.symtab`/`.dynsym`).
@@ -514,7 +536,7 @@ pub fn load_pe(bytes: &[u8]) -> Result<Image> {
     imports.extend(parser.parse_delay_imports(directories[DIRECTORY_DELAY_IMPORT]));
     let exports = parser.parse_exports(directories[DIRECTORY_EXPORT], &mut warnings);
     let tls_callbacks = parser.parse_tls(directories[DIRECTORY_TLS]);
-    let pdata_functions = parser.parse_pdata(directories[DIRECTORY_EXCEPTION]);
+    let (pdata_functions, pdata_entries) = parser.parse_pdata(directories[DIRECTORY_EXCEPTION]);
 
     let overlay_file_offset = overlay_start(&sections, file_size);
     let entry_point = image_base
@@ -535,6 +557,7 @@ pub fn load_pe(bytes: &[u8]) -> Result<Image> {
         exports,
         tls_callbacks,
         pdata_functions,
+        pdata_entries,
         symbols: Vec::new(),
         debug_lines: Vec::new(),
         overlay_file_offset,
@@ -1034,22 +1057,26 @@ impl ImageParser<'_> {
         Ok(callbacks)
     }
 
-    fn parse_pdata(&self, directory: DataDirectory) -> Vec<FunctionRange> {
+    fn parse_pdata(&self, directory: DataDirectory) -> (Vec<FunctionRange>, Vec<PdataEntry>) {
+        let empty = (Vec::new(), Vec::new());
         if !self.is_64 || directory.rva == 0 || directory.size < 8 {
-            return Vec::new();
+            return empty;
         }
         if self.arch == Arch::Aarch64 {
             let Some(offset) = self.rva_to_file_offset(directory.rva) else {
-                return Vec::new();
+                return empty;
             };
             let start = offset as usize;
             let end = start
                 .saturating_add(directory.size as usize)
                 .min(self.bytes.len());
-            return arm64_pdata_ranges(&self.bytes[start.min(end)..end], self.image_base);
+            return (
+                arm64_pdata_ranges(&self.bytes[start.min(end)..end], self.image_base),
+                Vec::new(),
+            );
         }
         let Some(offset) = self.rva_to_file_offset(directory.rva) else {
-            return Vec::new();
+            return empty;
         };
         let available = self.bytes.len().saturating_sub(offset as usize) / 12;
         let count = (directory.size as usize / 12)
@@ -1057,6 +1084,7 @@ impl ImageParser<'_> {
             .min(available);
 
         let mut functions = Vec::new();
+        let mut entries = Vec::new();
         for index in 0..count {
             let entry_offset = offset as usize + index * 12;
             let Ok(begin) = read_u32(self.bytes, entry_offset) else {
@@ -1065,21 +1093,37 @@ impl ImageParser<'_> {
             let Ok(end) = read_u32(self.bytes, entry_offset + 4) else {
                 break;
             };
+            let Ok(unwind) = read_u32(self.bytes, entry_offset + 8) else {
+                break;
+            };
             if begin == 0 || end <= begin {
                 continue;
             }
-            let (Some(start), Some(stop)) = (
+            let (Some(start), Some(stop), Some(entry_va)) = (
                 self.image_base.checked_add(u64::from(begin)),
                 self.image_base.checked_add(u64::from(end)),
+                self.image_base
+                    .checked_add(u64::from(directory.rva))
+                    .and_then(|base| base.checked_add((index as u64) * 12)),
             ) else {
                 continue;
             };
+            let unwind_va = self
+                .image_base
+                .checked_add(u64::from(unwind))
+                .unwrap_or_default();
+            entries.push(PdataEntry {
+                entry: Address(entry_va),
+                begin: Address(start),
+                end: Address(stop),
+                unwind: Address(unwind_va),
+            });
             functions.push(FunctionRange {
                 start: Address(start),
                 end: Address(stop),
             });
         }
-        functions
+        (functions, entries)
     }
 
     fn read_at_rva<const N: usize>(&self, rva: u32) -> Result<[u8; N]> {
@@ -1278,6 +1322,12 @@ mod tests {
             pdata_functions: vec![FunctionRange {
                 start: Address::new(0x1400_1000),
                 end: Address::new(0x1400_1100),
+            }],
+            pdata_entries: vec![PdataEntry {
+                entry: Address::new(0x1400_2000),
+                begin: Address::new(0x1400_1000),
+                end: Address::new(0x1400_1100),
+                unwind: Address::new(0x1400_3000),
             }],
             symbols: Vec::new(),
             debug_lines: vec![crate::dwarf::SourceLine {
