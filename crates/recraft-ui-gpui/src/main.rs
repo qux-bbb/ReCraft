@@ -8,14 +8,13 @@
 
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod disasm;
 mod panes;
 mod shell;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    Bounds, WindowBounds, WindowOptions, application, init, open_window, px, size,
-};
+use gpui_kit::{Bounds, WindowBounds, WindowOptions, application, init, open_window, px, size};
 
 use crate::shell::Shell;
 
@@ -30,8 +29,10 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
-        open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(window, cx)))
-            .expect("failed to open the ReCraft window");
+        open_window(options, cx, |window, cx| {
+            cx.new(|cx| Shell::new(window, cx))
+        })
+        .expect("failed to open the ReCraft window");
         cx.activate(true);
     });
 }

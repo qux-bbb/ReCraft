@@ -11,7 +11,10 @@
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, Context, EventEmitter, FocusHandle, Focusable, IntoElement, Render, Window, div, px, rgb};
+use gpui_kit::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render, Window, div,
+    px, rgb,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
@@ -29,6 +32,7 @@ pub enum Pane {
     Output,
 }
 
+#[allow(dead_code)]
 impl Pane {
     /// Dock order in the default workspace layout, mirroring IDA.
     pub fn all() -> [Pane; 12] {
@@ -87,12 +91,22 @@ impl Pane {
 
 pub struct PaneView {
     kind: Pane,
+    disasm: Entity<crate::disasm::DisasmView>,
     focus: FocusHandle,
 }
 
+#[allow(dead_code)]
 impl PaneView {
-    pub fn new(kind: Pane, cx: &mut Context<Self>) -> Self {
-        Self { kind, focus: cx.focus_handle() }
+    pub fn new(
+        kind: Pane,
+        disasm: Entity<crate::disasm::DisasmView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            kind,
+            disasm,
+            focus: cx.focus_handle(),
+        }
     }
 
     pub fn kind(&self) -> Pane {
@@ -126,11 +140,16 @@ impl Focusable for PaneView {
 
 impl Render for PaneView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .p_4()
-            .text_size(px(13.0))
-            .text_color(rgb(0x98a2b3))
-            .child(format!("{} — gpui 迁移中", self.kind.title()))
+        let body = match self.kind {
+            Pane::View => return self.disasm.clone().into_any_element(),
+            other => div()
+                .size_full()
+                .p_4()
+                .text_size(px(13.0))
+                .text_color(rgb(0x98a2b3))
+                .child(format!("{} — gpui 迁移中", other.title()))
+                .into_any_element(),
+        };
+        body
     }
 }

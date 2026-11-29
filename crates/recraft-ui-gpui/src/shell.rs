@@ -5,10 +5,9 @@
 
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelStyle};
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    Context, Entity, IntoElement, Render, Window, div, px, rgb,
-};
+use gpui_kit::{Context, Entity, IntoElement, Render, Window, div, px, rgb};
 
+use crate::disasm::{DisasmView, Item, demo_items, items_from_lines};
 use crate::panes::{Pane, PaneView};
 
 const SURFACE_0: u32 = 0x0e1013;
@@ -30,25 +29,35 @@ impl Shell {
         let (area, skin) = DockSkin::dock_area("recraft-workspace", None, window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
 
+        // S2: the disassembly view is the only pane with real content so far.
+        let (items, status) = match std::env::args().nth(1) {
+            Some(path) => load_listing(std::path::Path::new(&path)),
+            None => (
+                demo_items(),
+                "示例数据（传 <项目.rcraft> 打开真实工程）".to_owned(),
+            ),
+        };
+        let disasm = cx.new(|cx| DisasmView::new(items, status, cx));
+
         let mut panes = Vec::new();
-        let mut make = |pane: Pane, cx: &mut Context<Self>| {
-            let entity = cx.new(|cx| PaneView::new(pane, cx));
+        let mut make = |pane: Pane, disasm: Entity<DisasmView>, cx: &mut Context<Self>| {
+            let entity = cx.new(|cx| PaneView::new(pane, disasm, cx));
             panes.push((pane, entity.clone()));
             entity
         };
 
-        let view = make(Pane::View, cx);
-        let graph = make(Pane::GraphOverview, cx);
-        let pseudo = make(Pane::Pseudo, cx);
-        let hex = make(Pane::Hex, cx);
-        let functions = make(Pane::Functions, cx);
-        let strings = make(Pane::Strings, cx);
-        let structs = make(Pane::Structs, cx);
-        let imports = make(Pane::Imports, cx);
-        let exports = make(Pane::Exports, cx);
-        let names = make(Pane::Names, cx);
-        let segments = make(Pane::Segments, cx);
-        let output = make(Pane::Output, cx);
+        let view = make(Pane::View, disasm.clone(), cx);
+        let graph = make(Pane::GraphOverview, disasm.clone(), cx);
+        let pseudo = make(Pane::Pseudo, disasm.clone(), cx);
+        let hex = make(Pane::Hex, disasm.clone(), cx);
+        let functions = make(Pane::Functions, disasm.clone(), cx);
+        let strings = make(Pane::Strings, disasm.clone(), cx);
+        let structs = make(Pane::Structs, disasm.clone(), cx);
+        let imports = make(Pane::Imports, disasm.clone(), cx);
+        let exports = make(Pane::Exports, disasm.clone(), cx);
+        let names = make(Pane::Names, disasm.clone(), cx);
+        let segments = make(Pane::Segments, disasm.clone(), cx);
+        let output = make(Pane::Output, disasm.clone(), cx);
 
         // IDA-like default workspace: tool column left, documents centre with the
         // output pane underneath, decompiler and hex on the right.
@@ -78,7 +87,11 @@ impl Shell {
 
         area.update(cx, |area, cx| area.set_center(layout, window, cx));
 
-        Self { area, panes, frames: 0 }
+        Self {
+            area,
+            panes,
+            frames: 0,
+        }
     }
 }
 
@@ -128,6 +141,37 @@ fn menu_bar() -> impl IntoElement {
             ["文件", "编辑", "视图", "选项", "窗口", "帮助"]
                 .map(|label| div().child(label).text_color(rgb(TEXT))),
         )
+}
+
+/// Open a project and take the first function's listing rows.
+///
+/// S2 loads one window of rows on the UI thread; paging and a background load
+/// land with the session work in S3.
+fn load_listing(path: &std::path::Path) -> (Vec<Item>, String) {
+    match recraft_core::Session::open(path) {
+        Ok(mut session) => {
+            let start = session
+                .functions()
+                .ok()
+                .and_then(|functions| functions.first().map(|function| function.start))
+                .unwrap_or_else(|| session.entry_point());
+            let hints = recraft_core::ListingHints {
+                strings: &[],
+                literals: &[],
+            };
+            match session.listing_rows(start, 4_000, hints) {
+                Ok(lines) if !lines.is_empty() => {
+                    (items_from_lines(&lines), path.display().to_string())
+                }
+                Ok(_) => (
+                    demo_items(),
+                    format!("{}（没有可显示的行）", path.display()),
+                ),
+                Err(error) => (demo_items(), format!("{}：{error}", path.display())),
+            }
+        }
+        Err(error) => (demo_items(), format!("打开失败：{error}")),
+    }
 }
 
 fn status_bar() -> impl IntoElement {
