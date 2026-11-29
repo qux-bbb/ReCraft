@@ -2,7 +2,10 @@
 resolver = "3"
 members = ["crates/*"]
 # `spike/` holds throwaway prototypes and is deliberately outside the product workspace.
-exclude = ["spike"]
+# `crates/recraft-ui-gpui` is the gpui-kit migration target (ADR-016): its own workspace
+# until it reaches parity, so `cargo build/test --workspace` here never pays gpui's
+# ~850-package compile cost. Build it with --manifest-path.
+exclude = ["spike", "crates/recraft-ui-gpui"]
 
 [workspace.package]
 version = "0.3.0"

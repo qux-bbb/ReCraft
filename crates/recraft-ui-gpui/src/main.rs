@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 ReCraft contributors
+
+//! ReCraft desktop entry point for the gpui-kit UI (ADR-016).
+//!
+//! Runs beside `recraft` (the egui build) until parity; see
+//! `docs/adr/ADR-016-gpui-kit-migration.md`.
+
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
+mod panes;
+mod shell;
+
+use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    Bounds, WindowBounds, WindowOptions, application, init, open_window, px, size,
+};
+
+use crate::shell::Shell;
+
+fn main() {
+    application().run(|cx| {
+        init(cx);
+        // IDA-like dark workspace; the component library defaults to following the
+        // system theme.
+        Theme::change(ThemeMode::Dark, None, cx);
+        let bounds = Bounds::centered(None, size(px(1400.0), px(900.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        open_window(options, cx, |window, cx| cx.new(|cx| Shell::new(window, cx)))
+            .expect("failed to open the ReCraft window");
+        cx.activate(true);
+    });
+}
