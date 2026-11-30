@@ -31,6 +31,7 @@ pub enum Pane {
     Segments,
     Structs,
     GraphOverview,
+    Mcp,
     Output,
 }
 
@@ -70,6 +71,7 @@ impl Pane {
             Pane::Segments => "pane_segments",
             Pane::Structs => "pane_structs",
             Pane::GraphOverview => "pane_graph_overview",
+            Pane::Mcp => "pane_mcp",
             Pane::Output => "pane_output",
         }
     }
@@ -87,6 +89,7 @@ impl Pane {
             Pane::Segments => "段",
             Pane::Structs => "结构体",
             Pane::GraphOverview => "图形概览",
+            Pane::Mcp => "MCP",
             Pane::Output => "输出",
         }
     }
@@ -158,6 +161,11 @@ impl Render for PaneView {
                 "list-strings",
                 "字符串",
                 workspace.strings.clone(),
+                self.workspace.clone(),
+            ),
+            Pane::Mcp => mcp_pane(
+                &workspace.mcp,
+                workspace.mcp_snippet(),
                 self.workspace.clone(),
             ),
             Pane::GraphOverview => crate::graph::pane(
@@ -351,6 +359,108 @@ fn text_pane(
             })
             .h_full()
             .w_full(),
+        )
+        .into_any_element()
+}
+
+/// The MCP panel: start/stop the GUI-hosted server and show the client config.
+fn mcp_pane(
+    state: &crate::workspace::McpState,
+    snippet: String,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
+    let running = state.running;
+    let start_ws = workspace.clone();
+    let stop_ws = workspace.clone();
+    let line = |label: &'static str, value: String| {
+        div()
+            .flex()
+            .gap_2()
+            .child(div().w(px(56.0)).text_color(rgb(0x98a2b3)).child(label))
+            .child(div().text_color(rgb(0xd4d4d4)).child(value))
+    };
+    div()
+        .size_full()
+        .min_w_0()
+        .overflow_hidden()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .text_size(px(12.0))
+        .child(line("状态", state.status.clone()))
+        .child(line("监听", state.bind.clone()))
+        .child(line(
+            "令牌",
+            if state.token.is_empty() {
+                "（启动后生成）".to_owned()
+            } else {
+                state.token.clone()
+            },
+        ))
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    div()
+                        .px_3()
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .bg(rgb(if running { 0x1a1e24 } else { 0x1f6f7a }))
+                        .text_color(rgb(if running { 0x5a6472 } else { 0xe4e7eb }))
+                        .cursor_pointer()
+                        .id("mcp-start")
+                        .when(!running, |this| {
+                            this.on_click(move |_, _window, cx| {
+                                start_ws.update(cx, |workspace, cx| workspace.mcp_start(cx));
+                            })
+                        })
+                        .child("启动服务器"),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .bg(rgb(if running { 0x7a3a3a } else { 0x1a1e24 }))
+                        .text_color(rgb(if running { 0xe4e7eb } else { 0x5a6472 }))
+                        .cursor_pointer()
+                        .id("mcp-stop")
+                        .when(running, |this| {
+                            this.on_click(move |_, _window, cx| {
+                                stop_ws.update(cx, |workspace, cx| workspace.mcp_stop(cx));
+                            })
+                        })
+                        .child("停止服务器"),
+                ),
+        )
+        .child(
+            div()
+                .text_color(rgb(0x98a2b3))
+                .child("客户端配置（opencode.json 的 mcp.servers.recraft）："),
+        )
+        .child(
+            div()
+                .bg(rgb(0x14171b))
+                .border_1()
+                .border_color(rgb(0x262b33))
+                .rounded_sm()
+                .p_2()
+                .font_family("Consolas")
+                .text_size(px(10.5))
+                .text_color(rgb(0xd4d4d4))
+                .child(snippet),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(0x98a2b3))
+                .child("默认只读工具；可撤销的写工具留在 CLI 的 --write 开关后面。"),
         )
         .into_any_element()
 }

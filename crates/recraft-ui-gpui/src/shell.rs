@@ -55,6 +55,7 @@ impl Shell {
         let names = make(Pane::Names, workspace.clone(), cx);
         let segments = make(Pane::Segments, workspace.clone(), cx);
         let output = make(Pane::Output, workspace.clone(), cx);
+        let mcp = make(Pane::Mcp, workspace.clone(), cx);
 
         // IDA-like default workspace: tool column left, documents centre with the
         // output pane underneath, decompiler and hex on the right.
@@ -82,7 +83,14 @@ impl Shell {
             .child(DockLayout::tabs().panel(output), Some(px(180.0)));
         let right = DockLayout::v_split()
             .child(DockLayout::tabs().panel(pseudo), None)
-            .child(DockLayout::tabs().panel(hex), Some(px(260.0)));
+            .child(
+                if std::env::var("RECRAFT_GPUI_MCP").is_ok() {
+                    DockLayout::tabs().panel(hex).panel(mcp).active_index(1)
+                } else {
+                    DockLayout::tabs().panel(hex).panel(mcp)
+                },
+                Some(px(200.0)),
+            );
 
         let layout = DockLayout::h_split()
             .child(left, Some(px(300.0)))

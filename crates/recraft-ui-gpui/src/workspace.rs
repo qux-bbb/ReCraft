@@ -23,6 +23,42 @@ pub const WINDOW_ROWS: usize = 4_000;
 
 type Rows = Arc<Vec<(u64, String)>>;
 
+/// GUI-hosted MCP server (S8): bind, token and the shutdown flag.
+pub struct McpState {
+    pub running: bool,
+    pub bind: String,
+    pub token: String,
+    pub status: String,
+    shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+impl Default for McpState {
+    fn default() -> Self {
+        Self {
+            running: false,
+            bind: "127.0.0.1:8765".to_owned(),
+            token: String::new(),
+            status: "未启动".to_owned(),
+            shutdown: None,
+        }
+    }
+}
+
+/// A 32-hex-char bearer token; `rand` is not a dependency, so hash the clock.
+fn new_token() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678_9abc_def0);
+    let mut x = nanos ^ 0x9E37_79B9_7F4A_7C15;
+    let mut out = String::with_capacity(32);
+    for _ in 0..4 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        out.push_str(&format!("{:08x}", (x ^ (x >> 31)) as u32));
+    }
+    out
+}
 pub struct Workspace {
     pub disasm: Entity<DisasmView>,
     pub functions: Rows,
@@ -45,6 +81,8 @@ pub struct Workspace {
     pub status: String,
     /// Project opened in this session (persisted for the next launch).
     pub last_project: Option<String>,
+    /// GUI-hosted MCP server state.
+    pub mcp: McpState,
     session: Option<Session>,
     /// Strings the row walk resolves literals with.
     strings_hint: Vec<ListingString>,
@@ -80,6 +118,7 @@ impl Workspace {
             log: Arc::new(Vec::new()),
             status: "示例数据".to_owned(),
             last_project: None,
+            mcp: McpState::default(),
             session: None,
             strings_hint: Vec::new(),
             next_start: None,
@@ -218,6 +257,10 @@ impl Workspace {
                 cx.notify();
             });
         }
+        // Screenshot/verification hook: start the MCP server on open.
+        if std::env::var("RECRAFT_GPUI_MCP_START").is_ok() {
+            workspace.mcp_start(cx);
+        }
         workspace
     }
 
@@ -235,6 +278,70 @@ impl Workspace {
             disasm.append(items);
             cx.notify();
         });
+    }
+
+    /// Start the GUI-hosted MCP server on `mcp.bind` (read-only tools).
+    pub fn mcp_start(&mut self, cx: &mut Context<Self>) {
+        if self.mcp.running {
+            return;
+        }
+        let Some(project) = self.last_project.clone().map(std::path::PathBuf::from) else {
+            self.mcp.status = "先打开一个工程".to_owned();
+            cx.notify();
+            return;
+        };
+        let bind = self.mcp.bind.clone();
+        let listener = match std::net::TcpListener::bind(&bind) {
+            Ok(listener) => listener,
+            Err(error) => {
+                self.mcp.status = format!("端口不可用：{error}");
+                cx.notify();
+                return;
+            }
+        };
+        if self.mcp.token.is_empty() {
+            self.mcp.token = new_token();
+        }
+        let token = self.mcp.token.clone();
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.mcp.shutdown = Some(shutdown.clone());
+        std::thread::spawn(move || {
+            let _ = recraft_mcp::serve_http_listener_until(
+                listener,
+                Some(&project),
+                &token,
+                false,
+                shutdown,
+            );
+        });
+        self.mcp.running = true;
+        self.mcp.status = format!("监听 http://{bind}/mcp");
+        self.push_log(format!("MCP 服务器启动 {bind}"));
+        cx.notify();
+    }
+
+    /// Stop accepting new MCP connections (in-flight ones finish on their own).
+    pub fn mcp_stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.mcp.shutdown.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.mcp.running = false;
+        self.mcp.status = "已停止".to_owned();
+        self.push_log("MCP 服务器停止".to_owned());
+        cx.notify();
+    }
+
+    /// The client config snippet shown in the MCP panel.
+    pub fn mcp_snippet(&self) -> String {
+        let token = if self.mcp.token.is_empty() {
+            "<token>"
+        } else {
+            &self.mcp.token
+        };
+        format!(
+            "{{ \"mcp\": {{ \"servers\": {{ \"recraft\": {{ \"type\": \"remote\", \"url\": \"http://{}/mcp\", \"oauth\": false, \"headers\": {{ \"Authorization\": \"Bearer {}\" }} }} }} }} }}",
+            self.mcp.bind, token
+        )
     }
 
     /// Append one line to the Output pane (capped at 500 lines).

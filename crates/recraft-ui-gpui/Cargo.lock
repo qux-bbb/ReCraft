@@ -6025,6 +6025,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "recraft-mcp"
+version = "0.3.0"
+dependencies = [
+ "recraft-analysis",
+ "recraft-common",
+ "recraft-core",
+ "recraft-query",
+ "serde_json",
+]
+
+[[package]]
 name = "recraft-query"
 version = "0.3.0"
 dependencies = [
@@ -6054,6 +6065,7 @@ dependencies = [
  "recraft-common",
  "recraft-core",
  "recraft-decompile",
+ "recraft-mcp",
  "serde",
  "serde_json",
 ]
