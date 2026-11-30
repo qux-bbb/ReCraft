@@ -324,6 +324,8 @@ pub struct DisasmView {
     prompt: Option<Prompt>,
     /// Open Ctrl+P command palette.
     palette: Option<Palette>,
+    /// Right-click menu cursor (index into `PALETTE`); `None` = closed.
+    menu: Option<usize>,
 }
 
 // Accessors are used by the tests and by the S3 session wiring.
@@ -347,6 +349,12 @@ impl DisasmView {
             xref: None,
             prompt: None,
             palette: None,
+            // Screenshot hook: open the context menu on the first frame.
+            menu: if std::env::var("RECRAFT_GPUI_MENU").is_ok() {
+                Some(0)
+            } else {
+                None
+            },
         }
     }
 
@@ -390,6 +398,12 @@ impl DisasmView {
     }
 
     /// Run one command-palette entry by index into [`PALETTE`].
+    /// Run one entry of the right-click menu (same actions as the palette).
+    fn run_menu(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.run_palette(index, cx);
+    }
+
     fn run_palette(&mut self, index: usize, cx: &mut Context<Self>) {
         match index {
             0 => {
@@ -606,6 +620,15 @@ impl Render for DisasmView {
                         cx.notify();
                     }),
                 )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.select(i, false);
+                        this.menu = Some(0);
+                        cx.notify();
+                    }),
+                )
                 .on_mouse_move(
                     cx.listener(move |this, event: &MouseMoveEvent, _window, cx| {
                         if this.anchor.is_some() && event.pressed_button == Some(MouseButton::Left)
@@ -689,6 +712,20 @@ impl Render for DisasmView {
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
                     let command =
                         event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                    // The right-click menu is the innermost layer: it owns Esc and Enter.
+                    if let Some(cursor) = this.menu {
+                        match event.keystroke.key.as_str() {
+                            "escape" => this.menu = None,
+                            "enter" => this.run_menu(cursor, cx),
+                            "down" => {
+                                this.menu = Some((cursor + 1).min(PALETTE.len() - 1));
+                            }
+                            "up" => this.menu = Some(cursor.saturating_sub(1)),
+                            _ => {}
+                        }
+                        cx.notify();
+                        return;
+                    }
                     // The command palette owns the keys while it is open.
                     if this.palette.is_some() {
                         match event.keystroke.key.as_str() {
@@ -920,6 +957,7 @@ impl Render for DisasmView {
             // Quick-input bar (G / N / ;).
             .children(self.prompt.as_ref().map(prompt_panel))
             // Command palette (Ctrl+P).
+            .children(self.menu.map(|cursor| menu_panel(cursor, cx)))
             .children(self.palette.as_ref().map(palette_panel))
     }
 }
@@ -1114,6 +1152,22 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn right_click_menu_runs_the_chosen_action(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open(cx);
+        // Right-click selects the row and opens the menu (index into PALETTE).
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.select(4, false);
+                view.menu = Some(3);
+                view.run_menu(3, cx);
+            })
+        });
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::XrefsTo(Address(0x1400_0010))]);
+        assert_eq!(cx.update(|cx| view.read(cx).menu), None);
+    }
+    #[gpui_kit::test]
     fn ctrl_j_raises_the_xrefs_from_command(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = open(cx);
@@ -1288,5 +1342,51 @@ fn palette_panel(palette: &Palette) -> AnyElement {
         .flex()
         .justify_center()
         .child(panel)
+        .into_any_element()
+}
+
+/// The right-click menu overlay at the cursor row.
+fn menu_panel(cursor: usize, cx: &mut Context<DisasmView>) -> AnyElement {
+    let mut list = div().flex().flex_col();
+    for (index, entry) in PALETTE.iter().enumerate() {
+        let selected = index == cursor;
+        list = list.child(
+            div()
+                .id(("ctx-menu", index))
+                .test_support()
+                .h(px(24.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_3()
+                .bg(rgb(if selected { 0x1f6f7a } else { 0x1a1e24 }))
+                .text_color(rgb(0xe4e7eb))
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.run_menu(index, cx);
+                }))
+                .child(div().flex_1().child(entry.label))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(0x98a2b3))
+                        .child(entry.hint),
+                ),
+        );
+    }
+    div()
+        .absolute()
+        .left(px(120.0))
+        .top(px(80.0))
+        .w(px(220.0))
+        .flex()
+        .flex_col()
+        .bg(rgb(0x14171b))
+        .border_1()
+        .border_color(rgb(0x333a45))
+        .rounded_sm()
+        .shadow_lg()
+        .child(list)
         .into_any_element()
 }
