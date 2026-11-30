@@ -166,6 +166,11 @@ impl Render for PaneView {
                 workspace.segments.clone(),
                 self.workspace.clone(),
             ),
+            Pane::Pseudo => text_pane(
+                "pane-pseudo-lines",
+                workspace.pseudo.clone(),
+                self.workspace.clone(),
+            ),
             other => div()
                 .size_full()
                 .p_4()
@@ -198,7 +203,9 @@ fn list_pane(
     }
     div()
         .size_full()
-        .w_full()
+        // Flex children default to `min-width: auto`, so without this the list
+        // refuses to shrink and paint over the neighbouring pane.
+        .min_w_0()
         .overflow_hidden()
         .child(
             uniform_list(id, rows.len(), move |range, _window, _cx| {
@@ -212,7 +219,10 @@ fn list_pane(
                             .id(("list-row", ix))
                             .test_support()
                             .h(px(20.0))
-                            .w_full()
+                            // `w(0) + min_w_full`: fill the list without letting the
+                            // content's intrinsic width set it.
+                            .w(px(0.0))
+                            .min_w_full()
                             .px_2()
                             .flex()
                             .flex_row()
@@ -220,6 +230,8 @@ fn list_pane(
                             .items_center()
                             .text_size(px(12.0))
                             .font_family("Consolas")
+                            .line_height(px(18.0))
+                            .whitespace_nowrap()
                             .text_color(rgb(0xd4d4d4))
                             .hover(|style| style.bg(rgb(0x1a1e24)))
                             .cursor_pointer()
@@ -231,9 +243,76 @@ fn list_pane(
                             .child(
                                 div()
                                     .w(px(150.0))
+                                    .flex_none()
                                     .text_color(rgb(0x7f7f7f))
                                     .child(format!("{addr:016X}")),
                             )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .child(text.clone()),
+                            ),
+                    );
+                }
+                out
+            })
+            .h_full()
+            .w_full(),
+        )
+        .into_any_element()
+}
+
+/// Full-width monospace text rows (pseudo-C, and later the hex dump): one
+/// clickable line per row, no address column.
+fn text_pane(
+    id: &'static str,
+    rows: Arc<Vec<(u64, String)>>,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
+    if rows.is_empty() {
+        return div()
+            .size_full()
+            .p_4()
+            .text_size(px(12.5))
+            .text_color(rgb(0x98a2b3))
+            .child("伪代码：空（未打开工程或该地址没有函数）")
+            .into_any_element();
+    }
+    div()
+        .size_full()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            uniform_list(id, rows.len(), move |range, _window, _cx| {
+                let mut out = Vec::with_capacity(range.len());
+                for ix in range {
+                    let (addr, text) = &rows[ix];
+                    let addr = *addr;
+                    let ws = workspace.clone();
+                    out.push(
+                        div()
+                            .id(("text-row", ix))
+                            .test_support()
+                            .h(px(17.0))
+                            .w(px(0.0))
+                            .min_w_full()
+                            .px_2()
+                            .text_size(px(12.5))
+                            .line_height(px(17.0))
+                            .font_family("Consolas")
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_color(rgb(0xd4d4d4))
+                            .hover(|style| style.bg(rgb(0x1a1e24)))
+                            .cursor_pointer()
+                            .on_click(move |_, _window, cx| {
+                                ws.update(cx, |workspace, cx| {
+                                    workspace.jump_to(recraft_common::Address(addr), cx)
+                                });
+                            })
                             .child(text.clone()),
                     );
                 }

@@ -29,6 +29,9 @@ pub struct Workspace {
     pub names: Rows,
     pub strings: Rows,
     pub segments: Rows,
+    /// Pseudo-C of the function that owns the current listing anchor.
+    pub pseudo: Rows,
+    pub pseudo_title: String,
     pub status: String,
     session: Option<Session>,
     /// Strings the row walk resolves literals with.
@@ -53,6 +56,8 @@ impl Workspace {
             names: Arc::new(Vec::new()),
             strings: Arc::new(Vec::new()),
             segments: Arc::new(Vec::new()),
+            pseudo: Arc::new(Vec::new()),
+            pseudo_title: String::new(),
             status: "示例数据".to_owned(),
             session: None,
             strings_hint: Vec::new(),
@@ -121,6 +126,9 @@ impl Workspace {
             .unwrap_or_else(|| session.entry_point());
         let (items, next) = load_page(&workspace.strings_hint, &mut session, start);
         workspace.next_start = next;
+        let (pseudo, pseudo_title) = pseudo_for(&mut session, start);
+        workspace.pseudo = Arc::new(pseudo);
+        workspace.pseudo_title = pseudo_title;
         workspace.session = Some(session);
         let status = workspace.status.clone();
         workspace.disasm.update(cx, |disasm, cx| {
@@ -156,11 +164,41 @@ impl Workspace {
         if items.is_empty() {
             return;
         }
+        let (pseudo, pseudo_title) = pseudo_for(session, addr);
+        self.pseudo = Arc::new(pseudo);
+        self.pseudo_title = pseudo_title;
         let status = self.status.clone();
         self.disasm.update(cx, |disasm, cx| {
             disasm.replace(items, status);
             cx.notify();
         });
+    }
+}
+
+/// Pseudo-C of the function containing `at`, as `(address, line)` rows.
+///
+/// `pseudocode_l2` falls back to the raw listing when the function is not in
+/// the analysed set, so this always yields something to show.
+fn pseudo_for(session: &mut Session, at: Address) -> (Vec<(u64, String)>, String) {
+    let function_start = session
+        .functions()
+        .ok()
+        .and_then(|functions| {
+            functions
+                .into_iter()
+                .find(|function| at.0 >= function.start.0 && at.0 < function.end.0)
+        })
+        .map(|function| function.start)
+        .unwrap_or(at);
+    match recraft_decompile::pseudocode_l2(session, function_start) {
+        Ok(code) => (
+            code.lines
+                .iter()
+                .map(|line| (line.addr.0, line.text.clone()))
+                .collect(),
+            format!("sub_{:X}", function_start.0),
+        ),
+        Err(error) => (Vec::new(), format!("反编译失败：{error}")),
     }
 }
 

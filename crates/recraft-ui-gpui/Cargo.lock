@@ -6052,6 +6052,7 @@ dependencies = [
  "recraft-app",
  "recraft-common",
  "recraft-core",
+ "recraft-decompile",
  "serde",
  "serde_json",
 ]
