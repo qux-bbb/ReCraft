@@ -246,12 +246,30 @@ pub struct PaletteEntry {
 }
 
 pub const PALETTE: [PaletteEntry; 6] = [
-    PaletteEntry { label: "跳转到地址", hint: "G" },
-    PaletteEntry { label: "重命名", hint: "N" },
-    PaletteEntry { label: "注释", hint: ";" },
-    PaletteEntry { label: "交叉引用", hint: "X" },
-    PaletteEntry { label: "引用出去", hint: "Ctrl+J" },
-    PaletteEntry { label: "复制选中行", hint: "Ctrl+C" },
+    PaletteEntry {
+        label: "跳转到地址",
+        hint: "G",
+    },
+    PaletteEntry {
+        label: "重命名",
+        hint: "N",
+    },
+    PaletteEntry {
+        label: "注释",
+        hint: ";",
+    },
+    PaletteEntry {
+        label: "交叉引用",
+        hint: "X",
+    },
+    PaletteEntry {
+        label: "引用出去",
+        hint: "Ctrl+J",
+    },
+    PaletteEntry {
+        label: "复制选中行",
+        hint: "Ctrl+C",
+    },
 ];
 
 /// `Ctrl+P` filter state.
@@ -671,7 +689,8 @@ impl Render for DisasmView {
                             "escape" => this.palette = None,
                             "enter" => {
                                 if let Some(palette) = this.palette.take() {
-                                    if let Some(ix) = palette.matches().get(palette.cursor).copied() {
+                                    if let Some(ix) = palette.matches().get(palette.cursor).copied()
+                                    {
                                         this.run_palette(ix, cx);
                                     }
                                 }
@@ -814,7 +833,10 @@ impl Render for DisasmView {
                         }
                         // IDA's `G` / `N` / `;`: open the quick-input bar.
                         "p" if command => {
-                            this.palette = Some(Palette { filter: String::new(), cursor: 0 });
+                            this.palette = Some(Palette {
+                                filter: String::new(),
+                                cursor: 0,
+                            });
                         }
                         "g" if !command => {
                             if let Some(addr) = this.cursor_addr() {
@@ -1131,7 +1153,6 @@ fn prompt_panel(prompt: &Prompt) -> AnyElement {
         )
         .into_any_element()
 }
-
 
 /// The command palette overlay (`Ctrl+P`).
 fn palette_panel(palette: &Palette) -> AnyElement {

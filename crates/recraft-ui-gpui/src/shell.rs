@@ -73,8 +73,15 @@ impl Shell {
                     .panel(segments),
                 None,
             );
+        // Screenshot hook: open with the graph tab active.
+        let graph_first = std::env::var("RECRAFT_GPUI_GRAPH").is_ok();
+        let center_tabs = if graph_first {
+            DockLayout::tabs().panel(view).panel(graph).active_index(1)
+        } else {
+            DockLayout::tabs().panel(view).panel(graph)
+        };
         let center = DockLayout::v_split()
-            .child(DockLayout::tabs().panel(view).panel(graph), None)
+            .child(center_tabs, None)
             .child(DockLayout::tabs().panel(output), Some(px(180.0)));
         let right = DockLayout::v_split()
             .child(DockLayout::tabs().panel(pseudo), None)

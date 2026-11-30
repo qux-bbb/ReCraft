@@ -34,6 +34,8 @@ pub struct Workspace {
     pub pseudo_title: String,
     /// Hex dump around the current anchor.
     pub hex: Rows,
+    /// CFG of the function that owns the anchor (S6).
+    pub graph: Arc<crate::graph::GraphData>,
     pub imports: Rows,
     pub exports: Rows,
     /// Rolling action log (the Output pane).
@@ -67,6 +69,7 @@ impl Workspace {
             pseudo: Arc::new(Vec::new()),
             pseudo_title: String::new(),
             hex: Arc::new(Vec::new()),
+            graph: Arc::new(crate::graph::GraphData::default()),
             imports: Arc::new(Vec::new()),
             exports: Arc::new(Vec::new()),
             log: Arc::new(Vec::new()),
@@ -166,11 +169,23 @@ impl Workspace {
         }
         workspace.push_log(format!("打开 {}", path.display()));
 
-        let start = workspace
-            .functions
-            .first()
-            .map(|(addr, _)| Address(*addr))
-            .unwrap_or_else(|| session.entry_point());
+        let start = if std::env::var("RECRAFT_GPUI_GRAPH").is_ok() {
+            // Screenshot hook: start on the function with the most blocks-ish range.
+            session
+                .functions()
+                .ok()
+                .and_then(|functions| {
+                    functions
+                        .into_iter()
+                        .filter(|function| function.end.0.saturating_sub(function.start.0) < 4096)
+                        .max_by_key(|function| function.end.0.saturating_sub(function.start.0))
+                })
+                .map(|function| function.start)
+        } else {
+            None
+        }
+        .or_else(|| workspace.functions.first().map(|(addr, _)| Address(*addr)))
+        .unwrap_or_else(|| session.entry_point());
         let (items, next) = load_page(&workspace.strings_hint, &mut session, start);
         workspace.next_start = next;
         workspace.anchor = start;
@@ -178,6 +193,7 @@ impl Workspace {
         let (pseudo, pseudo_title) = pseudo_for(&mut session, start);
         workspace.pseudo = Arc::new(pseudo);
         workspace.pseudo_title = pseudo_title;
+        workspace.graph = graph_for(&mut session, start);
         workspace.session = Some(session);
         let status = workspace.status.clone();
         workspace.disasm.update(cx, |disasm, cx| {
@@ -403,6 +419,7 @@ impl Workspace {
         let (pseudo, pseudo_title) = pseudo_for(session, addr);
         self.pseudo = Arc::new(pseudo);
         self.pseudo_title = pseudo_title;
+        self.graph = graph_for(session, addr);
         let status = self.status.clone();
         self.disasm.update(cx, |disasm, cx| {
             disasm.replace(items, status);
@@ -505,4 +522,20 @@ fn hex_rows(session: &Session, at: Address) -> Vec<(u64, String)> {
         addr = Address(addr.0 + 16);
     }
     rows
+}
+
+/// Build the function graph for the function containing `at`.
+fn graph_for(session: &mut Session, at: Address) -> Arc<crate::graph::GraphData> {
+    let function = session.functions().ok().and_then(|functions| {
+        functions
+            .into_iter()
+            .find(|function| at.0 >= function.start.0 && at.0 < function.end.0)
+    });
+    let Some(function) = function else {
+        return Arc::new(crate::graph::GraphData::default());
+    };
+    match recraft_analysis::build_cfg(session, function.start, function.end) {
+        Ok(cfg) => Arc::new(crate::graph::layout(&cfg)),
+        Err(_) => Arc::new(crate::graph::GraphData::default()),
+    }
 }

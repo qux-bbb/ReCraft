@@ -9,6 +9,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod disasm;
+mod graph;
 mod panes;
 mod shell;
 mod workspace;

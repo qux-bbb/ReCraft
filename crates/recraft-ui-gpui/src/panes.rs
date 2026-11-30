@@ -160,6 +160,7 @@ impl Render for PaneView {
                 workspace.strings.clone(),
                 self.workspace.clone(),
             ),
+            Pane::GraphOverview => crate::graph::pane(&workspace.graph, self.workspace.clone()),
             Pane::Imports => list_pane(
                 "list-imports",
                 "导入",
