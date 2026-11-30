@@ -201,6 +201,41 @@ pub enum Command {
     XrefsTo(Address),
     XrefsFrom(Address),
     Follow(Address),
+    Goto(Address),
+    Rename(Address, String),
+    Comment(Address, String),
+}
+
+/// IDA's quick-input bar: `G` go to address, `N` rename, `;` comment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PromptKind {
+    Goto,
+    Rename,
+    Comment,
+}
+
+pub struct Prompt {
+    pub kind: PromptKind,
+    pub text: String,
+    pub addr: Address,
+}
+
+impl Prompt {
+    fn title(&self) -> &'static str {
+        match self.kind {
+            PromptKind::Goto => "跳转到地址",
+            PromptKind::Rename => "重命名",
+            PromptKind::Comment => "注释",
+        }
+    }
+}
+
+fn parse_addr(text: &str) -> Option<Address> {
+    let text = text
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
+    u64::from_str_radix(text, 16).ok().map(Address)
 }
 
 /// The cross-reference window IDA opens with `X` / `Ctrl+J`.
@@ -229,6 +264,8 @@ pub struct DisasmView {
     pending: Vec<Command>,
     /// Open cross-reference window, if any.
     xref: Option<XrefView>,
+    /// Open quick-input bar (G / N / ;).
+    prompt: Option<Prompt>,
 }
 
 // Accessors are used by the tests and by the S3 session wiring.
@@ -250,6 +287,7 @@ impl DisasmView {
             want_more: false,
             pending: Vec::new(),
             xref: None,
+            prompt: None,
         }
     }
 
@@ -273,6 +311,12 @@ impl DisasmView {
         self.items.extend(items);
         self.prefix = Self::prefix_of(&self.items);
         self.want_more = false;
+    }
+
+    /// Open the quick-input bar (also used by the screenshot hook and, later, the
+    /// command palette).
+    pub fn open_prompt(&mut self, kind: PromptKind, addr: Address, text: String) {
+        self.prompt = Some(Prompt { kind, text, addr });
     }
 
     /// True when the bottom of the loaded window is on screen.
@@ -537,6 +581,54 @@ impl Render for DisasmView {
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
                     let command =
                         event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                    // The quick-input bar swallows every key while it is open.
+                    if this.prompt.is_some() {
+                        match event.keystroke.key.as_str() {
+                            "escape" => {
+                                this.prompt = None;
+                            }
+                            "enter" => {
+                                if let Some(prompt) = this.prompt.take() {
+                                    let text = prompt.text.trim().to_owned();
+                                    match prompt.kind {
+                                        PromptKind::Goto => {
+                                            if let Some(addr) = parse_addr(&text) {
+                                                this.pending.push(Command::Goto(addr));
+                                            }
+                                        }
+                                        PromptKind::Rename => {
+                                            if !text.is_empty() {
+                                                this.pending
+                                                    .push(Command::Rename(prompt.addr, text));
+                                            }
+                                        }
+                                        PromptKind::Comment => {
+                                            this.pending.push(Command::Comment(prompt.addr, text));
+                                        }
+                                    }
+                                }
+                            }
+                            "backspace" => {
+                                if let Some(prompt) = this.prompt.as_mut() {
+                                    prompt.text.pop();
+                                }
+                            }
+                            _ => {
+                                let typed = event
+                                    .keystroke
+                                    .key_char
+                                    .clone()
+                                    .unwrap_or_else(|| event.keystroke.key.clone());
+                                if typed.chars().count() == 1 {
+                                    if let Some(prompt) = this.prompt.as_mut() {
+                                        prompt.text.push_str(&typed);
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
                     // The cross-reference window owns the keys while it is open.
                     if this.xref.is_some() {
                         match event.keystroke.key.as_str() {
@@ -589,6 +681,34 @@ impl Render for DisasmView {
                                 this.pending.push(Command::XrefsFrom(addr));
                             }
                         }
+                        // IDA's `G` / `N` / `;`: open the quick-input bar.
+                        "g" if !command => {
+                            if let Some(addr) = this.cursor_addr() {
+                                this.prompt = Some(Prompt {
+                                    kind: PromptKind::Goto,
+                                    text: format!("{:016X}", addr.0),
+                                    addr,
+                                });
+                            }
+                        }
+                        "n" if !command => {
+                            if let Some(addr) = this.cursor_addr() {
+                                this.prompt = Some(Prompt {
+                                    kind: PromptKind::Rename,
+                                    text: String::new(),
+                                    addr,
+                                });
+                            }
+                        }
+                        ";" => {
+                            if let Some(addr) = this.cursor_addr() {
+                                this.prompt = Some(Prompt {
+                                    kind: PromptKind::Comment,
+                                    text: String::new(),
+                                    addr,
+                                });
+                            }
+                        }
                         "down" => this.select(this.cursor + 1, event.keystroke.modifiers.shift),
                         "up" => this.select(
                             this.cursor.saturating_sub(1),
@@ -635,6 +755,8 @@ impl Render for DisasmView {
             )
             // Cross-reference window (IDA's `xrefs to …` / `xrefs from …`).
             .children(self.xref.as_ref().map(xref_panel))
+            // Quick-input bar (G / N / ;).
+            .children(self.prompt.as_ref().map(prompt_panel))
     }
 }
 
@@ -773,6 +895,21 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn g_prefills_the_cursor_address_and_enter_raises_goto(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 3usize), cx);
+            window.press("g", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::Goto(Address(0x1400_000C))]);
+    }
+
+    #[gpui_kit::test]
     fn ctrl_c_copies_the_selected_rows(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = open(cx);
@@ -800,4 +937,44 @@ mod tests {
         })
         .unwrap();
     }
+}
+
+/// The quick-input bar: a small dialog anchored above the status line.
+fn prompt_panel(prompt: &Prompt) -> AnyElement {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(40.0))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w(px(560.0))
+                .h(px(34.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(rgb(0x1a1e24))
+                .border_1()
+                .border_color(rgb(0x40cde0))
+                .rounded_md()
+                .text_size(px(12.5))
+                .font_family("Consolas")
+                .child(div().text_color(rgb(0x98a2b3)).child(prompt.title()))
+                .child(
+                    div()
+                        .flex_1()
+                        .whitespace_nowrap()
+                        .text_color(rgb(0xe4e7eb))
+                        .child(format!("{}▌", prompt.text)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(0x98a2b3))
+                        .child("Enter 确认 · Esc 取消"),
+                ),
+        )
+        .into_any_element()
 }

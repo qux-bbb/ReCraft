@@ -32,12 +32,16 @@ pub struct Workspace {
     /// Pseudo-C of the function that owns the current listing anchor.
     pub pseudo: Rows,
     pub pseudo_title: String,
+    /// Hex dump around the current anchor.
+    pub hex: Rows,
     pub status: String,
     session: Option<Session>,
     /// Strings the row walk resolves literals with.
     strings_hint: Vec<ListingString>,
     /// Address the next page starts at; `None` = end of the walk.
     next_start: Option<Address>,
+    /// First address of the loaded window (reload after an edit).
+    anchor: Address,
 }
 
 impl Workspace {
@@ -58,10 +62,12 @@ impl Workspace {
             segments: Arc::new(Vec::new()),
             pseudo: Arc::new(Vec::new()),
             pseudo_title: String::new(),
+            hex: Arc::new(Vec::new()),
             status: "示例数据".to_owned(),
             session: None,
             strings_hint: Vec::new(),
             next_start: None,
+            anchor: Address::ZERO,
         }
     }
 
@@ -126,6 +132,8 @@ impl Workspace {
             .unwrap_or_else(|| session.entry_point());
         let (items, next) = load_page(&workspace.strings_hint, &mut session, start);
         workspace.next_start = next;
+        workspace.anchor = start;
+        workspace.hex = Arc::new(hex_rows(&session, start));
         let (pseudo, pseudo_title) = pseudo_for(&mut session, start);
         workspace.pseudo = Arc::new(pseudo);
         workspace.pseudo_title = pseudo_title;
@@ -138,6 +146,13 @@ impl Workspace {
         // Screenshot hook: show the cross-reference window for the first row.
         if std::env::var("RECRAFT_GPUI_XREF").is_ok() {
             workspace.show_xrefs(start, true, cx);
+        }
+        // Screenshot hook: open the rename bar on the first row.
+        if std::env::var("RECRAFT_GPUI_PROMPT").is_ok() {
+            workspace.disasm.update(cx, |disasm, cx| {
+                disasm.open_prompt(crate::disasm::PromptKind::Rename, start, String::new());
+                cx.notify();
+            });
         }
         workspace
     }
@@ -165,9 +180,109 @@ impl Workspace {
             match command {
                 Command::XrefsTo(addr) => self.show_xrefs(addr, true, cx),
                 Command::XrefsFrom(addr) => self.show_xrefs(addr, false, cx),
-                Command::Follow(addr) => self.jump_to(addr, cx),
+                Command::Follow(addr) | Command::Goto(addr) => self.jump_to(addr, cx),
+                Command::Rename(addr, name) => {
+                    self.edit(
+                        cx,
+                        recraft_core::Command::Rename {
+                            addr,
+                            name: Some(name),
+                        },
+                    );
+                }
+                Command::Comment(addr, text) => {
+                    self.edit(
+                        cx,
+                        recraft_core::Command::SetComment {
+                            addr,
+                            kind: recraft_core::CommentKind::Regular,
+                            text: if text.is_empty() { None } else { Some(text) },
+                        },
+                    );
+                }
             }
         }
+    }
+
+    /// Apply a session edit, then reload the listing, lists and pseudo view.
+    fn edit(&mut self, cx: &mut Context<Self>, command: recraft_core::Command) {
+        {
+            let Some(session) = self.session.as_mut() else {
+                return;
+            };
+            if let Err(error) = session.execute(command) {
+                let status = format!("命令失败：{error}");
+                self.disasm.update(cx, |disasm, cx| {
+                    disasm.replace(Vec::new(), status);
+                    cx.notify();
+                });
+                return;
+            }
+            // A rename changes both the name and the function list.
+            self.functions = Arc::new(
+                session
+                    .functions_named()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(function, name)| {
+                        let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
+                        (function.start.0, label)
+                    })
+                    .collect(),
+            );
+            self.names = Arc::new(
+                session
+                    .names()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(addr, name)| (addr.0, name))
+                    .collect(),
+            );
+        }
+        self.reload(cx);
+    }
+
+    /// Re-read the listing window at the current anchor (after an edit).
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let anchor = self.anchor;
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let (items, next) = load_page(&self.strings_hint, session, anchor);
+        self.next_start = next;
+        let (pseudo, pseudo_title) = pseudo_for(session, anchor);
+        self.pseudo = Arc::new(pseudo);
+        self.pseudo_title = pseudo_title;
+        self.hex = Arc::new(hex_rows(session, anchor));
+        let status = self.status.clone();
+        self.disasm.update(cx, |disasm, cx| {
+            disasm.replace(items, status);
+            cx.notify();
+        });
+    }
+
+    /// Refresh the side-pane snapshots (names and functions change with renames).
+    #[allow(dead_code)] // used by the S7 persistence path
+    fn refresh_lists(&mut self, session: &mut Session) {
+        self.functions = Arc::new(
+            session
+                .functions_named()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(function, name)| {
+                    let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
+                    (function.start.0, label)
+                })
+                .collect(),
+        );
+        self.names = Arc::new(
+            session
+                .names()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(addr, name)| (addr.0, name))
+                .collect(),
+        );
     }
 
     /// `X` / `Ctrl+J`: list the xrefs of `addr` in IDA's window shape.
@@ -217,6 +332,8 @@ impl Workspace {
         };
         let (items, next) = load_page(&self.strings_hint, session, addr);
         self.next_start = next;
+        self.anchor = addr;
+        self.hex = Arc::new(hex_rows(session, addr));
         if items.is_empty() {
             return;
         }
@@ -291,4 +408,38 @@ fn read_strings(session: &Session) -> Vec<ListingString> {
             })
         })
         .collect()
+}
+
+/// IDA-style hex dump around `at`: 16 bytes per row, ASCII gutter on the right.
+fn hex_rows(session: &Session, at: Address) -> Vec<(u64, String)> {
+    let mut rows = Vec::new();
+    let mut addr = Address(at.0 & !0xF);
+    for _ in 0..64 {
+        let Ok(bytes) = session.read_bytes(addr, 16) else {
+            break;
+        };
+        if bytes.is_empty() {
+            break;
+        }
+        let mut hex = String::with_capacity(48);
+        for i in 0..16 {
+            match bytes.get(i) {
+                Some(byte) => hex.push_str(&format!("{byte:02X} ")),
+                None => hex.push_str("   "),
+            }
+        }
+        let ascii: String = bytes
+            .iter()
+            .map(|byte| {
+                if (0x20..0x7f).contains(byte) {
+                    *byte as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        rows.push((addr.0, format!("{:016X}  {hex} {ascii}", addr.0)));
+        addr = Address(addr.0 + 16);
+    }
+    rows
 }

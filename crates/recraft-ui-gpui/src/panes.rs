@@ -168,7 +168,14 @@ impl Render for PaneView {
             ),
             Pane::Pseudo => text_pane(
                 "pane-pseudo-lines",
+                "伪代码",
                 workspace.pseudo.clone(),
+                self.workspace.clone(),
+            ),
+            Pane::Hex => text_pane(
+                "pane-hex-lines",
+                "十六进制",
+                workspace.hex.clone(),
                 self.workspace.clone(),
             ),
             other => div()
@@ -269,6 +276,7 @@ fn list_pane(
 /// clickable line per row, no address column.
 fn text_pane(
     id: &'static str,
+    empty: &'static str,
     rows: Arc<Vec<(u64, String)>>,
     workspace: Entity<Workspace>,
 ) -> AnyElement {
@@ -278,7 +286,7 @@ fn text_pane(
             .p_4()
             .text_size(px(12.5))
             .text_color(rgb(0x98a2b3))
-            .child("伪代码：空（未打开工程或该地址没有函数）")
+            .child(format!("{empty}：空（未打开工程或没有内容）"))
             .into_any_element();
     }
     div()
