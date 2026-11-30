@@ -23,6 +23,38 @@ pub const WINDOW_ROWS: usize = 4_000;
 
 type Rows = Arc<Vec<(u64, String)>>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AiRole {
+    User,
+    Assistant,
+    Tool,
+    System,
+}
+
+pub struct AiMessage {
+    pub role: AiRole,
+    pub text: String,
+}
+
+/// One event from the agent worker thread.
+pub enum AiEvent {
+    Delta(String),
+    Tool(String),
+    Answer(String),
+    Error(String),
+}
+
+/// AI sidebar state (S8). The agent runs on a worker thread with its own
+/// `Session`, because `run_agent` needs `&mut Session` and `Session` is not
+/// shareable across threads.
+pub struct AiState {
+    pub messages: Vec<AiMessage>,
+    pub input: String,
+    pub busy: bool,
+    pub status: String,
+    pub focus: gpui_kit::FocusHandle,
+    events: Option<std::sync::mpsc::Receiver<AiEvent>>,
+}
 /// GUI-hosted MCP server (S8): bind, token and the shutdown flag.
 pub struct McpState {
     pub running: bool,
@@ -83,6 +115,8 @@ pub struct Workspace {
     pub last_project: Option<String>,
     /// GUI-hosted MCP server state.
     pub mcp: McpState,
+    /// AI sidebar (S8).
+    pub ai: AiState,
     session: Option<Session>,
     /// Strings the row walk resolves literals with.
     strings_hint: Vec<ListingString>,
@@ -119,6 +153,14 @@ impl Workspace {
             status: "示例数据".to_owned(),
             last_project: None,
             mcp: McpState::default(),
+            ai: AiState {
+                messages: Vec::new(),
+                input: String::new(),
+                busy: false,
+                status: "AI：设置 RECRAFT_AI_* 或 ai-settings.json 后可用".to_owned(),
+                focus: cx.focus_handle(),
+                events: None,
+            },
             session: None,
             strings_hint: Vec::new(),
             next_start: None,
@@ -342,6 +384,115 @@ impl Workspace {
             "{{ \"mcp\": {{ \"servers\": {{ \"recraft\": {{ \"type\": \"remote\", \"url\": \"http://{}/mcp\", \"oauth\": false, \"headers\": {{ \"Authorization\": \"Bearer {}\" }} }} }} }} }}",
             self.mcp.bind, token
         )
+    }
+
+    /// Send the AI input to the agent worker (single-turn; history resets each ask).
+    pub fn ai_ask(&mut self, cx: &mut Context<Self>) {
+        if self.ai.busy {
+            return;
+        }
+        let question = self.ai.input.trim().to_owned();
+        if question.is_empty() {
+            return;
+        }
+        let Some(project) = self.last_project.clone().map(std::path::PathBuf::from) else {
+            self.ai.status = "先打开一个工程".to_owned();
+            cx.notify();
+            return;
+        };
+        self.ai.input.clear();
+        self.ai.messages.push(AiMessage {
+            role: AiRole::User,
+            text: question.clone(),
+        });
+        self.ai.busy = true;
+        self.ai.status = "思考中…".to_owned();
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        self.ai.events = Some(rx);
+        std::thread::spawn(move || {
+            let result = (|| -> Result<String, String> {
+                let mut session =
+                    Session::open(&project).map_err(|error| format!("打开工程失败：{error}"))?;
+                let settings = recraft_ai::ProviderSettings::load();
+                let mut on_event = |event: recraft_ai::AgentEvent| {
+                    let mapped = match event {
+                        recraft_ai::AgentEvent::Delta(text) => AiEvent::Delta(text),
+                        recraft_ai::AgentEvent::Tool { name, arguments } => {
+                            AiEvent::Tool(format!("{name} {arguments}"))
+                        }
+                        recraft_ai::AgentEvent::Answer(answer) => AiEvent::Answer(answer),
+                        _ => return,
+                    };
+                    let _ = tx.send(mapped);
+                };
+                recraft_ai::run_agent(&mut session, &settings, &question, 4, &mut on_event)
+                    .map_err(|error| format!("{error}"))
+            })();
+            if let Err(error) = result {
+                let _ = tx.send(AiEvent::Error(error));
+            }
+        });
+        cx.notify();
+    }
+
+    /// Drain agent events into the message list (called every frame by the shell).
+    pub fn poll_ai(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.ai.events.take() else {
+            return;
+        };
+        let mut finished = false;
+        let mut changed = false;
+        loop {
+            match rx.try_recv() {
+                Ok(AiEvent::Delta(chunk)) => {
+                    changed = true;
+                    match self.ai.messages.last_mut() {
+                        Some(last) if last.role == AiRole::Assistant => last.text.push_str(&chunk),
+                        _ => self.ai.messages.push(AiMessage {
+                            role: AiRole::Assistant,
+                            text: chunk,
+                        }),
+                    }
+                }
+                Ok(AiEvent::Tool(line)) => {
+                    changed = true;
+                    self.ai.messages.push(AiMessage {
+                        role: AiRole::Tool,
+                        text: line,
+                    })
+                }
+                Ok(AiEvent::Answer(answer)) => {
+                    changed = true;
+                    self.ai.messages.push(AiMessage {
+                        role: AiRole::Assistant,
+                        text: answer,
+                    });
+                    finished = true;
+                }
+                Ok(AiEvent::Error(error)) => {
+                    changed = true;
+                    self.ai.messages.push(AiMessage {
+                        role: AiRole::System,
+                        text: error,
+                    });
+                    finished = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if finished {
+            self.ai.busy = false;
+            self.ai.status = "就绪".to_owned();
+        } else {
+            self.ai.events = Some(rx);
+        }
+        if changed || finished {
+            cx.notify();
+        }
     }
 
     /// Append one line to the Output pane (capped at 500 lines).

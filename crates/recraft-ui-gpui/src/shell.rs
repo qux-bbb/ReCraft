@@ -56,6 +56,7 @@ impl Shell {
         let segments = make(Pane::Segments, workspace.clone(), cx);
         let output = make(Pane::Output, workspace.clone(), cx);
         let mcp = make(Pane::Mcp, workspace.clone(), cx);
+        let ai = make(Pane::Ai, workspace.clone(), cx);
 
         // IDA-like default workspace: tool column left, documents centre with the
         // output pane underneath, decompiler and hex on the right.
@@ -82,7 +83,14 @@ impl Shell {
             .child(center_tabs, None)
             .child(DockLayout::tabs().panel(output), Some(px(180.0)));
         let right = DockLayout::v_split()
-            .child(DockLayout::tabs().panel(pseudo), None)
+            .child(
+                if std::env::var("RECRAFT_GPUI_AI").is_ok() {
+                    DockLayout::tabs().panel(pseudo).panel(ai).active_index(1)
+                } else {
+                    DockLayout::tabs().panel(pseudo).panel(ai)
+                },
+                None,
+            )
             .child(
                 if std::env::var("RECRAFT_GPUI_MCP").is_ok() {
                     DockLayout::tabs().panel(hex).panel(mcp).active_index(1)
@@ -129,6 +137,9 @@ impl Render for Shell {
                 lang: Some(self.lang.code().to_owned()),
             });
         }
+
+        self.workspace
+            .update(cx, |workspace, cx| workspace.poll_ai(cx));
 
         // Commands the listing view raised (X / Ctrl+J / follow) need the session.
         self.workspace

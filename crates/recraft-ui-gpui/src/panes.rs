@@ -32,6 +32,7 @@ pub enum Pane {
     Structs,
     GraphOverview,
     Mcp,
+    Ai,
     Output,
 }
 
@@ -72,6 +73,7 @@ impl Pane {
             Pane::Structs => "pane_structs",
             Pane::GraphOverview => "pane_graph_overview",
             Pane::Mcp => "pane_mcp",
+            Pane::Ai => "pane_ai",
             Pane::Output => "pane_output",
         }
     }
@@ -90,6 +92,7 @@ impl Pane {
             Pane::Structs => "结构体",
             Pane::GraphOverview => "图形概览",
             Pane::Mcp => "MCP",
+            Pane::Ai => "AI 助手",
             Pane::Output => "输出",
         }
     }
@@ -163,6 +166,7 @@ impl Render for PaneView {
                 workspace.strings.clone(),
                 self.workspace.clone(),
             ),
+            Pane::Ai => ai_pane(&workspace.ai, self.workspace.clone()),
             Pane::Mcp => mcp_pane(
                 &workspace.mcp,
                 workspace.mcp_snippet(),
@@ -461,6 +465,139 @@ fn mcp_pane(
                 .text_size(px(11.0))
                 .text_color(rgb(0x98a2b3))
                 .child("默认只读工具；可撤销的写工具留在 CLI 的 --write 开关后面。"),
+        )
+        .into_any_element()
+}
+
+/// The AI sidebar: message list, input bar, status line.
+fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> AnyElement {
+    use crate::workspace::AiRole;
+    let mut list = div()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap_1();
+    let start = state.messages.len().saturating_sub(14);
+    if state.messages.is_empty() {
+        list = list.child(
+            div()
+                .text_size(px(11.5))
+                .text_color(rgb(0x98a2b3))
+                .child("问这个二进制里的问题，例如「这个函数在做什么」。"),
+        );
+    }
+    for message in &state.messages[start..] {
+        let (label, color) = match message.role {
+            AiRole::User => ("你", 0x40cde0),
+            AiRole::Assistant => ("AI", 0xd4d4d4),
+            AiRole::Tool => ("工具", 0x98a2b3),
+            AiRole::System => ("错误", 0xf87171),
+        };
+        list = list.child(
+            div()
+                .flex()
+                .gap_2()
+                .text_size(px(11.5))
+                .child(div().w(px(28.0)).text_color(rgb(color)).child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(color))
+                        .child(message.text.clone()),
+                ),
+        );
+    }
+
+    let focus = state.focus.clone();
+    let input_ws = workspace.clone();
+    let key_ws = workspace.clone();
+    let busy = state.busy;
+    div()
+        .size_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_2()
+        .text_size(px(11.5))
+        .child(div().text_color(rgb(0x98a2b3)).child(state.status.clone()))
+        .child(list)
+        .child(
+            div()
+                .id("ai-input")
+                .test_support()
+                .track_focus(&focus)
+                .h(px(26.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(rgb(0x14171b))
+                .border_1()
+                .border_color(rgb(0x333a45))
+                .rounded_sm()
+                .font_family("Consolas")
+                .text_color(rgb(0xe4e7eb))
+                .cursor_text()
+                .on_mouse_down(gpui_kit::MouseButton::Left, move |_e, window, cx| {
+                    window.focus(&focus, cx);
+                })
+                .on_key_down(
+                    move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut gpui_kit::App| {
+                        match event.keystroke.key.as_str() {
+                            "enter" => {
+                                input_ws.update(cx, |workspace, cx| workspace.ai_ask(cx));
+                            }
+                            "backspace" => {
+                                key_ws.update(cx, |workspace, cx| {
+                                    workspace.ai.input.pop();
+                                    cx.notify();
+                                });
+                            }
+                            "escape" => {
+                                key_ws.update(cx, |workspace, cx| {
+                                    workspace.ai.input.clear();
+                                    cx.notify();
+                                });
+                            }
+                            _ => {
+                                let typed = event
+                                    .keystroke
+                                    .key_char
+                                    .clone()
+                                    .unwrap_or_else(|| event.keystroke.key.clone());
+                                if typed.chars().count() == 1 {
+                                    key_ws.update(cx, |workspace, cx| {
+                                        workspace.ai.input.push_str(&typed);
+                                        cx.notify();
+                                    });
+                                }
+                            }
+                        }
+                    },
+                )
+                .child(div().text_color(rgb(0x98a2b3)).child(">"))
+                .child(
+                    div()
+                        .flex_1()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(format!("{}{}", state.input, if busy { "" } else { "|" })),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(0x98a2b3))
+                        .child(if busy {
+                            "运行中…"
+                        } else {
+                            "Enter 提问 · Esc 清空"
+                        }),
+                ),
         )
         .into_any_element()
 }
