@@ -378,6 +378,12 @@ impl DisasmView {
         self.prompt = Some(Prompt { kind, text, addr });
     }
 
+    /// Copy text without going through the clipboard (tests the fallback path).
+    #[cfg(test)]
+    pub fn copy_text_preview(&self) -> String {
+        self.copy_text()
+    }
+
     /// True when a quick-input bar is open (tests and the shell use this).
     pub fn prompt_open(&self) -> bool {
         self.prompt.is_some()
@@ -1067,6 +1073,29 @@ mod tests {
         assert_eq!(commands, vec![Command::Goto(Address(0x1400_000C))]);
     }
 
+    #[test]
+    fn palette_filter_matches_hints_and_labels() {
+        let all = Palette {
+            filter: String::new(),
+            cursor: 0,
+        };
+        assert_eq!(all.matches().len(), PALETTE.len());
+        let rename = Palette {
+            filter: "n".to_owned(),
+            cursor: 0,
+        };
+        assert_eq!(rename.matches(), vec![1]);
+        let copy = Palette {
+            filter: "ctrl+c".to_owned(),
+            cursor: 0,
+        };
+        assert_eq!(copy.matches(), vec![5]);
+        let none = Palette {
+            filter: "zzz".to_owned(),
+            cursor: 0,
+        };
+        assert!(none.matches().is_empty());
+    }
     #[gpui_kit::test]
     fn ctrl_p_runs_the_filtered_command(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -1082,6 +1111,48 @@ mod tests {
         .unwrap();
         let prompt_open = cx.update(|cx| view.read(cx).prompt_open());
         assert!(prompt_open, "Enter should open the rename bar");
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_j_raises_the_xrefs_from_command(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 5usize), cx);
+            window.press("ctrl-j", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::XrefsFrom(Address(0x1400_0014))]);
+    }
+
+    #[gpui_kit::test]
+    fn semicolon_opens_the_comment_bar_and_enter_raises_comment(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 2usize), cx);
+            window.press(";", cx);
+            assert!(view.read(cx).prompt_open());
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::Comment(Address(0x1400_0008), String::new())]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn copy_falls_back_to_the_cursor_row_without_a_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open(cx);
+        let text = cx.update(|cx| view.update(cx, |view, _| view.copy_text_preview()));
+        assert!(text.starts_with("14000000"), "copy text was {text:?}");
+        assert!(text.contains("mov"), "copy text was {text:?}");
     }
 
     #[gpui_kit::test]
