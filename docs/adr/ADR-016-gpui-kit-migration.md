@@ -43,7 +43,8 @@ ADR-002（2026-10-22）用一次 headless spike 选了 egui，理由是自绘网
 | S4b | 侧栏列表横向溢出修复（flex `min-width: auto`） | **已完成** |
 | S5 | 交互面：水平滚动、交叉引用窗口（`X`/`Ctrl+J`）、命令总线、`G`/`N`/`;` 快速输入条、改名/注释写回并重载、`Ctrl+P` 命令面板、导入/导出/输出面板与动作日志 | **完成**；右键菜单与 `CopyFocus` 约定并入 S7 |
 | S6 | 图视图：`build_cfg` + 分层布局、块卡可点击跟随、边按类型着色、`>400` 块明示不绘制、滚轮平移 + `Ctrl+滚轮` 缩放（视口状态在 Workspace，pane 无状态） | **完成**；概览缩略图与拖拽平移待做 |
-| S7 | 主题令牌（`theme.rs`）与窗口/图形状态持久化（`%LOCALAPPDATA%\ReCraft\gpui-state.json`，与 egui 的 `layout.json` 分开） | **部分完成**；Fluent 中英与 dock 树持久化（需要 `PanelRegistry`）待做 |
+| S7 | 主题令牌、窗口/图形状态持久化、中英外壳（菜单/状态栏/预览标记 + `中/EN` 切换并记忆） | **部分完成**；面板标题、日志与对话框文案仍为中文（等 `panel_name` 稳定键），dock 树持久化需要 `PanelRegistry`，两者并入 S10 |
+| S7b | `gpui-state.json` 容错：读取时剥掉 UTF-8 BOM（PowerShell `Out-File` 会写 BOM，serde 会整份解析失败） | **已完成** |
 | S8 | AI 侧栏、MCP 面板 | 待做 |
 | S9 | 测试基座：用 `#[gpui_kit::test]` 重建关键回归（选择/复制/焦点/布局往返） | 待做 |
 | S10 | 切换：默认 exe、打包、CI、文档；egui 归档 | 待做 |

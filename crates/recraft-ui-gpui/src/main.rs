@@ -10,10 +10,11 @@
 
 mod disasm;
 mod graph;
+mod i18n;
 mod panes;
 mod persist;
-mod theme;
 mod shell;
+mod theme;
 mod workspace;
 
 use gpui_kit::component::{Theme, ThemeMode};

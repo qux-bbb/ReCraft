@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 ReCraft contributors
+
+//! UI language (ADR-016 S7).
+//!
+//! The egui build uses Fluent (`crates/recraft-ui/locales/*.ftl`); this crate
+//! starts with an inline table because the strings it renders first are the
+//! chrome (menus, pane titles, status bar). `pick` keeps every call site a
+//! two-literal choice, so moving a panel to Fluent later is mechanical.
+//!
+//! Known coupling: `BasePanel::panel_name` doubles as the persisted panel name,
+//! so switching language renames saved layouts (ADR-016 risk 4).
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lang {
+    Zh,
+    En,
+}
+
+impl Lang {
+    pub fn from_code(code: &str) -> Self {
+        if code.eq_ignore_ascii_case("en") || code.starts_with("en-") {
+            Lang::En
+        } else {
+            Lang::Zh
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::Zh => "zh-CN",
+            Lang::En => "en-US",
+        }
+    }
+
+    pub fn other(self) -> Self {
+        match self {
+            Lang::Zh => Lang::En,
+            Lang::En => Lang::Zh,
+        }
+    }
+}
+
+/// Pick the string for the active language.
+pub fn pick<T: Copy>(lang: Lang, zh: T, en: T) -> T {
+    match lang {
+        Lang::Zh => zh,
+        Lang::En => en,
+    }
+}
+
+pub fn menus(lang: Lang) -> [&'static str; 6] {
+    pick(
+        lang,
+        ["文件", "编辑", "视图", "选项", "窗口", "帮助"],
+        ["File", "Edit", "View", "Options", "Window", "Help"],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_round_trips_and_falls_back_to_zh() {
+        assert_eq!(Lang::from_code("en-US"), Lang::En);
+        assert_eq!(Lang::from_code("en"), Lang::En);
+        assert_eq!(Lang::from_code("zh-CN"), Lang::Zh);
+        assert_eq!(Lang::from_code(""), Lang::Zh);
+        assert_eq!(Lang::En.other(), Lang::Zh);
+        assert_eq!(pick(Lang::Zh, "反汇编", "Listing"), "反汇编");
+        assert_eq!(pick(Lang::En, "反汇编", "Listing"), "Listing");
+    }
+}

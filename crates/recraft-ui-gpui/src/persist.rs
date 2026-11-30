@@ -19,11 +19,20 @@ pub struct AppState {
     pub height: f32,
     pub graph_zoom: f32,
     pub last_project: Option<String>,
+    /// zh-CN or en-US.
+    #[serde(default)]
+    pub lang: Option<String>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
-        Self { width: 1400.0, height: 900.0, graph_zoom: 1.0, last_project: None }
+        Self {
+            width: 1400.0,
+            height: 900.0,
+            graph_zoom: 1.0,
+            last_project: None,
+            lang: None,
+        }
     }
 }
 
@@ -37,6 +46,8 @@ pub fn path() -> PathBuf {
 pub fn load() -> AppState {
     std::fs::read_to_string(path())
         .ok()
+        // Editors and PowerShell's `Out-File` add a UTF-8 BOM; serde would trip.
+        .map(|text| text.trim_start_matches('\u{feff}').to_owned())
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }

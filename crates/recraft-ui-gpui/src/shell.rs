@@ -5,7 +5,7 @@
 
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelStyle};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, IntoElement, Render, Window, div, px, rgb};
+use gpui_kit::{Context, Entity, IntoElement, Render, TestSupportExt, Window, div, px, rgb};
 
 use crate::panes::{Pane, PaneView};
 use crate::workspace::Workspace;
@@ -19,6 +19,7 @@ pub struct Shell {
     panes: Vec<(Pane, Entity<PaneView>)>,
     frames: usize,
     saved: (f32, f32),
+    lang: crate::i18n::Lang,
 }
 
 impl Shell {
@@ -96,6 +97,7 @@ impl Shell {
             panes,
             frames: 0,
             saved: (0.0, 0.0),
+            lang: crate::i18n::Lang::from_code(&crate::persist::load().lang.unwrap_or_default()),
         }
     }
 }
@@ -116,6 +118,7 @@ impl Render for Shell {
                 height,
                 graph_zoom: zoom,
                 last_project: self.workspace.read(cx).last_project.clone(),
+                lang: Some(self.lang.code().to_owned()),
             });
         }
 
@@ -155,47 +158,87 @@ impl Render for Shell {
             .flex_col()
             .bg(rgb(SURFACE_0))
             .text_color(rgb(TEXT))
-            .child(menu_bar())
+            .child(self.menu_bar(cx))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
-            .child(status_bar(status))
+            .child(self.status_bar(status))
     }
 }
 
-fn menu_bar() -> impl IntoElement {
-    div()
-        .h(px(34.0))
-        .flex()
-        .items_center()
-        .gap_5()
-        .px_3()
-        .bg(rgb(SURFACE_1))
-        .border_b_1()
-        .border_color(rgb(BORDER))
-        .text_size(px(13.0))
-        .children(
-            ["文件", "编辑", "视图", "选项", "窗口", "帮助"]
-                .map(|label| div().child(label).text_color(rgb(TEXT))),
-        )
-}
+impl Shell {
+    /// Menu bar plus the 中/EN language toggle (the rest of the menus are still
+    /// labels; the command palette carries the actions).
+    fn menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang;
+        let toggle = crate::i18n::pick(lang, "EN", "中");
+        div()
+            .h(px(34.0))
+            .flex()
+            .items_center()
+            .gap_5()
+            .px_3()
+            .bg(rgb(SURFACE_1))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(13.0))
+            .children(
+                crate::i18n::menus(lang).map(|label| div().child(label).text_color(rgb(TEXT))),
+            )
+            .child(
+                div()
+                    .id("lang-toggle")
+                    .test_support()
+                    .ml_auto()
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(ACCENT))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _window, cx| {
+                        this.lang = this.lang.other();
+                        let zoom = this.workspace.read(cx).graph_view.zoom;
+                        let (width, height) = this.saved;
+                        crate::persist::save(&crate::persist::AppState {
+                            width,
+                            height,
+                            graph_zoom: zoom,
+                            last_project: this.workspace.read(cx).last_project.clone(),
+                            lang: Some(this.lang.code().to_owned()),
+                        });
+                        cx.notify();
+                    }))
+                    .child(toggle),
+            )
+    }
 
-fn status_bar(source: String) -> impl IntoElement {
-    div()
-        .h(px(24.0))
-        .flex()
-        .items_center()
-        .justify_between()
-        .px_3()
-        .bg(rgb(SURFACE_1))
-        .border_t_1()
-        .border_color(rgb(BORDER))
-        .text_size(px(11.5))
-        .text_color(rgb(MUTED))
-        .child(
-            div()
-                .flex()
-                .gap_3()
-                .child(div().text_color(rgb(ACCENT)).child("就绪"))
-                .child(div().child(source)),
-        )
-        .child(div().child("ReCraft · gpui-kit 预览"))
+    fn status_bar(&self, source: String) -> impl IntoElement {
+        let lang = self.lang;
+        div()
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .px_3()
+            .bg(rgb(SURFACE_1))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(11.5))
+            .text_color(rgb(MUTED))
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_color(rgb(ACCENT))
+                            .child(crate::i18n::pick(lang, "就绪", "Ready")),
+                    )
+                    .child(div().child(source)),
+            )
+            .child(div().child(crate::i18n::pick(
+                lang,
+                "ReCraft · gpui-kit 预览",
+                "ReCraft · gpui-kit preview",
+            )))
+    }
 }

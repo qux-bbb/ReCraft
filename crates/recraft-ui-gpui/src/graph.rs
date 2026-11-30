@@ -70,7 +70,10 @@ pub struct GraphViewState {
 
 impl Default for GraphViewState {
     fn default() -> Self {
-        Self { pan: (0.0, 0.0), zoom: 1.0 }
+        Self {
+            pan: (0.0, 0.0),
+            zoom: 1.0,
+        }
     }
 }
 
@@ -205,11 +208,7 @@ fn seg(x: f32, y: f32, w: f32, h: f32, color: u32) -> AnyElement {
 
 /// The graph pane: edges behind, block cards on top; wheel pans, `Ctrl+wheel`
 /// zooms, a card click follows the block's address in the listing.
-pub fn pane(
-    data: &GraphData,
-    view: &GraphViewState,
-    workspace: Entity<Workspace>,
-) -> AnyElement {
+pub fn pane(data: &GraphData, view: &GraphViewState, workspace: Entity<Workspace>) -> AnyElement {
     if data.truncated {
         return div()
             .size_full()
@@ -343,27 +342,29 @@ pub fn pane(
         .size_full()
         .relative()
         .overflow_hidden()
-        .on_scroll(move |event: &gpui_kit::ScrollEvent, _window, cx: &mut gpui_kit::App| {
-            let dy = match event.delta {
-                gpui_kit::ScrollDelta::Lines(lines) => lines.y * 40.0,
-                gpui_kit::ScrollDelta::Pixels(pixels) => pixels.y.as_f32(),
-            };
-            let dx = match event.delta {
-                gpui_kit::ScrollDelta::Lines(lines) => lines.x * 40.0,
-                gpui_kit::ScrollDelta::Pixels(pixels) => pixels.x.as_f32(),
-            };
-            let zooming = event.modifiers.control || event.modifiers.platform;
-            wheel_ws.update(cx, |workspace, cx| {
-                if zooming {
-                    workspace.graph_view.zoom =
-                        (workspace.graph_view.zoom * (1.0 + dy * 0.001)).clamp(0.3, 3.0);
-                } else {
-                    workspace.graph_view.pan.0 += dx;
-                    workspace.graph_view.pan.1 += dy;
-                }
-                cx.notify();
-            });
-        })
+        .on_scroll(
+            move |event: &gpui_kit::ScrollEvent, _window, cx: &mut gpui_kit::App| {
+                let dy = match event.delta {
+                    gpui_kit::ScrollDelta::Lines(lines) => lines.y * 40.0,
+                    gpui_kit::ScrollDelta::Pixels(pixels) => pixels.y.as_f32(),
+                };
+                let dx = match event.delta {
+                    gpui_kit::ScrollDelta::Lines(lines) => lines.x * 40.0,
+                    gpui_kit::ScrollDelta::Pixels(pixels) => pixels.x.as_f32(),
+                };
+                let zooming = event.modifiers.control || event.modifiers.platform;
+                wheel_ws.update(cx, |workspace, cx| {
+                    if zooming {
+                        workspace.graph_view.zoom =
+                            (workspace.graph_view.zoom * (1.0 + dy * 0.001)).clamp(0.3, 3.0);
+                    } else {
+                        workspace.graph_view.pan.0 += dx;
+                        workspace.graph_view.pan.1 += dy;
+                    }
+                    cx.notify();
+                });
+            },
+        )
         .child(
             div()
                 .relative()
