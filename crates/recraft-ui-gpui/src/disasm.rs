@@ -238,6 +238,14 @@ fn parse_addr(text: &str) -> Option<Address> {
     u64::from_str_radix(text, 16).ok().map(Address)
 }
 
+/// Where the right-click menu opened, in pane coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuState {
+    cursor: usize,
+    x: f32,
+    y: f32,
+}
+
 /// One entry of the `Ctrl+P` command palette.
 #[derive(Clone, Copy)]
 pub struct PaletteEntry {
@@ -324,8 +332,8 @@ pub struct DisasmView {
     prompt: Option<Prompt>,
     /// Open Ctrl+P command palette.
     palette: Option<Palette>,
-    /// Right-click menu cursor (index into `PALETTE`); `None` = closed.
-    menu: Option<usize>,
+    /// Right-click menu (index into `PALETTE` plus where it opened); `None` = closed.
+    menu: Option<MenuState>,
 }
 
 // Accessors are used by the tests and by the S3 session wiring.
@@ -351,7 +359,11 @@ impl DisasmView {
             palette: None,
             // Screenshot hook: open the context menu on the first frame.
             menu: if std::env::var("RECRAFT_GPUI_MENU").is_ok() {
-                Some(0)
+                Some(MenuState {
+                    cursor: 0,
+                    x: 120.0,
+                    y: 80.0,
+                })
             } else {
                 None
             },
@@ -622,10 +634,14 @@ impl Render for DisasmView {
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _event: &MouseDownEvent, window, cx| {
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus, cx);
                         this.select(i, false);
-                        this.menu = Some(0);
+                        this.menu = Some(MenuState {
+                            cursor: 0,
+                            x: event.position.x.as_f32() + 24.0,
+                            y: y + event.position.y.as_f32(),
+                        });
                         cx.notify();
                     }),
                 )
@@ -716,11 +732,19 @@ impl Render for DisasmView {
                     if let Some(cursor) = this.menu {
                         match event.keystroke.key.as_str() {
                             "escape" => this.menu = None,
-                            "enter" => this.run_menu(cursor, cx),
+                            "enter" => this.run_menu(cursor.cursor, cx),
                             "down" => {
-                                this.menu = Some((cursor + 1).min(PALETTE.len() - 1));
+                                this.menu = Some(MenuState {
+                                    cursor: (cursor.cursor + 1).min(PALETTE.len() - 1),
+                                    ..cursor
+                                })
                             }
-                            "up" => this.menu = Some(cursor.saturating_sub(1)),
+                            "up" => {
+                                this.menu = Some(MenuState {
+                                    cursor: cursor.cursor.saturating_sub(1),
+                                    ..cursor
+                                })
+                            }
                             _ => {}
                         }
                         cx.notify();
@@ -957,7 +981,7 @@ impl Render for DisasmView {
             // Quick-input bar (G / N / ;).
             .children(self.prompt.as_ref().map(prompt_panel))
             // Command palette (Ctrl+P).
-            .children(self.menu.map(|cursor| menu_panel(cursor, cx)))
+            .children(self.menu.map(|menu| menu_panel(menu, cx)))
             .children(self.palette.as_ref().map(palette_panel))
     }
 }
@@ -1159,7 +1183,11 @@ mod tests {
         cx.update(|cx| {
             view.update(cx, |view, cx| {
                 view.select(4, false);
-                view.menu = Some(3);
+                view.menu = Some(MenuState {
+                    cursor: 3,
+                    x: 10.0,
+                    y: 10.0,
+                });
                 view.run_menu(3, cx);
             })
         });
@@ -1346,7 +1374,8 @@ fn palette_panel(palette: &Palette) -> AnyElement {
 }
 
 /// The right-click menu overlay at the cursor row.
-fn menu_panel(cursor: usize, cx: &mut Context<DisasmView>) -> AnyElement {
+fn menu_panel(menu: MenuState, cx: &mut Context<DisasmView>) -> AnyElement {
+    let cursor = menu.cursor;
     let mut list = div().flex().flex_col();
     for (index, entry) in PALETTE.iter().enumerate() {
         let selected = index == cursor;
@@ -1377,8 +1406,8 @@ fn menu_panel(cursor: usize, cx: &mut Context<DisasmView>) -> AnyElement {
     }
     div()
         .absolute()
-        .left(px(120.0))
-        .top(px(80.0))
+        .left(px(menu.x))
+        .top(px(menu.y))
         .w(px(220.0))
         .flex()
         .flex_col()
