@@ -36,6 +36,11 @@ jobs:
         run: cargo build --manifest-path crates/recraft-ui-gpui/Cargo.toml --locked
       - name: test preview (headless UI regressions)
         run: cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml --locked
+      - name: build preview (release)
+        run: cargo build --release --manifest-path crates/recraft-ui-gpui/Cargo.toml --locked
+      - name: smoke test preview
+        shell: pwsh
+        run: ./scripts/smoke-gpui.ps1
       - name: package preview
         shell: pwsh
         run: ./scripts/package-gpui.ps1 -NoBuild
