@@ -60,8 +60,7 @@ impl Shell {
                     cx,
                     pane.title(lang),
                     move |_ctx, _window, cx| {
-                        let entity =
-                            cx.new(|cx| PaneView::new_with_lang(pane, ws.clone(), lang, cx));
+                        let entity = cx.new(|cx| PaneView::new(pane, ws.clone(), cx));
                         gpui_kit::component::dock::panel_handle(entity)
                     },
                 );
@@ -283,6 +282,10 @@ impl Shell {
                     .on_click(cx.listener(|this, _e, _window, cx| {
                         this.workspace.update(cx, |workspace, cx| {
                             workspace.lang = workspace.lang.other();
+                            workspace.lang_cell.store(
+                                workspace.lang.code_u8(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             cx.notify();
                         });
                         this.persist_now(cx);

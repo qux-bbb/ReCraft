@@ -26,6 +26,18 @@ impl Lang {
         }
     }
 
+    /// 0 = Zh, 1 = En (the shared cell panes read).
+    pub fn code_u8(self) -> u8 {
+        match self {
+            Lang::Zh => 0,
+            Lang::En => 1,
+        }
+    }
+
+    pub fn from_u8(value: u8) -> Self {
+        if value == 1 { Lang::En } else { Lang::Zh }
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Lang::Zh => "zh-CN",

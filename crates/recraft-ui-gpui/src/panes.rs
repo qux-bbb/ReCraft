@@ -103,29 +103,19 @@ pub struct PaneView {
     kind: Pane,
     workspace: Entity<Workspace>,
     focus: FocusHandle,
-    /// Language captured at construction; the dock label is fixed until relaunch.
-    lang: crate::i18n::Lang,
+    /// Shared language cell: the dock label follows a language switch live.
+    lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 #[allow(dead_code)]
 impl PaneView {
     pub fn new(kind: Pane, workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
-        let lang = workspace.read(cx).lang;
-        Self::new_with_lang(kind, workspace, lang, cx)
-    }
-
-    /// Build a pane whose dock label matches a saved layout in `lang`.
-    pub fn new_with_lang(
-        kind: Pane,
-        workspace: Entity<Workspace>,
-        lang: crate::i18n::Lang,
-        cx: &mut Context<Self>,
-    ) -> Self {
+        let lang_cell = workspace.read(cx).lang_cell.clone();
         Self {
             kind,
             workspace,
             focus: cx.focus_handle(),
-            lang,
+            lang_cell,
         }
     }
 
@@ -135,21 +125,18 @@ impl PaneView {
 }
 
 impl BasePanel for PaneView {
-    // The dock renders this string as the tab label *and* uses it as the persisted
-    // panel name, so it has to be the display title. `Pane::key()` stays the stable
-    // machine id. Known coupling: switching UI language renames saved layouts —
-    // tracked as a follow-up (ADR-016 risk 4).
     /// The dock renders this as the tab label and persists it as the panel name,
-    /// so it carries the language rather than a stable id: layouts written in one
-    /// language reload in that language (both names are registered).
+    /// so it carries the language rather than a stable id. The language lives in a
+    /// shared cell, so switching it relabels the tabs without a rebuild; both
+    /// languages are registered by name so either layout can be restored.
     fn panel_name(&self) -> &'static str {
-        self.kind.title(self.lang)
+        self.kind.title(lang_of(&self.lang_cell))
     }
 }
 
 impl Panel for PaneView {
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.kind.title(self.lang)
+        self.kind.title(lang_of(&self.lang_cell))
     }
 }
 
@@ -236,7 +223,10 @@ impl Render for PaneView {
                 .p_4()
                 .text_size(px(13.0))
                 .text_color(rgb(0x98a2b3))
-                .child(format!("{} — gpui 迁移中", other.title(self.lang)))
+                .child(format!(
+                    "{} — gpui 迁移中",
+                    other.title(lang_of(&self.lang_cell))
+                ))
                 .into_any_element(),
         }
     }
@@ -618,4 +608,56 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
                 ),
         )
         .into_any_element()
+}
+
+/// Read the shared language cell (0 = zh, 1 = en).
+fn lang_of(cell: &std::sync::Arc<std::sync::atomic::AtomicU8>) -> crate::i18n::Lang {
+    crate::i18n::Lang::from_u8(cell.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use std::sync::atomic::Ordering;
+
+    #[gpui_kit::test]
+    fn pane_label_follows_the_language_cell(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let pane =
+            cx.update(|cx| cx.new(|cx| PaneView::new(Pane::Functions, workspace.clone(), cx)));
+        assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "函数");
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .lang_cell
+                .store(crate::i18n::Lang::En.code_u8(), Ordering::Relaxed);
+        });
+        assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "Functions");
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .lang_cell
+                .store(crate::i18n::Lang::Zh.code_u8(), Ordering::Relaxed);
+        });
+        assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "函数");
+    }
+
+    #[test]
+    fn pane_names_are_unique_in_both_languages() {
+        use std::collections::HashSet;
+        let mut zh = HashSet::new();
+        let mut en = HashSet::new();
+        let mut keys = HashSet::new();
+        for pane in Pane::all().iter().copied().chain([Pane::Ai, Pane::Mcp]) {
+            assert!(
+                zh.insert(pane.title(crate::i18n::Lang::Zh)),
+                "duplicate zh name"
+            );
+            assert!(
+                en.insert(pane.title(crate::i18n::Lang::En)),
+                "duplicate en name"
+            );
+            assert!(keys.insert(pane.key()), "duplicate key");
+        }
+    }
 }
