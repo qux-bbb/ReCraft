@@ -43,6 +43,8 @@ pub struct Workspace {
     /// Rolling action log (the Output pane).
     pub log: Rows,
     pub status: String,
+    /// Project opened in this session (persisted for the next launch).
+    pub last_project: Option<String>,
     session: Option<Session>,
     /// Strings the row walk resolves literals with.
     strings_hint: Vec<ListingString>,
@@ -77,6 +79,7 @@ impl Workspace {
             exports: Arc::new(Vec::new()),
             log: Arc::new(Vec::new()),
             status: "示例数据".to_owned(),
+            last_project: None,
             session: None,
             strings_hint: Vec::new(),
             next_start: None,
@@ -137,6 +140,7 @@ impl Workspace {
                 .collect(),
         );
         workspace.status = path.display().to_string();
+        workspace.last_project = Some(path.display().to_string());
         // Imports / exports snapshots (the egui UI reads the same image tables).
         {
             let image = session.image();

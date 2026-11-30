@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 ReCraft contributors
+
+//! App-level persistence (ADR-016 S7).
+//!
+//! The dock tree is not persisted yet: `DockArea::load` rebuilds panels through
+//! a `PanelRegistry`, which this crate does not install. What is persisted is
+//! the window size and the graph zoom, in `%LOCALAPPDATA%\ReCraft\gpui-state.json`
+//! — a separate file from the egui build's `layout.json`, so the two UIs never
+//! overwrite each other.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppState {
+    pub width: f32,
+    pub height: f32,
+    pub graph_zoom: f32,
+    pub last_project: Option<String>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self { width: 1400.0, height: 900.0, graph_zoom: 1.0, last_project: None }
+    }
+}
+
+pub fn path() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join("ReCraft").join("gpui-state.json")
+}
+
+pub fn load() -> AppState {
+    std::fs::read_to_string(path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save(state: &AppState) {
+    let path = path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = serde_json::to_string_pretty(state) {
+        let _ = std::fs::write(path, text);
+    }
+}

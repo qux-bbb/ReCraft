@@ -10,12 +10,7 @@ use gpui_kit::{Context, Entity, IntoElement, Render, Window, div, px, rgb};
 use crate::panes::{Pane, PaneView};
 use crate::workspace::Workspace;
 
-const SURFACE_0: u32 = 0x0e1013;
-const SURFACE_1: u32 = 0x14171b;
-const BORDER: u32 = 0x262b33;
-const TEXT: u32 = 0xe4e7eb;
-const MUTED: u32 = 0x98a2b3;
-const ACCENT: u32 = 0x40cde0;
+use crate::theme::{ACCENT, BORDER, MUTED, SURFACE_0, SURFACE_1, TEXT};
 
 pub struct Shell {
     area: Entity<DockArea>,
@@ -23,6 +18,7 @@ pub struct Shell {
     #[allow(dead_code)] // used by the pane toggles in the next commit
     panes: Vec<(Pane, Entity<PaneView>)>,
     frames: usize,
+    saved: (f32, f32),
 }
 
 impl Shell {
@@ -99,6 +95,7 @@ impl Shell {
             workspace,
             panes,
             frames: 0,
+            saved: (0.0, 0.0),
         }
     }
 }
@@ -106,6 +103,21 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames += 1;
+
+        // Remember the window size (and graph zoom) across launches.
+        let bounds = window.bounds();
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        if (width - self.saved.0).abs() > 2.0 || (height - self.saved.1).abs() > 2.0 {
+            self.saved = (width, height);
+            let zoom = self.workspace.read(cx).graph_view.zoom;
+            crate::persist::save(&crate::persist::AppState {
+                width,
+                height,
+                graph_zoom: zoom,
+                last_project: self.workspace.read(cx).last_project.clone(),
+            });
+        }
 
         // Commands the listing view raised (X / Ctrl+J / follow) need the session.
         self.workspace

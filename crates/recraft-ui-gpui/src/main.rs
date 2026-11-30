@@ -11,6 +11,8 @@
 mod disasm;
 mod graph;
 mod panes;
+mod persist;
+mod theme;
 mod shell;
 mod workspace;
 
@@ -26,7 +28,8 @@ fn main() {
         // IDA-like dark workspace; the component library defaults to following the
         // system theme.
         Theme::change(ThemeMode::Dark, None, cx);
-        let bounds = Bounds::centered(None, size(px(1400.0), px(900.0)), cx);
+        let state = persist::load();
+        let bounds = Bounds::centered(None, size(px(state.width), px(state.height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
