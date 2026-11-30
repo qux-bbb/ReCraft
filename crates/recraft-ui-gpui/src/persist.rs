@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ReCraft contributors
 
-//! App-level persistence (ADR-016 S7).
+//! App-level persistence (ADR-016 S7/S10).
 //!
-//! The dock tree is not persisted yet: `DockArea::load` rebuilds panels through
-//! a `PanelRegistry`, which this crate does not install. What is persisted is
-//! the window size and the graph zoom, in `%LOCALAPPDATA%\ReCraft\gpui-state.json`
-//! — a separate file from the egui build's `layout.json`, so the two UIs never
-//! overwrite each other.
+//! `%LOCALAPPDATA%\ReCraft\gpui-state.json` holds the window size, the graph
+//! zoom, the UI language and the dock tree (`DockArea::dump`). It is a separate
+//! file from the egui build's `layout.json`, so the two UIs never overwrite each
+//! other. Restoring the dock tree goes through `PanelRegistry`, which `shell.rs`
+//! populates before the area is created.
 
 use std::path::PathBuf;
 
@@ -22,6 +22,9 @@ pub struct AppState {
     /// zh-CN or en-US.
     #[serde(default)]
     pub lang: Option<String>,
+    /// Dock tree (DockArea::dump) as JSON, restored through the panel registry.
+    #[serde(default)]
+    pub dock: Option<serde_json::Value>,
 }
 
 impl Default for AppState {
@@ -32,6 +35,7 @@ impl Default for AppState {
             graph_zoom: 1.0,
             last_project: None,
             lang: None,
+            dock: None,
         }
     }
 }

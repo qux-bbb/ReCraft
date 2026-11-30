@@ -47,7 +47,7 @@ ADR-002（2026-10-22）用一次 headless spike 选了 egui，理由是自绘网
 | S7b | `gpui-state.json` 容错：读取时剥掉 UTF-8 BOM（PowerShell `Out-File` 会写 BOM，serde 会整份解析失败） | **已完成** |
 | S8 | MCP 面板（GUI 内启停、令牌、客户端片段）；AI 侧栏（消息列表 + 输入条，后台线程单独 `Session::open` 跑 `run_agent`，mpsc 流式回传工具轨迹与回答） | **完成**；多轮历史与选中内容提问待做 |
 | S9 | 测试基座：12 项 headless 回归（点击/拖选/Shift 扩选、`Ctrl+C` 选中与回退、`X`/`Ctrl+J`/`G`/`;`/`Ctrl+P` 分发、分页追加、图排名、i18n、调色板过滤） | **第一批完成**；布局往返与 MCP 端口测试待做（需要一个不依赖 `.tmp` 的工程夹具） |
-| S10 | 预览发行链：`scripts/package-gpui.ps1`（独立产物，不碰 `dist/ReCraft-*` 与 MSI）、`scripts/smoke-gpui.ps1`（启动 release 二进制、读回一帧、验尺寸）、独立 `gpui-preview` workflow（release 构建 + 测试 + 冒烟 + 打包 + 上传）、README 中英预览章节 | **部分完成**；默认 exe 切换、dock 树持久化、面板标题英文、egui 归档待用户确认 |
+| S10 | 预览发行链（打包脚本、冒烟脚本、独立 workflow、README）；**dock 树持久化**：启动时注册 `PanelRegistry` 面板构造器，`DockArea::load` 还原上次布局，`DockEvent::LayoutChanged` 时 `dump` 落盘 | **部分完成**；默认 exe 切换、面板标题英文、egui 归档待用户确认 |
 
 ## 风险与保留
 

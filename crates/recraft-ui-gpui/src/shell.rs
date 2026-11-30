@@ -19,7 +19,11 @@ pub struct Shell {
     panes: Vec<(Pane, Entity<PaneView>)>,
     frames: usize,
     saved: (f32, f32),
+    /// Size already written to disk, so the first settled frame is persisted once.
+    persisted: (f32, f32),
     lang: crate::i18n::Lang,
+    /// Keeps the layout subscription alive for the shell's lifetime.
+    _dock_subscription: gpui_kit::Subscription,
 }
 
 impl Shell {
@@ -42,6 +46,23 @@ impl Shell {
             panes.push((pane, entity.clone()));
             entity
         };
+
+        // `DockArea::load` rebuilds panels by name, so every pane needs a builder
+        // registered before a saved layout can be restored.
+        let mut registry: Vec<Pane> = Pane::all().to_vec();
+        registry.push(Pane::Ai);
+        registry.push(Pane::Mcp);
+        for pane in registry {
+            let ws = workspace.clone();
+            gpui_kit::component::dock::register_panel(
+                cx,
+                pane.title(),
+                move |_ctx, _window, cx| {
+                    let entity = cx.new(|cx| PaneView::new(pane, ws.clone(), cx));
+                    gpui_kit::component::dock::panel_handle(entity)
+                },
+            );
+        }
 
         let view = make(Pane::View, workspace.clone(), cx);
         let graph = make(Pane::GraphOverview, workspace.clone(), cx);
@@ -107,14 +128,58 @@ impl Shell {
 
         area.update(cx, |area, cx| area.set_center(layout, window, cx));
 
+        // Restore a saved dock tree over the default layout when one exists.
+        let saved_state = crate::persist::load();
+        if let Some(dock) = saved_state.dock.clone() {
+            match serde_json::from_value::<gpui_kit::component::dock::DockAreaState>(dock) {
+                Ok(state) => {
+                    area.update(cx, |area, cx| {
+                        if let Err(error) = area.load(state, window, cx) {
+                            eprintln!("dock layout not restored: {error}");
+                        }
+                    });
+                }
+                Err(error) => eprintln!("dock layout unreadable: {error}"),
+            }
+        }
+
+        let dock_subscription = cx.subscribe(
+            &area,
+            |this: &mut Shell, _area, event: &gpui_kit::component::dock::DockEvent, cx| {
+                if matches!(event, gpui_kit::component::dock::DockEvent::LayoutChanged) {
+                    this.persist_now(cx);
+                }
+            },
+        );
+
         Self {
             area,
             workspace,
             panes,
             frames: 0,
             saved: (0.0, 0.0),
-            lang: crate::i18n::Lang::from_code(&crate::persist::load().lang.unwrap_or_default()),
+            persisted: (0.0, 0.0),
+            lang: crate::i18n::Lang::from_code(&saved_state.lang.clone().unwrap_or_default()),
+            _dock_subscription: dock_subscription,
         }
+    }
+
+    /// Write window size, graph zoom, language, last project and the dock tree.
+    ///
+    /// Skipped for the first frames: the dock measures its slots during the first
+    /// layout pass, and dumping before that persists placeholder sizes.
+    fn persist_now(&self, cx: &mut gpui_kit::App) {
+        let (width, height) = self.saved;
+        let workspace = self.workspace.read(cx);
+        let dock = serde_json::to_value(self.area.read(cx).dump(cx)).ok();
+        crate::persist::save(&crate::persist::AppState {
+            width,
+            height,
+            graph_zoom: workspace.graph_view.zoom,
+            last_project: workspace.last_project.clone(),
+            lang: Some(self.lang.code().to_owned()),
+            dock,
+        });
     }
 }
 
@@ -122,20 +187,18 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames += 1;
 
-        // Remember the window size (and graph zoom) across launches.
+        // Remember the window size (and graph zoom) across launches. The first
+        // frame also records the default dock tree, so a layout exists to restore.
         let bounds = window.bounds();
         let width = bounds.size.width.as_f32();
         let height = bounds.size.height.as_f32();
         if (width - self.saved.0).abs() > 2.0 || (height - self.saved.1).abs() > 2.0 {
             self.saved = (width, height);
-            let zoom = self.workspace.read(cx).graph_view.zoom;
-            crate::persist::save(&crate::persist::AppState {
-                width,
-                height,
-                graph_zoom: zoom,
-                last_project: self.workspace.read(cx).last_project.clone(),
-                lang: Some(self.lang.code().to_owned()),
-            });
+        }
+        // Wait for the dock to measure its slots before writing, then write once.
+        if self.frames >= 3 && self.saved != self.persisted {
+            self.persisted = self.saved;
+            self.persist_now(cx);
         }
 
         self.workspace
@@ -215,15 +278,7 @@ impl Shell {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, _window, cx| {
                         this.lang = this.lang.other();
-                        let zoom = this.workspace.read(cx).graph_view.zoom;
-                        let (width, height) = this.saved;
-                        crate::persist::save(&crate::persist::AppState {
-                            width,
-                            height,
-                            graph_zoom: zoom,
-                            last_project: this.workspace.read(cx).last_project.clone(),
-                            lang: Some(this.lang.code().to_owned()),
-                        });
+                        this.persist_now(cx);
                         cx.notify();
                     }))
                     .child(toggle),
