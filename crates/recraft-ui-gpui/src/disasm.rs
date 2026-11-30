@@ -205,6 +205,8 @@ pub struct DisasmView {
     focus: FocusHandle,
     status: String,
     last_viewport_h: f32,
+    /// Set when the last row on screen is near the end of the loaded window.
+    want_more: bool,
 }
 
 // Accessors are used by the tests and by the S3 session wiring.
@@ -222,7 +224,35 @@ impl DisasmView {
             focus: cx.focus_handle(),
             status,
             last_viewport_h: 0.0,
+            want_more: false,
         }
+    }
+
+    /// Replace the whole window (open project, jump to an address).
+    pub fn replace(&mut self, items: Vec<Item>, status: String) {
+        self.items = items;
+        self.prefix = Self::prefix_of(&self.items);
+        self.status = status;
+        self.scroll = 0.0;
+        self.cursor = 0;
+        self.anchor = None;
+        self.head = None;
+        self.want_more = false;
+    }
+
+    /// Append the next page without moving the viewport (paging).
+    pub fn append(&mut self, items: Vec<Item>) {
+        if items.is_empty() {
+            return;
+        }
+        self.items.extend(items);
+        self.prefix = Self::prefix_of(&self.items);
+        self.want_more = false;
+    }
+
+    /// True when the bottom of the loaded window is on screen.
+    pub fn want_more(&self) -> bool {
+        self.want_more
     }
 
     fn prefix_of(items: &[Item]) -> Vec<f32> {
@@ -334,6 +364,7 @@ impl Render for DisasmView {
         let mut y = self.prefix[first] - self.scroll;
         let selected = self.selected();
         let mut rows: Vec<AnyElement> = Vec::new();
+        let mut last_drawn = first;
 
         for i in first..self.items.len() {
             if y > viewport_h {
@@ -428,8 +459,12 @@ impl Render for DisasmView {
                 );
             }
             rows.push(row.into_any_element());
+            last_drawn = i;
             y += h;
         }
+
+        // Paging: the workspace appends the next page when the bottom is on screen.
+        self.want_more = last_drawn + 2 >= self.items.len();
 
         div()
             .size_full()
@@ -529,6 +564,18 @@ mod tests {
             .expect("open test window");
             (window.downcast::<Root>().expect("Root"), content)
         })
+    }
+
+    #[gpui_kit::test]
+    fn append_extends_the_listing_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open(cx);
+        let before = cx.update(|cx| view.read(cx).len());
+        cx.update(|cx| view.update(cx, |view, _| view.append(demo_items())));
+        let after = cx.update(|cx| view.read(cx).len());
+        assert_eq!(after, before * 2);
+        let want_more = cx.update(|cx| view.read(cx).want_more());
+        assert!(!want_more);
     }
 
     #[gpui_kit::test]

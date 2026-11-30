@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 ReCraft contributors
+
+//! Session ownership for the gpui UI (ADR-016 S3).
+//!
+//! One `Workspace` owns the `Session`, the listing window and the snapshots the
+//! side panes render. Panes never touch the session: they read an `Arc` snapshot
+//! and call back into the workspace (`jump_to`, `extend`).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use gpui_kit::prelude::*;
+use gpui_kit::{Context, Entity};
+
+use recraft_common::Address;
+use recraft_core::{ListingHints, ListingString, Session, StringEntry};
+
+use crate::disasm::{self, DisasmView, Item};
+
+/// Rows fetched per listing page.
+pub const WINDOW_ROWS: usize = 4_000;
+
+type Rows = Arc<Vec<(u64, String)>>;
+
+pub struct Workspace {
+    pub disasm: Entity<DisasmView>,
+    pub functions: Rows,
+    pub names: Rows,
+    pub strings: Rows,
+    pub segments: Rows,
+    pub status: String,
+    session: Option<Session>,
+    /// Strings the row walk resolves literals with.
+    strings_hint: Vec<ListingString>,
+    /// Address the next page starts at; `None` = end of the walk.
+    next_start: Option<Address>,
+}
+
+impl Workspace {
+    /// Empty workspace (no project): demo rows so the UI is explorable.
+    pub fn demo(cx: &mut Context<Self>) -> Self {
+        let disasm = cx.new(|cx| {
+            DisasmView::new(
+                disasm::demo_items(),
+                "示例数据（传 <项目.rcraft> 打开真实工程）".to_owned(),
+                cx,
+            )
+        });
+        Self {
+            disasm,
+            functions: Arc::new(Vec::new()),
+            names: Arc::new(Vec::new()),
+            strings: Arc::new(Vec::new()),
+            segments: Arc::new(Vec::new()),
+            status: "示例数据".to_owned(),
+            session: None,
+            strings_hint: Vec::new(),
+            next_start: None,
+        }
+    }
+
+    pub fn open(path: &Path, cx: &mut Context<Self>) -> Self {
+        let mut workspace = Self::demo(cx);
+        let mut session = match Session::open(path) {
+            Ok(session) => session,
+            Err(error) => {
+                workspace.status = format!("打开失败：{error}");
+                return workspace;
+            }
+        };
+
+        workspace.strings_hint = read_strings(&session);
+        workspace.functions = Arc::new(
+            session
+                .functions_named()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(function, name)| {
+                    let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
+                    (function.start.0, label)
+                })
+                .collect(),
+        );
+        workspace.names = Arc::new(
+            session
+                .names()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(addr, name)| (addr.0, name))
+                .collect(),
+        );
+        workspace.strings = Arc::new(
+            workspace
+                .strings_hint
+                .iter()
+                .map(|row| (row.addr.0, format!("{:?}  ({} B)", row.text, row.len)))
+                .collect(),
+        );
+        workspace.segments = Arc::new(
+            session
+                .segments()
+                .iter()
+                .map(|segment| {
+                    (
+                        segment.range.start.0,
+                        format!(
+                            "{}  {:016X}-{:016X}  {:?}",
+                            segment.name, segment.range.start.0, segment.range.end.0, segment.perm
+                        ),
+                    )
+                })
+                .collect(),
+        );
+        workspace.status = path.display().to_string();
+
+        let start = workspace
+            .functions
+            .first()
+            .map(|(addr, _)| Address(*addr))
+            .unwrap_or_else(|| session.entry_point());
+        let (items, next) = load_page(&workspace.strings_hint, &mut session, start);
+        workspace.next_start = next;
+        workspace.session = Some(session);
+        let status = workspace.status.clone();
+        workspace.disasm.update(cx, |disasm, cx| {
+            disasm.replace(items, status);
+            cx.notify();
+        });
+        workspace
+    }
+
+    /// Append the next page when the view reaches the bottom.
+    pub fn extend(&mut self, cx: &mut Context<Self>) {
+        let (Some(session), Some(start)) = (self.session.as_mut(), self.next_start) else {
+            return;
+        };
+        let (items, next) = load_page(&self.strings_hint, session, start);
+        self.next_start = next;
+        if items.is_empty() {
+            return;
+        }
+        self.disasm.update(cx, |disasm, cx| {
+            disasm.append(items);
+            cx.notify();
+        });
+    }
+
+    /// Show `addr` as the first row (side-pane click, `G`, xref follow).
+    pub fn jump_to(&mut self, addr: Address, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let (items, next) = load_page(&self.strings_hint, session, addr);
+        self.next_start = next;
+        if items.is_empty() {
+            return;
+        }
+        let status = self.status.clone();
+        self.disasm.update(cx, |disasm, cx| {
+            disasm.replace(items, status);
+            cx.notify();
+        });
+    }
+}
+
+/// Fetch one page of the listing walk.
+fn load_page(
+    strings_hint: &[ListingString],
+    session: &mut Session,
+    start: Address,
+) -> (Vec<Item>, Option<Address>) {
+    let hints = ListingHints {
+        strings: strings_hint,
+        literals: &[],
+    };
+    let lines = session
+        .listing_rows(start, WINDOW_ROWS, hints)
+        .unwrap_or_default();
+    let next = lines
+        .last()
+        .and_then(|line| session.next_listing_row(line.addr, hints).ok().flatten());
+    (disasm::items_from_lines(&lines), next)
+}
+
+/// The strings the listing resolves literals with (`lea rcx, aEnterFlag`).
+fn read_strings(session: &Session) -> Vec<ListingString> {
+    let rows: Vec<StringEntry> = session.strings().unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|entry| {
+            let text = session.string_at(entry.addr).ok().flatten()?;
+            Some(ListingString {
+                addr: entry.addr,
+                len: entry.len,
+                enc: entry.enc,
+                text,
+            })
+        })
+        .collect()
+}

@@ -11,6 +11,7 @@
 mod disasm;
 mod panes;
 mod shell;
+mod workspace;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::prelude::*;

@@ -3,18 +3,20 @@
 
 //! Dock panes of the gpui-kit UI (ADR-016).
 //!
-//! Mirrors `crates/recraft-ui`'s `Pane` set one-for-one so the migration can be
-//! checked pane by pane: 12 dock tabs plus the AI sidebar, which is a panel
-//! toggle rather than a tab. Every pane currently renders a placeholder body —
-//! the bodies get ported in the follow-up commits, the ids and titles do not
-//! change again.
+//! `View` renders the listing; `Functions` / `Names` / `Strings` / `Segments`
+//! render real session data and jump the listing on click (S3). The remaining
+//! panes still show a placeholder until their stage lands.
+
+use std::sync::Arc;
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render, Window, div,
-    px, rgb,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render,
+    TestSupportExt, Window, div, px, rgb, uniform_list,
 };
+
+use crate::workspace::Workspace;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
@@ -32,6 +34,7 @@ pub enum Pane {
     Output,
 }
 
+// `all`/`key` feed the Views menu and layout persistence in S5.
 #[allow(dead_code)]
 impl Pane {
     /// Dock order in the default workspace layout, mirroring IDA.
@@ -91,20 +94,16 @@ impl Pane {
 
 pub struct PaneView {
     kind: Pane,
-    disasm: Entity<crate::disasm::DisasmView>,
+    workspace: Entity<Workspace>,
     focus: FocusHandle,
 }
 
 #[allow(dead_code)]
 impl PaneView {
-    pub fn new(
-        kind: Pane,
-        disasm: Entity<crate::disasm::DisasmView>,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(kind: Pane, workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         Self {
             kind,
-            disasm,
+            workspace,
             focus: cx.focus_handle(),
         }
     }
@@ -139,9 +138,34 @@ impl Focusable for PaneView {
 }
 
 impl Render for PaneView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.kind {
-            Pane::View => return self.disasm.clone().into_any_element(),
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let workspace = self.workspace.read(cx);
+        match self.kind {
+            Pane::View => workspace.disasm.clone().into_any_element(),
+            Pane::Functions => list_pane(
+                "list-functions",
+                "函数",
+                workspace.functions.clone(),
+                self.workspace.clone(),
+            ),
+            Pane::Names => list_pane(
+                "list-names",
+                "名称",
+                workspace.names.clone(),
+                self.workspace.clone(),
+            ),
+            Pane::Strings => list_pane(
+                "list-strings",
+                "字符串",
+                workspace.strings.clone(),
+                self.workspace.clone(),
+            ),
+            Pane::Segments => list_pane(
+                "list-segments",
+                "段",
+                workspace.segments.clone(),
+                self.workspace.clone(),
+            ),
             other => div()
                 .size_full()
                 .p_4()
@@ -149,7 +173,74 @@ impl Render for PaneView {
                 .text_color(rgb(0x98a2b3))
                 .child(format!("{} — gpui 迁移中", other.title()))
                 .into_any_element(),
-        };
-        body
+        }
     }
+}
+
+/// A clickable address list (functions, names, strings, segments).
+///
+/// `uniform_list` is the framework's virtualized list: it only builds the
+/// visible rows, so a 3.5k-string sample costs the same as a 20-row one.
+fn list_pane(
+    id: &'static str,
+    empty: &'static str,
+    rows: Arc<Vec<(u64, String)>>,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
+    if rows.is_empty() {
+        return div()
+            .size_full()
+            .p_4()
+            .text_size(px(12.5))
+            .text_color(rgb(0x98a2b3))
+            .child(format!("{empty}：空（未打开工程或没有条目）"))
+            .into_any_element();
+    }
+    div()
+        .size_full()
+        .w_full()
+        .overflow_hidden()
+        .child(
+            uniform_list(id, rows.len(), move |range, _window, _cx| {
+                let mut out = Vec::with_capacity(range.len());
+                for ix in range {
+                    let (addr, text) = &rows[ix];
+                    let addr = *addr;
+                    let ws = workspace.clone();
+                    out.push(
+                        div()
+                            .id(("list-row", ix))
+                            .test_support()
+                            .h(px(20.0))
+                            .w_full()
+                            .px_2()
+                            .flex()
+                            .flex_row()
+                            .gap_3()
+                            .items_center()
+                            .text_size(px(12.0))
+                            .font_family("Consolas")
+                            .text_color(rgb(0xd4d4d4))
+                            .hover(|style| style.bg(rgb(0x1a1e24)))
+                            .cursor_pointer()
+                            .on_click(move |_, _window, cx| {
+                                ws.update(cx, |workspace, cx| {
+                                    workspace.jump_to(recraft_common::Address(addr), cx)
+                                });
+                            })
+                            .child(
+                                div()
+                                    .w(px(150.0))
+                                    .text_color(rgb(0x7f7f7f))
+                                    .child(format!("{addr:016X}")),
+                            )
+                            .child(text.clone()),
+                    );
+                }
+                out
+            })
+            .h_full()
+            .w_full(),
+        )
+        .into_any_element()
 }
