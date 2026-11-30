@@ -36,6 +36,8 @@ pub struct Workspace {
     pub hex: Rows,
     /// CFG of the function that owns the anchor (S6).
     pub graph: Arc<crate::graph::GraphData>,
+    /// Graph viewport (pan / zoom), kept here so panes stay stateless.
+    pub graph_view: crate::graph::GraphViewState,
     pub imports: Rows,
     pub exports: Rows,
     /// Rolling action log (the Output pane).
@@ -70,6 +72,7 @@ impl Workspace {
             pseudo_title: String::new(),
             hex: Arc::new(Vec::new()),
             graph: Arc::new(crate::graph::GraphData::default()),
+            graph_view: crate::graph::GraphViewState::default(),
             imports: Arc::new(Vec::new()),
             exports: Arc::new(Vec::new()),
             log: Arc::new(Vec::new()),

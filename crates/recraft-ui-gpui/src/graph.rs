@@ -38,6 +38,7 @@ impl Node {
     fn bottom(&self) -> f32 {
         self.y + self.h
     }
+    #[allow(dead_code)] // kept for the minimap / edge routing follow-up
     fn mid_y(&self) -> f32 {
         self.y + self.h / 2.0
     }
@@ -58,6 +59,19 @@ pub struct GraphData {
     pub function: Option<Address>,
     pub width: f32,
     pub height: f32,
+}
+
+/// Pan / zoom of the graph pane (owned by the workspace so panes stay stateless).
+#[derive(Clone, Copy, Debug)]
+pub struct GraphViewState {
+    pub pan: (f32, f32),
+    pub zoom: f32,
+}
+
+impl Default for GraphViewState {
+    fn default() -> Self {
+        Self { pan: (0.0, 0.0), zoom: 1.0 }
+    }
 }
 
 /// Lay out a CFG. Nodes keep block order; ranks come from longest-path
@@ -189,9 +203,13 @@ fn seg(x: f32, y: f32, w: f32, h: f32, color: u32) -> AnyElement {
         .into_any_element()
 }
 
-/// The graph pane: edges behind, block cards on top; a card click follows the
-/// block's address in the listing.
-pub fn pane(data: &GraphData, workspace: Entity<Workspace>) -> AnyElement {
+/// The graph pane: edges behind, block cards on top; wheel pans, `Ctrl+wheel`
+/// zooms, a card click follows the block's address in the listing.
+pub fn pane(
+    data: &GraphData,
+    view: &GraphViewState,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
     if data.truncated {
         return div()
             .size_full()
@@ -211,6 +229,23 @@ pub fn pane(data: &GraphData, workspace: Entity<Workspace>) -> AnyElement {
             .into_any_element();
     }
 
+    let zoom = view.zoom;
+    let (pan_x, pan_y) = view.pan;
+    // Scaled geometry per block, so edges and cards share one transform.
+    let scaled: Vec<(f32, f32, f32, f32)> = data
+        .nodes
+        .iter()
+        .map(|node| {
+            (
+                node.x * zoom + pan_x,
+                node.y * zoom + pan_y,
+                NODE_W * zoom,
+                node.h * zoom,
+            )
+        })
+        .collect();
+    let mid_y = |ix: usize| scaled[ix].1 + scaled[ix].3 / 2.0;
+
     let mut children: Vec<AnyElement> = Vec::new();
     let header = div()
         .absolute()
@@ -220,53 +255,51 @@ pub fn pane(data: &GraphData, workspace: Entity<Workspace>) -> AnyElement {
         .text_color(rgb(0x98a2b3))
         .child(match data.function {
             Some(addr) => format!(
-                "函数 {:X} · {} 块 · {} 条边",
+                "函数 {:X} · {} 块 · {} 条边 · {}%",
                 addr.0,
                 data.nodes.len(),
-                data.edges.len()
+                data.edges.len(),
+                (zoom * 100.0).round() as i32
             ),
             None => format!("{} 块", data.nodes.len()),
         });
     children.push(header.into_any_element());
+
     for edge in &data.edges {
-        let (Some(from), Some(to)) = (data.nodes.get(edge.from), data.nodes.get(edge.to)) else {
+        let (Some(_from), Some(_to)) = (data.nodes.get(edge.from), data.nodes.get(edge.to)) else {
             continue;
         };
         let color = edge_color(edge.kind);
-        if to.x > from.x + NODE_W / 2.0 {
-            // Forward edge: right side of the source, left side of the target.
-            let sx = from.x + NODE_W;
-            let sy = from.mid_y();
-            let tx = to.x;
-            let ty = to.mid_y();
+        let (fx, _, fw, _) = scaled[edge.from];
+        let (tx, _, _, _) = scaled[edge.to];
+        let fy = mid_y(edge.from);
+        let ty = mid_y(edge.to);
+        if tx > fx + fw / 2.0 {
+            let sx = fx + fw;
             let mid = (sx + tx) / 2.0;
-            children.push(seg(sx, sy, mid - sx, 2.0, color));
-            children.push(seg(mid, sy.min(ty), 2.0, (ty - sy).abs(), color));
+            children.push(seg(sx, fy, mid - sx, 2.0, color));
+            children.push(seg(mid, fy.min(ty), 2.0, (ty - fy).abs(), color));
             children.push(seg(mid, ty, tx - mid, 2.0, color));
         } else {
-            // Back edge: left-side gutter.
-            let sx = from.x;
-            let sy = from.mid_y();
-            let tx = to.x + NODE_W;
-            let ty = to.mid_y();
-            let gutter = (from.x.min(to.x) - 16.0).max(2.0);
-            children.push(seg(gutter, sy, sx - gutter, 2.0, color));
-            children.push(seg(gutter, sy.min(ty), 2.0, (ty - sy).abs(), color));
-            children.push(seg(tx - 0.0, ty, gutter - tx + 0.0, 2.0, color));
+            let gutter = (fx.min(tx) - 16.0).max(2.0);
+            children.push(seg(gutter, fy, fx - gutter, 2.0, color));
+            children.push(seg(gutter, fy.min(ty), 2.0, (ty - fy).abs(), color));
+            children.push(seg(tx + fw, ty, (gutter - tx - fw).abs(), 2.0, color));
         }
     }
 
-    for node in &data.nodes {
+    for (ix, node) in data.nodes.iter().enumerate() {
+        let (x, y, w, h) = scaled[ix];
         let ws = workspace.clone();
         let addr = node.addr;
         let mut card = div()
             .id(("graph-node", node.block))
             .test_support()
             .absolute()
-            .left(px(node.x))
-            .top(px(node.y))
-            .w(px(NODE_W))
-            .h(px(node.h))
+            .left(px(x))
+            .top(px(y))
+            .w(px(w))
+            .h(px(h))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -305,10 +338,32 @@ pub fn pane(data: &GraphData, workspace: Entity<Workspace>) -> AnyElement {
         children.push(card.into_any_element());
     }
 
+    let wheel_ws = workspace.clone();
     div()
         .size_full()
         .relative()
         .overflow_hidden()
+        .on_scroll(move |event: &gpui_kit::ScrollEvent, _window, cx: &mut gpui_kit::App| {
+            let dy = match event.delta {
+                gpui_kit::ScrollDelta::Lines(lines) => lines.y * 40.0,
+                gpui_kit::ScrollDelta::Pixels(pixels) => pixels.y.as_f32(),
+            };
+            let dx = match event.delta {
+                gpui_kit::ScrollDelta::Lines(lines) => lines.x * 40.0,
+                gpui_kit::ScrollDelta::Pixels(pixels) => pixels.x.as_f32(),
+            };
+            let zooming = event.modifiers.control || event.modifiers.platform;
+            wheel_ws.update(cx, |workspace, cx| {
+                if zooming {
+                    workspace.graph_view.zoom =
+                        (workspace.graph_view.zoom * (1.0 + dy * 0.001)).clamp(0.3, 3.0);
+                } else {
+                    workspace.graph_view.pan.0 += dx;
+                    workspace.graph_view.pan.1 += dy;
+                }
+                cx.notify();
+            });
+        })
         .child(
             div()
                 .relative()
@@ -318,7 +373,6 @@ pub fn pane(data: &GraphData, workspace: Entity<Workspace>) -> AnyElement {
         )
         .into_any_element()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
