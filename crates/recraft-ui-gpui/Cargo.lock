@@ -6049,6 +6049,7 @@ version = "0.3.0"
 dependencies = [
  "gpui-kit",
  "image",
+ "recraft-analysis",
  "recraft-app",
  "recraft-common",
  "recraft-core",

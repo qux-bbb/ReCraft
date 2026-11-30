@@ -16,7 +16,7 @@ use gpui_kit::{Context, Entity};
 use recraft_common::Address;
 use recraft_core::{ListingHints, ListingString, Session, StringEntry};
 
-use crate::disasm::{self, DisasmView, Item};
+use crate::disasm::{self, Command, DisasmView, Item};
 
 /// Rows fetched per listing page.
 pub const WINDOW_ROWS: usize = 4_000;
@@ -135,6 +135,10 @@ impl Workspace {
             disasm.replace(items, status);
             cx.notify();
         });
+        // Screenshot hook: show the cross-reference window for the first row.
+        if std::env::var("RECRAFT_GPUI_XREF").is_ok() {
+            workspace.show_xrefs(start, true, cx);
+        }
         workspace
     }
 
@@ -150,6 +154,58 @@ impl Workspace {
         }
         self.disasm.update(cx, |disasm, cx| {
             disasm.append(items);
+            cx.notify();
+        });
+    }
+
+    /// Drain the listing view's commands and execute them against the session.
+    pub fn handle_commands(&mut self, cx: &mut Context<Self>) {
+        let commands = self.disasm.update(cx, |disasm, _| disasm.take_commands());
+        for command in commands {
+            match command {
+                Command::XrefsTo(addr) => self.show_xrefs(addr, true, cx),
+                Command::XrefsFrom(addr) => self.show_xrefs(addr, false, cx),
+                Command::Follow(addr) => self.jump_to(addr, cx),
+            }
+        }
+    }
+
+    /// `X` / `Ctrl+J`: list the xrefs of `addr` in IDA's window shape.
+    fn show_xrefs(&mut self, addr: Address, incoming: bool, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let entries = if incoming {
+            session.xrefs_to(addr).unwrap_or_default()
+        } else {
+            session.xrefs_from(addr).unwrap_or_default()
+        };
+        let rows: Vec<(u64, String)> = entries
+            .iter()
+            .map(|entry| {
+                let other = if incoming { entry.from } else { entry.to };
+                let arrow = if other.0 < addr.0 { '↑' } else { '↓' };
+                let kind = match entry.kind {
+                    recraft_analysis::XREF_CALL => 'p',
+                    recraft_analysis::XREF_JUMP => 'j',
+                    recraft_analysis::XREF_DATA => 'd',
+                    _ => '?',
+                };
+                (other.0, format!("{arrow}  {kind}"))
+            })
+            .collect();
+        let title = format!(
+            "{} {:016X}",
+            if incoming {
+                "交叉引用"
+            } else {
+                "引用出去"
+            },
+            addr.0
+        );
+        let count = rows.len();
+        self.disasm.update(cx, |disasm, cx| {
+            disasm.show_xrefs(format!("{title}（{count} 处）"), rows);
             cx.notify();
         });
     }

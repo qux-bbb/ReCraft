@@ -100,6 +100,10 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames += 1;
 
+        // Commands the listing view raised (X / Ctrl+J / follow) need the session.
+        self.workspace
+            .update(cx, |workspace, cx| workspace.handle_commands(cx));
+
         // Paging: the listing asks for the next page by setting `want_more`; only the
         // workspace can fetch it.
         let want_more = self.workspace.read(cx).disasm.read(cx).want_more();

@@ -194,11 +194,29 @@ pub fn demo_items() -> Vec<Item> {
         .collect()
 }
 
+/// Actions the view cannot perform itself because they need the session.
+/// The shell drains these after rendering (`Workspace::handle_commands`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Command {
+    XrefsTo(Address),
+    XrefsFrom(Address),
+    Follow(Address),
+}
+
+/// The cross-reference window IDA opens with `X` / `Ctrl+J`.
+pub struct XrefView {
+    pub title: String,
+    pub rows: Vec<(u64, String)>,
+    pub cursor: usize,
+}
+
 pub struct DisasmView {
     items: Vec<Item>,
     /// Cumulative height of the items before `i`; `prefix.len() == items.len() + 1`.
     prefix: Vec<f32>,
     scroll: f32,
+    /// Horizontal offset, `Shift+wheel` (IDA keeps columns aligned this way).
+    hscroll: f32,
     cursor: usize,
     anchor: Option<usize>,
     head: Option<usize>,
@@ -207,6 +225,10 @@ pub struct DisasmView {
     last_viewport_h: f32,
     /// Set when the last row on screen is near the end of the loaded window.
     want_more: bool,
+    /// Commands waiting for the shell (they need the session).
+    pending: Vec<Command>,
+    /// Open cross-reference window, if any.
+    xref: Option<XrefView>,
 }
 
 // Accessors are used by the tests and by the S3 session wiring.
@@ -218,6 +240,7 @@ impl DisasmView {
             items,
             prefix,
             scroll: 0.0,
+            hscroll: 0.0,
             cursor: 0,
             anchor: None,
             head: None,
@@ -225,6 +248,8 @@ impl DisasmView {
             status,
             last_viewport_h: 0.0,
             want_more: false,
+            pending: Vec::new(),
+            xref: None,
         }
     }
 
@@ -253,6 +278,28 @@ impl DisasmView {
     /// True when the bottom of the loaded window is on screen.
     pub fn want_more(&self) -> bool {
         self.want_more
+    }
+
+    /// Drain the actions that need the session (the shell calls this each frame).
+    pub fn take_commands(&mut self) -> Vec<Command> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Show the cross-reference window IDA opens with `X` / `Ctrl+J`.
+    pub fn show_xrefs(&mut self, title: String, rows: Vec<(u64, String)>) {
+        self.xref = Some(XrefView {
+            title,
+            rows,
+            cursor: 0,
+        });
+    }
+
+    pub fn has_xrefs(&self) -> bool {
+        self.xref.is_some()
+    }
+
+    pub fn cursor_addr(&self) -> Option<Address> {
+        self.items.get(self.cursor).map(|item| item.addr)
     }
 
     fn prefix_of(items: &[Item]) -> Vec<f32> {
@@ -363,6 +410,7 @@ impl Render for DisasmView {
         let first = self.first_visible();
         let mut y = self.prefix[first] - self.scroll;
         let selected = self.selected();
+        let hscroll = self.hscroll;
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last_drawn = first;
 
@@ -387,7 +435,8 @@ impl Render for DisasmView {
                 .test_support()
                 .absolute()
                 .top(px(y))
-                .left_0()
+                // `Shift+wheel` slides the columns under the fixed pane.
+                .left(px(-hscroll))
                 .w_full()
                 .h(px(h))
                 .bg(rgb(bg))
@@ -477,18 +526,67 @@ impl Render for DisasmView {
                     ScrollDelta::Lines(lines) => lines.y * ROW_H * 3.0,
                     ScrollDelta::Pixels(pixels) => pixels.y.as_f32(),
                 };
-                this.scroll_by(dy);
+                if event.modifiers.shift {
+                    this.hscroll = (this.hscroll - dy).max(0.0);
+                } else {
+                    this.scroll_by(dy);
+                }
                 cx.notify();
             }))
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
                     let command =
                         event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                    // The cross-reference window owns the keys while it is open.
+                    if this.xref.is_some() {
+                        match event.keystroke.key.as_str() {
+                            "escape" => {
+                                this.xref = None;
+                                cx.notify();
+                                return;
+                            }
+                            "down" => {
+                                if let Some(xref) = this.xref.as_mut() {
+                                    xref.cursor =
+                                        (xref.cursor + 1).min(xref.rows.len().saturating_sub(1));
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            "up" => {
+                                if let Some(xref) = this.xref.as_mut() {
+                                    xref.cursor = xref.cursor.saturating_sub(1);
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            "enter" => {
+                                if let Some(xref) = this.xref.take() {
+                                    if let Some((addr, _)) = xref.rows.get(xref.cursor) {
+                                        this.pending.push(Command::Follow(Address(*addr)));
+                                    }
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            _ => return,
+                        }
+                    }
                     match event.keystroke.key.as_str() {
                         "c" if command => {
                             let text = this.copy_text();
                             if !text.is_empty() {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        }
+                        "x" if !command => {
+                            if let Some(addr) = this.cursor_addr() {
+                                this.pending.push(Command::XrefsTo(addr));
+                            }
+                        }
+                        "j" if command => {
+                            if let Some(addr) = this.cursor_addr() {
+                                this.pending.push(Command::XrefsFrom(addr));
                             }
                         }
                         "down" => this.select(this.cursor + 1, event.keystroke.modifiers.shift),
@@ -531,11 +629,74 @@ impl Render for DisasmView {
                         if self.is_empty() {
                             "空"
                         } else {
-                            "Ctrl+C 复制 · 拖动选择"
+                            "X 引用 · Ctrl+J 引用出去 · Ctrl+C 复制 · 拖动选择 · Shift+滚轮横移"
                         }
                     )),
             )
+            // Cross-reference window (IDA's `xrefs to …` / `xrefs from …`).
+            .children(self.xref.as_ref().map(xref_panel))
     }
+}
+
+/// Render the cross-reference window as an overlay on the listing.
+fn xref_panel(xref: &XrefView) -> AnyElement {
+    let mut panel = div()
+        .absolute()
+        .right_2()
+        .top_2()
+        .w(px(560.0))
+        .max_h(px(420.0))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(0x1a1e24))
+        .border_1()
+        .border_color(rgb(0x333a45))
+        .rounded_md()
+        .text_size(px(12.0))
+        .font_family("Consolas")
+        .child(
+            div()
+                .h(px(24.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .border_b_1()
+                .border_color(rgb(0x262b33))
+                .text_color(rgb(0x40cde0))
+                .child(xref.title.clone()),
+        );
+    if xref.rows.is_empty() {
+        panel = panel.child(div().p_2().text_color(rgb(0x98a2b3)).child("没有引用"));
+    }
+    for (ix, (addr, text)) in xref.rows.iter().enumerate() {
+        let bg = if ix == xref.cursor {
+            rgb(0x264f78)
+        } else {
+            rgb(0x1a1e24)
+        };
+        panel = panel.child(
+            div()
+                .h(px(18.0))
+                .px_2()
+                .bg(bg)
+                .whitespace_nowrap()
+                .text_color(rgb(0xd4d4d4))
+                .child(format!("{addr:016X}  {text}")),
+        );
+    }
+    panel
+        .child(
+            div()
+                .h(px(20.0))
+                .px_2()
+                .border_t_1()
+                .border_color(rgb(0x262b33))
+                .text_size(px(11.0))
+                .text_color(rgb(0x98a2b3))
+                .child("↑↓ 选择 · Enter 跟随 · Esc 关闭"),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -595,6 +756,20 @@ mod tests {
             assert!(a <= 2 && b >= 6, "drag selected {a}..={b}");
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn x_raises_the_xref_command_for_the_cursor_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 2usize), cx);
+            window.press("x", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::XrefsTo(Address(0x1400_0008))]);
     }
 
     #[gpui_kit::test]
