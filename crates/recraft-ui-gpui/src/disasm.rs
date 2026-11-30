@@ -238,6 +238,44 @@ fn parse_addr(text: &str) -> Option<Address> {
     u64::from_str_radix(text, 16).ok().map(Address)
 }
 
+/// One entry of the `Ctrl+P` command palette.
+#[derive(Clone, Copy)]
+pub struct PaletteEntry {
+    pub label: &'static str,
+    pub hint: &'static str,
+}
+
+pub const PALETTE: [PaletteEntry; 6] = [
+    PaletteEntry { label: "跳转到地址", hint: "G" },
+    PaletteEntry { label: "重命名", hint: "N" },
+    PaletteEntry { label: "注释", hint: ";" },
+    PaletteEntry { label: "交叉引用", hint: "X" },
+    PaletteEntry { label: "引用出去", hint: "Ctrl+J" },
+    PaletteEntry { label: "复制选中行", hint: "Ctrl+C" },
+];
+
+/// `Ctrl+P` filter state.
+pub struct Palette {
+    pub filter: String,
+    pub cursor: usize,
+}
+
+impl Palette {
+    /// Indices of the entries whose label or hint contains the filter.
+    pub fn matches(&self) -> Vec<usize> {
+        let needle = self.filter.to_lowercase();
+        PALETTE
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                needle.is_empty()
+                    || entry.label.to_lowercase().contains(&needle)
+                    || entry.hint.to_lowercase().contains(&needle)
+            })
+            .map(|(ix, _)| ix)
+            .collect()
+    }
+}
 /// The cross-reference window IDA opens with `X` / `Ctrl+J`.
 pub struct XrefView {
     pub title: String,
@@ -266,6 +304,8 @@ pub struct DisasmView {
     xref: Option<XrefView>,
     /// Open quick-input bar (G / N / ;).
     prompt: Option<Prompt>,
+    /// Open Ctrl+P command palette.
+    palette: Option<Palette>,
 }
 
 // Accessors are used by the tests and by the S3 session wiring.
@@ -288,6 +328,7 @@ impl DisasmView {
             pending: Vec::new(),
             xref: None,
             prompt: None,
+            palette: None,
         }
     }
 
@@ -317,6 +358,49 @@ impl DisasmView {
     /// command palette).
     pub fn open_prompt(&mut self, kind: PromptKind, addr: Address, text: String) {
         self.prompt = Some(Prompt { kind, text, addr });
+    }
+
+    /// True when a quick-input bar is open (tests and the shell use this).
+    pub fn prompt_open(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    /// Run one command-palette entry by index into [`PALETTE`].
+    fn run_palette(&mut self, index: usize, cx: &mut Context<Self>) {
+        match index {
+            0 => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.open_prompt(PromptKind::Goto, addr, format!("{:016X}", addr.0));
+                }
+            }
+            1 => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.open_prompt(PromptKind::Rename, addr, String::new());
+                }
+            }
+            2 => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.open_prompt(PromptKind::Comment, addr, String::new());
+                }
+            }
+            3 => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending.push(Command::XrefsTo(addr));
+                }
+            }
+            4 => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending.push(Command::XrefsFrom(addr));
+                }
+            }
+            5 => {
+                let text = self.copy_text();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// True when the bottom of the loaded window is on screen.
@@ -581,6 +665,53 @@ impl Render for DisasmView {
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
                     let command =
                         event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                    // The command palette owns the keys while it is open.
+                    if this.palette.is_some() {
+                        match event.keystroke.key.as_str() {
+                            "escape" => this.palette = None,
+                            "enter" => {
+                                if let Some(palette) = this.palette.take() {
+                                    if let Some(ix) = palette.matches().get(palette.cursor).copied() {
+                                        this.run_palette(ix, cx);
+                                    }
+                                }
+                            }
+                            "down" => {
+                                if let Some(palette) = this.palette.as_mut() {
+                                    let count = palette.matches().len();
+                                    if count > 0 {
+                                        palette.cursor = (palette.cursor + 1).min(count - 1);
+                                    }
+                                }
+                            }
+                            "up" => {
+                                if let Some(palette) = this.palette.as_mut() {
+                                    palette.cursor = palette.cursor.saturating_sub(1);
+                                }
+                            }
+                            "backspace" => {
+                                if let Some(palette) = this.palette.as_mut() {
+                                    palette.filter.pop();
+                                    palette.cursor = 0;
+                                }
+                            }
+                            _ => {
+                                let typed = event
+                                    .keystroke
+                                    .key_char
+                                    .clone()
+                                    .unwrap_or_else(|| event.keystroke.key.clone());
+                                if typed.chars().count() == 1 {
+                                    if let Some(palette) = this.palette.as_mut() {
+                                        palette.filter.push_str(&typed);
+                                        palette.cursor = 0;
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
                     // The quick-input bar swallows every key while it is open.
                     if this.prompt.is_some() {
                         match event.keystroke.key.as_str() {
@@ -682,6 +813,9 @@ impl Render for DisasmView {
                             }
                         }
                         // IDA's `G` / `N` / `;`: open the quick-input bar.
+                        "p" if command => {
+                            this.palette = Some(Palette { filter: String::new(), cursor: 0 });
+                        }
                         "g" if !command => {
                             if let Some(addr) = this.cursor_addr() {
                                 this.prompt = Some(Prompt {
@@ -757,6 +891,8 @@ impl Render for DisasmView {
             .children(self.xref.as_ref().map(xref_panel))
             // Quick-input bar (G / N / ;).
             .children(self.prompt.as_ref().map(prompt_panel))
+            // Command palette (Ctrl+P).
+            .children(self.palette.as_ref().map(palette_panel))
     }
 }
 
@@ -910,6 +1046,23 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn ctrl_p_runs_the_filtered_command(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 1usize), cx);
+            window.press("ctrl-p", cx);
+            // "n" matches the 重命名 entry through its hint.
+            window.press("n", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let prompt_open = cx.update(|cx| view.read(cx).prompt_open());
+        assert!(prompt_open, "Enter should open the rename bar");
+    }
+
+    #[gpui_kit::test]
     fn ctrl_c_copies_the_selected_rows(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = open(cx);
@@ -976,5 +1129,72 @@ fn prompt_panel(prompt: &Prompt) -> AnyElement {
                         .child("Enter 确认 · Esc 取消"),
                 ),
         )
+        .into_any_element()
+}
+
+
+/// The command palette overlay (`Ctrl+P`).
+fn palette_panel(palette: &Palette) -> AnyElement {
+    let matches = palette.matches();
+    let filter = if palette.filter.is_empty() {
+        "输入命令…".to_owned()
+    } else {
+        palette.filter.clone()
+    };
+    let mut panel = div()
+        .w(px(420.0))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(0x1a1e24))
+        .border_1()
+        .border_color(rgb(0x333a45))
+        .rounded_md()
+        .text_size(px(12.5))
+        .child(
+            div()
+                .h(px(28.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(rgb(0x262b33))
+                .child(div().text_color(rgb(0x40cde0)).child(">"))
+                .child(
+                    div()
+                        .flex_1()
+                        .whitespace_nowrap()
+                        .text_color(rgb(0xe4e7eb))
+                        .child(filter),
+                ),
+        );
+    for (row, ix) in matches.iter().enumerate() {
+        let entry = PALETTE[*ix];
+        let bg = if row == palette.cursor {
+            rgb(0x264f78)
+        } else {
+            rgb(0x1a1e24)
+        };
+        panel = panel.child(
+            div()
+                .h(px(22.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .bg(bg)
+                .child(div().text_color(rgb(0xd4d4d4)).child(entry.label))
+                .child(div().text_color(rgb(0x98a2b3)).child(entry.hint)),
+        );
+    }
+    div()
+        .absolute()
+        .top(px(80.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(panel)
         .into_any_element()
 }

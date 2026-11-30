@@ -160,6 +160,24 @@ impl Render for PaneView {
                 workspace.strings.clone(),
                 self.workspace.clone(),
             ),
+            Pane::Imports => list_pane(
+                "list-imports",
+                "导入",
+                workspace.imports.clone(),
+                self.workspace.clone(),
+            ),
+            Pane::Exports => list_pane(
+                "list-exports",
+                "导出",
+                workspace.exports.clone(),
+                self.workspace.clone(),
+            ),
+            Pane::Output => text_pane(
+                "pane-output-lines",
+                "输出",
+                workspace.log.clone(),
+                self.workspace.clone(),
+            ),
             Pane::Segments => list_pane(
                 "list-segments",
                 "段",

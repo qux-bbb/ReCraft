@@ -34,6 +34,10 @@ pub struct Workspace {
     pub pseudo_title: String,
     /// Hex dump around the current anchor.
     pub hex: Rows,
+    pub imports: Rows,
+    pub exports: Rows,
+    /// Rolling action log (the Output pane).
+    pub log: Rows,
     pub status: String,
     session: Option<Session>,
     /// Strings the row walk resolves literals with.
@@ -63,6 +67,9 @@ impl Workspace {
             pseudo: Arc::new(Vec::new()),
             pseudo_title: String::new(),
             hex: Arc::new(Vec::new()),
+            imports: Arc::new(Vec::new()),
+            exports: Arc::new(Vec::new()),
+            log: Arc::new(Vec::new()),
             status: "示例数据".to_owned(),
             session: None,
             strings_hint: Vec::new(),
@@ -124,6 +131,40 @@ impl Workspace {
                 .collect(),
         );
         workspace.status = path.display().to_string();
+        // Imports / exports snapshots (the egui UI reads the same image tables).
+        {
+            let image = session.image();
+            let mut imports = Vec::new();
+            for module in &image.imports {
+                for function in &module.functions {
+                    let api = match (&function.name, function.ordinal) {
+                        (Some(name), _) if !name.is_empty() => name.clone(),
+                        (_, Some(ordinal)) => format!("#{ordinal}"),
+                        _ => continue,
+                    };
+                    imports.push((function.iat_va.0, format!("{}!{}", module.name, api)));
+                }
+            }
+            workspace.imports = Arc::new(imports);
+            workspace.exports = Arc::new(
+                image
+                    .exports
+                    .iter()
+                    .map(|export| {
+                        let name = export
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("#{}", export.ordinal));
+                        let target = image.image_base.0 + u64::from(export.rva);
+                        (
+                            target,
+                            format!("{name}  {}", export.forwarder.clone().unwrap_or_default()),
+                        )
+                    })
+                    .collect(),
+            );
+        }
+        workspace.push_log(format!("打开 {}", path.display()));
 
         let start = workspace
             .functions
@@ -173,15 +214,36 @@ impl Workspace {
         });
     }
 
+    /// Append one line to the Output pane (capped at 500 lines).
+    fn push_log(&mut self, text: String) {
+        let mut rows: Vec<(u64, String)> = (*self.log).clone();
+        let ix = rows.len() as u64;
+        rows.push((ix, text));
+        if rows.len() > 500 {
+            rows.remove(0);
+        }
+        self.log = Arc::new(rows);
+    }
+
     /// Drain the listing view's commands and execute them against the session.
     pub fn handle_commands(&mut self, cx: &mut Context<Self>) {
         let commands = self.disasm.update(cx, |disasm, _| disasm.take_commands());
         for command in commands {
             match command {
-                Command::XrefsTo(addr) => self.show_xrefs(addr, true, cx),
-                Command::XrefsFrom(addr) => self.show_xrefs(addr, false, cx),
-                Command::Follow(addr) | Command::Goto(addr) => self.jump_to(addr, cx),
+                Command::XrefsTo(addr) => {
+                    self.push_log(format!("交叉引用 {:016X}", addr.0));
+                    self.show_xrefs(addr, true, cx);
+                }
+                Command::XrefsFrom(addr) => {
+                    self.push_log(format!("引用出去 {:016X}", addr.0));
+                    self.show_xrefs(addr, false, cx);
+                }
+                Command::Follow(addr) | Command::Goto(addr) => {
+                    self.push_log(format!("跳转到 {:016X}", addr.0));
+                    self.jump_to(addr, cx);
+                }
                 Command::Rename(addr, name) => {
+                    self.push_log(format!("改名 {:016X} → {name}", addr.0));
                     self.edit(
                         cx,
                         recraft_core::Command::Rename {
@@ -191,6 +253,7 @@ impl Workspace {
                     );
                 }
                 Command::Comment(addr, text) => {
+                    self.push_log(format!("注释 {:016X}", addr.0));
                     self.edit(
                         cx,
                         recraft_core::Command::SetComment {
