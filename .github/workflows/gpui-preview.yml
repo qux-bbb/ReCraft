@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 ReCraft contributors
+#
+# gpui-kit preview build (ADR-016). Deliberately a separate workflow: the crate
+# lives in its own workspace and brings ~850 packages, so it must never sit on the
+# blocking path of ci.yml while egui is still the shipped UI.
+name: gpui-preview
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/recraft-ui-gpui/**'
+      - 'crates/recraft-core/**'
+      - '.github/workflows/gpui-preview.yml'
+  pull_request:
+    paths:
+      - 'crates/recraft-ui-gpui/**'
+      - '.github/workflows/gpui-preview.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build / test (Windows, preview)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/recraft-ui-gpui -> target
+      - name: build preview
+        run: cargo build --manifest-path crates/recraft-ui-gpui/Cargo.toml --locked
+      - name: test preview (headless UI regressions)
+        run: cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml --locked
+      - name: package preview
+        shell: pwsh
+        run: ./scripts/package-gpui.ps1 -NoBuild
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recraft-gpui-preview
+          path: dist/recraft-gpui-v*-windows-x64.zip
+          if-no-files-found: error

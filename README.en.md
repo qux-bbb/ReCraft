@@ -186,6 +186,36 @@ The build produces `target\debug\recraft.exe` (desktop GUI) and
 `target\debug\recraft-cli.exe` (command line; the cargo package names stay
 `recraft-ui` / `recraft-cli`).
 
+### gpui-kit preview (experimental, ADR-016)
+
+The UI is being ported from egui to [gpui-kit](https://gpui-kit.com/). Both
+builds coexist: `recraft.exe` is still the egui product, and the migration
+progress lives in
+[`docs/adr/ADR-016-gpui-kit-migration.md`](docs/adr/ADR-016-gpui-kit-migration.md).
+The preview is a separate workspace and stays out of the product workspace and
+CI:
+
+```powershell
+cargo build --manifest-path crates/recraft-ui-gpui/Cargo.toml
+.\crates\recraft-ui-gpui\target\debug\recraft-gpui.exe path\to\sample.rcraft
+```
+
+It already has: the disassembly listing (virtualized variable-height rows,
+per-token colouring, drag selection and `Ctrl+C`, `Shift+wheel` horizontal
+scroll), pseudo-C, functions/strings/names/segments/imports/exports/output
+panes, the xref window (`X` / `Ctrl+J`), `G`/`N`/`;` quick input, the `Ctrl+P`
+command palette, a graph view (layered layout, wheel pan, `Ctrl+wheel` zoom),
+hex, the AI sidebar and the MCP panel. Window size and language persist in
+`%LOCALAPPDATA%\ReCraft\gpui-state.json`. Pane titles are still Chinese and the
+dock layout is not persisted yet; both are tracked as ADR-016 S10 work.
+
+Package the preview without touching `dist/ReCraft-*` or the MSI:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-gpui.ps1
+```
+
+
 First import a binary from the command line (read-only commands such as `strings`,
 `funcs`, `decompile`, `search` or `callgraph` also accept a PE path directly and
 auto-analyze it into a temporary project):

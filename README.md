@@ -174,6 +174,30 @@ cargo run -p recraft-ui -- path\to\sample.rcraft
 构建产物是 `target\debug\recraft.exe`（图形界面）与 `target\debug\recraft-cli.exe`
 （命令行，cargo 包名仍为 `recraft-ui` / `recraft-cli`）。
 
+### gpui-kit 预览版（实验，ADR-016）
+
+界面正在从 egui 迁到 [gpui-kit](https://gpui-kit.com/)，两条线并存：`recraft.exe` 仍是 egui
+产品版，迁移进度见 [`docs/adr/ADR-016-gpui-kit-migration.md`](docs/adr/ADR-016-gpui-kit-migration.md)。
+预览版单独一个 workspace，不进入产品 workspace 的构建与 CI：
+
+```powershell
+cargo build --manifest-path crates/recraft-ui-gpui/Cargo.toml
+.\crates\recraft-ui-gpui\target\debug\recraft-gpui.exe path\to\sample.rcraft
+```
+
+预览版已具备：反汇编（虚拟化变高行、逐 token 着色、拖选/`Ctrl+C`、`Shift+滚轮`横移）、伪代码、
+函数/字符串/名称/段/导入/导出/输出面板、交叉引用窗口（`X` / `Ctrl+J`）、`G`/`N`/`;` 快速输入、
+`Ctrl+P` 命令面板、图形视图（分层布局、滚轮平移、`Ctrl+滚轮`缩放）、十六进制、AI 侧栏与 MCP 面板；
+窗口尺寸与语言记忆在 `%LOCALAPPDATA%\ReCraft\gpui-state.json`。面板标题仍是中文，dock 布局尚未
+持久化，这两项与默认 exe 的切换一并排在 ADR-016 的 S10。
+
+打包预览版（不触碰 `dist/ReCraft-*` 与 MSI）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-gpui.ps1
+```
+
+
 先在命令行导入二进制（`strings`、`funcs`、`decompile`、`search`、`callgraph` 等只读命令
 也接受 PE 路径，并自动分析到临时项目）：
 
