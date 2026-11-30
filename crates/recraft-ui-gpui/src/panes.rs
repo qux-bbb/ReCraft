@@ -78,22 +78,23 @@ impl Pane {
         }
     }
 
-    pub fn title(self) -> &'static str {
+    pub fn title(self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n::pick;
         match self {
-            Pane::View => "反汇编",
-            Pane::Pseudo => "伪代码",
-            Pane::Hex => "十六进制",
-            Pane::Functions => "函数",
-            Pane::Strings => "字符串",
-            Pane::Imports => "导入",
-            Pane::Exports => "导出",
-            Pane::Names => "名称",
-            Pane::Segments => "段",
-            Pane::Structs => "结构体",
-            Pane::GraphOverview => "图形概览",
-            Pane::Mcp => "MCP",
-            Pane::Ai => "AI 助手",
-            Pane::Output => "输出",
+            Pane::View => pick(lang, "反汇编", "Listing"),
+            Pane::Pseudo => pick(lang, "伪代码", "Pseudo-C"),
+            Pane::Hex => pick(lang, "十六进制", "Hex"),
+            Pane::Functions => pick(lang, "函数", "Functions"),
+            Pane::Strings => pick(lang, "字符串", "Strings"),
+            Pane::Imports => pick(lang, "导入", "Imports"),
+            Pane::Exports => pick(lang, "导出", "Exports"),
+            Pane::Names => pick(lang, "名称", "Names"),
+            Pane::Segments => pick(lang, "段", "Segments"),
+            Pane::Structs => pick(lang, "结构体", "Structs"),
+            Pane::GraphOverview => pick(lang, "图形概览", "Graph"),
+            Pane::Mcp => pick(lang, "MCP", "MCP"),
+            Pane::Ai => pick(lang, "AI 助手", "AI"),
+            Pane::Output => pick(lang, "输出", "Output"),
         }
     }
 }
@@ -102,15 +103,29 @@ pub struct PaneView {
     kind: Pane,
     workspace: Entity<Workspace>,
     focus: FocusHandle,
+    /// Language captured at construction; the dock label is fixed until relaunch.
+    lang: crate::i18n::Lang,
 }
 
 #[allow(dead_code)]
 impl PaneView {
     pub fn new(kind: Pane, workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        let lang = workspace.read(cx).lang;
+        Self::new_with_lang(kind, workspace, lang, cx)
+    }
+
+    /// Build a pane whose dock label matches a saved layout in `lang`.
+    pub fn new_with_lang(
+        kind: Pane,
+        workspace: Entity<Workspace>,
+        lang: crate::i18n::Lang,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             kind,
             workspace,
             focus: cx.focus_handle(),
+            lang,
         }
     }
 
@@ -124,14 +139,17 @@ impl BasePanel for PaneView {
     // panel name, so it has to be the display title. `Pane::key()` stays the stable
     // machine id. Known coupling: switching UI language renames saved layouts —
     // tracked as a follow-up (ADR-016 risk 4).
+    /// The dock renders this as the tab label and persists it as the panel name,
+    /// so it carries the language rather than a stable id: layouts written in one
+    /// language reload in that language (both names are registered).
     fn panel_name(&self) -> &'static str {
-        self.kind.title()
+        self.kind.title(self.lang)
     }
 }
 
 impl Panel for PaneView {
     fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        self.kind.title()
+        self.kind.title(self.lang)
     }
 }
 
@@ -218,7 +236,7 @@ impl Render for PaneView {
                 .p_4()
                 .text_size(px(13.0))
                 .text_color(rgb(0x98a2b3))
-                .child(format!("{} — gpui 迁移中", other.title()))
+                .child(format!("{} — gpui 迁移中", other.title(self.lang)))
                 .into_any_element(),
         }
     }

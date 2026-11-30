@@ -111,6 +111,8 @@ pub struct Workspace {
     /// Rolling action log (the Output pane).
     pub log: Rows,
     pub status: String,
+    /// UI language; pane tab labels read it through 	ab_name.
+    pub lang: crate::i18n::Lang,
     /// Project opened in this session (persisted for the next launch).
     pub last_project: Option<String>,
     /// GUI-hosted MCP server state.
@@ -151,6 +153,7 @@ impl Workspace {
             exports: Arc::new(Vec::new()),
             log: Arc::new(Vec::new()),
             status: "示例数据".to_owned(),
+            lang: crate::i18n::Lang::from_code(&crate::persist::load().lang.unwrap_or_default()),
             last_project: None,
             mcp: McpState::default(),
             ai: AiState {

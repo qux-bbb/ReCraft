@@ -21,7 +21,6 @@ pub struct Shell {
     saved: (f32, f32),
     /// Size already written to disk, so the first settled frame is persisted once.
     persisted: (f32, f32),
-    lang: crate::i18n::Lang,
     /// Keeps the layout subscription alive for the shell's lifetime.
     _dock_subscription: gpui_kit::Subscription,
 }
@@ -52,16 +51,21 @@ impl Shell {
         let mut registry: Vec<Pane> = Pane::all().to_vec();
         registry.push(Pane::Ai);
         registry.push(Pane::Mcp);
+        // Both languages are registered: a layout saved in English must reload in
+        // English even when the app now starts in Chinese.
         for pane in registry {
-            let ws = workspace.clone();
-            gpui_kit::component::dock::register_panel(
-                cx,
-                pane.title(),
-                move |_ctx, _window, cx| {
-                    let entity = cx.new(|cx| PaneView::new(pane, ws.clone(), cx));
-                    gpui_kit::component::dock::panel_handle(entity)
-                },
-            );
+            for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+                let ws = workspace.clone();
+                gpui_kit::component::dock::register_panel(
+                    cx,
+                    pane.title(lang),
+                    move |_ctx, _window, cx| {
+                        let entity =
+                            cx.new(|cx| PaneView::new_with_lang(pane, ws.clone(), lang, cx));
+                        gpui_kit::component::dock::panel_handle(entity)
+                    },
+                );
+            }
         }
 
         let view = make(Pane::View, workspace.clone(), cx);
@@ -159,7 +163,6 @@ impl Shell {
             frames: 0,
             saved: (0.0, 0.0),
             persisted: (0.0, 0.0),
-            lang: crate::i18n::Lang::from_code(&saved_state.lang.clone().unwrap_or_default()),
             _dock_subscription: dock_subscription,
         }
     }
@@ -177,7 +180,7 @@ impl Shell {
             height,
             graph_zoom: workspace.graph_view.zoom,
             last_project: workspace.last_project.clone(),
-            lang: Some(self.lang.code().to_owned()),
+            lang: Some(workspace.lang.code().to_owned()),
             dock,
         });
     }
@@ -234,6 +237,7 @@ impl Render for Shell {
         }
 
         let status = self.workspace.read(cx).status.clone();
+        let lang = self.workspace.read(cx).lang;
         div()
             .size_full()
             .flex()
@@ -242,7 +246,7 @@ impl Render for Shell {
             .text_color(rgb(TEXT))
             .child(self.menu_bar(cx))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
-            .child(self.status_bar(status))
+            .child(self.status_bar(status, lang))
     }
 }
 
@@ -250,7 +254,7 @@ impl Shell {
     /// Menu bar plus the 中/EN language toggle (the rest of the menus are still
     /// labels; the command palette carries the actions).
     fn menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let lang = self.lang;
+        let lang = self.workspace.read(cx).lang;
         let toggle = crate::i18n::pick(lang, "EN", "中");
         div()
             .h(px(34.0))
@@ -277,7 +281,10 @@ impl Shell {
                     .text_color(rgb(ACCENT))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, _window, cx| {
-                        this.lang = this.lang.other();
+                        this.workspace.update(cx, |workspace, cx| {
+                            workspace.lang = workspace.lang.other();
+                            cx.notify();
+                        });
                         this.persist_now(cx);
                         cx.notify();
                     }))
@@ -285,8 +292,7 @@ impl Shell {
             )
     }
 
-    fn status_bar(&self, source: String) -> impl IntoElement {
-        let lang = self.lang;
+    fn status_bar(&self, source: String, lang: crate::i18n::Lang) -> impl IntoElement {
         div()
             .h(px(24.0))
             .flex()
