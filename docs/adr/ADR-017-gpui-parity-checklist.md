@@ -12,7 +12,7 @@
 | # | 项 | egui 版 | gpui 版 | 验收方式 |
 |---|---|---|---|---|
 | A1 | 列表过滤框（字符串/名称/导入/导出/函数，substring） | ✅ | ✅ | 测试 `list_filter_narrows_rows_and_clears`；截图 `spike/gpui-filter.png`（字符串面板过滤 `dll` 只剩 DLL 相关项） |
-| A2 | 菜单里的面板导航（搜索菜单 → 字符串/名称/导入/导出） | ✅ | ❌ | 点击后对应面板置前 |
+| A2 | 菜单里的面板导航 | ✅ | ✅ | 菜单栏「视图」现在可点，下拉列出 14 个面板（含 AI/MCP），点一条即聚焦并关闭菜单（复用 D5 的 `focus_pane`）；测试 `view_menu_lists_the_panes_and_focuses_one` |
 | A3 | 反汇编跳转（`G`） | ✅ | ✅ | 已有测试 `g_prefills_...` |
 | A4 | 交叉引用窗口的类型过滤与双向切换 | ✅ | ✅ | 双向已有（`X`/`Ctrl+J`）；窗口内按 `1`/`2`/`3` 只看调用/跳转/数据，`0` 恢复全部，Enter 跟随过滤后的当前行；测试 `xref_kind_filter_narrows_the_rows` |
 

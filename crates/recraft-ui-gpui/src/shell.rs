@@ -27,6 +27,8 @@ pub struct Shell {
     pub last_focused: Option<Pane>,
     /// Recent-projects menu open?
     pub recent_open: bool,
+    /// Panel-navigation menu open (View menu).
+    pub view_menu_open: bool,
     /// Cached recent projects (newest first).
     pub recent: Vec<String>,
     /// Keeps the layout subscription alive for the shell's lifetime.
@@ -180,6 +182,7 @@ impl Shell {
             focus: cx.focus_handle(),
             last_focused: None,
             recent_open: false,
+            view_menu_open: false,
             recent: saved_state.recent.clone(),
             persisted: (0.0, 0.0),
             _dock_subscription: dock_subscription,
@@ -368,6 +371,45 @@ impl Render for Shell {
         }
 
         let status = self.workspace.read(cx).status.clone();
+        let lang = self.workspace.read(cx).lang;
+        let view_menu = if self.view_menu_open {
+            let mut panes: Vec<Pane> = Pane::all().to_vec();
+            panes.push(Pane::Ai);
+            panes.push(Pane::Mcp);
+            let mut list = div()
+                .absolute()
+                .top(px(38.0))
+                .left(px(96.0))
+                .w(px(220.0))
+                .flex()
+                .flex_col()
+                .bg(rgb(surface_1()))
+                .border_1()
+                .border_color(rgb(border()))
+                .rounded_sm()
+                .text_size(px(11.5))
+                .text_color(rgb(text()));
+            for (index, kind) in panes.into_iter().enumerate() {
+                list = list.child(
+                    div()
+                        .id(("view-item", index))
+                        .test_support()
+                        .h(px(22.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _event, window, cx| {
+                            this.view_menu_open = false;
+                            this.focus_pane(kind, window, cx);
+                        }))
+                        .child(kind.title(lang)),
+                );
+            }
+            list
+        } else {
+            div()
+        };
         let recent_menu =
             if self.recent_open {
                 let mut list = div()
@@ -452,6 +494,7 @@ impl Render for Shell {
             .child(self.menu_bar(cx))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
             .child(self.status_bar(status, lang))
+            .child(view_menu)
             .child(recent_menu)
     }
 }
@@ -473,7 +516,25 @@ impl Shell {
             .border_color(rgb(border()))
             .text_size(px(13.0))
             .children(
-                crate::i18n::menus(lang).map(|label| div().child(label).text_color(rgb(text()))),
+                crate::i18n::menus(lang)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, label)| {
+                        let item = div().child(label).text_color(rgb(text()));
+                        if index == 2 {
+                            // The View menu lists the panes (a la IDA "Open subviews").
+                            item.id("view-menu")
+                                .test_support()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                    this.view_menu_open = !this.view_menu_open;
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        } else {
+                            item.into_any_element()
+                        }
+                    }),
             )
             .child(
                 div()
@@ -725,6 +786,30 @@ mod tests {
         serde_json::to_string(&state).expect("dock state json")
     }
 
+    #[gpui_kit::test]
+    fn view_menu_lists_the_panes_and_focuses_one(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("view-menu", cx);
+        })
+        .unwrap();
+        assert!(cx.update(|cx| shell.read(cx).view_menu_open));
+        // Pick the third entry (Hex is not there; just ensure the menu closes and
+        // a pane gets focused).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("view-item", 4usize), cx);
+        })
+        .unwrap();
+        let (open, focused) = cx.update(|cx| {
+            let shell = shell.read(cx);
+            (shell.view_menu_open, shell.last_focused)
+        });
+        assert!(!open, "the menu closes after a pick");
+        assert!(focused.is_some(), "a pane should be focused");
+    }
     #[gpui_kit::test]
     fn recent_menu_toggles_and_lists_entries(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
