@@ -25,6 +25,9 @@ pub struct AppState {
     /// "dark" or "light".
     #[serde(default)]
     pub theme: Option<String>,
+    /// Recently opened projects, newest first (capped at [`RECENT_MAX`]).
+    #[serde(default)]
+    pub recent: Vec<String>,
     /// Dock tree (DockArea::dump) as JSON, restored through the panel registry.
     #[serde(default)]
     pub dock: Option<serde_json::Value>,
@@ -39,6 +42,7 @@ impl Default for AppState {
             last_project: None,
             lang: None,
             theme: None,
+            recent: Vec::new(),
             dock: None,
         }
     }
@@ -67,5 +71,33 @@ pub fn save(state: &AppState) {
     }
     if let Ok(text) = serde_json::to_string_pretty(state) {
         let _ = std::fs::write(path, text);
+    }
+}
+
+/// How many recent projects are remembered.
+pub const RECENT_MAX: usize = 8;
+
+/// Newest-first recent list: dedupe by path, cap at [`RECENT_MAX`].
+pub fn push_recent(recent: &mut Vec<String>, path: &str) {
+    recent.retain(|entry| entry != path);
+    recent.insert(0, path.to_owned());
+    recent.truncate(RECENT_MAX);
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_list_dedupes_and_caps() {
+        let mut recent = Vec::new();
+        push_recent(&mut recent, "a");
+        push_recent(&mut recent, "b");
+        push_recent(&mut recent, "a");
+        assert_eq!(recent, vec!["a", "b"]);
+        for index in 0..12 {
+            push_recent(&mut recent, &format!("p{index}"));
+        }
+        assert_eq!(recent.len(), RECENT_MAX);
+        assert_eq!(recent[0], "p11");
     }
 }

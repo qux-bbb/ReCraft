@@ -21,7 +21,7 @@
 | # | 项 | egui 版 | gpui 版 | 验收方式 |
 |---|---|---|---|---|
 | B1 | 后退 / 前进（`Back`/`Forward`） | ✅ | ✅ | 测试 `history_records_jumps_and_steps_both_ways`（三次跳转→后退两次→前进一次→新跳转截断前向）+ `escape_raises_the_back_command`；`Esc` 后退，命令面板有「后退/前进」 |
-| B2 | 最近文件列表 | ✅ | ❌ | 打开两个工程后重启，菜单列出两者 |
+| B2 | 最近文件列表 | ✅ | ✅ | 打开工程时写入 `gpui-state.json` 的 `recent`（去重、最多 8 条）；菜单栏「最近」弹出列表，点条目走 `load_project`；测试 `recent_list_dedupes_and_caps`、`recent_menu_toggles_and_lists_entries` |
 
 ### C. 编辑与写回
 

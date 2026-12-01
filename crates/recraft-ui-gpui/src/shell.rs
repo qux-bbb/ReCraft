@@ -25,6 +25,10 @@ pub struct Shell {
     focus: gpui_kit::FocusHandle,
     /// Last pane a shortcut asked for (tests and debugging).
     pub last_focused: Option<Pane>,
+    /// Recent-projects menu open?
+    pub recent_open: bool,
+    /// Cached recent projects (newest first).
+    pub recent: Vec<String>,
     /// Keeps the layout subscription alive for the shell's lifetime.
     _dock_subscription: gpui_kit::Subscription,
 }
@@ -175,6 +179,8 @@ impl Shell {
             saved: (0.0, 0.0),
             focus: cx.focus_handle(),
             last_focused: None,
+            recent_open: false,
+            recent: saved_state.recent.clone(),
             persisted: (0.0, 0.0),
             _dock_subscription: dock_subscription,
         }
@@ -261,9 +267,12 @@ impl Shell {
         self.workspace = workspace;
         self.panes = panes;
         match &path {
-            Some(path) => self.workspace.update(cx, |workspace, _| {
-                workspace.last_project = Some(path.display().to_string())
-            }),
+            Some(path) => {
+                let text = path.display().to_string();
+                crate::persist::push_recent(&mut self.recent, &text);
+                self.workspace
+                    .update(cx, |workspace, _| workspace.last_project = Some(text));
+            }
             None => self
                 .workspace
                 .update(cx, |workspace, _| workspace.last_project = None),
@@ -295,6 +304,7 @@ impl Shell {
             last_project: workspace.last_project.clone(),
             lang: Some(workspace.lang.code().to_owned()),
             theme: Some(crate::theme::theme().code().to_owned()),
+            recent: self.recent.clone(),
             dock,
         });
     }
@@ -356,6 +366,54 @@ impl Render for Shell {
         }
 
         let status = self.workspace.read(cx).status.clone();
+        let recent_menu =
+            if self.recent_open {
+                let mut list = div()
+                    .absolute()
+                    .top(px(38.0))
+                    .right(px(8.0))
+                    .w(px(360.0))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(surface_1()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .rounded_sm()
+                    .text_size(px(11.5))
+                    .text_color(rgb(text()));
+                if self.recent.is_empty() {
+                    list = list.child(div().p_2().text_color(rgb(muted())).child(
+                        crate::i18n::pick(
+                            self.workspace.read(cx).lang,
+                            "还没有打开过工程",
+                            "No recent projects",
+                        ),
+                    ));
+                }
+                for (index, entry) in self.recent.clone().into_iter().enumerate() {
+                    let path = std::path::PathBuf::from(entry.clone());
+                    list = list.child(
+                        div()
+                            .id(("recent-item", index))
+                            .test_support()
+                            .h(px(22.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.recent_open = false;
+                                this.load_project(Some(path.clone()), window, cx);
+                            }))
+                            .child(entry),
+                    );
+                }
+                list
+            } else {
+                div()
+            };
         let lang = self.workspace.read(cx).lang;
         let focus = self.focus.clone();
         div()
@@ -392,6 +450,7 @@ impl Render for Shell {
             .child(self.menu_bar(cx))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
             .child(self.status_bar(status, lang))
+            .child(recent_menu)
     }
 }
 
@@ -416,9 +475,26 @@ impl Shell {
             )
             .child(
                 div()
-                    .id("theme-toggle")
+                    .id("recent-toggle")
                     .test_support()
                     .ml_auto()
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .text_color(rgb(muted()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _window, cx| {
+                        this.recent_open = !this.recent_open;
+                        cx.notify();
+                    }))
+                    .child(crate::i18n::pick(lang, "最近", "Recent")),
+            )
+            .child(
+                div()
+                    .id("theme-toggle")
+                    .test_support()
+                    .ml_2()
                     .px_2()
                     .rounded_sm()
                     .border_1()
@@ -647,6 +723,23 @@ mod tests {
         serde_json::to_string(&state).expect("dock state json")
     }
 
+    #[gpui_kit::test]
+    fn recent_menu_toggles_and_lists_entries(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update(|cx| {
+            shell.update(cx, |shell, _| {
+                shell.recent = vec!["C:/demo/a.rcraft".to_owned(), "C:/demo/b.rcraft".to_owned()];
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("recent-toggle", cx);
+        })
+        .unwrap();
+        assert!(cx.update(|cx| shell.read(cx).recent_open));
+        assert_eq!(cx.update(|cx| shell.read(cx).recent.len()), 2);
+    }
     #[gpui_kit::test]
     fn theme_toggle_switches_the_palette(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
