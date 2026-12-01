@@ -1004,7 +1004,8 @@ impl Workspace {
                     let len = function.end.0.saturating_sub(function.start.0);
                     (
                         function.start.0,
-                        format!("{label:<26} {segment:<8} {offset:#08x} {len:#08x}"),
+                        // Compact so the four columns fit a 380px pane: name, seg+off, len.
+                        format!("{label} {segment}+{offset:x} {len:x}"),
                     )
                 })
                 .collect(),
@@ -1734,7 +1735,8 @@ fn function_rows(session: &Session) -> Vec<(u64, String)> {
             let len = function.end.0.saturating_sub(function.start.0);
             (
                 function.start.0,
-                format!("{label:<26} {segment:<8} {offset:#08x} {len:#08x}"),
+                // Compact so the four columns fit a 380px pane: name, seg+off, len.
+                format!("{label} {segment}+{offset:x} {len:x}"),
             )
         })
         .collect()

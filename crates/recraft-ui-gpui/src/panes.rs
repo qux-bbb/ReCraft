@@ -434,6 +434,8 @@ fn list_pane(
     rows: Arc<Vec<(u64, String)>>,
     workspace: Entity<Workspace>,
 ) -> AnyElement {
+    // IDA's function window has no address column: name/segment/offset/length.
+    let show_addr = id != "list-functions";
     if rows.is_empty() {
         return div()
             .size_full()
@@ -482,13 +484,15 @@ fn list_pane(
                                     workspace.jump_to(recraft_common::Address(addr), cx)
                                 });
                             })
-                            .child(
-                                div()
-                                    .w(px(150.0))
-                                    .flex_none()
-                                    .text_color(rgb(0x7f7f7f))
-                                    .child(format!("{addr:016X}")),
-                            )
+                            .when(show_addr, |row| {
+                                row.child(
+                                    div()
+                                        .w(px(132.0))
+                                        .flex_none()
+                                        .text_color(rgb(0x7f7f7f))
+                                        .child(format!("{addr:016X}")),
+                                )
+                            })
                             .child(
                                 div()
                                     .flex_1()

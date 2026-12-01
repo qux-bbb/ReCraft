@@ -103,7 +103,7 @@ impl Shell {
         // IDA-like default workspace: tool column left, documents centre with the
         // output pane underneath, decompiler and hex on the right.
         let left = DockLayout::v_split()
-            .child(DockLayout::tabs().panel(functions), Some(px(320.0)))
+            .child(DockLayout::tabs().panel(functions), Some(px(390.0)))
             .child(
                 if std::env::var("RECRAFT_GPUI_STRUCTS").is_ok() {
                     DockLayout::tabs()
@@ -772,6 +772,27 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowHandle, WindowOptions, size};
 
+    fn open_shell_with(
+        cx: &mut TestAppContext,
+        initial: Option<std::path::PathBuf>,
+    ) -> (WindowHandle<Root>, Entity<Shell>) {
+        cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(1400.0), px(900.0)),
+            };
+            let (window, content) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Shell::new_with(window, cx, initial.clone())),
+            )
+            .expect("open shell window");
+            (window.downcast::<Root>().expect("Root"), content)
+        })
+    }
     fn open_shell(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shell>) {
         cx.update(|cx| {
             let bounds = Bounds {
@@ -857,6 +878,34 @@ mod tests {
                 crate::theme::ThemeKind::Dark => crate::theme::LIGHT.surface_0,
                 crate::theme::ThemeKind::Light => crate::theme::DARK.surface_0,
             }
+        );
+    }
+    #[gpui_kit::test]
+    #[ignore]
+    fn function_rows_carry_segment_offset_and_length(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Tests run with the crate as CWD, so anchor at the repo root.
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/w3-notepad.rcraft");
+        let (handle, shell) = open_shell_with(cx, Some(path));
+        // The project opens asynchronously; let the spawned task finish.
+        cx.update(|cx| cx.background_executor().run_until_parked());
+        for _ in 0..8 {
+            cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+        }
+        let rows = cx.update(|cx| shell.read(cx).workspace.read(cx).functions.clone());
+        assert!(!rows.is_empty(), "the project should have functions");
+        let text = &rows[0].1;
+        println!("row0 = {text:?}");
+        // name + "seg+offset" + "length"
+        assert!(
+            text.split_whitespace().count() >= 3,
+            "expected name/segment/length, got {text:?}"
+        );
+        assert!(
+            text.contains(".text+"),
+            "expected segment+offset, got {text:?}"
         );
     }
     #[gpui_kit::test]
