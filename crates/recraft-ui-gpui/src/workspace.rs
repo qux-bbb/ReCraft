@@ -54,6 +54,8 @@ pub struct AiState {
     pub status: String,
     pub focus: gpui_kit::FocusHandle,
     events: Option<std::sync::mpsc::Receiver<AiEvent>>,
+    /// Question channel to the persistent worker (keeps the history).
+    questions: Option<std::sync::mpsc::Sender<String>>,
 }
 /// GUI-hosted MCP server (S8): bind, token and the shutdown flag.
 pub struct McpState {
@@ -254,6 +256,7 @@ impl Workspace {
                 status: "AI：设置 RECRAFT_AI_* 或 ai-settings.json 后可用".to_owned(),
                 focus: cx.focus_handle(),
                 events: None,
+                questions: None,
             },
             session: None,
             strings_hint: Vec::new(),
@@ -517,31 +520,19 @@ impl Workspace {
         });
         self.ai.busy = true;
         self.ai.status = "思考中…".to_owned();
-        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
-        self.ai.events = Some(rx);
-        std::thread::spawn(move || {
-            let result = (|| -> Result<String, String> {
-                let mut session =
-                    Session::open(&project).map_err(|error| format!("打开工程失败：{error}"))?;
-                let settings = recraft_ai::ProviderSettings::load();
-                let mut on_event = |event: recraft_ai::AgentEvent| {
-                    let mapped = match event {
-                        recraft_ai::AgentEvent::Delta(text) => AiEvent::Delta(text),
-                        recraft_ai::AgentEvent::Tool { name, arguments } => {
-                            AiEvent::Tool(format!("{name} {arguments}"))
-                        }
-                        recraft_ai::AgentEvent::Answer(answer) => AiEvent::Answer(answer),
-                        _ => return,
-                    };
-                    let _ = tx.send(mapped);
-                };
-                recraft_ai::run_agent(&mut session, &settings, &question, 4, &mut on_event)
-                    .map_err(|error| format!("{error}"))
-            })();
-            if let Err(error) = result {
-                let _ = tx.send(AiEvent::Error(error));
+        // A persistent worker keeps the conversation history across questions.
+        let question_tx = match &self.ai.questions {
+            Some(tx) => tx.clone(),
+            None => {
+                let (question_tx, question_rx) = std::sync::mpsc::channel::<String>();
+                let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+                self.ai.events = Some(rx);
+                crate::workspace::spawn_ai_worker(project.clone(), question_rx, tx);
+                self.ai.questions = Some(question_tx.clone());
+                question_tx
             }
-        });
+        };
+        let _ = question_tx.send(question);
         cx.notify();
     }
 
@@ -1414,4 +1405,47 @@ fn sync_pseudo(
     cx: &mut Context<Workspace>,
 ) {
     view.update(cx, |view, cx| view.replace(rows, title, cx));
+}
+
+/// The AI worker: owns its own `Session` and the running conversation history.
+fn spawn_ai_worker(
+    project: std::path::PathBuf,
+    questions: std::sync::mpsc::Receiver<String>,
+    events: std::sync::mpsc::Sender<AiEvent>,
+) {
+    std::thread::spawn(move || {
+        let mut session = match Session::open(&project) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = events.send(AiEvent::Error(format!("打开工程失败：{error}")));
+                return;
+            }
+        };
+        let settings = recraft_ai::ProviderSettings::load();
+        let mut history = Vec::new();
+        while let Ok(question) = questions.recv() {
+            let mut provider = recraft_ai::provider_from_settings(&settings);
+            let mut on_event = |event: recraft_ai::AgentEvent| {
+                let mapped = match event {
+                    recraft_ai::AgentEvent::Delta(text) => AiEvent::Delta(text),
+                    recraft_ai::AgentEvent::Tool { name, arguments } => {
+                        AiEvent::Tool(format!("{name} {arguments}"))
+                    }
+                    recraft_ai::AgentEvent::Answer(answer) => AiEvent::Answer(answer),
+                    _ => return,
+                };
+                let _ = events.send(mapped);
+            };
+            if let Err(error) = recraft_ai::run_agent_with_history(
+                &mut session,
+                provider.as_mut(),
+                &mut history,
+                &question,
+                4,
+                &mut on_event,
+            ) {
+                let _ = events.send(AiEvent::Error(format!("{error}")));
+            }
+        }
+    });
 }
