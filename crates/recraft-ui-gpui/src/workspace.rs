@@ -284,17 +284,7 @@ impl Workspace {
         };
 
         workspace.strings_hint = read_strings(&session);
-        workspace.functions = Arc::new(
-            session
-                .functions_named()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(function, name)| {
-                    let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
-                    (function.start.0, label)
-                })
-                .collect(),
-        );
+        workspace.functions = Arc::new(function_rows(&session));
         workspace.names = Arc::new(
             session
                 .names()
@@ -771,17 +761,7 @@ impl Workspace {
                 return;
             }
             // A rename changes both the name and the function list.
-            self.functions = Arc::new(
-                session
-                    .functions_named()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(function, name)| {
-                        let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
-                        (function.start.0, label)
-                    })
-                    .collect(),
-            );
+            self.functions = Arc::new(function_rows(session));
             self.names = Arc::new(
                 session
                     .names()
@@ -969,17 +949,7 @@ impl Workspace {
     /// Re-read the name tables, then the anchor window (after an edit).
     fn refresh_after_edit(&mut self, cx: &mut Context<Self>) {
         if let Some(session) = self.session.as_mut() {
-            self.functions = Arc::new(
-                session
-                    .functions_named()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(function, name)| {
-                        let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
-                        (function.start.0, label)
-                    })
-                    .collect(),
-            );
+            self.functions = Arc::new(function_rows(session));
             self.names = Arc::new(
                 session
                     .names()
@@ -1021,6 +991,7 @@ impl Workspace {
     /// Refresh the side-pane snapshots (names and functions change with renames).
     #[allow(dead_code)] // used by the S7 persistence path
     fn refresh_lists(&mut self, session: &mut Session) {
+        let segments = session.segments().to_vec();
         self.functions = Arc::new(
             session
                 .functions_named()
@@ -1028,7 +999,13 @@ impl Workspace {
                 .into_iter()
                 .map(|(function, name)| {
                     let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
-                    (function.start.0, label)
+                    // IDA columns: name, segment, offset inside it, length.
+                    let (segment, offset) = segment_of(&segments, function.start.0);
+                    let len = function.end.0.saturating_sub(function.start.0);
+                    (
+                        function.start.0,
+                        format!("{label:<26} {segment:<8} {offset:#08x} {len:#08x}"),
+                    )
                 })
                 .collect(),
         );
@@ -1732,4 +1709,33 @@ pub fn edit_struct_field(draft: &mut StructDraft, typed: Option<&str>, backspace
     } else if let Some(text) = typed {
         slot.push_str(text);
     }
+}
+
+/// Segment name and in-segment offset for `addr` (``("?", 0)`` when unmapped).
+fn segment_of(segments: &[recraft_core::Segment], addr: u64) -> (String, u64) {
+    for segment in segments {
+        if addr >= segment.range.start.0 && addr < segment.range.end.0 {
+            return (segment.name.clone(), addr - segment.range.start.0);
+        }
+    }
+    ("?".to_owned(), 0)
+}
+
+/// IDA-style function rows: name, segment, offset inside it, length.
+fn function_rows(session: &Session) -> Vec<(u64, String)> {
+    let segments = session.segments().to_vec();
+    session
+        .functions_named()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(function, name)| {
+            let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
+            let (segment, offset) = segment_of(&segments, function.start.0);
+            let len = function.end.0.saturating_sub(function.start.0);
+            (
+                function.start.0,
+                format!("{label:<26} {segment:<8} {offset:#08x} {len:#08x}"),
+            )
+        })
+        .collect()
 }
