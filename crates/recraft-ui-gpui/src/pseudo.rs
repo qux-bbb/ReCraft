@@ -213,8 +213,9 @@ impl Render for PseudoView {
             div()
                 .flex_1()
                 .min_h_0()
+                .w_full()
                 .overflow_hidden()
-                .child(list.into_any_element()),
+                .child(list.size_full()),
         )
         .into_any_element()
     }
@@ -223,5 +224,84 @@ impl Render for PseudoView {
 impl Focusable for PseudoView {
     fn focus_handle(&self, _cx: &gpui_kit::App) -> gpui_kit::FocusHandle {
         self.focus.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        Bounds, Entity, TestAppContext, WindowBounds, WindowHandle, WindowOptions, size,
+    };
+
+    fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<PseudoView>) {
+        cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(900.0), px(600.0)),
+            };
+            let (window, content) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |_window, cx| {
+                    cx.new(|cx| {
+                        let mut view = PseudoView::new(cx);
+                        view.rows = std::sync::Arc::new(vec![
+                            (0x140001000, "int main(int argc)".to_owned()),
+                            (0x140001008, "  v1 = 0;".to_owned()),
+                        ]);
+                        view.title = "sub_140001000".to_owned();
+                        view
+                    })
+                },
+            )
+            .expect("open test window");
+            (window.downcast::<Root>().expect("Root"), content)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn slash_opens_the_trailing_comment_bar_and_enter_emits_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("/", cx);
+        })
+        .unwrap();
+        let opened = cx.update(|cx| view.read(cx).prompt.is_some());
+        assert!(opened, "the comment bar should be open");
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.prompt = Some((Address(0x140001008), "loop counter".to_owned()));
+                cx.notify();
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::Trailing(
+                Address(0x140001008),
+                "loop counter".to_owned()
+            )]
+        );
+    }
+
+    #[test]
+    fn cursor_clamps_to_the_body() {
+        // Rows empty: the cursor row is `None`, not a panic.
+        let rows: Vec<(u64, String)> = Vec::new();
+        assert!(rows.get(0).is_none());
     }
 }

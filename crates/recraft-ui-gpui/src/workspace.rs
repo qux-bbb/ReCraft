@@ -317,12 +317,6 @@ impl Workspace {
             );
         }
         workspace.push_log(format!("打开 {}", path.display()));
-        sync_pseudo(
-            &workspace.pseudo_view,
-            workspace.pseudo.clone(),
-            workspace.pseudo_title.clone(),
-            cx,
-        );
         // Screenshot hook: prefill the strings filter to show the bar in action.
         if let Ok(filter) = std::env::var("RECRAFT_GPUI_FILTER") {
             workspace.filters.insert("pane_strings", filter);
@@ -359,6 +353,12 @@ impl Workspace {
             disasm.replace(items, status);
             cx.notify();
         });
+        sync_pseudo(
+            &workspace.pseudo_view,
+            workspace.pseudo.clone(),
+            workspace.pseudo_title.clone(),
+            cx,
+        );
         // Screenshot hook: show the cross-reference window for the first row.
         if std::env::var("RECRAFT_GPUI_XREF").is_ok() {
             workspace.show_xrefs(start, true, cx);
