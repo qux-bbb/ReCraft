@@ -171,6 +171,11 @@ impl Workspace {
         }
     }
 
+    /// Whether a project is mounted (used by tests and the close-project path).
+    pub fn has_session(&self) -> bool {
+        self.session.is_some()
+    }
+
     /// Flattened structs rows: one header per struct, one row per field.
     pub fn struct_rows(&self) -> Arc<Vec<(u64, String)>> {
         let mut rows = Vec::new();

@@ -26,16 +26,24 @@ pub struct Shell {
 }
 
 impl Shell {
+    /// Production entry: the first CLI argument is the project to open.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial = std::env::args().nth(1).map(std::path::PathBuf::from);
+        Self::new_with(window, cx, initial)
+    }
+
+    /// Test/entry variant with an explicit project (no CLI parsing).
+    pub fn new_with(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial: Option<std::path::PathBuf>,
+    ) -> Self {
         let (area, skin) = DockSkin::dock_area("recraft-workspace", None, window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
 
         // S3: the workspace owns the session; the default pane is its listing.
-        let workspace = match std::env::args().nth(1) {
-            Some(path) => {
-                let path = std::path::PathBuf::from(path);
-                cx.new(|cx| Workspace::open(&path, cx))
-            }
+        let workspace = match initial {
+            Some(path) => cx.new(|cx| Workspace::open(&path, cx)),
             None => cx.new(Workspace::demo),
         };
 
@@ -514,4 +522,77 @@ fn layout_from_panes(panes: &[(Pane, Entity<PaneView>)]) -> DockLayout {
         .child(left, Some(px(300.0)))
         .child(center, None)
         .child(right, Some(px(420.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowHandle, WindowOptions, size};
+
+    fn open_shell(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shell>) {
+        cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(1400.0), px(900.0)),
+            };
+            let (window, content) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Shell::new_with(window, cx, None)),
+            )
+            .expect("open shell window");
+            (window.downcast::<Root>().expect("Root"), content)
+        })
+    }
+
+    /// Every pane name shows up in the dumped dock tree (default and after a reset).
+    fn dumped_names(shell: &Entity<Shell>, cx: &mut TestAppContext) -> String {
+        let state = cx.update(|cx| shell.read(cx).area.read(cx).dump(cx));
+        serde_json::to_string(&state).expect("dock state json")
+    }
+
+    #[gpui_kit::test]
+    fn reset_layout_keeps_every_pane(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let mut names = Vec::new();
+        for pane in Pane::all().iter().copied().chain([Pane::Ai, Pane::Mcp]) {
+            names.push(pane.title(crate::i18n::Lang::Zh));
+        }
+        let before = dumped_names(&shell, cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("reset-layout", cx);
+        })
+        .unwrap();
+        let after = dumped_names(&shell, cx);
+        for name in names {
+            assert!(after.contains(&name), "reset dropped {name}");
+        }
+        assert!(!after.is_empty());
+        let _ = before;
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_project_falls_back_to_the_demo_workspace(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("close-project", cx);
+        })
+        .unwrap();
+        let (has_session, last_project) = cx.update(|cx| {
+            let workspace = shell.read(cx).workspace.clone();
+            let workspace = workspace.read(cx);
+            (workspace.has_session(), workspace.last_project.clone())
+        });
+        assert!(!has_session, "closing should drop the session");
+        assert!(last_project.is_none(), "closing should clear last_project");
+    }
 }

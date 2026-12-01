@@ -43,7 +43,7 @@
 | D1 | 显示操作码字节列（Options → 显示字节） | ✅ | ❌ | 截图对比开/关 |
 | D2 | 浅色主题 | ✅ | ❌ | 截图 |
 | D3 | UI 缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`） | ✅ | ❌ | 截图或断言缩放系数 |
-| D4 | 重置布局 | ✅ | 🟡 按钮已接 | 菜单栏右侧「重置布局 / Reset layout」重建默认 dock 树并持久化；截图 `spike/gpui-reset.png`。交互未做自动化测试（需要整窗 Shell 测试基座） |
+| D4 | 重置布局 | ✅ | ✅ | 菜单栏「重置布局」重建默认 dock 树并持久化；整窗测试 `reset_layout_keeps_every_pane`（点击后 dump 里 14 个面板名一个不少），截图 `spike/gpui-reset.png` |
 | D5 | 面板聚焦快捷键（F2/F3/F6/F8/F9/F10、F5 反编译、Tab 切换） | ✅ | ❌ | 键位分发测试。实现路径已确认：`DockArea::select_panel(PanelId::new(panel_name), window, cx)`（`PanelId` 按面板名构造），面板名取自 `Pane::title(lang)`；难点在把按键送到 Shell 层（面板各自吃键），下一轮用整窗测试基座做 |
 
 ### E. 会话与数据
@@ -52,7 +52,7 @@
 |---|---|---|---|---|
 | E1 | 外部改动重载（`data_version` 轮询） | ✅ | ✅ | 每 30 帧查一次 `PRAGMA data_version`，变化就重载列表/伪代码/hex 并写日志；测试 `external_writes_are_noticed`（两个连接，第二个提交改名后被检测到） |
 | E2 | 字符串重建设置（最小长度） | ✅ | ❌ | 对话框 → 重建 → 条目数变化 |
-| E3 | 打开 / 关闭工程 | ✅ | ✅ | `Shell::load_project` 换掉 Workspace 实体、重新注册面板构造器、重建 pane 与默认布局；「打开工程…」走 `App::prompt_for_paths` 的原生选择器（oneshot 在 `cx.spawn` 里 await 后调 `load_project`），「关闭工程」回示例工作区。截图 `spike/gpui-open.png` 可见三个按钮。交互未做自动化测试（同 D4，需要整窗基座） |
+| E3 | 打开 / 关闭工程 | ✅ | ✅ | `Shell::load_project` 换掉 Workspace 实体、重新注册面板构造器、重建 pane 与默认布局；「打开工程…」走 `App::prompt_for_paths` 的原生选择器（oneshot 在 `cx.spawn` 里 await 后调 `load_project`），「关闭工程」回示例工作区。截图 `spike/gpui-open.png` 可见三个按钮。关闭路径有整窗测试 `closing_the_project_falls_back_to_the_demo_workspace`；打开路径的文件选择器未自动化 |
 
 ### F. AI 与 MCP
 
