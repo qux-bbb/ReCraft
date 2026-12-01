@@ -10,7 +10,7 @@ use gpui_kit::{Context, Entity, IntoElement, Render, TestSupportExt, Window, div
 use crate::panes::{Pane, PaneView};
 use crate::workspace::Workspace;
 
-use crate::theme::{ACCENT, BORDER, MUTED, SURFACE_0, SURFACE_1, TEXT};
+use crate::theme::{accent, border, muted, surface_0, surface_1, text};
 
 pub struct Shell {
     area: Entity<DockArea>,
@@ -294,6 +294,7 @@ impl Shell {
             graph_zoom: workspace.graph_view.zoom,
             last_project: workspace.last_project.clone(),
             lang: Some(workspace.lang.code().to_owned()),
+            theme: Some(crate::theme::theme().code().to_owned()),
             dock,
         });
     }
@@ -361,8 +362,8 @@ impl Render for Shell {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(SURFACE_0))
-            .text_color(rgb(TEXT))
+            .bg(rgb(surface_0()))
+            .text_color(rgb(text()))
             .track_focus(&focus)
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
@@ -406,12 +407,43 @@ impl Shell {
             .items_center()
             .gap_5()
             .px_3()
-            .bg(rgb(SURFACE_1))
+            .bg(rgb(surface_1()))
             .border_b_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(border()))
             .text_size(px(13.0))
             .children(
-                crate::i18n::menus(lang).map(|label| div().child(label).text_color(rgb(TEXT))),
+                crate::i18n::menus(lang).map(|label| div().child(label).text_color(rgb(text()))),
+            )
+            .child(
+                div()
+                    .id("theme-toggle")
+                    .test_support()
+                    .ml_auto()
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .text_color(rgb(muted()))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, _window, cx| {
+                        let next = crate::theme::theme().other();
+                        crate::theme::set_theme(next);
+                        this.persist_now(cx);
+                        cx.notify();
+                    }))
+                    .child(crate::i18n::pick(
+                        lang,
+                        if crate::theme::theme() == crate::theme::ThemeKind::Dark {
+                            "浅色"
+                        } else {
+                            "深色"
+                        },
+                        if crate::theme::theme() == crate::theme::ThemeKind::Dark {
+                            "Light"
+                        } else {
+                            "Dark"
+                        },
+                    )),
             )
             .child(
                 div()
@@ -421,8 +453,8 @@ impl Shell {
                     .px_2()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_color(rgb(MUTED))
+                    .border_color(rgb(border()))
+                    .text_color(rgb(muted()))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, window, cx| {
                         this.reset_layout(window, cx);
@@ -437,8 +469,8 @@ impl Shell {
                     .px_2()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_color(rgb(MUTED))
+                    .border_color(rgb(border()))
+                    .text_color(rgb(muted()))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, window, cx| {
                         this.load_project(None, window, cx);
@@ -453,8 +485,8 @@ impl Shell {
                     .px_2()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_color(rgb(MUTED))
+                    .border_color(rgb(border()))
+                    .text_color(rgb(muted()))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, window, cx| {
                         this.open_project_dialog(window, cx);
@@ -469,8 +501,8 @@ impl Shell {
                     .px_2()
                     .rounded_sm()
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .text_color(rgb(ACCENT))
+                    .border_color(rgb(border()))
+                    .text_color(rgb(accent()))
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _e, _window, cx| {
                         this.workspace.update(cx, |workspace, cx| {
@@ -495,18 +527,18 @@ impl Shell {
             .items_center()
             .justify_between()
             .px_3()
-            .bg(rgb(SURFACE_1))
+            .bg(rgb(surface_1()))
             .border_t_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(border()))
             .text_size(px(11.5))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(muted()))
             .child(
                 div()
                     .flex()
                     .gap_3()
                     .child(
                         div()
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(accent()))
                             .child(crate::i18n::pick(lang, "就绪", "Ready")),
                     )
                     .child(div().child(source)),
@@ -605,6 +637,27 @@ mod tests {
         serde_json::to_string(&state).expect("dock state json")
     }
 
+    #[gpui_kit::test]
+    fn theme_toggle_switches_the_palette(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, _shell) = open_shell(cx);
+        let before = cx.update(|_| crate::theme::theme());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("theme-toggle", cx);
+        })
+        .unwrap();
+        let after = cx.update(|_| crate::theme::theme());
+        assert_ne!(before, after, "the toggle should flip the palette");
+        // The accessor follows the current theme, so panels repaint from it.
+        assert_ne!(
+            crate::theme::surface_0(),
+            match after {
+                crate::theme::ThemeKind::Dark => crate::theme::LIGHT.surface_0,
+                crate::theme::ThemeKind::Light => crate::theme::DARK.surface_0,
+            }
+        );
+    }
     #[gpui_kit::test]
     fn pane_shortcuts_select_the_right_pane(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);

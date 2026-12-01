@@ -22,6 +22,9 @@ pub struct AppState {
     /// zh-CN or en-US.
     #[serde(default)]
     pub lang: Option<String>,
+    /// "dark" or "light".
+    #[serde(default)]
+    pub theme: Option<String>,
     /// Dock tree (DockArea::dump) as JSON, restored through the panel registry.
     #[serde(default)]
     pub dock: Option<serde_json::Value>,
@@ -35,6 +38,7 @@ impl Default for AppState {
             graph_zoom: 1.0,
             last_project: None,
             lang: None,
+            theme: None,
             dock: None,
         }
     }

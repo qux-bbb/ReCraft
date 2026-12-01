@@ -223,7 +223,7 @@ pub fn pane(data: &GraphData, view: &GraphViewState, workspace: Entity<Workspace
             .size_full()
             .p_4()
             .text_size(px(12.5))
-            .text_color(rgb(0x98a2b3))
+            .text_color(rgb(crate::theme::muted()))
             .child("图形：空（未打开工程，或当前地址不在函数内）")
             .into_any_element();
     }
@@ -251,7 +251,7 @@ pub fn pane(data: &GraphData, view: &GraphViewState, workspace: Entity<Workspace
         .left(px(8.0))
         .top(px(2.0))
         .text_size(px(11.0))
-        .text_color(rgb(0x98a2b3))
+        .text_color(rgb(crate::theme::muted()))
         .child(match data.function {
             Some(addr) => format!(
                 "函数 {:X} · {} 块 · {} 条边 · {}%",
@@ -302,9 +302,9 @@ pub fn pane(data: &GraphData, view: &GraphViewState, workspace: Entity<Workspace
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(0x181c22))
+            .bg(rgb(crate::theme::surface_2()))
             .border_1()
-            .border_color(rgb(0x2f3742))
+            .border_color(rgb(crate::theme::border()))
             .rounded_sm()
             .text_size(px(11.0))
             .font_family("Consolas")
@@ -318,8 +318,8 @@ pub fn pane(data: &GraphData, view: &GraphViewState, workspace: Entity<Workspace
                     .px_2()
                     .flex()
                     .items_center()
-                    .bg(rgb(0x20262e))
-                    .text_color(rgb(0x40cde0))
+                    .bg(rgb(crate::theme::surface_1()))
+                    .text_color(rgb(crate::theme::accent()))
                     .whitespace_nowrap()
                     .child(node.title.clone()),
             );

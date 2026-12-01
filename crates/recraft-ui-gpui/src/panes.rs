@@ -176,11 +176,11 @@ impl PaneView {
             .flex()
             .items_center()
             .gap_2()
-            .bg(rgb(0x14171b))
+            .bg(rgb(crate::theme::surface_1()))
             .border_b_1()
-            .border_color(rgb(0x262b33))
+            .border_color(rgb(crate::theme::border()))
             .text_size(px(11.5))
-            .text_color(rgb(0x98a2b3))
+            .text_color(rgb(crate::theme::muted()))
             .cursor_text()
             .on_mouse_down(gpui_kit::MouseButton::Left, {
                 let focus = focus.clone();
@@ -218,7 +218,7 @@ impl PaneView {
                     .flex_1()
                     .min_w_0()
                     .whitespace_nowrap()
-                    .text_color(rgb(0xe4e7eb))
+                    .text_color(rgb(crate::theme::text()))
                     .child(filter),
             )
             .child(div().text_size(px(10.5)).child("Esc 清空"));
@@ -336,7 +336,7 @@ fn list_pane(
             .size_full()
             .p_4()
             .text_size(px(12.5))
-            .text_color(rgb(0x98a2b3))
+            .text_color(rgb(crate::theme::muted()))
             .child(format!("{empty}：空（未打开工程或没有条目）"))
             .into_any_element();
     }
@@ -372,7 +372,7 @@ fn list_pane(
                             .line_height(px(18.0))
                             .whitespace_nowrap()
                             .text_color(rgb(0xd4d4d4))
-                            .hover(|style| style.bg(rgb(0x1a1e24)))
+                            .hover(|style| style.bg(rgb(crate::theme::surface_2())))
                             .cursor_pointer()
                             .on_click(move |_, _window, cx| {
                                 ws.update(cx, |workspace, cx| {
@@ -417,7 +417,7 @@ fn text_pane(
             .size_full()
             .p_4()
             .text_size(px(12.5))
-            .text_color(rgb(0x98a2b3))
+            .text_color(rgb(crate::theme::muted()))
             .child(format!("{empty}：空（未打开工程或没有内容）"))
             .into_any_element();
     }
@@ -446,7 +446,7 @@ fn text_pane(
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_color(rgb(0xd4d4d4))
-                            .hover(|style| style.bg(rgb(0x1a1e24)))
+                            .hover(|style| style.bg(rgb(crate::theme::surface_2())))
                             .cursor_pointer()
                             .on_click(move |_, _window, cx| {
                                 ws.update(cx, |workspace, cx| {
@@ -477,7 +477,12 @@ fn mcp_pane(
         div()
             .flex()
             .gap_2()
-            .child(div().w(px(56.0)).text_color(rgb(0x98a2b3)).child(label))
+            .child(
+                div()
+                    .w(px(56.0))
+                    .text_color(rgb(crate::theme::muted()))
+                    .child(label),
+            )
             .child(div().text_color(rgb(0xd4d4d4)).child(value))
     };
     div()
@@ -542,14 +547,14 @@ fn mcp_pane(
         )
         .child(
             div()
-                .text_color(rgb(0x98a2b3))
+                .text_color(rgb(crate::theme::muted()))
                 .child("客户端配置（opencode.json 的 mcp.servers.recraft）："),
         )
         .child(
             div()
-                .bg(rgb(0x14171b))
+                .bg(rgb(crate::theme::surface_1()))
                 .border_1()
-                .border_color(rgb(0x262b33))
+                .border_color(rgb(crate::theme::border()))
                 .rounded_sm()
                 .p_2()
                 .font_family("Consolas")
@@ -560,7 +565,7 @@ fn mcp_pane(
         .child(
             div()
                 .text_size(px(11.0))
-                .text_color(rgb(0x98a2b3))
+                .text_color(rgb(crate::theme::muted()))
                 .child("默认只读工具；可撤销的写工具留在 CLI 的 --write 开关后面。"),
         )
         .into_any_element()
@@ -581,7 +586,7 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
         list = list.child(
             div()
                 .text_size(px(11.5))
-                .text_color(rgb(0x98a2b3))
+                .text_color(rgb(crate::theme::muted()))
                 .child("问这个二进制里的问题，例如「这个函数在做什么」。"),
         );
     }
@@ -621,7 +626,11 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
         .gap_2()
         .p_2()
         .text_size(px(11.5))
-        .child(div().text_color(rgb(0x98a2b3)).child(state.status.clone()))
+        .child(
+            div()
+                .text_color(rgb(crate::theme::muted()))
+                .child(state.status.clone()),
+        )
         .child(list)
         .child(
             div()
@@ -633,12 +642,12 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
                 .flex()
                 .items_center()
                 .gap_2()
-                .bg(rgb(0x14171b))
+                .bg(rgb(crate::theme::surface_1()))
                 .border_1()
-                .border_color(rgb(0x333a45))
+                .border_color(rgb(crate::theme::border_strong()))
                 .rounded_sm()
                 .font_family("Consolas")
-                .text_color(rgb(0xe4e7eb))
+                .text_color(rgb(crate::theme::text()))
                 .cursor_text()
                 .on_mouse_down(gpui_kit::MouseButton::Left, move |_e, window, cx| {
                     window.focus(&focus, cx);
@@ -677,7 +686,7 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
                         }
                     },
                 )
-                .child(div().text_color(rgb(0x98a2b3)).child(">"))
+                .child(div().text_color(rgb(crate::theme::muted())).child(">"))
                 .child(
                     div()
                         .flex_1()
@@ -688,7 +697,7 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
                 .child(
                     div()
                         .text_size(px(10.5))
-                        .text_color(rgb(0x98a2b3))
+                        .text_color(rgb(crate::theme::muted()))
                         .child(if busy {
                             "运行中…"
                         } else {

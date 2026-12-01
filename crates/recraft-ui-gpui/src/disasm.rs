@@ -1011,9 +1011,9 @@ impl Render for DisasmView {
                     .w_full()
                     .h(px(20.0))
                     .px_2()
-                    .bg(rgb(0x14171b))
+                    .bg(rgb(crate::theme::surface_1()))
                     .text_size(px(11.0))
-                    .text_color(rgb(0x98a2b3))
+                    .text_color(rgb(crate::theme::muted()))
                     .child(format!(
                         "{} · {} 行 · {}",
                         self.status,
@@ -1046,9 +1046,9 @@ fn xref_panel(xref: &XrefView) -> AnyElement {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(0x1a1e24))
+        .bg(rgb(crate::theme::surface_2()))
         .border_1()
-        .border_color(rgb(0x333a45))
+        .border_color(rgb(crate::theme::border_strong()))
         .rounded_md()
         .text_size(px(12.0))
         .font_family("Consolas")
@@ -1059,18 +1059,23 @@ fn xref_panel(xref: &XrefView) -> AnyElement {
                 .flex()
                 .items_center()
                 .border_b_1()
-                .border_color(rgb(0x262b33))
-                .text_color(rgb(0x40cde0))
+                .border_color(rgb(crate::theme::border()))
+                .text_color(rgb(crate::theme::accent()))
                 .child(xref.title.clone()),
         );
     if xref.rows.is_empty() {
-        panel = panel.child(div().p_2().text_color(rgb(0x98a2b3)).child("没有引用"));
+        panel = panel.child(
+            div()
+                .p_2()
+                .text_color(rgb(crate::theme::muted()))
+                .child("没有引用"),
+        );
     }
     for (ix, (addr, text)) in xref.rows.iter().enumerate() {
         let bg = if ix == xref.cursor {
             rgb(0x264f78)
         } else {
-            rgb(0x1a1e24)
+            rgb(crate::theme::surface_2())
         };
         panel = panel.child(
             div()
@@ -1088,9 +1093,9 @@ fn xref_panel(xref: &XrefView) -> AnyElement {
                 .h(px(20.0))
                 .px_2()
                 .border_t_1()
-                .border_color(rgb(0x262b33))
+                .border_color(rgb(crate::theme::border()))
                 .text_size(px(11.0))
-                .text_color(rgb(0x98a2b3))
+                .text_color(rgb(crate::theme::muted()))
                 .child("↑↓ 选择 · Enter 跟随 · Esc 关闭"),
         )
         .into_any_element()
@@ -1390,23 +1395,27 @@ fn prompt_panel(prompt: &Prompt) -> AnyElement {
                 .flex()
                 .items_center()
                 .gap_2()
-                .bg(rgb(0x1a1e24))
+                .bg(rgb(crate::theme::surface_2()))
                 .border_1()
-                .border_color(rgb(0x40cde0))
+                .border_color(rgb(crate::theme::accent()))
                 .rounded_md()
                 .text_size(px(12.5))
                 .font_family("Consolas")
-                .child(div().text_color(rgb(0x98a2b3)).child(prompt.title()))
+                .child(
+                    div()
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(prompt.title()),
+                )
                 .child(
                     div()
                         .flex_1()
                         .whitespace_nowrap()
-                        .text_color(rgb(0xe4e7eb))
+                        .text_color(rgb(crate::theme::text()))
                         .child(format!("{}▌", prompt.text)),
                 )
                 .child(
                     div()
-                        .text_color(rgb(0x98a2b3))
+                        .text_color(rgb(crate::theme::muted()))
                         .child("Enter 确认 · Esc 取消"),
                 ),
         )
@@ -1426,9 +1435,9 @@ fn palette_panel(palette: &Palette) -> AnyElement {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(0x1a1e24))
+        .bg(rgb(crate::theme::surface_2()))
         .border_1()
-        .border_color(rgb(0x333a45))
+        .border_color(rgb(crate::theme::border_strong()))
         .rounded_md()
         .text_size(px(12.5))
         .child(
@@ -1439,13 +1448,13 @@ fn palette_panel(palette: &Palette) -> AnyElement {
                 .items_center()
                 .gap_2()
                 .border_b_1()
-                .border_color(rgb(0x262b33))
-                .child(div().text_color(rgb(0x40cde0)).child(">"))
+                .border_color(rgb(crate::theme::border()))
+                .child(div().text_color(rgb(crate::theme::accent())).child(">"))
                 .child(
                     div()
                         .flex_1()
                         .whitespace_nowrap()
-                        .text_color(rgb(0xe4e7eb))
+                        .text_color(rgb(crate::theme::text()))
                         .child(filter),
                 ),
         );
@@ -1454,7 +1463,7 @@ fn palette_panel(palette: &Palette) -> AnyElement {
         let bg = if row == palette.cursor {
             rgb(0x264f78)
         } else {
-            rgb(0x1a1e24)
+            rgb(crate::theme::surface_2())
         };
         panel = panel.child(
             div()
@@ -1465,7 +1474,11 @@ fn palette_panel(palette: &Palette) -> AnyElement {
                 .justify_between()
                 .bg(bg)
                 .child(div().text_color(rgb(0xd4d4d4)).child(entry.label))
-                .child(div().text_color(rgb(0x98a2b3)).child(entry.hint)),
+                .child(
+                    div()
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(entry.hint),
+                ),
         );
     }
     div()
@@ -1495,7 +1508,7 @@ fn menu_panel(menu: MenuState, cx: &mut Context<DisasmView>) -> AnyElement {
                 .items_center()
                 .gap_3()
                 .bg(rgb(if selected { 0x1f6f7a } else { 0x1a1e24 }))
-                .text_color(rgb(0xe4e7eb))
+                .text_color(rgb(crate::theme::text()))
                 .text_size(px(12.0))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1505,7 +1518,7 @@ fn menu_panel(menu: MenuState, cx: &mut Context<DisasmView>) -> AnyElement {
                 .child(
                     div()
                         .text_size(px(11.0))
-                        .text_color(rgb(0x98a2b3))
+                        .text_color(rgb(crate::theme::muted()))
                         .child(entry.hint),
                 ),
         );
@@ -1517,9 +1530,9 @@ fn menu_panel(menu: MenuState, cx: &mut Context<DisasmView>) -> AnyElement {
         .w(px(220.0))
         .flex()
         .flex_col()
-        .bg(rgb(0x14171b))
+        .bg(rgb(crate::theme::surface_1()))
         .border_1()
-        .border_color(rgb(0x333a45))
+        .border_color(rgb(crate::theme::border_strong()))
         .rounded_sm()
         .shadow_lg()
         .child(list)

@@ -31,6 +31,9 @@ fn main() {
         // system theme.
         Theme::change(ThemeMode::Dark, None, cx);
         let state = persist::load();
+        theme::set_theme(theme::ThemeKind::from_code(
+            state.theme.as_deref().unwrap_or("dark"),
+        ));
         let bounds = Bounds::centered(None, size(px(state.width), px(state.height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

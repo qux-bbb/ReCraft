@@ -107,7 +107,7 @@ impl Render for PseudoView {
                         .child(
                             div()
                                 .w(px(140.0))
-                                .text_color(rgb(0x98a2b3))
+                                .text_color(rgb(crate::theme::muted()))
                                 .child(format!("{:016X}", addr)),
                         )
                         .child(
@@ -128,7 +128,7 @@ impl Render for PseudoView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(0x0e1013))
+            .bg(rgb(crate::theme::surface_0()))
             .track_focus(&self.focus)
             .on_mouse_down(gpui_kit::MouseButton::Left, {
                 let focus = self.focus.clone();
@@ -198,11 +198,11 @@ impl Render for PseudoView {
                     .px_2()
                     .flex()
                     .items_center()
-                    .bg(rgb(0x14171b))
+                    .bg(rgb(crate::theme::surface_1()))
                     .border_b_1()
-                    .border_color(rgb(0x262b33))
+                    .border_color(rgb(crate::theme::border()))
                     .text_size(px(11.0))
-                    .text_color(rgb(0x98a2b3))
+                    .text_color(rgb(crate::theme::muted()))
                     .child(if self.title.is_empty() {
                         "伪代码".to_owned()
                     } else {
@@ -225,16 +225,16 @@ impl Render for PseudoView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .bg(rgb(0x14171b))
+                    .bg(rgb(crate::theme::surface_1()))
                     .border_b_1()
-                    .border_color(rgb(0x333a45))
+                    .border_color(rgb(crate::theme::border_strong()))
                     .text_size(px(11.5))
-                    .text_color(rgb(0xe4e7eb))
+                    .text_color(rgb(crate::theme::text()))
                     .child(label)
                     .child(div().flex_1().min_w_0().child(format!("{text}|")))
                     .child(
                         div()
-                            .text_color(rgb(0x98a2b3))
+                            .text_color(rgb(crate::theme::muted()))
                             .child("Enter 写回 · Esc 取消"),
                     ),
             );
