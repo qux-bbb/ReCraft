@@ -358,6 +358,10 @@ impl Workspace {
             );
         }
         workspace.push_log(format!("打开 {}", path.display()));
+        // Screenshot hook: open the AI setup form.
+        if std::env::var("RECRAFT_GPUI_AI_SETTINGS").is_ok() {
+            workspace.open_ai_settings(cx);
+        }
         // Screenshot hook: prefill the strings filter to show the bar in action.
         if let Ok(filter) = std::env::var("RECRAFT_GPUI_FILTER") {
             workspace.filters.insert("pane_strings", filter);

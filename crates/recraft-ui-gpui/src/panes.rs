@@ -640,7 +640,7 @@ fn mcp_pane(
 fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> AnyElement {
     use crate::workspace::AiRole;
     if let Some(draft) = state.draft.clone() {
-        return ai_settings_pane(&draft, state.focus_field, workspace);
+        return ai_settings_pane(&draft, state.focus_field, state.focus.clone(), workspace);
     }
     let mut list = div()
         .flex_1()
@@ -832,6 +832,7 @@ mod tests {
 fn ai_settings_pane(
     draft: &crate::workspace::AiSettingsDraft,
     focus_index: usize,
+    focus: gpui_kit::FocusHandle,
     workspace: Entity<Workspace>,
 ) -> AnyElement {
     let rows = [
@@ -847,6 +848,7 @@ fn ai_settings_pane(
             },
         ),
     ];
+    let keys = workspace.clone();
     let mut body = div()
         .size_full()
         .min_w_0()
@@ -855,7 +857,65 @@ fn ai_settings_pane(
         .flex_col()
         .gap_1()
         .text_size(px(11.5))
-        .bg(rgb(crate::theme::surface_1()));
+        .bg(rgb(crate::theme::surface_1()))
+        .track_focus(&focus)
+        .on_mouse_down(gpui_kit::MouseButton::Left, {
+            let focus = focus.clone();
+            move |_event, window, cx| window.focus(&focus, cx)
+        })
+        .on_key_down(
+            move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut gpui_kit::App| match event
+                .keystroke
+                .key
+                .as_str()
+            {
+                "escape" => {
+                    keys.update(cx, |workspace, cx| {
+                        workspace.ai.draft = None;
+                        cx.notify();
+                    });
+                }
+                "enter" => {
+                    keys.update(cx, |workspace, cx| workspace.save_ai_settings(cx));
+                }
+                "tab" => {
+                    keys.update(cx, |workspace, cx| {
+                        workspace.ai.focus_field = (workspace.ai.focus_field + 1) % 4;
+                        cx.notify();
+                    });
+                }
+                "backspace" => {
+                    keys.update(cx, |workspace, cx| {
+                        let field = workspace.ai.focus_field;
+                        if let Some(draft) = workspace.ai.draft.as_mut() {
+                            crate::workspace::edit_draft_field(draft, field, None, true);
+                        }
+                        cx.notify();
+                    });
+                }
+                _ => {
+                    let typed = event
+                        .keystroke
+                        .key_char
+                        .clone()
+                        .unwrap_or_else(|| event.keystroke.key.clone());
+                    if typed.chars().count() == 1 {
+                        keys.update(cx, |workspace, cx| {
+                            let field = workspace.ai.focus_field;
+                            if let Some(draft) = workspace.ai.draft.as_mut() {
+                                crate::workspace::edit_draft_field(
+                                    draft,
+                                    field,
+                                    Some(&typed),
+                                    false,
+                                );
+                            }
+                            cx.notify();
+                        });
+                    }
+                }
+            },
+        );
     body = body.child(
         div()
             .text_color(rgb(crate::theme::muted()))
