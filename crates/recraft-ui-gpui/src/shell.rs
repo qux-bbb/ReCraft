@@ -166,6 +166,27 @@ impl Shell {
         }
     }
 
+    /// Native file picker → `load_project` (E3).
+    fn open_project_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let lang = self.workspace.read(cx).lang;
+        let prompt = crate::i18n::pick(lang, "打开 .rcraft 工程", "Open .rcraft project");
+        let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = weak.update_in(cx, |shell, window, cx| {
+                        shell.load_project(Some(path), window, cx);
+                    });
+                }
+            }
+        })
+        .detach();
+    }
     /// Swap the whole workspace (open a project, or go back to the demo screen).
     fn load_project(
         &mut self,
@@ -366,6 +387,22 @@ impl Shell {
                         this.load_project(None, window, cx);
                     }))
                     .child(crate::i18n::pick(lang, "关闭工程", "Close project")),
+            )
+            .child(
+                div()
+                    .id("open-project")
+                    .test_support()
+                    .ml_2()
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, window, cx| {
+                        this.open_project_dialog(window, cx);
+                    }))
+                    .child(crate::i18n::pick(lang, "打开工程…", "Open project…")),
             )
             .child(
                 div()
