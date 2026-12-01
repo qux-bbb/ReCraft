@@ -111,6 +111,8 @@ pub struct Workspace {
     /// Rolling action log (the Output pane).
     pub log: Rows,
     pub status: String,
+    /// Substring filter per list pane, keyed by `Pane::key()`.
+    pub filters: std::collections::HashMap<&'static str, String>,
     /// UI language; pane tab labels read the shared cell so a switch is live.
     pub lang: crate::i18n::Lang,
     /// Shared with every pane: 0 = zh, 1 = en.
@@ -130,7 +132,51 @@ pub struct Workspace {
     anchor: Address,
 }
 
+#[allow(dead_code)]
 impl Workspace {
+    /// Row source for a list pane, before filtering.
+    fn source_rows(&self, key: &str) -> Arc<Vec<(u64, String)>> {
+        match key {
+            "pane_functions" => self.functions.clone(),
+            "pane_names" => self.names.clone(),
+            "pane_strings" => self.strings.clone(),
+            "pane_segments" => self.segments.clone(),
+            "pane_imports" => self.imports.clone(),
+            "pane_exports" => self.exports.clone(),
+            _ => Arc::new(Vec::new()),
+        }
+    }
+
+    /// The pane's substring filter.
+    pub fn filter_of(&self, key: &str) -> &str {
+        self.filters.get(key).map(String::as_str).unwrap_or("")
+    }
+
+    /// Set the pane's filter text; the pane re-renders from [`Workspace::rows_for`].
+    pub fn set_filter(&mut self, key: &'static str, text: String) {
+        if text.is_empty() {
+            self.filters.remove(key);
+        } else {
+            self.filters.insert(key, text);
+        }
+    }
+
+    /// Rows a list pane shows: its source rows narrowed by the substring filter.
+    pub fn rows_for(&self, key: &str) -> Arc<Vec<(u64, String)>> {
+        let source = self.source_rows(key);
+        let filter = self.filter_of(key).to_lowercase();
+        if filter.is_empty() {
+            return source;
+        }
+        Arc::new(
+            source
+                .iter()
+                .filter(|(_, text)| text.to_lowercase().contains(&filter))
+                .cloned()
+                .collect(),
+        )
+    }
+
     /// Empty workspace (no project): demo rows so the UI is explorable.
     pub fn demo(cx: &mut Context<Self>) -> Self {
         let disasm = cx.new(|cx| {
@@ -157,6 +203,7 @@ impl Workspace {
             status: "示例数据".to_owned(),
             lang: crate::i18n::Lang::from_code(&crate::persist::load().lang.unwrap_or_default()),
             lang_cell: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            filters: std::collections::HashMap::new(),
             last_project: None,
             mcp: McpState::default(),
             ai: AiState {
@@ -808,5 +855,37 @@ fn graph_for(session: &mut Session, at: Address) -> Arc<crate::graph::GraphData>
     match recraft_analysis::build_cfg(session, function.start, function.end) {
         Ok(cfg) => Arc::new(crate::graph::layout(&cfg)),
         Err(_) => Arc::new(crate::graph::GraphData::default()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[gpui_kit::test]
+    fn list_filter_narrows_rows_and_clears(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.names = Arc::new(vec![
+                    (0x1000, "main".to_owned()),
+                    (0x2000, "printf".to_owned()),
+                    (0x3000, "print_hex".to_owned()),
+                ]);
+                assert_eq!(workspace.rows_for("pane_names").len(), 3);
+                workspace.set_filter("pane_names", "PRINT".to_owned());
+                let rows = workspace.rows_for("pane_names");
+                assert_eq!(rows.len(), 2);
+                assert!(
+                    rows.iter()
+                        .all(|(_, text)| text.to_lowercase().contains("print"))
+                );
+                workspace.set_filter("pane_names", String::new());
+                assert_eq!(workspace.rows_for("pane_names").len(), 3);
+                assert_eq!(workspace.filter_of("pane_names"), "");
+            });
+        });
     }
 }
