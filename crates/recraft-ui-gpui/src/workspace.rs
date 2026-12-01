@@ -56,6 +56,9 @@ pub struct AiState {
     events: Option<std::sync::mpsc::Receiver<AiEvent>>,
     /// Question channel to the persistent worker (keeps the history).
     questions: Option<std::sync::mpsc::Sender<String>>,
+    /// Open AI setup form (draft) and which field is focused.
+    pub draft: Option<AiSettingsDraft>,
+    pub focus_field: usize,
 }
 /// GUI-hosted MCP server (S8): bind, token and the shutdown flag.
 pub struct McpState {
@@ -257,6 +260,8 @@ impl Workspace {
                 focus: cx.focus_handle(),
                 events: None,
                 questions: None,
+                draft: None,
+                focus_field: 0,
             },
             session: None,
             strings_hint: Vec::new(),
@@ -790,6 +795,44 @@ impl Workspace {
         self.data_version = version;
         self.push_log("检测到外部改动，已重新载入".to_owned());
         self.refresh_after_edit(cx);
+    }
+    /// Open the AI setup form, prefilled from `ai-settings.json`.
+    pub fn open_ai_settings(&mut self, cx: &mut Context<Self>) {
+        let settings = recraft_ai::ProviderSettings::load();
+        self.ai.draft = Some(AiSettingsDraft::from_settings(&settings));
+        self.ai.focus_field = 0;
+        self.ai.status = format!(
+            "设置文件：{}",
+            recraft_ai::ProviderSettings::settings_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "（无路径）".to_owned())
+        );
+        cx.notify();
+    }
+
+    /// Write the draft into `ai-settings.json` and close the form.
+    pub fn save_ai_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.ai.draft.take() else {
+            return;
+        };
+        let mut settings = recraft_ai::ProviderSettings::load();
+        draft.apply_to(&mut settings);
+        match settings.save() {
+            Ok(()) => {
+                self.push_log("AI 设置已保存".to_owned());
+                self.ai.status = if settings.enabled {
+                    "就绪".to_owned()
+                } else {
+                    "已保存，但端点或密钥仍不完整".to_owned()
+                };
+            }
+            Err(error) => {
+                self.push_log(format!("AI 设置保存失败：{error}"));
+                self.ai.status = format!("保存失败：{error}");
+            }
+        }
+        self.ai.focus_field = 0;
+        cx.notify();
     }
     /// Re-extract the string table with `min_len` on a worker thread, then reload.
     pub fn rebuild_strings(&mut self, min_len: usize, cx: &mut Context<Self>) {
@@ -1337,6 +1380,28 @@ mod tests {
         });
     }
     #[test]
+    fn ai_settings_draft_round_trips_through_the_file() {
+        let mut settings = recraft_ai::ProviderSettings::default();
+        settings.endpoint = "https://example.invalid/v1".to_owned();
+        settings.model = "test-model".to_owned();
+        let draft = AiSettingsDraft::from_settings(&settings);
+        assert_eq!(draft.endpoint, "https://example.invalid/v1");
+        assert_eq!(draft.model, "test-model");
+        // Editing the draft and applying it must survive a save/load round trip.
+        let mut edited = draft.clone();
+        edited.model = "edited-model".to_owned();
+        edited.apply_to(&mut settings);
+        assert_eq!(settings.model, "edited-model");
+        let dir = std::env::temp_dir().join(format!("recraft-ai-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("ai-settings.json");
+        settings.save_to(&path).expect("save");
+        let loaded = recraft_ai::ProviderSettings::load_from(&path).expect("load");
+        assert_eq!(loaded.model, "edited-model");
+        assert_eq!(loaded.endpoint, "https://example.invalid/v1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
     fn history_records_jumps_and_steps_both_ways() {
         let mut history = Vec::new();
         let mut ix = 0usize;
@@ -1448,4 +1513,38 @@ fn spawn_ai_worker(
             }
         }
     });
+}
+
+/// Editable copy of the provider settings shown in the AI pane's setup form.
+#[derive(Clone, Debug, Default)]
+pub struct AiSettingsDraft {
+    pub endpoint: String,
+    pub model: String,
+    pub api_key: String,
+    pub api_key_env: String,
+}
+
+impl AiSettingsDraft {
+    /// Load the current settings into an editable draft.
+    pub fn from_settings(settings: &recraft_ai::ProviderSettings) -> Self {
+        Self {
+            endpoint: settings.endpoint.clone(),
+            model: settings.model.clone(),
+            api_key: settings.api_key.clone().unwrap_or_default(),
+            api_key_env: settings.api_key_env.clone(),
+        }
+    }
+
+    /// Apply the draft onto `settings` (empty API key keeps the stored one).
+    pub fn apply_to(&self, settings: &mut recraft_ai::ProviderSettings) {
+        settings.endpoint = self.endpoint.trim().to_owned();
+        settings.model = self.model.trim().to_owned();
+        if !self.api_key_env.trim().is_empty() {
+            settings.api_key_env = self.api_key_env.trim().to_owned();
+        }
+        if !self.api_key.trim().is_empty() {
+            settings.api_key = Some(self.api_key.trim().to_owned());
+        }
+        settings.refresh_enabled();
+    }
 }

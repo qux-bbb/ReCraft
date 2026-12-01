@@ -639,6 +639,9 @@ fn mcp_pane(
 /// The AI sidebar: message list, input bar, status line.
 fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> AnyElement {
     use crate::workspace::AiRole;
+    if let Some(draft) = state.draft.clone() {
+        return ai_settings_pane(&draft, state.focus_field, workspace);
+    }
     let mut list = div()
         .flex_1()
         .min_h_0()
@@ -823,4 +826,125 @@ mod tests {
             assert!(keys.insert(pane.key()), "duplicate key");
         }
     }
+}
+
+/// The AI setup form: endpoint / model / key env / key, plus save and cancel.
+fn ai_settings_pane(
+    draft: &crate::workspace::AiSettingsDraft,
+    focus: usize,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
+    let rows = [
+        ("端点", draft.endpoint.clone()),
+        ("模型", draft.model.clone()),
+        ("密钥变量", draft.api_key_env.clone()),
+        (
+            "密钥",
+            if draft.api_key.is_empty() {
+                "（未设置）".to_owned()
+            } else {
+                "********".to_owned()
+            },
+        ),
+    ];
+    let mut body = div()
+        .size_full()
+        .min_w_0()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_size(px(11.5))
+        .bg(rgb(crate::theme::surface_1()));
+    body = body.child(
+        div()
+            .text_color(rgb(crate::theme::muted()))
+            .child("AI 设置（写入 ai-settings.json）"),
+    );
+    for (index, (label, value)) in rows.iter().enumerate() {
+        let active = index == focus;
+        body = body.child(
+            div()
+                .id(("ai-field", index))
+                .test_support()
+                .h(px(22.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(rgb(if active {
+                    crate::theme::surface_2()
+                } else {
+                    crate::theme::surface_1()
+                }))
+                .text_color(rgb(if active {
+                    crate::theme::accent()
+                } else {
+                    crate::theme::text()
+                }))
+                .cursor_pointer()
+                .child(div().w(px(64.0)).child(*label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .child(value.clone()),
+                ),
+        );
+    }
+    let save = workspace.clone();
+    let cancel = workspace.clone();
+    let focus_ws = workspace.clone();
+    body = body
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    div()
+                        .id("ai-settings-save")
+                        .test_support()
+                        .px_3()
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .bg(rgb(crate::theme::accent()))
+                        .text_color(rgb(crate::theme::surface_1()))
+                        .cursor_pointer()
+                        .child("保存")
+                        .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                            save.update(cx, |workspace, cx| workspace.save_ai_settings(cx));
+                        }),
+                )
+                .child(
+                    div()
+                        .id("ai-settings-cancel")
+                        .test_support()
+                        .px_3()
+                        .h(px(24.0))
+                        .flex()
+                        .items_center()
+                        .rounded_sm()
+                        .bg(rgb(crate::theme::surface_2()))
+                        .text_color(rgb(crate::theme::muted()))
+                        .cursor_pointer()
+                        .child("取消")
+                        .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                            cancel.update(cx, |workspace, cx| {
+                                workspace.ai.draft = None;
+                                cx.notify();
+                            });
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(rgb(crate::theme::muted()))
+                .child("Tab 切换字段 · 直接键入修改 · Esc 取消"),
+        );
+    let _ = focus_ws;
+    body.into_any_element()
 }
