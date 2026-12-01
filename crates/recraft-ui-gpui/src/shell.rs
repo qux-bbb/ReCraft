@@ -105,13 +105,24 @@ impl Shell {
         let left = DockLayout::v_split()
             .child(DockLayout::tabs().panel(functions), Some(px(320.0)))
             .child(
-                DockLayout::tabs()
-                    .panel(strings)
-                    .panel(structs)
-                    .panel(imports)
-                    .panel(exports)
-                    .panel(names)
-                    .panel(segments),
+                if std::env::var("RECRAFT_GPUI_STRUCTS").is_ok() {
+                    DockLayout::tabs()
+                        .panel(strings)
+                        .panel(structs)
+                        .panel(imports)
+                        .panel(exports)
+                        .panel(names)
+                        .panel(segments)
+                        .active_index(1)
+                } else {
+                    DockLayout::tabs()
+                        .panel(strings)
+                        .panel(structs)
+                        .panel(imports)
+                        .panel(exports)
+                        .panel(names)
+                        .panel(segments)
+                },
                 None,
             );
         // Screenshot hook: open with the graph tab active.

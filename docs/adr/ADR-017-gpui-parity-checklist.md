@@ -34,7 +34,7 @@
 | C5 | 栈变量改名（`var_XX`） | ✅ | ✅ | 伪代码行内 `V`：解析 `var_XX`（十六进制）→ 预填 → `VarName(addr, offset, name)` → 工作区解析所属函数后执行 `RenameVar`；测试 `var_tokens_parse_as_hex_offsets`、`v_opens_the_stack_variable_bar_and_enter_emits_it` |
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
 | C7 | 数据定义（ApplyData/DataOp） | ✅ | ✅ 缺「标为字符串」 | 命令面板：标为代码 / 标为数据 / 未定义（`SetCodeData`）、定义为函数 / 取消函数（`DefineFunc` / `UndefineFunc`）；函数终点用启发式（下一个带标签的行，兜底最后一行 +0x10）。测试 `palette_marks_the_cursor_as_code_or_data`、`palette_defines_and_undefines_functions`。仍缺 egui 的「标为字符串」（依赖字符串项与端点测量） |
-| C8 | 结构体视图与新建 | ✅ | ✅ | 只读渲染 + 「新建结构体」表单：名字/大小/偏移/类型/字段名五个槽位（Tab 切换、键入、Backspace、Enter 保存、Esc 取消），「添加字段」逐条累积，保存发 `DefineStruct` 后刷新面板。测试 `struct_rows_flatten_structs_and_fields`、`struct_draft_validates_and_builds_fields` |
+| C8 | 结构体视图与新建 | ✅ | ✅ | 只读渲染 + 「新建结构体」表单（五槽位、添加字段、Enter 保存）；测试 `struct_rows_flatten_structs_and_fields`、`struct_draft_validates_and_builds_fields`；截图 `spike/gpui-structform.png` |
 
 ### D. 视图选项
 
@@ -83,3 +83,52 @@
 3. `scripts/smoke-gpui.ps1` 通过；
 4. 产品侧 `cargo build -p recraft-ui -p recraft-cli` 仍通过（egui 冻结未破）；
 5. 切换本身（默认 exe、打包载荷、README 主线、egui 归档）**另行取得用户同意**。
+
+## 五、验收报告（2026-12-01）
+
+### 5.1 证据索引
+
+| 项 | 证据 |
+|---|---|
+| A1 列表过滤 | 测试 `list_filter_narrows_rows_and_clears`；截图 `spike/gpui-filter.png` |
+| A2 面板导航菜单 | 测试 `view_menu_lists_the_panes_and_focuses_one`；截图 `spike/gpui-viewmenu.png` |
+| A3 跳转 | 测试 `g_prefills_the_cursor_address_and_enter_raises_goto` |
+| A4 xref 类型过滤 | 测试 `xref_kind_filter_narrows_the_rows` |
+| B1 后退/前进 | 测试 `history_records_jumps_and_steps_both_ways`、`escape_raises_the_back_command` |
+| B2 最近工程 | 测试 `recent_list_dedupes_and_caps`、`recent_menu_toggles_and_lists_entries` |
+| C1/C2 改名/注释 | 测试 `ctrl_c_...`/`;`/`x` 系列与 `semicolon_opens_...` |
+| C3 伪代码行尾注释 | 测试 `slash_opens_the_trailing_comment_bar_and_enter_emits_it`；截图 `spike/gpui-pseudo.png` |
+| C4 原型 | 测试 `y_requests_the_prototype_and_enter_writes_it_back` + 端到端（ignore） |
+| C5 栈变量 | 测试 `var_tokens_parse_as_hex_offsets`、`v_opens_the_stack_variable_bar_and_enter_emits_it` |
+| C6 撤销/重做 | 测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo` + 端到端（ignore） |
+| C7 数据定义 | 测试 `palette_marks_the_cursor_as_code_or_data`、`palette_defines_and_undefines_functions` |
+| C8 结构体 | 测试 `struct_rows_flatten_structs_and_fields`、`struct_draft_validates_and_builds_fields`；截图 `spike/gpui-structform.png` |
+| D1 字节列 | 测试 `palette_toggles_the_opcode_bytes_column`；截图 `spike/gpui-nobytes.png` |
+| D2 浅色主题 | 测试 `theme_toggle_switches_the_palette`；截图 `spike/gpui-light.png` |
+| D4 重置布局 | 测试 `reset_layout_keeps_every_pane`；截图 `spike/gpui-reset.png` |
+| D5 面板快捷键 | 测试 `pane_shortcuts_select_the_right_pane`（F2/F5/F9） |
+| E1 外部改动重载 | 测试 `external_writes_are_noticed`（ignore，本地通过） |
+| E2 字符串设置 | 截图 `spike/gpui-strings.png` |
+| E3 打开/关闭工程 | 测试 `closing_the_project_falls_back_to_the_demo_workspace`；截图 `spike/gpui-open.png` |
+| F1 AI 设置 | 测试 `ai_settings_draft_round_trips_through_the_file`、`draft_field_editing_appends_and_backspaces`；截图 `spike/gpui-aisettings.png` |
+| F3 MCP 面板 | 端口探测 True + 错误令牌 401（ADR-016 S8）；截图 `spike/gpui-s8.png` |
+
+`cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml`：**40 项通过、3 项本地夹具测试
+`#[ignore]`**。
+
+### 5.2 三处已知限制
+
+1. **D3 UI 缩放（⛔）**：`Window::set_scale_factor` 仅测试构建可用，`set_rem_size` 只影响 rem，
+   而界面尺寸全部是固定 `px()`。要做需把所有尺寸改为可缩放令牌，属独立重构。
+2. **D5 的 Tab 切换（🟡）**：gpui 把 Tab 用于焦点遍历，按键到不了面板处理器；F2/F3/F5/F6/F8/F9/F10
+   已可用。
+3. **F2 多轮历史（🟡）**：常驻 worker 与 `history` 已实现，但本机无 provider 凭据，无法做
+   「两问带上下文」的端到端验证。
+
+### 5.3 切换默认 exe 的影响面（需用户同意后才执行）
+
+- 改 `crates/recraft-ui-gpui` 的 bin 命名/打包脚本载荷（`scripts/package.ps1` 的 zip 与 MSI 内是哪
+  个 exe），或把 egui 版改名归档；
+- README 中英主线改为 gpui 版，预览章节改为"旧 egui 版"；
+- 用户日常运行的 `target\debug\recraft.exe` 会变成 gpui 界面（当前 40 项测试覆盖，但仍缺 egui 的
+  搜索、结构体字段编辑以外的若干细节）。

@@ -361,6 +361,16 @@ impl Workspace {
             );
         }
         workspace.push_log(format!("打开 {}", path.display()));
+        // Screenshot hook: open the struct-creation form with a sample row.
+        if std::env::var("RECRAFT_GPUI_STRUCT_FORM").is_ok() {
+            let mut draft = StructDraft::with_defaults();
+            draft.name = "Probe".to_owned();
+            draft.field_offset = "8".to_owned();
+            draft.field_kind = "ptr".to_owned();
+            draft.field_name = "next".to_owned();
+            let _ = draft.push_field();
+            workspace.struct_draft = Some(draft);
+        }
         // Screenshot hook: open the AI setup form.
         if std::env::var("RECRAFT_GPUI_AI_SETTINGS").is_ok() {
             workspace.open_ai_settings(cx);
