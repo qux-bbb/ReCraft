@@ -212,6 +212,11 @@ pub enum Command {
     Undo,
     /// `Ctrl+Y`: redo the last undone edit.
     Redo,
+    /// `Y`: ask the session for the current prototype, then open the prompt
+    /// (the view has no session, so the workspace fills the text in).
+    RequestPrototype(Address),
+    /// Write the prototype back (`None` when the text was cleared).
+    Prototype(Address, String),
 }
 
 /// IDA's quick-input bar: `G` go to address, `N` rename, `;` comment.
@@ -220,6 +225,7 @@ pub enum PromptKind {
     Goto,
     Rename,
     Comment,
+    Prototype,
 }
 
 pub struct Prompt {
@@ -234,6 +240,7 @@ impl Prompt {
             PromptKind::Goto => "跳转到地址",
             PromptKind::Rename => "重命名",
             PromptKind::Comment => "注释",
+            PromptKind::Prototype => "函数原型",
         }
     }
 }
@@ -850,6 +857,10 @@ impl Render for DisasmView {
                                         PromptKind::Comment => {
                                             this.pending.push(Command::Comment(prompt.addr, text));
                                         }
+                                        PromptKind::Prototype => {
+                                            this.pending
+                                                .push(Command::Prototype(prompt.addr, text));
+                                        }
                                     }
                                 }
                             }
@@ -964,6 +975,11 @@ impl Render for DisasmView {
                         // IDA's `Esc`: back in the navigation history (the overlays
                         // above already took their own Esc).
                         "escape" => this.pending.push(Command::Back),
+                        "y" if !command => {
+                            if let Some(addr) = this.cursor_addr() {
+                                this.pending.push(Command::RequestPrototype(addr));
+                            }
+                        }
                         "z" if command => this.pending.push(Command::Undo),
                         "y" if command => this.pending.push(Command::Redo),
                         "up" => this.select(
@@ -1227,6 +1243,36 @@ mod tests {
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
         assert_eq!(commands, vec![Command::XrefsTo(Address(0x1400_0010))]);
         assert_eq!(cx.update(|cx| view.read(cx).menu), None);
+    }
+    #[gpui_kit::test]
+    fn y_requests_the_prototype_and_enter_writes_it_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 3usize), cx);
+            window.press("y", cx);
+        })
+        .unwrap();
+        let addr = Address(0x1400_000C);
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::RequestPrototype(addr)]);
+        // The workspace answers with the prompt; submitting writes it back.
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.open_prompt(PromptKind::Prototype, addr, "int main(int argc)".to_owned());
+                cx.notify();
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::Prototype(addr, "int main(int argc)".to_owned())]
+        );
     }
     #[gpui_kit::test]
     fn ctrl_z_and_ctrl_y_raise_undo_and_redo(cx: &mut TestAppContext) {

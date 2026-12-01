@@ -583,6 +583,27 @@ impl Workspace {
                 }
                 Command::Back => self.back(cx),
                 Command::Forward => self.forward(cx),
+                Command::RequestPrototype(addr) => {
+                    let text = self
+                        .session
+                        .as_ref()
+                        .and_then(|session| session.prototype_at(addr).ok().flatten())
+                        .unwrap_or_default();
+                    self.disasm.update(cx, |disasm, cx| {
+                        disasm.open_prompt(crate::disasm::PromptKind::Prototype, addr, text);
+                        cx.notify();
+                    });
+                }
+                Command::Prototype(addr, text) => {
+                    self.push_log(format!("原型 {:016X}", addr.0));
+                    self.edit(
+                        cx,
+                        recraft_core::Command::SetPrototype {
+                            addr,
+                            text: if text.is_empty() { None } else { Some(text) },
+                        },
+                    );
+                }
                 Command::Undo => self.undo(cx),
                 Command::Redo => self.redo(cx),
                 Command::Follow(addr) | Command::Goto(addr) => {
@@ -989,6 +1010,30 @@ mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
 
+    /// End-to-end prototype write-back and undo on a local project (ignored in CI).
+    #[test]
+    #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
+    fn prototype_round_trips_on_a_real_project() {
+        let path = std::path::Path::new("../../.tmp/w3-notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        let mut session = Session::open(path).expect("open project");
+        let func = session.functions().expect("functions")[0].start;
+        let before = session.prototype_at(func).expect("read prototype");
+        session
+            .execute(recraft_core::Command::SetPrototype {
+                addr: func,
+                text: Some("int zz_proto_probe(void)".to_owned()),
+            })
+            .expect("set prototype");
+        assert_eq!(
+            session.prototype_at(func).expect("read back").as_deref(),
+            Some("int zz_proto_probe(void)")
+        );
+        session.undo().expect("undo");
+        assert_eq!(session.prototype_at(func).expect("read after undo"), before);
+    }
     /// End-to-end undo against a local project; ignored because CI has no fixture.
     #[test]
     #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
