@@ -127,6 +127,8 @@ pub struct Workspace {
     strings_job: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     /// User-defined struct layouts (Structs pane).
     pub structs: Arc<Vec<recraft_core::StructDef>>,
+    /// Open struct-creation form (Structs pane).
+    pub struct_draft: Option<StructDraft>,
     /// Navigation history (back/forward); `history_ix` points at the current entry.
     pub history: Vec<Address>,
     pub history_ix: usize,
@@ -242,6 +244,7 @@ impl Workspace {
             log: Arc::new(Vec::new()),
             status: "示例数据".to_owned(),
             structs: Arc::new(Vec::new()),
+            struct_draft: None,
             strings_min_len: recraft_analysis::MIN_STRING_LEN_FLOOR,
             strings_job: None,
             data_version: 0,
@@ -606,7 +609,7 @@ impl Workspace {
     }
 
     /// Append one line to the Output pane (capped at 500 lines).
-    fn push_log(&mut self, text: String) {
+    pub fn push_log(&mut self, text: String) {
         let mut rows: Vec<(u64, String)> = (*self.log).clone();
         let ix = rows.len() as u64;
         rows.push((ix, text));
@@ -837,6 +840,23 @@ impl Workspace {
         }
         self.ai.focus_field = 0;
         cx.notify();
+    }
+    /// Save the struct form into the session (`Command::DefineStruct`).
+    pub fn save_struct_form(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.struct_draft.clone() else {
+            return;
+        };
+        let def = match draft.build() {
+            Ok(def) => def,
+            Err(error) => {
+                self.push_log(format!("结构体未保存：{error}"));
+                cx.notify();
+                return;
+            }
+        };
+        self.struct_draft = None;
+        self.push_log(format!("定义结构体 {}", def.name));
+        self.edit(cx, recraft_core::Command::DefineStruct { def });
     }
     /// Re-extract the string table with `min_len` on a worker thread, then reload.
     pub fn rebuild_strings(&mut self, min_len: usize, cx: &mut Context<Self>) {
@@ -1384,6 +1404,40 @@ mod tests {
         });
     }
     #[test]
+    fn struct_draft_validates_and_builds_fields() {
+        let mut draft = StructDraft::with_defaults();
+        draft.name = "Probe".to_owned();
+        draft.size = "16".to_owned();
+        assert!(
+            draft.build().is_ok(),
+            "a named struct with a size should build"
+        );
+        // A nameless struct is rejected with a message rather than panicking.
+        let mut nameless = draft.clone();
+        nameless.name = "   ".to_owned();
+        assert!(nameless.build().is_err());
+        // Fields are parsed from the pending row and cleared afterwards.
+        draft.field_offset = "8".to_owned();
+        draft.field_kind = "ptr".to_owned();
+        draft.field_name = "next".to_owned();
+        draft.push_field().expect("field pushes");
+        assert_eq!(draft.fields.len(), 1);
+        assert_eq!(draft.fields[0].offset, 8);
+        assert_eq!(draft.fields[0].name, "next");
+        assert!(
+            draft.field_name.is_empty(),
+            "the row is cleared after adding"
+        );
+        let def = draft.build().expect("build with a field");
+        assert_eq!(def.fields.len(), 1);
+        // Typing goes into the focused slot.
+        draft.focus = 2;
+        edit_struct_field(&mut draft, Some("4"), false);
+        assert_eq!(draft.field_offset, "4");
+        edit_struct_field(&mut draft, None, true);
+        assert_eq!(draft.field_offset, "");
+    }
+    #[test]
     fn draft_field_editing_appends_and_backspaces() {
         let mut draft = AiSettingsDraft::default();
         edit_draft_field(&mut draft, 0, Some("https://x"), false);
@@ -1580,6 +1634,88 @@ pub fn edit_draft_field(
         1 => &mut draft.model,
         2 => &mut draft.api_key_env,
         _ => &mut draft.api_key,
+    };
+    if backspace {
+        slot.pop();
+    } else if let Some(text) = typed {
+        slot.push_str(text);
+    }
+}
+
+/// Editable struct being created in the Structs pane.
+#[derive(Clone, Debug, Default)]
+pub struct StructDraft {
+    pub name: String,
+    pub size: String,
+    pub field_offset: String,
+    pub field_kind: String,
+    pub field_name: String,
+    pub fields: Vec<recraft_core::StructField>,
+    pub focus: usize,
+}
+
+impl StructDraft {
+    pub fn with_defaults() -> Self {
+        Self {
+            size: "16".to_owned(),
+            field_kind: "u32".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Turn the text fields into a `StructDef`, or explain what is missing.
+    pub fn build(&self) -> Result<recraft_core::StructDef, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("结构体名不能为空".to_owned());
+        }
+        let size: u64 = self
+            .size
+            .trim()
+            .parse()
+            .map_err(|_| "大小必须是数字".to_owned())?;
+        if size == 0 {
+            return Err("大小必须大于 0".to_owned());
+        }
+        let def = recraft_core::StructDef {
+            name: name.to_owned(),
+            size,
+            fields: self.fields.clone(),
+        };
+        def.validate().map_err(|error| error.to_string())
+    }
+
+    /// Parse the pending field row and append it.
+    pub fn push_field(&mut self) -> Result<(), String> {
+        let offset: u64 = self
+            .field_offset
+            .trim()
+            .parse()
+            .map_err(|_| "偏移必须是数字".to_owned())?;
+        let kind = self.field_kind.trim();
+        let name = self.field_name.trim();
+        if name.is_empty() {
+            return Err("字段名不能为空".to_owned());
+        }
+        self.fields.push(recraft_core::StructField {
+            offset,
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+        });
+        self.field_offset.clear();
+        self.field_name.clear();
+        Ok(())
+    }
+}
+
+/// Edit one slot of the struct form (`0..=4`); the field row is three slots.
+pub fn edit_struct_field(draft: &mut StructDraft, typed: Option<&str>, backspace: bool) {
+    let slot = match draft.focus {
+        0 => &mut draft.name,
+        1 => &mut draft.size,
+        2 => &mut draft.field_offset,
+        3 => &mut draft.field_kind,
+        _ => &mut draft.field_name,
     };
     if backspace {
         slot.pop();

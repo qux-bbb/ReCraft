@@ -331,12 +331,50 @@ impl Render for PaneView {
                     )
                     .into_any_element()
             }
-            Pane::Structs => text_pane(
-                "pane-structs-lines",
-                "结构体",
-                workspace.struct_rows(),
-                self.workspace.clone(),
-            ),
+            Pane::Structs => {
+                if let Some(draft) = workspace.struct_draft.clone() {
+                    struct_form(&draft, self.focus.clone(), self.workspace.clone())
+                } else {
+                    let ws = self.workspace.clone();
+                    div()
+                        .size_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().flex_1().min_h_0().child(text_pane(
+                            "pane-structs-lines",
+                            "结构体",
+                            workspace.struct_rows(),
+                            self.workspace.clone(),
+                        )))
+                        .child(
+                            div()
+                                .h(px(24.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .bg(rgb(crate::theme::surface_1()))
+                                .text_size(px(11.0))
+                                .text_color(rgb(crate::theme::accent()))
+                                .child(
+                                    div()
+                                        .id("struct-new")
+                                        .test_support()
+                                        .cursor_pointer()
+                                        .child("新建结构体")
+                                        .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                                            ws.update(cx, |workspace, cx| {
+                                                workspace.struct_draft = Some(
+                                                    crate::workspace::StructDraft::with_defaults(),
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                        )
+                        .into_any_element()
+                }
+            }
             Pane::Ai => ai_pane(&workspace.ai, self.workspace.clone()),
             Pane::Mcp => mcp_pane(
                 &workspace.mcp,
@@ -1007,4 +1045,177 @@ fn ai_settings_pane(
         );
     let _ = focus_ws;
     body.into_any_element()
+}
+
+/// The struct-creation form (name, size, then fields one at a time).
+fn struct_form(
+    draft: &crate::workspace::StructDraft,
+    focus: gpui_kit::FocusHandle,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
+    let slots = [
+        ("名字", draft.name.clone()),
+        ("大小", draft.size.clone()),
+        ("偏移", draft.field_offset.clone()),
+        ("类型", draft.field_kind.clone()),
+        ("字段名", draft.field_name.clone()),
+    ];
+    let keys = workspace.clone();
+    let mut body = div()
+        .size_full()
+        .min_w_0()
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .text_size(px(11.5))
+        .bg(rgb(crate::theme::surface_1()))
+        .track_focus(&focus)
+        .on_mouse_down(gpui_kit::MouseButton::Left, {
+            let focus = focus.clone();
+            move |_event, window, cx| window.focus(&focus, cx)
+        })
+        .on_key_down(
+            move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut gpui_kit::App| match event
+                .keystroke
+                .key
+                .as_str()
+            {
+                "escape" => {
+                    keys.update(cx, |workspace, cx| {
+                        workspace.struct_draft = None;
+                        cx.notify();
+                    });
+                }
+                "enter" => {
+                    keys.update(cx, |workspace, cx| workspace.save_struct_form(cx));
+                }
+                "tab" => {
+                    keys.update(cx, |workspace, cx| {
+                        if let Some(draft) = workspace.struct_draft.as_mut() {
+                            draft.focus = (draft.focus + 1) % 5;
+                        }
+                        cx.notify();
+                    });
+                }
+                "backspace" => {
+                    keys.update(cx, |workspace, cx| {
+                        if let Some(draft) = workspace.struct_draft.as_mut() {
+                            crate::workspace::edit_struct_field(draft, None, true);
+                        }
+                        cx.notify();
+                    });
+                }
+                _ => {
+                    let typed = event
+                        .keystroke
+                        .key_char
+                        .clone()
+                        .unwrap_or_else(|| event.keystroke.key.clone());
+                    if typed.chars().count() == 1 {
+                        keys.update(cx, |workspace, cx| {
+                            if let Some(draft) = workspace.struct_draft.as_mut() {
+                                crate::workspace::edit_struct_field(draft, Some(&typed), false);
+                            }
+                            cx.notify();
+                        });
+                    }
+                }
+            },
+        )
+        .child(
+            div()
+                .text_color(rgb(crate::theme::muted()))
+                .child("新建结构体（Enter 保存 · Esc 取消 · Tab 切换）"),
+        );
+    for (index, (label, value)) in slots.iter().enumerate() {
+        let active = index == draft.focus;
+        body = body.child(
+            div()
+                .id(("struct-field", index))
+                .test_support()
+                .h(px(22.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(rgb(if active {
+                    crate::theme::surface_2()
+                } else {
+                    crate::theme::surface_1()
+                }))
+                .text_color(rgb(if active {
+                    crate::theme::accent()
+                } else {
+                    crate::theme::text()
+                }))
+                .child(div().w(px(56.0)).child(*label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .child(value.clone()),
+                ),
+        );
+    }
+    for field in &draft.fields {
+        body = body.child(
+            div()
+                .px_2()
+                .text_color(rgb(crate::theme::muted()))
+                .child(format!(
+                    "+0x{:X} {} {}",
+                    field.offset, field.kind, field.name
+                )),
+        );
+    }
+    let add = workspace.clone();
+    let save = workspace.clone();
+    body.child(
+        div()
+            .flex()
+            .gap_2()
+            .child(
+                div()
+                    .id("struct-add-field")
+                    .test_support()
+                    .px_2()
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .bg(rgb(crate::theme::surface_2()))
+                    .cursor_pointer()
+                    .child("添加字段")
+                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                        add.update(cx, |workspace, cx| {
+                            if let Some(draft) = workspace.struct_draft.as_mut() {
+                                if let Err(error) = draft.push_field() {
+                                    workspace.push_log(format!("字段未添加：{error}"));
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .id("struct-save")
+                    .test_support()
+                    .px_3()
+                    .h(px(24.0))
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .bg(rgb(crate::theme::accent()))
+                    .text_color(rgb(crate::theme::surface_1()))
+                    .cursor_pointer()
+                    .child("保存")
+                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                        save.update(cx, |workspace, cx| workspace.save_struct_form(cx));
+                    }),
+            ),
+    )
+    .into_any_element()
 }
