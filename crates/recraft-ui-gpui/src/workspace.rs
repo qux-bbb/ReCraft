@@ -113,6 +113,8 @@ pub struct Workspace {
     /// Rolling action log (the Output pane).
     pub log: Rows,
     pub status: String,
+    /// User-defined struct layouts (Structs pane).
+    pub structs: Arc<Vec<recraft_core::StructDef>>,
     /// Navigation history (back/forward); `history_ix` points at the current entry.
     pub history: Vec<Address>,
     pub history_ix: usize,
@@ -166,6 +168,21 @@ impl Workspace {
         }
     }
 
+    /// Flattened structs rows: one header per struct, one row per field.
+    pub fn struct_rows(&self) -> Arc<Vec<(u64, String)>> {
+        let mut rows = Vec::new();
+        for def in self.structs.iter() {
+            rows.push((def.size, format!("{}  ({} 字节)", def.name, def.size)));
+            for field in &def.fields {
+                rows.push((
+                    field.offset,
+                    format!("    +0x{:X}  {} {}", field.offset, field.kind, field.name),
+                ));
+            }
+        }
+        Arc::new(rows)
+    }
+
     /// Rows a list pane shows: its source rows narrowed by the substring filter.
     pub fn rows_for(&self, key: &str) -> Arc<Vec<(u64, String)>> {
         let source = self.source_rows(key);
@@ -207,6 +224,7 @@ impl Workspace {
             exports: Arc::new(Vec::new()),
             log: Arc::new(Vec::new()),
             status: "示例数据".to_owned(),
+            structs: Arc::new(Vec::new()),
             lang: crate::i18n::Lang::from_code(&crate::persist::load().lang.unwrap_or_default()),
             lang_cell: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             history: Vec::new(),
@@ -347,6 +365,7 @@ impl Workspace {
         workspace.pseudo = Arc::new(pseudo);
         workspace.pseudo_title = pseudo_title;
         workspace.graph = graph_for(&mut session, start);
+        workspace.structs = Arc::new(session.structs().unwrap_or_default());
         workspace.session = Some(session);
         let status = workspace.status.clone();
         workspace.disasm.update(cx, |disasm, cx| {
@@ -717,6 +736,7 @@ impl Workspace {
                     .map(|(addr, name)| (addr.0, name))
                     .collect(),
             );
+            self.structs = Arc::new(session.structs().unwrap_or_default());
         }
         self.reload(cx);
     }
@@ -779,6 +799,7 @@ impl Workspace {
                     .map(|(addr, name)| (addr.0, name))
                     .collect(),
             );
+            self.structs = Arc::new(session.structs().unwrap_or_default());
         }
         self.reload(cx);
     }
@@ -1131,6 +1152,40 @@ mod tests {
             .find(|(addr, _)| addr.0 == func.0)
             .map(|(_, name)| name);
         assert_eq!(restored, before);
+    }
+    #[gpui_kit::test]
+    fn struct_rows_flatten_structs_and_fields(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.structs = std::sync::Arc::new(vec![recraft_core::StructDef {
+                    name: "Probe".to_owned(),
+                    size: 16,
+                    fields: vec![
+                        recraft_core::StructField {
+                            offset: 0,
+                            name: "id".to_owned(),
+                            kind: "u32".to_owned(),
+                        },
+                        recraft_core::StructField {
+                            offset: 8,
+                            name: "next".to_owned(),
+                            kind: "ptr".to_owned(),
+                        },
+                    ],
+                }]);
+                let rows = workspace.struct_rows();
+                assert_eq!(rows.len(), 3);
+                assert!(rows[0].1.contains("Probe"));
+                assert!(
+                    rows[1].1.contains("+0x0")
+                        && rows[1].1.contains("u32")
+                        && rows[1].1.contains("id")
+                );
+                assert!(rows[2].1.contains("+0x8") && rows[2].1.contains("ptr"));
+            });
+        });
     }
     #[test]
     fn history_records_jumps_and_steps_both_ways() {

@@ -34,7 +34,7 @@
 | C5 | 栈变量改名（`var_XX`） | ✅ | ✅ | 伪代码行内 `V`：解析 `var_XX`（十六进制）→ 预填 → `VarName(addr, offset, name)` → 工作区解析所属函数后执行 `RenameVar`；测试 `var_tokens_parse_as_hex_offsets`、`v_opens_the_stack_variable_bar_and_enter_emits_it` |
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
 | C7 | 数据定义（ApplyData/DataOp） | ✅ | ❌ | 至少「未定义」与「字节」两种操作 |
-| C8 | 结构体视图（字段、偏移、类型） | ✅ | ❌ | 打开结构体面板截图；测试字段渲染 |
+| C8 | 结构体视图（字段、偏移、类型） | ✅ | 🟡 只读渲染完成 | 面板不再是占位符：`struct_rows` 把每个结构体摊成「名字 + 大小」加逐字段「+偏移 类型 名字」；测试 `struct_rows_flatten_structs_and_fields`。尚无「定义/编辑结构体」表单，和 C7 一起做 |
 
 ### D. 视图选项
 

@@ -266,6 +266,12 @@ impl Render for PaneView {
                 workspace.rows_for("pane_strings"),
                 workspace.filter_of("pane_strings").to_owned(),
             ),
+            Pane::Structs => text_pane(
+                "pane-structs-lines",
+                "结构体",
+                workspace.struct_rows(),
+                self.workspace.clone(),
+            ),
             Pane::Ai => ai_pane(&workspace.ai, self.workspace.clone()),
             Pane::Mcp => mcp_pane(
                 &workspace.mcp,
@@ -311,16 +317,6 @@ impl Render for PaneView {
                 workspace.hex.clone(),
                 self.workspace.clone(),
             ),
-            other => div()
-                .size_full()
-                .p_4()
-                .text_size(px(13.0))
-                .text_color(rgb(0x98a2b3))
-                .child(format!(
-                    "{} — gpui 迁移中",
-                    other.title(lang_of(&self.lang_cell))
-                ))
-                .into_any_element(),
         }
     }
 }
