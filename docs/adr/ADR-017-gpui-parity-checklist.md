@@ -52,7 +52,7 @@
 |---|---|---|---|---|
 | E1 | 外部改动重载（`data_version` 轮询） | ✅ | ✅ | 每 30 帧查一次 `PRAGMA data_version`，变化就重载列表/伪代码/hex 并写日志；测试 `external_writes_are_noticed`（两个连接，第二个提交改名后被检测到） |
 | E2 | 字符串重建设置（最小长度） | ✅ | ❌ | 对话框 → 重建 → 条目数变化 |
-| E3 | 关闭工程回到欢迎页 | ✅ | ❌ | 截图 |
+| E3 | 关闭/切换工程回到欢迎页 | ✅ | 🟡 关闭已接、打开缺文件选择 | `Shell::load_project` 会换掉 Workspace 实体、重新注册面板构造器并重建 pane 与默认布局；菜单栏「关闭工程」可用（截图 `spike/gpui-close.png`）。「打开工程…」需要文件选择器（`Window::prompt_for_paths` 返回 oneshot），下一轮接 |
 
 ### F. AI 与 MCP
 

@@ -166,6 +166,59 @@ impl Shell {
         }
     }
 
+    /// Swap the whole workspace (open a project, or go back to the demo screen).
+    fn load_project(
+        &mut self,
+        path: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = match &path {
+            Some(path) => cx.new(|cx| Workspace::open(path, cx)),
+            None => cx.new(Workspace::demo),
+        };
+        let mut registry: Vec<Pane> = Pane::all().to_vec();
+        registry.push(Pane::Ai);
+        registry.push(Pane::Mcp);
+        // Re-register the builders against the new workspace, so a later
+        // `DockArea::load` rebuilds panes that share its session.
+        for pane in &registry {
+            for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+                let ws = workspace.clone();
+                let pane = *pane;
+                gpui_kit::component::dock::register_panel(
+                    cx,
+                    pane.title(lang),
+                    move |_ctx, _window, cx| {
+                        let entity = cx.new(|cx| PaneView::new(pane, ws.clone(), cx));
+                        gpui_kit::component::dock::panel_handle(entity)
+                    },
+                );
+            }
+        }
+        let mut panes = Vec::new();
+        for pane in registry {
+            panes.push((
+                pane,
+                cx.new(|cx| PaneView::new(pane, workspace.clone(), cx)),
+            ));
+        }
+        let layout = layout_from_panes(&panes);
+        self.area
+            .update(cx, |area, cx| area.set_center(layout, window, cx));
+        self.workspace = workspace;
+        self.panes = panes;
+        match &path {
+            Some(path) => self.workspace.update(cx, |workspace, _| {
+                workspace.last_project = Some(path.display().to_string())
+            }),
+            None => self
+                .workspace
+                .update(cx, |workspace, _| workspace.last_project = None),
+        }
+        self.persist_now(cx);
+        cx.notify();
+    }
     /// Rebuild the default dock tree and forget the saved one (menu bar button).
     fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let layout = layout_from_panes(&self.panes);
@@ -297,6 +350,22 @@ impl Shell {
                         this.reset_layout(window, cx);
                     }))
                     .child(crate::i18n::pick(lang, "重置布局", "Reset layout")),
+            )
+            .child(
+                div()
+                    .id("close-project")
+                    .test_support()
+                    .ml_2()
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, window, cx| {
+                        this.load_project(None, window, cx);
+                    }))
+                    .child(crate::i18n::pick(lang, "关闭工程", "Close project")),
             )
             .child(
                 div()
