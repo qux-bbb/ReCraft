@@ -29,7 +29,7 @@
 |---|---|---|---|---|
 | C1 | 重命名 | ✅ | ✅ | 已有 `N` 测试 |
 | C2 | 常规注释 | ✅ | ✅ | 已有 `;` 测试 |
-| C3 | 伪代码行尾注释（`/`） | ✅ | ❌ | 测试：命令序列与 `SetComment` 的 kind |
+| C3 | 伪代码行尾注释（`/`） | ✅ | 🟡 面板与命令已接，交互测试待补 | 编译通过、既有 20 项测试未回归；下一轮补按键测试与截图 |
 | C4 | 函数原型编辑 | ✅ | ✅ | `Y` 打开原型条（工作区从会话取当前原型预填）；测试 `y_requests_the_prototype_and_enter_writes_it_back` + 端到端 `prototype_round_trips_on_a_real_project` |
 | C5 | 栈变量改名（右键 `var_XX`） | ✅ | ❌ | 测试：`RenameVar` 命令携带 offset |
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |

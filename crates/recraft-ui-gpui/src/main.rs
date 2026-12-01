@@ -13,6 +13,7 @@ mod graph;
 mod i18n;
 mod panes;
 mod persist;
+mod pseudo;
 mod shell;
 mod theme;
 mod workspace;

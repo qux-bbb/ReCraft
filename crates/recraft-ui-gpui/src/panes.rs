@@ -304,12 +304,7 @@ impl Render for PaneView {
                 workspace.rows_for("pane_segments"),
                 workspace.filter_of("pane_segments").to_owned(),
             ),
-            Pane::Pseudo => text_pane(
-                "pane-pseudo-lines",
-                "伪代码",
-                workspace.pseudo.clone(),
-                self.workspace.clone(),
-            ),
+            Pane::Pseudo => workspace.pseudo_view.clone().into_any_element(),
             Pane::Hex => text_pane(
                 "pane-hex-lines",
                 "十六进制",

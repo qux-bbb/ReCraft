@@ -100,6 +100,8 @@ pub struct Workspace {
     /// Pseudo-C of the function that owns the current listing anchor.
     pub pseudo: Rows,
     pub pseudo_title: String,
+    /// Pseudo-C pane (cursor + `/` trailing comment).
+    pub pseudo_view: Entity<crate::pseudo::PseudoView>,
     /// Hex dump around the current anchor.
     pub hex: Rows,
     /// CFG of the function that owns the anchor (S6).
@@ -197,6 +199,7 @@ impl Workspace {
             segments: Arc::new(Vec::new()),
             pseudo: Arc::new(Vec::new()),
             pseudo_title: String::new(),
+            pseudo_view: cx.new(crate::pseudo::PseudoView::new),
             hex: Arc::new(Vec::new()),
             graph: Arc::new(crate::graph::GraphData::default()),
             graph_view: crate::graph::GraphViewState::default(),
@@ -314,6 +317,12 @@ impl Workspace {
             );
         }
         workspace.push_log(format!("打开 {}", path.display()));
+        sync_pseudo(
+            &workspace.pseudo_view,
+            workspace.pseudo.clone(),
+            workspace.pseudo_title.clone(),
+            cx,
+        );
         // Screenshot hook: prefill the strings filter to show the bar in action.
         if let Ok(filter) = std::env::var("RECRAFT_GPUI_FILTER") {
             workspace.filters.insert("pane_strings", filter);
@@ -570,6 +579,22 @@ impl Workspace {
 
     /// Drain the listing view's commands and execute them against the session.
     pub fn handle_commands(&mut self, cx: &mut Context<Self>) {
+        let pseudo_commands = self.pseudo_view.update(cx, |view, _| view.take_commands());
+        for command in pseudo_commands {
+            match command {
+                crate::pseudo::Command::Trailing(addr, text) => {
+                    self.push_log(format!("行尾注释 {:016X}", addr.0));
+                    self.edit(
+                        cx,
+                        recraft_core::Command::SetComment {
+                            addr,
+                            kind: recraft_core::CommentKind::Pseudo,
+                            text: if text.is_empty() { None } else { Some(text) },
+                        },
+                    );
+                }
+            }
+        }
         let commands = self.disasm.update(cx, |disasm, _| disasm.take_commands());
         for command in commands {
             match command {
@@ -746,6 +771,12 @@ impl Workspace {
         let (pseudo, pseudo_title) = pseudo_for(session, anchor);
         self.pseudo = Arc::new(pseudo);
         self.pseudo_title = pseudo_title;
+        sync_pseudo(
+            &self.pseudo_view,
+            self.pseudo.clone(),
+            self.pseudo_title.clone(),
+            cx,
+        );
         self.hex = Arc::new(hex_rows(session, anchor));
         let status = self.status.clone();
         self.disasm.update(cx, |disasm, cx| {
@@ -833,6 +864,12 @@ impl Workspace {
         let (pseudo, pseudo_title) = pseudo_for(session, addr);
         self.pseudo = Arc::new(pseudo);
         self.pseudo_title = pseudo_title;
+        sync_pseudo(
+            &self.pseudo_view,
+            self.pseudo.clone(),
+            self.pseudo_title.clone(),
+            cx,
+        );
         self.graph = graph_for(session, addr);
         let status = self.status.clone();
         self.disasm.update(cx, |disasm, cx| {
@@ -1130,4 +1167,15 @@ mod tests {
             });
         });
     }
+}
+
+/// Push pseudo-C rows into the pane view (kept free so callers can hold the
+/// session borrow while reading the other fields).
+fn sync_pseudo(
+    view: &Entity<crate::pseudo::PseudoView>,
+    rows: Arc<Vec<(u64, String)>>,
+    title: String,
+    cx: &mut Context<Workspace>,
+) {
+    view.update(cx, |view, cx| view.replace(rows, title, cx));
 }
