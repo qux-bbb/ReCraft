@@ -166,6 +166,15 @@ impl Shell {
         }
     }
 
+    /// Rebuild the default dock tree and forget the saved one (menu bar button).
+    fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let layout = layout_from_panes(&self.panes);
+        self.area
+            .update(cx, |area, cx| area.set_center(layout, window, cx));
+        self.persist_now(cx);
+        cx.notify();
+    }
+
     /// Write window size, graph zoom, language, last project and the dock tree.
     ///
     /// Skipped for the first frames: the dock measures its slots during the first
@@ -270,9 +279,25 @@ impl Shell {
             )
             .child(
                 div()
-                    .id("lang-toggle")
+                    .id("reset-layout")
                     .test_support()
                     .ml_auto()
+                    .px_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .text_color(rgb(MUTED))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _e, window, cx| {
+                        this.reset_layout(window, cx);
+                    }))
+                    .child(crate::i18n::pick(lang, "重置布局", "Reset layout")),
+            )
+            .child(
+                div()
+                    .id("lang-toggle")
+                    .test_support()
+                    .ml_2()
                     .px_2()
                     .rounded_sm()
                     .border_1()
@@ -324,4 +349,58 @@ impl Shell {
                 "ReCraft · gpui-kit preview",
             )))
     }
+}
+
+/// The IDA-like default workspace, built from the pane entities the shell owns.
+fn layout_from_panes(panes: &[(Pane, Entity<PaneView>)]) -> DockLayout {
+    let pane = |kind: Pane| -> Entity<PaneView> {
+        panes
+            .iter()
+            .find(|(other, _)| *other == kind)
+            .map(|(_, entity)| entity.clone())
+            .expect("every pane is created by Shell::new")
+    };
+    let left = DockLayout::v_split()
+        .child(
+            DockLayout::tabs().panel(pane(Pane::Functions)),
+            Some(px(320.0)),
+        )
+        .child(
+            DockLayout::tabs()
+                .panel(pane(Pane::Strings))
+                .panel(pane(Pane::Structs))
+                .panel(pane(Pane::Imports))
+                .panel(pane(Pane::Exports))
+                .panel(pane(Pane::Names))
+                .panel(pane(Pane::Segments)),
+            None,
+        );
+    let center = DockLayout::v_split()
+        .child(
+            DockLayout::tabs()
+                .panel(pane(Pane::View))
+                .panel(pane(Pane::GraphOverview)),
+            None,
+        )
+        .child(
+            DockLayout::tabs().panel(pane(Pane::Output)),
+            Some(px(180.0)),
+        );
+    let right = DockLayout::v_split()
+        .child(
+            DockLayout::tabs()
+                .panel(pane(Pane::Pseudo))
+                .panel(pane(Pane::Ai)),
+            None,
+        )
+        .child(
+            DockLayout::tabs()
+                .panel(pane(Pane::Hex))
+                .panel(pane(Pane::Mcp)),
+            Some(px(200.0)),
+        );
+    DockLayout::h_split()
+        .child(left, Some(px(300.0)))
+        .child(center, None)
+        .child(right, Some(px(420.0)))
 }
