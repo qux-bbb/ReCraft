@@ -208,6 +208,10 @@ pub enum Command {
     Back,
     /// Step forward in the navigation history (the palette raises it).
     Forward,
+    /// `Ctrl+Z`: undo the last session edit.
+    Undo,
+    /// `Ctrl+Y`: redo the last undone edit.
+    Redo,
 }
 
 /// IDA's quick-input bar: `G` go to address, `N` rename, `;` comment.
@@ -257,7 +261,7 @@ pub struct PaletteEntry {
     pub hint: &'static str,
 }
 
-pub const PALETTE: [PaletteEntry; 8] = [
+pub const PALETTE: [PaletteEntry; 10] = [
     PaletteEntry {
         label: "跳转到地址",
         hint: "G",
@@ -288,6 +292,14 @@ pub const PALETTE: [PaletteEntry; 8] = [
     },
     PaletteEntry {
         label: "前进",
+        hint: "Ctrl+Y",
+    },
+    PaletteEntry {
+        label: "撤销",
+        hint: "Ctrl+Z",
+    },
+    PaletteEntry {
+        label: "重做",
         hint: "Ctrl+Y",
     },
 ];
@@ -457,6 +469,8 @@ impl DisasmView {
             }
             6 => self.pending.push(Command::Back),
             7 => self.pending.push(Command::Forward),
+            8 => self.pending.push(Command::Undo),
+            9 => self.pending.push(Command::Redo),
             5 => {
                 let text = self.copy_text();
                 if !text.is_empty() {
@@ -950,6 +964,8 @@ impl Render for DisasmView {
                         // IDA's `Esc`: back in the navigation history (the overlays
                         // above already took their own Esc).
                         "escape" => this.pending.push(Command::Back),
+                        "z" if command => this.pending.push(Command::Undo),
+                        "y" if command => this.pending.push(Command::Redo),
                         "up" => this.select(
                             this.cursor.saturating_sub(1),
                             event.keystroke.modifiers.shift,
@@ -1211,6 +1227,20 @@ mod tests {
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
         assert_eq!(commands, vec![Command::XrefsTo(Address(0x1400_0010))]);
         assert_eq!(cx.update(|cx| view.read(cx).menu), None);
+    }
+    #[gpui_kit::test]
+    fn ctrl_z_and_ctrl_y_raise_undo_and_redo(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 0usize), cx);
+            window.press("ctrl-z", cx);
+            window.press("ctrl-y", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::Undo, Command::Redo]);
     }
     #[gpui_kit::test]
     fn escape_raises_the_back_command(cx: &mut TestAppContext) {

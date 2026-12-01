@@ -32,7 +32,7 @@
 | C3 | 伪代码行尾注释（`/`） | ✅ | ❌ | 测试：命令序列与 `SetComment` 的 kind |
 | C4 | 函数原型编辑 | ✅ | ❌ | 测试：`SetPrototype` 命令；截图 |
 | C5 | 栈变量改名（右键 `var_XX`） | ✅ | ❌ | 测试：`RenameVar` 命令携带 offset |
-| C6 | 撤销 / 重做 | ✅ | ❌ | 改名后 `Ctrl+Z` 恢复旧名，`Ctrl+Y` 再来一次 |
+| C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
 | C7 | 数据定义（ApplyData/DataOp） | ✅ | ❌ | 至少「未定义」与「字节」两种操作 |
 | C8 | 结构体视图（字段、偏移、类型） | ✅ | ❌ | 打开结构体面板截图；测试字段渲染 |
 

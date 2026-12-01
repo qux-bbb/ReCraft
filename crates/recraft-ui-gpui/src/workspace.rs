@@ -583,6 +583,8 @@ impl Workspace {
                 }
                 Command::Back => self.back(cx),
                 Command::Forward => self.forward(cx),
+                Command::Undo => self.undo(cx),
+                Command::Redo => self.redo(cx),
                 Command::Follow(addr) | Command::Goto(addr) => {
                     self.push_log(format!("跳转到 {:016X}", addr.0));
                     self.jump_to(addr, cx);
@@ -627,6 +629,68 @@ impl Workspace {
                 return;
             }
             // A rename changes both the name and the function list.
+            self.functions = Arc::new(
+                session
+                    .functions_named()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(function, name)| {
+                        let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
+                        (function.start.0, label)
+                    })
+                    .collect(),
+            );
+            self.names = Arc::new(
+                session
+                    .names()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(addr, name)| (addr.0, name))
+                    .collect(),
+            );
+        }
+        self.reload(cx);
+    }
+
+    /// Undo the last session edit (`Ctrl+Z`), then refresh everything.
+    pub fn undo(&mut self, cx: &mut Context<Self>) {
+        let changed = match self.session.as_mut() {
+            Some(session) => match session.undo() {
+                Ok(effect) => effect.is_some(),
+                Err(error) => {
+                    self.push_log(format!("撤销失败：{error}"));
+                    false
+                }
+            },
+            None => false,
+        };
+        if changed {
+            self.push_log("撤销".to_owned());
+            self.refresh_after_edit(cx);
+        }
+    }
+
+    /// Redo the last undone edit (`Ctrl+Y`), then refresh everything.
+    pub fn redo(&mut self, cx: &mut Context<Self>) {
+        let changed = match self.session.as_mut() {
+            Some(session) => match session.redo() {
+                Ok(effect) => effect.is_some(),
+                Err(error) => {
+                    self.push_log(format!("重做失败：{error}"));
+                    false
+                }
+            },
+            None => false,
+        };
+        if changed {
+            self.push_log("重做".to_owned());
+            self.refresh_after_edit(cx);
+        }
+    }
+
+    /// Re-read the name tables, then the anchor window (after an edit).
+    fn refresh_after_edit(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = self.session.as_mut() {
             self.functions = Arc::new(
                 session
                     .functions_named()
@@ -925,6 +989,44 @@ mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
 
+    /// End-to-end undo against a local project; ignored because CI has no fixture.
+    #[test]
+    #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
+    fn undo_restores_a_rename_on_a_real_project() {
+        let path = std::path::Path::new("../../.tmp/w3-notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        let mut session = Session::open(path).expect("open project");
+        let func = session.functions().expect("functions")[0].start;
+        let before = session
+            .functions_named()
+            .expect("named")
+            .into_iter()
+            .find(|(function, _)| function.start.0 == func.0)
+            .and_then(|(_, name)| name);
+        session
+            .execute(recraft_core::Command::Rename {
+                addr: func,
+                name: Some("zz_undo_probe".to_owned()),
+            })
+            .expect("rename");
+        let renamed = session
+            .names()
+            .expect("names")
+            .into_iter()
+            .find(|(addr, _)| addr.0 == func.0)
+            .map(|(_, name)| name);
+        assert_eq!(renamed.as_deref(), Some("zz_undo_probe"));
+        session.undo().expect("undo");
+        let restored = session
+            .names()
+            .expect("names")
+            .into_iter()
+            .find(|(addr, _)| addr.0 == func.0)
+            .map(|(_, name)| name);
+        assert_eq!(restored, before);
+    }
     #[test]
     fn history_records_jumps_and_steps_both_ways() {
         let mut history = Vec::new();
