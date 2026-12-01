@@ -21,6 +21,10 @@ pub struct Shell {
     saved: (f32, f32),
     /// Size already written to disk, so the first settled frame is persisted once.
     persisted: (f32, f32),
+    /// Focus handle for shell-level shortcuts (F2/F3/…/F9).
+    focus: gpui_kit::FocusHandle,
+    /// Last pane a shortcut asked for (tests and debugging).
+    pub last_focused: Option<Pane>,
     /// Keeps the layout subscription alive for the shell's lifetime.
     _dock_subscription: gpui_kit::Subscription,
 }
@@ -169,11 +173,30 @@ impl Shell {
             panes,
             frames: 0,
             saved: (0.0, 0.0),
+            focus: cx.focus_handle(),
+            last_focused: None,
             persisted: (0.0, 0.0),
             _dock_subscription: dock_subscription,
         }
     }
 
+    /// IDA's pane shortcuts: F2 functions, F3 names, F6 imports, F8 segments,
+    /// F9 hex, F10 AI. Selecting by name reuses the key the dock persists under.
+    fn focus_pane(&mut self, kind: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = self
+            .panes
+            .iter()
+            .find(|(other, _)| *other == kind)
+            .map(|(_, entity)| entity.clone());
+        let Some(entity) = entity else {
+            return;
+        };
+        let id = gpui_kit::component::dock::PanelId::from(entity.entity_id());
+        self.area
+            .update(cx, |area, cx| area.select_panel(id, window, cx));
+        self.last_focused = Some(kind);
+        cx.notify();
+    }
     /// Native file picker → `load_project` (E3).
     fn open_project_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.workspace.read(cx).lang;
@@ -333,12 +356,38 @@ impl Render for Shell {
 
         let status = self.workspace.read(cx).status.clone();
         let lang = self.workspace.read(cx).lang;
+        let focus = self.focus.clone();
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(SURFACE_0))
             .text_color(rgb(TEXT))
+            .track_focus(&focus)
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let key = event.keystroke.key.as_str();
+                    if event.keystroke.modifiers.control || event.keystroke.modifiers.platform {
+                        return;
+                    }
+                    let target = match key {
+                        "f2" => Some(Pane::Functions),
+                        "f3" => Some(Pane::Names),
+                        "f6" => Some(Pane::Imports),
+                        "f8" => Some(Pane::Segments),
+                        "f9" => Some(Pane::Hex),
+                        "f10" => Some(Pane::Ai),
+                        "f5" => Some(Pane::Pseudo),
+                        // NOTE: IDA's Tab toggle is not bound here: gpui uses Tab for focus
+                        // traversal and never delivers it to this handler.
+                        _ => None,
+                    };
+                    if let Some(kind) = target {
+                        this.focus_pane(kind, window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(self.menu_bar(cx))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
             .child(self.status_bar(status, lang))
@@ -556,6 +605,35 @@ mod tests {
         serde_json::to_string(&state).expect("dock state json")
     }
 
+    #[gpui_kit::test]
+    fn pane_shortcuts_select_the_right_pane(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let focus = cx.update(|cx| shell.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("f9", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| shell.read(cx).last_focused), Some(Pane::Hex));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("f2", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| shell.read(cx).last_focused),
+            Some(Pane::Functions)
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("f5", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| shell.read(cx).last_focused),
+            Some(Pane::Pseudo)
+        );
+    }
     #[gpui_kit::test]
     fn reset_layout_keeps_every_pane(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);

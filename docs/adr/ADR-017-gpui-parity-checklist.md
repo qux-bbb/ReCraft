@@ -44,7 +44,7 @@
 | D2 | 浅色主题 | ✅ | ❌ | 截图 |
 | D3 | UI 缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`） | ✅ | ❌ | 截图或断言缩放系数 |
 | D4 | 重置布局 | ✅ | ✅ | 菜单栏「重置布局」重建默认 dock 树并持久化；整窗测试 `reset_layout_keeps_every_pane`（点击后 dump 里 14 个面板名一个不少），截图 `spike/gpui-reset.png` |
-| D5 | 面板聚焦快捷键（F2/F3/F6/F8/F9/F10、F5 反编译、Tab 切换） | ✅ | ❌ | 键位分发测试。实现路径已确认：`DockArea::select_panel(PanelId::new(panel_name), window, cx)`（`PanelId` 按面板名构造），面板名取自 `Pane::title(lang)`；难点在把按键送到 Shell 层（面板各自吃键），下一轮用整窗测试基座做 |
+| D5 | 面板聚焦快捷键（F2/F3/F6/F8/F9/F10、F5 伪代码） | ✅ | 🟡 除 Tab | Shell 根容器 `track_focus` + `on_key_down`，按键冒泡到根后调 `DockArea::select_panel(PanelId::from(entity_id))`；整窗测试 `pane_shortcuts_select_the_right_pane`（F9→Hex、F2→Functions、F5→Pseudo）。**Tab 切换未做**：gpui 把 Tab 用于焦点遍历，不会送到处理器 |
 
 ### E. 会话与数据
 
