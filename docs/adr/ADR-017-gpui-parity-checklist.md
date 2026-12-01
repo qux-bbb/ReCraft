@@ -58,7 +58,7 @@
 
 | # | 项 | egui 版 | gpui 版 | 验收方式 |
 |---|---|---|---|---|
-| F1 | AI 设置对话框（端点/模型/密钥） | ✅ | 🟡 可读写、字段编辑靠键入待补 | AI 面板「设置」打开表单（端点/模型/密钥变量/密钥），保存走 `ProviderSettings::save()` 写入 `ai-settings.json`；`AiSettingsDraft` 的转换与文件往返有测试 `ai_settings_draft_round_trips_through_the_file`。**表单内逐字段键入尚未接**（点击聚焦 + 键盘编辑的循环没写完），当前只能看值后保存/取消 |
+| F1 | AI 设置对话框（端点/模型/密钥） | ✅ | ✅ | AI 面板「设置」打开表单：四字段可点选、Tab 切换、键入改值、Backspace、Enter 保存、Esc 取消；保存写 `ai-settings.json`。测试 `ai_settings_draft_round_trips_through_the_file`、`draft_field_editing_appends_and_backspaces`；截图 `spike/gpui-aisettings.png`（读到本机真实的端点/模型/密钥变量） |
 | F2 | AI 多轮历史 | ✅ | 🟡 已实现、缺端到端验证 | 改成常驻 worker：一个线程持有 `Session` 与 `history`，问题经通道送入，连续提问会带上下文（`run_agent_with_history`）。本机无 provider 凭据，**未能做两问端到端验证**，只验证了编译与既有测试不回归 |
 | F3 | MCP 面板启停 | ✅ | ✅ | 已有端口 + 401 验证 |
 
