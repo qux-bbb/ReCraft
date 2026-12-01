@@ -831,7 +831,7 @@ mod tests {
 /// The AI setup form: endpoint / model / key env / key, plus save and cancel.
 fn ai_settings_pane(
     draft: &crate::workspace::AiSettingsDraft,
-    focus: usize,
+    focus_index: usize,
     workspace: Entity<Workspace>,
 ) -> AnyElement {
     let rows = [
@@ -862,7 +862,7 @@ fn ai_settings_pane(
             .child("AI 设置（写入 ai-settings.json）"),
     );
     for (index, (label, value)) in rows.iter().enumerate() {
-        let active = index == focus;
+        let active = index == focus_index;
         body = body.child(
             div()
                 .id(("ai-field", index))

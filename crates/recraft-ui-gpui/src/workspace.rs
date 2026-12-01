@@ -1380,6 +1380,20 @@ mod tests {
         });
     }
     #[test]
+    fn draft_field_editing_appends_and_backspaces() {
+        let mut draft = AiSettingsDraft::default();
+        edit_draft_field(&mut draft, 0, Some("https://x"), false);
+        edit_draft_field(&mut draft, 0, Some("y"), false);
+        assert_eq!(draft.endpoint, "https://xy");
+        edit_draft_field(&mut draft, 0, None, true);
+        assert_eq!(draft.endpoint, "https://x");
+        edit_draft_field(&mut draft, 1, Some("gpt"), false);
+        assert_eq!(draft.model, "gpt");
+        // The last slot is the API key.
+        edit_draft_field(&mut draft, 3, Some("sk-1"), false);
+        assert_eq!(draft.api_key, "sk-1");
+    }
+    #[test]
     fn ai_settings_draft_round_trips_through_the_file() {
         let mut settings = recraft_ai::ProviderSettings::default();
         settings.endpoint = "https://example.invalid/v1".to_owned();
@@ -1546,5 +1560,26 @@ impl AiSettingsDraft {
             settings.api_key = Some(self.api_key.trim().to_owned());
         }
         settings.refresh_enabled();
+    }
+}
+
+#[allow(dead_code)] // UI wiring lands next round; the helper is tested below.
+/// Edit one field of the draft: `char` appends, `backspace` removes, `tab` moves on.
+pub fn edit_draft_field(
+    draft: &mut AiSettingsDraft,
+    field: usize,
+    typed: Option<&str>,
+    backspace: bool,
+) {
+    let slot = match field {
+        0 => &mut draft.endpoint,
+        1 => &mut draft.model,
+        2 => &mut draft.api_key_env,
+        _ => &mut draft.api_key,
+    };
+    if backspace {
+        slot.pop();
+    } else if let Some(text) = typed {
+        slot.push_str(text);
     }
 }
