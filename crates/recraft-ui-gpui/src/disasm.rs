@@ -365,6 +365,23 @@ pub struct XrefView {
     pub title: String,
     pub rows: Vec<(u64, String)>,
     pub cursor: usize,
+    /// Kind filter: `None` = all, `Some('p'|'j'|'d')`.
+    pub filter: Option<char>,
+}
+
+impl XrefView {
+    /// Indices of the rows that pass the kind filter (row text ends in the kind letter).
+    pub fn visible(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, text))| match self.filter {
+                None => true,
+                Some(kind) => text.trim_end().ends_with(kind),
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
 }
 
 pub struct DisasmView {
@@ -535,6 +552,7 @@ impl DisasmView {
             title,
             rows,
             cursor: 0,
+            filter: None,
         });
     }
 
@@ -924,6 +942,19 @@ impl Render for DisasmView {
                     // The cross-reference window owns the keys while it is open.
                     if this.xref.is_some() {
                         match event.keystroke.key.as_str() {
+                            "0" | "1" | "2" | "3" => {
+                                if let Some(xref) = this.xref.as_mut() {
+                                    xref.filter = match event.keystroke.key.as_str() {
+                                        "1" => Some('p'),
+                                        "2" => Some('j'),
+                                        "3" => Some('d'),
+                                        _ => None,
+                                    };
+                                    xref.cursor = 0;
+                                }
+                                cx.notify();
+                                return;
+                            }
                             "escape" => {
                                 this.xref = None;
                                 cx.notify();
@@ -946,7 +977,8 @@ impl Render for DisasmView {
                             }
                             "enter" => {
                                 if let Some(xref) = this.xref.take() {
-                                    if let Some((addr, _)) = xref.rows.get(xref.cursor) {
+                                    if let Some(ix) = xref.visible().get(xref.cursor).copied() {
+                                        let (addr, _) = &xref.rows[ix];
                                         this.pending.push(Command::Follow(Address(*addr)));
                                     }
                                 }
@@ -1225,6 +1257,27 @@ mod tests {
         assert_eq!(commands, vec![Command::Goto(Address(0x1400_000C))]);
     }
 
+    #[test]
+    fn xref_kind_filter_narrows_the_rows() {
+        let mut xref = XrefView {
+            title: "xref".to_owned(),
+            rows: vec![
+                (0x1000, "↑  p".to_owned()),
+                (0x2000, "↓  j".to_owned()),
+                (0x3000, "↑  d".to_owned()),
+                (0x4000, "↓  p".to_owned()),
+            ],
+            cursor: 0,
+            filter: None,
+        };
+        assert_eq!(xref.visible(), vec![0, 1, 2, 3]);
+        xref.filter = Some('p');
+        assert_eq!(xref.visible(), vec![0, 3]);
+        xref.filter = Some('d');
+        assert_eq!(xref.visible(), vec![2]);
+        xref.filter = None;
+        assert_eq!(xref.visible().len(), 4);
+    }
     #[test]
     fn palette_filter_matches_hints_and_labels() {
         let all = Palette {
