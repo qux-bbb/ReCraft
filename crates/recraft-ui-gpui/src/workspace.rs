@@ -113,6 +113,9 @@ pub struct Workspace {
     /// Rolling action log (the Output pane).
     pub log: Rows,
     pub status: String,
+    /// SQLite `data_version` last seen: a different value means another connection
+    /// (MCP server, second GUI, background analysis) committed to the project.
+    pub data_version: i64,
     /// User-defined struct layouts (Structs pane).
     pub structs: Arc<Vec<recraft_core::StructDef>>,
     /// Navigation history (back/forward); `history_ix` points at the current entry.
@@ -225,6 +228,7 @@ impl Workspace {
             log: Arc::new(Vec::new()),
             status: "示例数据".to_owned(),
             structs: Arc::new(Vec::new()),
+            data_version: 0,
             lang: crate::i18n::Lang::from_code(&crate::persist::load().lang.unwrap_or_default()),
             lang_cell: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             history: Vec::new(),
@@ -367,6 +371,11 @@ impl Workspace {
         workspace.graph = graph_for(&mut session, start);
         workspace.structs = Arc::new(session.structs().unwrap_or_default());
         workspace.session = Some(session);
+        workspace.data_version = workspace
+            .session
+            .as_ref()
+            .and_then(|session| session.data_version().ok())
+            .unwrap_or(0);
         let status = workspace.status.clone();
         workspace.disasm.update(cx, |disasm, cx| {
             disasm.replace(items, status);
@@ -741,6 +750,24 @@ impl Workspace {
         self.reload(cx);
     }
 
+    /// Reload when another connection committed to the project (`PRAGMA data_version`).
+    pub fn check_external_changes(&mut self, cx: &mut Context<Self>) {
+        let version = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            match session.data_version() {
+                Ok(version) => version,
+                Err(_) => return,
+            }
+        };
+        if version == self.data_version {
+            return;
+        }
+        self.data_version = version;
+        self.push_log("检测到外部改动，已重新载入".to_owned());
+        self.refresh_after_edit(cx);
+    }
     /// Undo the last session edit (`Ctrl+Z`), then refresh everything.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         let changed = match self.session.as_mut() {
@@ -1114,6 +1141,43 @@ mod tests {
         );
         session.undo().expect("undo");
         assert_eq!(session.prototype_at(func).expect("read after undo"), before);
+    }
+    /// Two connections on a local project: the second writer must be noticed.
+    #[gpui_kit::test]
+    #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
+    fn external_writes_are_noticed(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let path = std::path::Path::new("../../.tmp/w3-notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(path, cx)));
+        let before = cx.update(|cx| workspace.read(cx).data_version);
+        // A second connection commits a rename.
+        let mut other = Session::open(path).expect("second connection");
+        let func = other.functions().expect("functions")[0].start;
+        let name = other
+            .names()
+            .expect("names")
+            .into_iter()
+            .find(|(addr, _)| addr.0 == func.0)
+            .map(|(_, name)| name)
+            .unwrap_or_default();
+        other
+            .execute(recraft_core::Command::Rename {
+                addr: func,
+                name: Some(name),
+            })
+            .expect("touch");
+        drop(other);
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| workspace.check_external_changes(cx));
+        });
+        let after = cx.update(|cx| workspace.read(cx).data_version);
+        assert_ne!(
+            before, after,
+            "data_version should change after another commit"
+        );
     }
     /// End-to-end undo against a local project; ignored because CI has no fixture.
     #[test]

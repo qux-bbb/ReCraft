@@ -214,6 +214,11 @@ impl Render for Shell {
 
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_ai(cx));
+        // Another connection (MCP server, second GUI) may have committed.
+        if self.frames % 30 == 0 {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.check_external_changes(cx));
+        }
 
         // Commands the listing view raised (X / Ctrl+J / follow) need the session.
         self.workspace
