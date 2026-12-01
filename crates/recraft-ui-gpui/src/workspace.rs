@@ -111,6 +111,9 @@ pub struct Workspace {
     /// Rolling action log (the Output pane).
     pub log: Rows,
     pub status: String,
+    /// Navigation history (back/forward); `history_ix` points at the current entry.
+    pub history: Vec<Address>,
+    pub history_ix: usize,
     /// Substring filter per list pane, keyed by `Pane::key()`.
     pub filters: std::collections::HashMap<&'static str, String>,
     /// UI language; pane tab labels read the shared cell so a switch is live.
@@ -203,6 +206,8 @@ impl Workspace {
             status: "示例数据".to_owned(),
             lang: crate::i18n::Lang::from_code(&crate::persist::load().lang.unwrap_or_default()),
             lang_cell: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            history: Vec::new(),
+            history_ix: 0,
             filters: std::collections::HashMap::new(),
             last_project: None,
             mcp: McpState::default(),
@@ -576,6 +581,8 @@ impl Workspace {
                     self.push_log(format!("引用出去 {:016X}", addr.0));
                     self.show_xrefs(addr, false, cx);
                 }
+                Command::Back => self.back(cx),
+                Command::Forward => self.forward(cx),
                 Command::Follow(addr) | Command::Goto(addr) => {
                     self.push_log(format!("跳转到 {:016X}", addr.0));
                     self.jump_to(addr, cx);
@@ -747,7 +754,58 @@ impl Workspace {
             disasm.replace(items, status);
             cx.notify();
         });
+        record_history(&mut self.history, &mut self.history_ix, addr);
     }
+
+    /// IDA's `Esc`: step back in the navigation history.
+    pub fn back(&mut self, cx: &mut Context<Self>) {
+        if let Some(addr) = step_history(&mut self.history, &mut self.history_ix, false) {
+            self.navigate_without_history(addr, cx);
+        }
+    }
+
+    /// Forward in the navigation history (no key; the palette uses it).
+    pub fn forward(&mut self, cx: &mut Context<Self>) {
+        if let Some(addr) = step_history(&mut self.history, &mut self.history_ix, true) {
+            self.navigate_without_history(addr, cx);
+        }
+    }
+
+    /// Jump without pushing a new history entry.
+    fn navigate_without_history(&mut self, addr: Address, cx: &mut Context<Self>) {
+        let saved = self.history_ix;
+        self.jump_to(addr, cx);
+        self.history_ix = saved;
+    }
+}
+
+/// Append `addr` to the navigation history, dropping any forward entries.
+fn record_history(history: &mut Vec<Address>, ix: &mut usize, addr: Address) {
+    while history.len() > *ix + 1 {
+        history.pop();
+    }
+    if history.last().is_some_and(|last| last.0 == addr.0) {
+        *ix = history.len().saturating_sub(1);
+        return;
+    }
+    history.push(addr);
+    *ix = history.len() - 1;
+}
+
+/// Move one step in the history; `forward` is `true` for forward.
+fn step_history(history: &mut [Address], ix: &mut usize, forward: bool) -> Option<Address> {
+    if forward {
+        if *ix + 1 >= history.len() {
+            return None;
+        }
+        *ix += 1;
+    } else {
+        if *ix == 0 {
+            return None;
+        }
+        *ix -= 1;
+    }
+    history.get(*ix).copied()
 }
 
 /// Pseudo-C of the function containing `at`, as `(address, line)` rows.
@@ -867,6 +925,39 @@ mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
 
+    #[test]
+    fn history_records_jumps_and_steps_both_ways() {
+        let mut history = Vec::new();
+        let mut ix = 0usize;
+        for addr in [0x1000u64, 0x2000, 0x3000] {
+            record_history(&mut history, &mut ix, Address(addr));
+        }
+        assert_eq!(history.len(), 3);
+        assert_eq!(ix, 2);
+        assert_eq!(
+            step_history(&mut history, &mut ix, false),
+            Some(Address(0x2000))
+        );
+        assert_eq!(
+            step_history(&mut history, &mut ix, false),
+            Some(Address(0x1000))
+        );
+        assert_eq!(step_history(&mut history, &mut ix, false), None);
+        assert_eq!(
+            step_history(&mut history, &mut ix, true),
+            Some(Address(0x2000))
+        );
+        // A new jump after stepping back truncates the forward entries.
+        record_history(&mut history, &mut ix, Address(0x9000));
+        assert_eq!(
+            history,
+            vec![Address(0x1000), Address(0x2000), Address(0x9000)]
+        );
+        assert_eq!(ix, 2);
+        // Repeating the current address does not grow the stack.
+        record_history(&mut history, &mut ix, Address(0x9000));
+        assert_eq!(history.len(), 3);
+    }
     #[gpui_kit::test]
     fn list_filter_narrows_rows_and_clears(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);

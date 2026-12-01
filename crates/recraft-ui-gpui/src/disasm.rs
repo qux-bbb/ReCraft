@@ -204,6 +204,10 @@ pub enum Command {
     Goto(Address),
     Rename(Address, String),
     Comment(Address, String),
+    /// IDA's `Esc`: step back in the navigation history.
+    Back,
+    /// Step forward in the navigation history (the palette raises it).
+    Forward,
 }
 
 /// IDA's quick-input bar: `G` go to address, `N` rename, `;` comment.
@@ -253,7 +257,7 @@ pub struct PaletteEntry {
     pub hint: &'static str,
 }
 
-pub const PALETTE: [PaletteEntry; 6] = [
+pub const PALETTE: [PaletteEntry; 8] = [
     PaletteEntry {
         label: "跳转到地址",
         hint: "G",
@@ -277,6 +281,14 @@ pub const PALETTE: [PaletteEntry; 6] = [
     PaletteEntry {
         label: "复制选中行",
         hint: "Ctrl+C",
+    },
+    PaletteEntry {
+        label: "后退",
+        hint: "Esc",
+    },
+    PaletteEntry {
+        label: "前进",
+        hint: "Ctrl+Y",
     },
 ];
 
@@ -443,6 +455,8 @@ impl DisasmView {
                     self.pending.push(Command::XrefsFrom(addr));
                 }
             }
+            6 => self.pending.push(Command::Back),
+            7 => self.pending.push(Command::Forward),
             5 => {
                 let text = self.copy_text();
                 if !text.is_empty() {
@@ -933,6 +947,9 @@ impl Render for DisasmView {
                             }
                         }
                         "down" => this.select(this.cursor + 1, event.keystroke.modifiers.shift),
+                        // IDA's `Esc`: back in the navigation history (the overlays
+                        // above already took their own Esc).
+                        "escape" => this.pending.push(Command::Back),
                         "up" => this.select(
                             this.cursor.saturating_sub(1),
                             event.keystroke.modifiers.shift,
@@ -1194,6 +1211,19 @@ mod tests {
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
         assert_eq!(commands, vec![Command::XrefsTo(Address(0x1400_0010))]);
         assert_eq!(cx.update(|cx| view.read(cx).menu), None);
+    }
+    #[gpui_kit::test]
+    fn escape_raises_the_back_command(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 0usize), cx);
+            window.press("escape", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::Back]);
     }
     #[gpui_kit::test]
     fn ctrl_j_raises_the_xrefs_from_command(cx: &mut TestAppContext) {
