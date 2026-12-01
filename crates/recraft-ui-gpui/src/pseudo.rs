@@ -20,6 +20,8 @@ pub const ROW_H: f32 = 19.0;
 pub enum Command {
     /// Trailing pseudo-C comment (`CommentKind::Pseudo`); empty text deletes it.
     Trailing(Address, String),
+    /// Rename the stack variable at `offset` in the function owning `Address`.
+    VarName(Address, i64, String),
 }
 
 pub struct PseudoView {
@@ -28,7 +30,7 @@ pub struct PseudoView {
     pub cursor: usize,
     focus: gpui_kit::FocusHandle,
     /// Open quick-input bar: `(address, text)`.
-    prompt: Option<(Address, String)>,
+    prompt: Option<PromptState>,
     pending: Vec<Command>,
 }
 
@@ -67,9 +69,13 @@ impl PseudoView {
             .map(|(addr, text)| (Address(*addr), text.clone()))
     }
 
-    fn open_comment(&mut self) {
+    fn open_prompt(&mut self, kind: PromptKind, prefill: String) {
         if let Some((addr, _)) = self.cursor_row() {
-            self.prompt = Some((addr, String::new()));
+            self.prompt = Some(PromptState {
+                addr,
+                kind,
+                text: prefill,
+            });
         }
     }
 }
@@ -130,13 +136,22 @@ impl Render for PseudoView {
             })
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
-                    if let Some((addr, mut text)) = this.prompt.take() {
+                    if let Some(mut prompt) = this.prompt.take() {
                         match event.keystroke.key.as_str() {
                             "escape" => {}
-                            "enter" => this.pending.push(Command::Trailing(addr, text)),
+                            "enter" => match prompt.kind {
+                                PromptKind::Comment => this
+                                    .pending
+                                    .push(Command::Trailing(prompt.addr, prompt.text)),
+                                PromptKind::Var(offset) => this.pending.push(Command::VarName(
+                                    prompt.addr,
+                                    offset,
+                                    prompt.text,
+                                )),
+                            },
                             "backspace" => {
-                                text.pop();
-                                this.prompt = Some((addr, text));
+                                prompt.text.pop();
+                                this.prompt = Some(prompt);
                             }
                             _ => {
                                 let typed = event
@@ -145,9 +160,9 @@ impl Render for PseudoView {
                                     .clone()
                                     .unwrap_or_else(|| event.keystroke.key.clone());
                                 if typed.chars().count() == 1 {
-                                    text.push_str(&typed);
+                                    prompt.text.push_str(&typed);
                                 }
-                                this.prompt = Some((addr, text));
+                                this.prompt = Some(prompt);
                             }
                         }
                         cx.notify();
@@ -162,7 +177,16 @@ impl Render for PseudoView {
                             this.cursor = (this.cursor + 20).min(this.rows.len().saturating_sub(1))
                         }
                         "pageup" => this.cursor = this.cursor.saturating_sub(20),
-                        "/" => this.open_comment(),
+                        "/" => this.open_prompt(PromptKind::Comment, String::new()),
+                        "v" => {
+                            if let Some((_, text)) = this.cursor_row() {
+                                if let (Some(offset), Some(token)) =
+                                    (var_offset(&text), var_token(&text))
+                                {
+                                    this.open_prompt(PromptKind::Var(offset), token);
+                                }
+                            }
+                        }
                         _ => return,
                     }
                     cx.notify();
@@ -186,7 +210,14 @@ impl Render for PseudoView {
                     }),
             );
 
-        if let Some((addr, text)) = &self.prompt {
+        if let Some(prompt) = &self.prompt {
+            let label = match prompt.kind {
+                PromptKind::Comment => format!("行尾注释 {:016X}", prompt.addr.0),
+                PromptKind::Var(offset) => {
+                    format!("栈变量 var_{offset:X} @ {:016X}", prompt.addr.0)
+                }
+            };
+            let text = &prompt.text;
             body = body.child(
                 div()
                     .h(px(24.0))
@@ -199,7 +230,7 @@ impl Render for PseudoView {
                     .border_color(rgb(0x333a45))
                     .text_size(px(11.5))
                     .text_color(rgb(0xe4e7eb))
-                    .child(format!("行尾注释 {:016X}", addr.0))
+                    .child(label)
                     .child(div().flex_1().min_w_0().child(format!("{text}|")))
                     .child(
                         div()
@@ -253,7 +284,7 @@ mod tests {
                         let mut view = PseudoView::new(cx);
                         view.rows = std::sync::Arc::new(vec![
                             (0x140001000, "int main(int argc)".to_owned()),
-                            (0x140001008, "  v1 = 0;".to_owned()),
+                            (0x140001008, "  var_30 = 0;".to_owned()),
                         ]);
                         view.title = "sub_140001000".to_owned();
                         view
@@ -280,7 +311,11 @@ mod tests {
         assert!(opened, "the comment bar should be open");
         cx.update(|cx| {
             view.update(cx, |view, cx| {
-                view.prompt = Some((Address(0x140001008), "loop counter".to_owned()));
+                view.prompt = Some(PromptState {
+                    addr: Address(0x140001008),
+                    kind: PromptKind::Comment,
+                    text: "loop counter".to_owned(),
+                });
                 cx.notify();
             })
         });
@@ -299,9 +334,97 @@ mod tests {
     }
 
     #[test]
+    fn var_tokens_parse_as_hex_offsets() {
+        assert_eq!(super::var_offset("  var_30 = 0;"), Some(0x30));
+        assert_eq!(super::var_offset("v5 = &var_6C;"), Some(0x6C));
+        assert_eq!(super::var_offset("no locals here"), None);
+        assert_eq!(super::var_token("x = var_10;"), Some("var_10".to_owned()));
+    }
+
+    #[gpui_kit::test]
+    fn v_opens_the_stack_variable_bar_and_enter_emits_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 1));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("v", cx);
+        })
+        .unwrap();
+        let opened = cx.update(|cx| view.read(cx).prompt.clone());
+        let prompt = opened.expect("the variable bar should be open");
+        assert_eq!(prompt.kind, PromptKind::Var(0x30));
+        assert_eq!(prompt.text, "var_30");
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                if let Some(prompt) = view.prompt.as_mut() {
+                    prompt.text = "count".to_owned();
+                }
+                cx.notify();
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::VarName(
+                Address(0x140001008),
+                0x30,
+                "count".to_owned()
+            )]
+        );
+    }
+    #[test]
     fn cursor_clamps_to_the_body() {
         // Rows empty: the cursor row is `None`, not a panic.
         let rows: Vec<(u64, String)> = Vec::new();
         assert!(rows.get(0).is_none());
     }
+}
+
+/// What the quick-input bar is editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    /// Trailing pseudo-C comment.
+    Comment,
+    /// Stack variable at `offset` (from a `var_XX` token in the row).
+    Var(i64),
+}
+
+#[derive(Clone, Debug)]
+pub struct PromptState {
+    pub addr: Address,
+    pub kind: PromptKind,
+    pub text: String,
+}
+
+/// Offset of the first `var_XX` token in `text` (hex, like the listing prints it).
+pub fn var_offset(text: &str) -> Option<i64> {
+    let start = text.find("var_")? + 4;
+    let digits: String = text[start..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    i64::from_str_radix(&digits, 16).ok()
+}
+
+/// The `var_XX` token starting at the first match, if any.
+pub fn var_token(text: &str) -> Option<String> {
+    let start = text.find("var_")?;
+    let digits: String = text[start + 4..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Some(format!("var_{digits}"))
 }

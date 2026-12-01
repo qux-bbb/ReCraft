@@ -582,6 +582,29 @@ impl Workspace {
         let pseudo_commands = self.pseudo_view.update(cx, |view, _| view.take_commands());
         for command in pseudo_commands {
             match command {
+                crate::pseudo::Command::VarName(addr, offset, name) => {
+                    let func = self.session.as_ref().and_then(|session| {
+                        session.functions().ok().and_then(|functions| {
+                            functions
+                                .into_iter()
+                                .find(|function| {
+                                    addr.0 >= function.start.0 && addr.0 < function.end.0
+                                })
+                                .map(|function| function.start)
+                        })
+                    });
+                    if let Some(func) = func {
+                        self.push_log(format!("栈变量 var_{offset:X} 改名", offset = offset));
+                        self.edit(
+                            cx,
+                            recraft_core::Command::RenameVar {
+                                func,
+                                offset,
+                                name: if name.is_empty() { None } else { Some(name) },
+                            },
+                        );
+                    }
+                }
                 crate::pseudo::Command::Trailing(addr, text) => {
                     self.push_log(format!("行尾注释 {:016X}", addr.0));
                     self.edit(
