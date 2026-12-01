@@ -23,17 +23,40 @@ pub const ROW_H: f32 = 20.0;
 /// IDA moves anything that would overrun the comment column to the next line.
 const COMMENT_WRAP: usize = 96;
 
-const BG: u32 = 0x0e1013;
-const ALT: u32 = 0x121418;
-const CURSOR_BG: u32 = 0x1b2b33;
-const SEL_BG: u32 = 0x264f78;
-const ADDR: u32 = 0x7f7f7f;
-const BYTES: u32 = 0xb0b0b0;
-const MNEMONIC: u32 = 0x569cd6;
-const OPERAND: u32 = 0xd4d4d4;
-const LITERAL: u32 = 0x6a9955;
-const COMMENT: u32 = 0x6a9955;
-const LABEL: u32 = 0xdcdcaa;
+// Listing colours come from the active theme, so a switch repaints on the next frame.
+fn bg_color() -> u32 {
+    crate::theme::listing().bg
+}
+fn alt_color() -> u32 {
+    crate::theme::listing().alt
+}
+fn cursor_bg_color() -> u32 {
+    crate::theme::listing().cursor_bg
+}
+fn sel_bg_color() -> u32 {
+    crate::theme::listing().sel_bg
+}
+fn addr_color() -> u32 {
+    crate::theme::listing().addr
+}
+fn bytes_color() -> u32 {
+    crate::theme::listing().bytes
+}
+fn mnemonic_color() -> u32 {
+    crate::theme::listing().mnemonic
+}
+fn operand_color() -> u32 {
+    crate::theme::listing().operand
+}
+fn literal_color() -> u32 {
+    crate::theme::listing().literal
+}
+fn comment_color() -> u32 {
+    crate::theme::listing().comment
+}
+fn label_color() -> u32 {
+    crate::theme::listing().label
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tok {
@@ -46,11 +69,11 @@ pub enum Tok {
 
 fn color_of(tok: Tok) -> u32 {
     match tok {
-        Tok::Addr => ADDR,
-        Tok::Bytes => BYTES,
-        Tok::Mnemonic => MNEMONIC,
-        Tok::Operand => OPERAND,
-        Tok::Literal => LITERAL,
+        Tok::Addr => addr_color(),
+        Tok::Bytes => bytes_color(),
+        Tok::Mnemonic => mnemonic_color(),
+        Tok::Operand => operand_color(),
+        Tok::Literal => literal_color(),
     }
 }
 
@@ -635,13 +658,13 @@ impl Render for DisasmView {
             let h = item.height();
             let in_sel = selected.is_some_and(|(a, b)| i >= a && i <= b);
             let bg = if i == self.cursor {
-                CURSOR_BG
+                cursor_bg_color()
             } else if in_sel {
-                SEL_BG
+                sel_bg_color()
             } else if i % 2 == 0 {
-                BG
+                bg_color()
             } else {
-                ALT
+                alt_color()
             };
             let mut row = div()
                 .id(("disasm-row", i))
@@ -697,7 +720,7 @@ impl Render for DisasmView {
                         .h(px(ROW_H))
                         .w_full()
                         .whitespace_nowrap()
-                        .text_color(rgb(LABEL))
+                        .text_color(rgb(label_color()))
                         .child(label.clone()),
                 );
             }
@@ -729,7 +752,7 @@ impl Render for DisasmView {
                         .whitespace_nowrap()
                         // IDA's comment column: comments line up after operands.
                         .pl(px(530.0))
-                        .text_color(rgb(COMMENT))
+                        .text_color(rgb(comment_color()))
                         .child(extra.clone()),
                 );
             }
@@ -745,7 +768,7 @@ impl Render for DisasmView {
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(rgb(BG))
+            .bg(rgb(bg_color()))
             .track_focus(&self.focus)
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let dy = match event.delta {

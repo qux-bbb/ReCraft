@@ -41,7 +41,7 @@
 | # | 项 | egui 版 | gpui 版 | 验收方式 |
 |---|---|---|---|---|
 | D1 | 显示操作码字节列（Options → 显示字节） | ✅ | ❌ | 截图对比开/关 |
-| D2 | 浅色主题 | ✅ | 🟡 外壳/面板已接，列表区未覆盖 | 调色板集中到 `theme.rs`（DARK/LIGHT + `surface_0()` 等访问器），外壳、面板、图形、伪代码外框都跟随切换并持久化；测试 `theme_toggle_switches_the_palette`；截图 `spike/gpui-light.png`。**反汇编列表的底色与语法色仍是深色常量**，浅色下呈混合观感，下一轮把列表配色也纳入调色板 |
+| D2 | 浅色主题 | ✅ | ✅ | `theme.rs` 有 `DARK`/`LIGHT` 两套调色板（外壳 + 反汇编列表的底色/隔行/光标/选区/地址/字节/助记符/操作数/字面量/注释/标号），面板走访问器取色、切换即时生效并持久化；组件主题（dock/面板边框）也跟随 `Theme::change`；测试 `theme_toggle_switches_the_palette`；截图 `spike/gpui-light.png` |
 | D3 | UI 缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`） | ✅ | ❌ | 截图或断言缩放系数 |
 | D4 | 重置布局 | ✅ | ✅ | 菜单栏「重置布局」重建默认 dock 树并持久化；整窗测试 `reset_layout_keeps_every_pane`（点击后 dump 里 14 个面板名一个不少），截图 `spike/gpui-reset.png` |
 | D5 | 面板聚焦快捷键（F2/F3/F6/F8/F9/F10、F5 伪代码） | ✅ | 🟡 除 Tab | Shell 根容器 `track_focus` + `on_key_down`，按键冒泡到根后调 `DockArea::select_panel(PanelId::from(entity_id))`；整窗测试 `pane_shortcuts_select_the_right_pane`（F9→Hex、F2→Functions、F5→Pseudo）。**Tab 切换未做**：gpui 把 Tab 用于焦点遍历，不会送到处理器 |

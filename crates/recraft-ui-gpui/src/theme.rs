@@ -177,3 +177,56 @@ mod tests {
         assert_ne!(DARK.text, LIGHT.text);
     }
 }
+
+/// Colours owned by the disassembly listing (ADR-017 D2 second half).
+#[derive(Clone, Copy, Debug)]
+pub struct Listing {
+    pub bg: u32,
+    /// Odd-row band.
+    pub alt: u32,
+    pub cursor_bg: u32,
+    pub sel_bg: u32,
+    pub addr: u32,
+    pub bytes: u32,
+    pub mnemonic: u32,
+    pub operand: u32,
+    pub literal: u32,
+    pub comment: u32,
+    pub label: u32,
+}
+
+pub const LISTING_DARK: Listing = Listing {
+    bg: 0x0e1013,
+    alt: 0x121418,
+    cursor_bg: 0x1b2b33,
+    sel_bg: 0x264f78,
+    addr: 0x7f7f7f,
+    bytes: 0xb0b0b0,
+    mnemonic: 0x569cd6,
+    operand: 0xd4d4d4,
+    literal: 0x6a9955,
+    comment: 0x6a9955,
+    label: 0xdcdcaa,
+};
+
+/// IDA's classic scheme: white listing, navy mnemonics, olive labels.
+pub const LISTING_LIGHT: Listing = Listing {
+    bg: 0xffffff,
+    alt: 0xf4f6f8,
+    cursor_bg: 0xdbe7f3,
+    sel_bg: 0xbcd8f5,
+    addr: 0x6b7280,
+    bytes: 0x4b5563,
+    mnemonic: 0x0000c0,
+    operand: 0x101820,
+    literal: 0x0a7a0a,
+    comment: 0x0a7a0a,
+    label: 0x8a6d00,
+};
+
+pub fn listing() -> Listing {
+    match theme() {
+        ThemeKind::Dark => LISTING_DARK,
+        ThemeKind::Light => LISTING_LIGHT,
+    }
+}

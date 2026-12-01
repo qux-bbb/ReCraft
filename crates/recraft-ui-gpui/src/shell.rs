@@ -428,6 +428,16 @@ impl Shell {
                     .on_click(cx.listener(|this, _e, _window, cx| {
                         let next = crate::theme::theme().other();
                         crate::theme::set_theme(next);
+                        // The dock/panel chrome comes from the component theme.
+                        gpui_kit::component::Theme::change(
+                            if next == crate::theme::ThemeKind::Light {
+                                gpui_kit::component::ThemeMode::Light
+                            } else {
+                                gpui_kit::component::ThemeMode::Dark
+                            },
+                            None,
+                            cx,
+                        );
                         this.persist_now(cx);
                         cx.notify();
                     }))

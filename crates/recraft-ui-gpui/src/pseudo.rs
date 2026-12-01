@@ -114,7 +114,7 @@ impl Render for PseudoView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_color(rgb(0xd4d4d4))
+                                .text_color(rgb(crate::theme::text()))
                                 .child(text.clone()),
                         ),
                 );

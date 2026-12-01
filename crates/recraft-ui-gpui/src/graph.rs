@@ -330,7 +330,7 @@ pub fn pane(data: &GraphData, view: &GraphViewState, workspace: Entity<Workspace
                     .px_2()
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .text_color(rgb(0xc8ccd2))
+                    .text_color(rgb(crate::theme::text()))
                     .child(line.clone()),
             );
         }
