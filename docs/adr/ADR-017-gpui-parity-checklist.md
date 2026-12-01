@@ -33,7 +33,7 @@
 | C4 | 函数原型编辑 | ✅ | ✅ | `Y` 打开原型条（工作区从会话取当前原型预填）；测试 `y_requests_the_prototype_and_enter_writes_it_back` + 端到端 `prototype_round_trips_on_a_real_project` |
 | C5 | 栈变量改名（`var_XX`） | ✅ | ✅ | 伪代码行内 `V`：解析 `var_XX`（十六进制）→ 预填 → `VarName(addr, offset, name)` → 工作区解析所属函数后执行 `RenameVar`；测试 `var_tokens_parse_as_hex_offsets`、`v_opens_the_stack_variable_bar_and_enter_emits_it` |
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
-| C7 | 数据定义（ApplyData/DataOp） | ✅ | 🟡 三种标记 | 命令面板新增「标为代码 / 标为数据 / 未定义」，走 `Command::SetCodeData { range, kind }`；测试 `palette_marks_the_cursor_as_code_or_data`。仍缺 egui 的「标为字符串」「定义为函数 / 取消函数」与函数终点建议 |
+| C7 | 数据定义（ApplyData/DataOp） | ✅ | ✅ 缺「标为字符串」 | 命令面板：标为代码 / 标为数据 / 未定义（`SetCodeData`）、定义为函数 / 取消函数（`DefineFunc` / `UndefineFunc`）；函数终点用启发式（下一个带标签的行，兜底最后一行 +0x10）。测试 `palette_marks_the_cursor_as_code_or_data`、`palette_defines_and_undefines_functions`。仍缺 egui 的「标为字符串」（依赖字符串项与端点测量） |
 | C8 | 结构体视图（字段、偏移、类型） | ✅ | 🟡 只读渲染完成 | 面板不再是占位符：`struct_rows` 把每个结构体摊成「名字 + 大小」加逐字段「+偏移 类型 名字」；测试 `struct_rows_flatten_structs_and_fields`。尚无「定义/编辑结构体」表单，和 C7 一起做 |
 
 ### D. 视图选项

@@ -233,6 +233,10 @@ pub enum Command {
     Forward,
     /// Mark the cursor address as code / data / unknown (`SetCodeData`).
     SetKind(recraft_common::Address, recraft_core::CodeData),
+    /// Define a function from the cursor address to `end`.
+    DefineFunction(recraft_common::Address, recraft_common::Address),
+    /// Undefine the function starting at the cursor address.
+    UndefineFunction(recraft_common::Address),
     /// `Ctrl+Z`: undo the last session edit.
     Undo,
     /// `Ctrl+Y`: redo the last undone edit.
@@ -293,7 +297,7 @@ pub struct PaletteEntry {
     pub hint: &'static str,
 }
 
-pub const PALETTE: [PaletteEntry; 14] = [
+pub const PALETTE: [PaletteEntry; 16] = [
     PaletteEntry {
         label: "跳转到地址",
         hint: "G",
@@ -348,6 +352,14 @@ pub const PALETTE: [PaletteEntry; 14] = [
     },
     PaletteEntry {
         label: "未定义",
+        hint: "U",
+    },
+    PaletteEntry {
+        label: "定义为函数",
+        hint: "P",
+    },
+    PaletteEntry {
+        label: "取消函数",
         hint: "U",
     },
 ];
@@ -503,6 +515,22 @@ impl DisasmView {
 
     /// Run one command-palette entry by index into [`PALETTE`].
     /// Run one entry of the right-click menu (same actions as the palette).
+    /// End of the function being defined: the next item that carries a label,
+    /// else just past the last loaded row (IDA asks too, we guess the common case).
+    fn next_boundary(&self) -> recraft_common::Address {
+        let start = self.cursor;
+        for item in self.items.iter().skip(start + 1) {
+            if item.label.is_some() {
+                return item.addr;
+            }
+        }
+        self.items
+            .last()
+            .map(|item| recraft_common::Address::new(item.addr.0 + 0x10))
+            .unwrap_or_else(|| {
+                recraft_common::Address::new(self.cursor_addr().map(|a| a.0).unwrap_or(0))
+            })
+    }
     fn run_menu(&mut self, index: usize, cx: &mut Context<Self>) {
         self.menu = None;
         self.run_palette(index, cx);
@@ -556,6 +584,17 @@ impl DisasmView {
                 if let Some(addr) = self.cursor_addr() {
                     self.pending
                         .push(Command::SetKind(addr, recraft_core::CodeData::Unknown));
+                }
+            }
+            14 => {
+                if let Some(start) = self.cursor_addr() {
+                    let end = self.next_boundary();
+                    self.pending.push(Command::DefineFunction(start, end));
+                }
+            }
+            15 => {
+                if let Some(start) = self.cursor_addr() {
+                    self.pending.push(Command::UndefineFunction(start));
                 }
             }
             5 => {
@@ -1399,6 +1438,29 @@ mod tests {
             commands,
             vec![Command::Prototype(addr, "int main(int argc)".to_owned())]
         );
+    }
+    #[gpui_kit::test]
+    fn palette_defines_and_undefines_functions(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.select(0, false);
+                view.run_palette(14, cx);
+                view.run_palette(15, cx);
+            })
+        });
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        let start = Address(0x1400_0000);
+        assert_eq!(commands.len(), 2);
+        match commands[0] {
+            Command::DefineFunction(from, to) => {
+                assert_eq!(from, start);
+                assert!(to.0 > from.0, "the end must be past the start");
+            }
+            ref other => panic!("expected DefineFunction, got {other:?}"),
+        }
+        assert_eq!(commands[1], Command::UndefineFunction(start));
     }
     #[gpui_kit::test]
     fn palette_marks_the_cursor_as_code_or_data(cx: &mut TestAppContext) {

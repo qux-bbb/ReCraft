@@ -685,6 +685,14 @@ impl Workspace {
                         },
                     );
                 }
+                Command::DefineFunction(start, end) => {
+                    self.push_log(format!("定义函数 {:016X}..{:016X}", start.0, end.0));
+                    self.edit(cx, recraft_core::Command::DefineFunc { start, end });
+                }
+                Command::UndefineFunction(start) => {
+                    self.push_log(format!("取消函数 {:016X}", start.0));
+                    self.edit(cx, recraft_core::Command::UndefineFunc { start });
+                }
                 Command::SetKind(addr, kind) => {
                     self.push_log(format!("标记 {:016X}", addr.0));
                     self.edit(
