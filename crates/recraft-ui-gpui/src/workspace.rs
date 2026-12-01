@@ -685,6 +685,19 @@ impl Workspace {
                         },
                     );
                 }
+                Command::SetKind(addr, kind) => {
+                    self.push_log(format!("标记 {:016X}", addr.0));
+                    self.edit(
+                        cx,
+                        recraft_core::Command::SetCodeData {
+                            range: recraft_common::AddressRange::new(
+                                addr,
+                                recraft_common::Address::new(addr.0 + 1),
+                            ),
+                            kind,
+                        },
+                    );
+                }
                 Command::Undo => self.undo(cx),
                 Command::Redo => self.redo(cx),
                 Command::Follow(addr) | Command::Goto(addr) => {

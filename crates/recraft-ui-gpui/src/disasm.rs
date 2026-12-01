@@ -231,6 +231,8 @@ pub enum Command {
     Back,
     /// Step forward in the navigation history (the palette raises it).
     Forward,
+    /// Mark the cursor address as code / data / unknown (`SetCodeData`).
+    SetKind(recraft_common::Address, recraft_core::CodeData),
     /// `Ctrl+Z`: undo the last session edit.
     Undo,
     /// `Ctrl+Y`: redo the last undone edit.
@@ -291,7 +293,7 @@ pub struct PaletteEntry {
     pub hint: &'static str,
 }
 
-pub const PALETTE: [PaletteEntry; 11] = [
+pub const PALETTE: [PaletteEntry; 14] = [
     PaletteEntry {
         label: "跳转到地址",
         hint: "G",
@@ -335,6 +337,18 @@ pub const PALETTE: [PaletteEntry; 11] = [
     PaletteEntry {
         label: "显示/隐藏字节列",
         hint: "字节",
+    },
+    PaletteEntry {
+        label: "标为代码",
+        hint: "C",
+    },
+    PaletteEntry {
+        label: "标为数据",
+        hint: "D",
+    },
+    PaletteEntry {
+        label: "未定义",
+        hint: "U",
     },
 ];
 
@@ -526,6 +540,24 @@ impl DisasmView {
             8 => self.pending.push(Command::Undo),
             9 => self.pending.push(Command::Redo),
             10 => self.show_bytes = !self.show_bytes,
+            11 => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending
+                        .push(Command::SetKind(addr, recraft_core::CodeData::Code));
+                }
+            }
+            12 => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending
+                        .push(Command::SetKind(addr, recraft_core::CodeData::Data));
+                }
+            }
+            13 => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending
+                        .push(Command::SetKind(addr, recraft_core::CodeData::Unknown));
+                }
+            }
             5 => {
                 let text = self.copy_text();
                 if !text.is_empty() {
@@ -1366,6 +1398,29 @@ mod tests {
         assert_eq!(
             commands,
             vec![Command::Prototype(addr, "int main(int argc)".to_owned())]
+        );
+    }
+    #[gpui_kit::test]
+    fn palette_marks_the_cursor_as_code_or_data(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.select(4, false);
+                view.run_palette(11, cx);
+                view.run_palette(12, cx);
+                view.run_palette(13, cx);
+            })
+        });
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        let addr = Address(0x1400_0010);
+        assert_eq!(
+            commands,
+            vec![
+                Command::SetKind(addr, recraft_core::CodeData::Code),
+                Command::SetKind(addr, recraft_core::CodeData::Data),
+                Command::SetKind(addr, recraft_core::CodeData::Unknown),
+            ]
         );
     }
     #[gpui_kit::test]
