@@ -309,6 +309,10 @@ impl Workspace {
             );
         }
         workspace.push_log(format!("打开 {}", path.display()));
+        // Screenshot hook: prefill the strings filter to show the bar in action.
+        if let Ok(filter) = std::env::var("RECRAFT_GPUI_FILTER") {
+            workspace.filters.insert("pane_strings", filter);
+        }
 
         let start = if std::env::var("RECRAFT_GPUI_GRAPH").is_ok() {
             // Screenshot hook: start on the function with the most blocks-ish range.

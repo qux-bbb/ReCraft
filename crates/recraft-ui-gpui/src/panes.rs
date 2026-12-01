@@ -148,28 +148,123 @@ impl Focusable for PaneView {
     }
 }
 
+impl PaneView {
+    /// A list pane with its substring filter bar (ADR-017 A1).
+    ///
+    /// The bar captures keys through plain closures over the workspace handle, so
+    /// it does not need `&mut Context<PaneView>` while the render arm still holds
+    /// a read guard on the workspace.
+    fn filtered_list(
+        &self,
+        key: &'static str,
+        id: &'static str,
+        empty: &'static str,
+        rows: Arc<Vec<(u64, String)>>,
+        filter: String,
+    ) -> AnyElement {
+        let ws = self.workspace.clone();
+        let focus = self.focus.clone();
+        let bar = div()
+            .id(gpui_kit::ElementId::Name(
+                format!("list-filter-{id}").into(),
+            ))
+            .test_support()
+            .track_focus(&focus)
+            .h(px(22.0))
+            .min_w_0()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(rgb(0x14171b))
+            .border_b_1()
+            .border_color(rgb(0x262b33))
+            .text_size(px(11.5))
+            .text_color(rgb(0x98a2b3))
+            .cursor_text()
+            .on_mouse_down(gpui_kit::MouseButton::Left, {
+                let focus = focus.clone();
+                move |_event, window, cx| window.focus(&focus, cx)
+            })
+            .on_key_down({
+                let ws = ws.clone();
+                move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut gpui_kit::App| {
+                    let mut text = ws.read(cx).filter_of(key).to_owned();
+                    match event.keystroke.key.as_str() {
+                        "escape" => text.clear(),
+                        "backspace" => {
+                            text.pop();
+                        }
+                        _ => {
+                            let typed = event
+                                .keystroke
+                                .key_char
+                                .clone()
+                                .unwrap_or_else(|| event.keystroke.key.clone());
+                            if typed.chars().count() == 1 {
+                                text.push_str(&typed);
+                            }
+                        }
+                    }
+                    ws.update(cx, |workspace, cx| {
+                        workspace.set_filter(key, text);
+                        cx.notify();
+                    });
+                }
+            })
+            .child(div().child("过滤"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .whitespace_nowrap()
+                    .text_color(rgb(0xe4e7eb))
+                    .child(filter),
+            )
+            .child(div().text_size(px(10.5)).child("Esc 清空"));
+
+        div()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(bar)
+            .child(div().flex_1().min_h_0().child(list_pane(
+                id,
+                empty,
+                rows,
+                self.workspace.clone(),
+            )))
+            .into_any_element()
+    }
+}
+
 impl Render for PaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.workspace.read(cx);
         match self.kind {
             Pane::View => workspace.disasm.clone().into_any_element(),
-            Pane::Functions => list_pane(
+            Pane::Functions => self.filtered_list(
+                "pane_functions",
                 "list-functions",
                 "函数",
-                workspace.functions.clone(),
-                self.workspace.clone(),
+                workspace.rows_for("pane_functions"),
+                workspace.filter_of("pane_functions").to_owned(),
             ),
-            Pane::Names => list_pane(
+            Pane::Names => self.filtered_list(
+                "pane_names",
                 "list-names",
                 "名称",
-                workspace.names.clone(),
-                self.workspace.clone(),
+                workspace.rows_for("pane_names"),
+                workspace.filter_of("pane_names").to_owned(),
             ),
-            Pane::Strings => list_pane(
+            Pane::Strings => self.filtered_list(
+                "pane_strings",
                 "list-strings",
                 "字符串",
-                workspace.strings.clone(),
-                self.workspace.clone(),
+                workspace.rows_for("pane_strings"),
+                workspace.filter_of("pane_strings").to_owned(),
             ),
             Pane::Ai => ai_pane(&workspace.ai, self.workspace.clone()),
             Pane::Mcp => mcp_pane(
@@ -182,17 +277,19 @@ impl Render for PaneView {
                 &workspace.graph_view,
                 self.workspace.clone(),
             ),
-            Pane::Imports => list_pane(
+            Pane::Imports => self.filtered_list(
+                "pane_imports",
                 "list-imports",
                 "导入",
-                workspace.imports.clone(),
-                self.workspace.clone(),
+                workspace.rows_for("pane_imports"),
+                workspace.filter_of("pane_imports").to_owned(),
             ),
-            Pane::Exports => list_pane(
+            Pane::Exports => self.filtered_list(
+                "pane_exports",
                 "list-exports",
                 "导出",
-                workspace.exports.clone(),
-                self.workspace.clone(),
+                workspace.rows_for("pane_exports"),
+                workspace.filter_of("pane_exports").to_owned(),
             ),
             Pane::Output => text_pane(
                 "pane-output-lines",
@@ -200,11 +297,12 @@ impl Render for PaneView {
                 workspace.log.clone(),
                 self.workspace.clone(),
             ),
-            Pane::Segments => list_pane(
+            Pane::Segments => self.filtered_list(
+                "pane_segments",
                 "list-segments",
                 "段",
-                workspace.segments.clone(),
-                self.workspace.clone(),
+                workspace.rows_for("pane_segments"),
+                workspace.filter_of("pane_segments").to_owned(),
             ),
             Pane::Pseudo => text_pane(
                 "pane-pseudo-lines",
