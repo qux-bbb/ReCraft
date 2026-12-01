@@ -330,6 +330,8 @@ impl Render for Shell {
 
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_ai(cx));
+        self.workspace
+            .update(cx, |workspace, cx| workspace.poll_strings_job(cx));
         // Another connection (MCP server, second GUI) may have committed.
         if self.frames % 30 == 0 {
             self.workspace

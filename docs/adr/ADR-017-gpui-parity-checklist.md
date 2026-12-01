@@ -51,7 +51,7 @@
 | # | 项 | egui 版 | gpui 版 | 验收方式 |
 |---|---|---|---|---|
 | E1 | 外部改动重载（`data_version` 轮询） | ✅ | ✅ | 每 30 帧查一次 `PRAGMA data_version`，变化就重载列表/伪代码/hex 并写日志；测试 `external_writes_are_noticed`（两个连接，第二个提交改名后被检测到） |
-| E2 | 字符串重建设置（最小长度） | ✅ | ❌ | 对话框 → 重建 → 条目数变化 |
+| E2 | 字符串重建设置（最小长度） | ✅ | ✅ | 字符串面板底部：`最小长度 N  -  +  重建`；重建在后台线程用第二个连接跑 `extract_strings` + `persist_strings` + `set_string_min_len`，完成后刷新列表并写日志；截图 `spike/gpui-strings.png`。差别：egui 用 `DragValue` 直接输数字，这边是 ± 按钮 |
 | E3 | 打开 / 关闭工程 | ✅ | ✅ | `Shell::load_project` 换掉 Workspace 实体、重新注册面板构造器、重建 pane 与默认布局；「打开工程…」走 `App::prompt_for_paths` 的原生选择器（oneshot 在 `cx.spawn` 里 await 后调 `load_project`），「关闭工程」回示例工作区。截图 `spike/gpui-open.png` 可见三个按钮。关闭路径有整窗测试 `closing_the_project_falls_back_to_the_demo_workspace`；打开路径的文件选择器未自动化 |
 
 ### F. AI 与 MCP

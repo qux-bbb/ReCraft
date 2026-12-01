@@ -259,13 +259,78 @@ impl Render for PaneView {
                 workspace.rows_for("pane_names"),
                 workspace.filter_of("pane_names").to_owned(),
             ),
-            Pane::Strings => self.filtered_list(
-                "pane_strings",
-                "list-strings",
-                "字符串",
-                workspace.rows_for("pane_strings"),
-                workspace.filter_of("pane_strings").to_owned(),
-            ),
+            Pane::Strings => {
+                let min_len = workspace.strings_min_len;
+                let ws = self.workspace.clone();
+                let list = self.filtered_list(
+                    "pane_strings",
+                    "list-strings",
+                    "字符串",
+                    workspace.rows_for("pane_strings"),
+                    workspace.filter_of("pane_strings").to_owned(),
+                );
+                let up = ws.clone();
+                let down = ws.clone();
+                let rebuild = ws.clone();
+                div()
+                    .size_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(list))
+                    .child(
+                        div()
+                            .h(px(24.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .bg(rgb(crate::theme::surface_1()))
+                            .text_size(px(11.0))
+                            .text_color(rgb(crate::theme::muted()))
+                            .child(div().child(format!("最小长度 {min_len}")))
+                            .child(
+                                div()
+                                    .id("strings-minus")
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .child("-")
+                                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                                        up.update(cx, |workspace, cx| {
+                                            let next = workspace.strings_min_len.saturating_sub(1);
+                                            workspace.rebuild_strings(next, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("strings-plus")
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .child("+")
+                                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                                        down.update(cx, |workspace, cx| {
+                                            let next = workspace.strings_min_len + 1;
+                                            workspace.rebuild_strings(next, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("strings-rebuild")
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .child("重建")
+                                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                                        rebuild.update(cx, |workspace, cx| {
+                                            let min = workspace.strings_min_len;
+                                            workspace.rebuild_strings(min, cx);
+                                        });
+                                    }),
+                            ),
+                    )
+                    .into_any_element()
+            }
             Pane::Structs => text_pane(
                 "pane-structs-lines",
                 "结构体",

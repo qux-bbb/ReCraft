@@ -116,6 +116,10 @@ pub struct Workspace {
     /// SQLite `data_version` last seen: a different value means another connection
     /// (MCP server, second GUI, background analysis) committed to the project.
     pub data_version: i64,
+    /// Minimum string length in the Strings pane (`Strings → Setup`).
+    pub strings_min_len: usize,
+    /// Running strings rebuild (a second connection does the work).
+    strings_job: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     /// User-defined struct layouts (Structs pane).
     pub structs: Arc<Vec<recraft_core::StructDef>>,
     /// Navigation history (back/forward); `history_ix` points at the current entry.
@@ -233,6 +237,8 @@ impl Workspace {
             log: Arc::new(Vec::new()),
             status: "示例数据".to_owned(),
             structs: Arc::new(Vec::new()),
+            strings_min_len: recraft_analysis::MIN_STRING_LEN_FLOOR,
+            strings_job: None,
             data_version: 0,
             lang: crate::i18n::Lang::from_code(&crate::persist::load().lang.unwrap_or_default()),
             lang_cell: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -793,6 +799,68 @@ impl Workspace {
         self.data_version = version;
         self.push_log("检测到外部改动，已重新载入".to_owned());
         self.refresh_after_edit(cx);
+    }
+    /// Re-extract the string table with `min_len` on a worker thread, then reload.
+    pub fn rebuild_strings(&mut self, min_len: usize, cx: &mut Context<Self>) {
+        if self.strings_job.is_some() {
+            return;
+        }
+        let Some(project) = self.last_project.clone().map(std::path::PathBuf::from) else {
+            self.push_log("先打开一个工程".to_owned());
+            cx.notify();
+            return;
+        };
+        let min_len = recraft_analysis::clamp_min_string_len(min_len);
+        self.strings_min_len = min_len;
+        self.push_log(format!("重建字符串（最小长度 {min_len}）…"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.strings_job = Some(rx);
+        std::thread::spawn(move || {
+            let outcome = (|| -> Result<usize, String> {
+                let mut session = Session::open(&project).map_err(|e| e.to_string())?;
+                let strings = recraft_analysis::extract_strings(&mut session, min_len, 200_000)
+                    .map_err(|e| e.to_string())?;
+                recraft_analysis::persist_strings(&mut session, &strings)
+                    .map_err(|e| e.to_string())?;
+                recraft_analysis::set_string_min_len(&mut session, min_len)
+                    .map_err(|e| e.to_string())?;
+                Ok(strings.len())
+            })();
+            let _ = tx.send(outcome);
+        });
+        cx.notify();
+    }
+
+    /// Drain the strings worker (called every frame by the shell).
+    pub fn poll_strings_job(&mut self, cx: &mut Context<Self>) {
+        let Some(rx) = self.strings_job.take() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(count)) => {
+                self.push_log(format!("重建完成：{count} 条字符串"));
+                let hints = match self.session.as_ref() {
+                    Some(session) => read_strings(session),
+                    None => Vec::new(),
+                };
+                self.strings = std::sync::Arc::new(
+                    hints
+                        .iter()
+                        .map(|hint| (hint.addr.0, hint.text.clone()))
+                        .collect(),
+                );
+                self.strings_hint = hints;
+                cx.notify();
+            }
+            Ok(Err(error)) => {
+                self.push_log(format!("重建失败：{error}"));
+                cx.notify();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.strings_job = Some(rx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+        }
     }
     /// Undo the last session edit (`Ctrl+Z`), then refresh everything.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
