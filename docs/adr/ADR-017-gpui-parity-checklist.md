@@ -44,7 +44,7 @@
 | D2 | 浅色主题 | ✅ | ❌ | 截图 |
 | D3 | UI 缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`） | ✅ | ❌ | 截图或断言缩放系数 |
 | D4 | 重置布局 | ✅ | 🟡 按钮已接 | 菜单栏右侧「重置布局 / Reset layout」重建默认 dock 树并持久化；截图 `spike/gpui-reset.png`。交互未做自动化测试（需要整窗 Shell 测试基座） |
-| D5 | 面板聚焦快捷键（F2/F3/F6/F8/F9/F10、F5 反编译、Tab 切换） | ✅ | ❌ | 键位分发测试 |
+| D5 | 面板聚焦快捷键（F2/F3/F6/F8/F9/F10、F5 反编译、Tab 切换） | ✅ | ❌ | 键位分发测试。实现路径已确认：`DockArea::select_panel(PanelId::new(panel_name), window, cx)`（`PanelId` 按面板名构造），面板名取自 `Pane::title(lang)`；难点在把按键送到 Shell 层（面板各自吃键），下一轮用整窗测试基座做 |
 
 ### E. 会话与数据
 
