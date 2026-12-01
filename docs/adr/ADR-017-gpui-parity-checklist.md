@@ -40,7 +40,7 @@
 
 | # | 项 | egui 版 | gpui 版 | 验收方式 |
 |---|---|---|---|---|
-| D1 | 显示操作码字节列（Options → 显示字节） | ✅ | ❌ | 截图对比开/关 |
+| D1 | 显示操作码字节列 | ✅ | ✅ | 列表默认**隐藏**字节列（与 IDA 一致），命令面板「显示/隐藏字节列」切换；测试 `palette_toggles_the_opcode_bytes_column`；截图 `spike/gpui-nobytes.png`（隐藏后只剩地址/助记符/操作数） |
 | D2 | 浅色主题 | ✅ | ✅ | `theme.rs` 有 `DARK`/`LIGHT` 两套调色板（外壳 + 反汇编列表的底色/隔行/光标/选区/地址/字节/助记符/操作数/字面量/注释/标号），面板走访问器取色、切换即时生效并持久化；组件主题（dock/面板边框）也跟随 `Theme::change`；测试 `theme_toggle_switches_the_palette`；截图 `spike/gpui-light.png` |
 | D3 | UI 缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`） | ✅ | ❌ | 截图或断言缩放系数 |
 | D4 | 重置布局 | ✅ | ✅ | 菜单栏「重置布局」重建默认 dock 树并持久化；整窗测试 `reset_layout_keeps_every_pane`（点击后 dump 里 14 个面板名一个不少），截图 `spike/gpui-reset.png` |

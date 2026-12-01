@@ -291,7 +291,7 @@ pub struct PaletteEntry {
     pub hint: &'static str,
 }
 
-pub const PALETTE: [PaletteEntry; 10] = [
+pub const PALETTE: [PaletteEntry; 11] = [
     PaletteEntry {
         label: "跳转到地址",
         hint: "G",
@@ -331,6 +331,10 @@ pub const PALETTE: [PaletteEntry; 10] = [
     PaletteEntry {
         label: "重做",
         hint: "Ctrl+Y",
+    },
+    PaletteEntry {
+        label: "显示/隐藏字节列",
+        hint: "字节",
     },
 ];
 
@@ -386,6 +390,8 @@ pub struct DisasmView {
     prompt: Option<Prompt>,
     /// Open Ctrl+P command palette.
     palette: Option<Palette>,
+    /// Show the opcode-bytes column (IDA hides it by default).
+    pub show_bytes: bool,
     /// Right-click menu (index into `PALETTE` plus where it opened); `None` = closed.
     menu: Option<MenuState>,
 }
@@ -412,6 +418,7 @@ impl DisasmView {
             prompt: None,
             palette: None,
             // Screenshot hook: open the context menu on the first frame.
+            show_bytes: false,
             menu: if std::env::var("RECRAFT_GPUI_MENU").is_ok() {
                 Some(MenuState {
                     cursor: 0,
@@ -501,6 +508,7 @@ impl DisasmView {
             7 => self.pending.push(Command::Forward),
             8 => self.pending.push(Command::Undo),
             9 => self.pending.push(Command::Redo),
+            10 => self.show_bytes = !self.show_bytes,
             5 => {
                 let text = self.copy_text();
                 if !text.is_empty() {
@@ -647,6 +655,7 @@ impl Render for DisasmView {
         let mut y = self.prefix[first] - self.scroll;
         let selected = self.selected();
         let hscroll = self.hscroll;
+        let show_bytes = self.show_bytes;
         let mut rows: Vec<AnyElement> = Vec::new();
         let mut last_drawn = first;
 
@@ -730,7 +739,11 @@ impl Render for DisasmView {
                 .flex()
                 .flex_row()
                 .whitespace_nowrap();
-            for (tok, text) in &item.code {
+            for (tok, text) in item
+                .code
+                .iter()
+                .filter(|(tok, _)| show_bytes || *tok != Tok::Bytes)
+            {
                 let width = match tok {
                     Tok::Addr => 130.0,
                     Tok::Bytes => 330.0,
@@ -1301,6 +1314,21 @@ mod tests {
             commands,
             vec![Command::Prototype(addr, "int main(int argc)".to_owned())]
         );
+    }
+    #[gpui_kit::test]
+    fn palette_toggles_the_opcode_bytes_column(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open(cx);
+        let before = cx.update(|cx| view.read(cx).show_bytes);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.run_palette(10, cx);
+            })
+        });
+        let after = cx.update(|cx| view.read(cx).show_bytes);
+        assert_ne!(before, after, "the palette entry should flip the column");
+        // IDA hides the column by default.
+        assert!(!before);
     }
     #[gpui_kit::test]
     fn ctrl_z_and_ctrl_y_raise_undo_and_redo(cx: &mut TestAppContext) {
