@@ -29,6 +29,8 @@ pub struct Shell {
     pub recent_open: bool,
     /// Panel-navigation menu open (View menu).
     pub view_menu_open: bool,
+    /// Last status-bar cursor line; the observer only repaints when it changes.
+    last_cursor_row: String,
     /// Cached recent projects (newest first).
     pub recent: Vec<String>,
     /// Keeps the layout subscription alive for the shell's lifetime.
@@ -56,6 +58,17 @@ impl Shell {
             Some(path) => cx.new(|cx| Workspace::open(&path, cx)),
             None => cx.new(Workspace::demo),
         };
+
+        // The status bar mirrors the listing cursor: repaint only when the row
+        // changes, otherwise the observer would request a frame from inside render.
+        cx.observe(&workspace, |this, workspace, cx| {
+            let row = workspace.read(cx).cursor_status(cx);
+            if row != this.last_cursor_row {
+                this.last_cursor_row = row;
+                cx.notify();
+            }
+        })
+        .detach();
 
         let mut panes = Vec::new();
         let mut make = |pane: Pane, workspace: Entity<Workspace>, cx: &mut Context<Self>| {
@@ -194,6 +207,7 @@ impl Shell {
             last_focused: None,
             recent_open: false,
             view_menu_open: false,
+            last_cursor_row: String::new(),
             recent: saved_state.recent.clone(),
             persisted: (0.0, 0.0),
             _dock_subscription: dock_subscription,
@@ -504,7 +518,7 @@ impl Render for Shell {
             )
             .child(self.menu_bar(cx))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
-            .child(self.status_bar(status, lang))
+            .child(self.status_bar(status, lang, self.workspace.read(cx).cursor_status(cx)))
             .child(view_menu)
             .child(recent_menu)
     }
@@ -680,7 +694,12 @@ impl Shell {
             )
     }
 
-    fn status_bar(&self, source: String, lang: crate::i18n::Lang) -> impl IntoElement {
+    fn status_bar(
+        &self,
+        source: String,
+        lang: crate::i18n::Lang,
+        right: String,
+    ) -> impl IntoElement {
         div()
             .h(px(24.0))
             .flex()
@@ -703,11 +722,24 @@ impl Shell {
                     )
                     .child(div().child(source)),
             )
-            .child(div().child(crate::i18n::pick(
-                lang,
-                "ReCraft · gpui-kit 预览",
-                "ReCraft · gpui-kit preview",
-            )))
+            .child(
+                div()
+                    .w(px(420.0))
+                    .flex_none()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(if right.is_empty() {
+                        crate::i18n::pick(
+                            lang,
+                            "ReCraft · gpui-kit 预览",
+                            "ReCraft · gpui-kit preview",
+                        )
+                        .to_owned()
+                    } else {
+                        right
+                    }),
+            )
     }
 }
 
@@ -818,6 +850,33 @@ mod tests {
         serde_json::to_string(&state).expect("dock state json")
     }
 
+    #[gpui_kit::test]
+    fn status_bar_mirrors_the_listing_cursor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let first = cx.update(|cx| shell.read(cx).workspace.read(cx).cursor_status(cx));
+        assert!(first.contains("与十六进制视图同步"), "status: {first:?}");
+        assert!(
+            first.contains("0000"),
+            "the cursor address should show: {first:?}"
+        );
+        // Moving the listing cursor repaints with a different row.
+        cx.update(|cx| {
+            shell.update(cx, |shell, cx| {
+                let disasm = shell.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| {
+                    view.select(3, false);
+                    cx.notify();
+                });
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let second = cx.update(|cx| shell.read(cx).workspace.read(cx).cursor_status(cx));
+        assert_ne!(first, second, "the status should follow the cursor");
+    }
     #[gpui_kit::test]
     fn view_menu_lists_the_panes_and_focuses_one(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);

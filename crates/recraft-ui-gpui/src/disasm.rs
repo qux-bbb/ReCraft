@@ -703,7 +703,7 @@ impl DisasmView {
         }
     }
 
-    fn select(&mut self, index: usize, extend: bool) {
+    pub fn select(&mut self, index: usize, extend: bool) {
         if !extend || self.anchor.is_none() {
             self.anchor = Some(index);
         }

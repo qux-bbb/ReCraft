@@ -817,6 +817,15 @@ impl Workspace {
         self.ai_ask(cx);
     }
 
+    /// Status-bar right side: the cursor row plus the hex-view sync hint (IDA parity).
+    pub fn cursor_status(&self, cx: &gpui_kit::App) -> String {
+        let row = self.disasm.read(cx).cursor_row_text();
+        let Some(address) = row.split_whitespace().next() else {
+            return String::new();
+        };
+        // Keep it short: the full row made the status line overlap the hex pane.
+        format!("{address}  ·  与十六进制视图同步")
+    }
     /// The listing text attached to a question (cursor row, or nothing).
     fn selection_for_ai(&self, cx: &Context<Self>) -> Option<String> {
         let view = self.disasm.read(cx).cursor_row_text();
