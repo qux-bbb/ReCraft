@@ -502,6 +502,11 @@ impl Render for Shell {
             window.request_animation_frame();
         }
 
+        // The dock paints its panels in a deferred pass that ignores ancestor clipping,
+        // so it is given an explicit height that stops above the status bar.
+        let has_nav = !self.workspace.read(cx).nav.is_empty();
+        let band_h = if has_nav { 40.0 } else { 0.0 };
+        let body_h = (window.viewport_size().height.as_f32() - 34.0 - band_h - 24.0).max(80.0);
         let status = self.workspace.read(cx).status.clone();
         let lang = self.workspace.read(cx).lang;
         // ADR-018 P1: address-space navigation band + five-colour legend.
@@ -591,6 +596,8 @@ impl Render for Shell {
                 .flex()
                 .flex_col()
                 .gap_1()
+                .h(px(40.0))
+                .flex_none()
                 .px_2()
                 .py_1()
                 .bg(rgb(surface_1()))
@@ -690,6 +697,9 @@ impl Render for Shell {
             .size_full()
             .flex()
             .flex_col()
+            // Docked panels can want more height than the shell has; clip the overflow
+            // so they never paint over the status bar.
+            .overflow_hidden()
             .bg(rgb(surface_0()))
             .text_color(rgb(text()))
             .track_focus(&focus)
@@ -719,7 +729,14 @@ impl Render for Shell {
             )
             .child(self.menu_bar(cx))
             .child(band)
-            .child(div().flex_1().min_h_0().child(self.area.clone()))
+            .child(
+                div()
+                    .h(px(body_h))
+                    .flex_none()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(self.area.clone()),
+            )
             .child(self.status_bar(status, lang, self.workspace.read(cx).cursor_status(cx)))
             .child(menu_dropdown)
             .child(recent_menu)

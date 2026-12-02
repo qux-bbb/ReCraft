@@ -850,10 +850,11 @@ impl Workspace {
             }
             code.push('…');
         }
+        let sync = "与十六进制视图同步";
         if code.is_empty() {
-            address.to_owned()
+            format!("{address}  ·  {sync}")
         } else {
-            format!("{address}: {code}")
+            format!("{address}: {code}  ·  {sync}")
         }
     }
     /// The listing text attached to a question (cursor row, or nothing).
