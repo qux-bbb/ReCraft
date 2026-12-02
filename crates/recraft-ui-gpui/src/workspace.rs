@@ -176,6 +176,11 @@ impl Workspace {
         }
     }
 
+    /// Unfiltered row count for a pane footer.
+    pub fn total_rows(&self, key: &str) -> usize {
+        self.source_rows(key).len()
+    }
+
     /// The pane's substring filter.
     pub fn filter_of(&self, key: &str) -> &str {
         self.filters.get(key).map(String::as_str).unwrap_or("")

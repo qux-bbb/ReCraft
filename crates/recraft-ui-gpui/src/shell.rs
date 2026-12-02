@@ -1081,6 +1081,12 @@ mod tests {
         let second = cx.update(|cx| shell.read(cx).workspace.read(cx).cursor_status(cx));
         assert_ne!(first, second, "the status should follow the cursor");
     }
+    #[test]
+    fn list_count_reports_shown_and_total() {
+        assert_eq!(crate::panes::show_count(506, 506), "共 506 条");
+        assert_eq!(crate::panes::show_count(3, 506), "3 / 506 条");
+        assert_eq!(crate::panes::show_count(0, 0), "共 0 条");
+    }
     #[gpui_kit::test]
     fn menu_bar_opens_and_every_menu_has_items(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);

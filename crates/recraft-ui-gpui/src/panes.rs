@@ -164,6 +164,7 @@ impl PaneView {
         id: &'static str,
         empty: &'static str,
         rows: Arc<Vec<(u64, String)>>,
+        total: usize,
         filter: String,
     ) -> AnyElement {
         let ws = self.workspace.clone();
@@ -225,6 +226,11 @@ impl PaneView {
                     .text_color(rgb(crate::theme::text()))
                     .child(filter),
             )
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .child(show_count(rows.len(), total)),
+            )
             .child(div().text_size(px(10.5)).child("Esc 清空"));
 
         div()
@@ -254,6 +260,7 @@ impl Render for PaneView {
                 "list-functions",
                 "函数",
                 workspace.rows_for("pane_functions"),
+                workspace.total_rows("pane_functions"),
                 workspace.filter_of("pane_functions").to_owned(),
             ),
             Pane::Xrefs => self.filtered_list(
@@ -261,6 +268,7 @@ impl Render for PaneView {
                 "list-xrefs",
                 "交叉引用",
                 workspace.rows_for("pane_xrefs"),
+                workspace.total_rows("pane_xrefs"),
                 workspace.filter_of("pane_xrefs").to_owned(),
             ),
             Pane::Names => self.filtered_list(
@@ -268,6 +276,7 @@ impl Render for PaneView {
                 "list-names",
                 "名称",
                 workspace.rows_for("pane_names"),
+                workspace.total_rows("pane_names"),
                 workspace.filter_of("pane_names").to_owned(),
             ),
             Pane::Strings => {
@@ -278,6 +287,7 @@ impl Render for PaneView {
                     "list-strings",
                     "字符串",
                     workspace.rows_for("pane_strings"),
+                    workspace.total_rows("pane_strings"),
                     workspace.filter_of("pane_strings").to_owned(),
                 );
                 let up = ws.clone();
@@ -402,6 +412,7 @@ impl Render for PaneView {
                 "list-imports",
                 "导入",
                 workspace.rows_for("pane_imports"),
+                workspace.total_rows("pane_imports"),
                 workspace.filter_of("pane_imports").to_owned(),
             ),
             Pane::Exports => self.filtered_list(
@@ -409,6 +420,7 @@ impl Render for PaneView {
                 "list-exports",
                 "导出",
                 workspace.rows_for("pane_exports"),
+                workspace.total_rows("pane_exports"),
                 workspace.filter_of("pane_exports").to_owned(),
             ),
             Pane::Output => text_pane(
@@ -422,6 +434,7 @@ impl Render for PaneView {
                 "list-segments",
                 "段",
                 workspace.rows_for("pane_segments"),
+                workspace.total_rows("pane_segments"),
                 workspace.filter_of("pane_segments").to_owned(),
             ),
             Pane::Pseudo => workspace.pseudo_view.clone().into_any_element(),
@@ -1294,4 +1307,13 @@ fn struct_form(
             ),
     )
     .into_any_element()
+}
+
+/// Row count shown in a list's filter bar: filtered rows out of the loaded total.
+pub(crate) fn show_count(shown: usize, total: usize) -> String {
+    if shown == total {
+        format!("共 {total} 条")
+    } else {
+        format!("{shown} / {total} 条")
+    }
 }
