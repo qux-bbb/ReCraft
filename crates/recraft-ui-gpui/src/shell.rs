@@ -1061,10 +1061,13 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
             .unwrap();
         let first = cx.update(|cx| shell.read(cx).workspace.read(cx).cursor_status(cx));
-        assert!(first.contains("与十六进制视图同步"), "status: {first:?}");
         assert!(
             first.contains("0000"),
             "the cursor address should show: {first:?}"
+        );
+        assert!(
+            first.contains(": "),
+            "the row should carry the instruction too: {first:?}"
         );
         // Moving the listing cursor repaints with a different row.
         cx.update(|cx| {

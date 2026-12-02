@@ -835,12 +835,26 @@ impl Workspace {
     /// Status-bar right side: the cursor row plus the hex-view sync hint (IDA parity).
     pub fn cursor_status(&self, cx: &gpui_kit::App) -> String {
         let row = self.disasm.read(cx).cursor_row_text();
-        let Some(address) = row.split_whitespace().next() else {
+        let mut parts = row.splitn(2, char::is_whitespace);
+        let Some(address) = parts.next() else {
             return String::new();
         };
-        // Only the address: a longer line makes the offscreen capture show the hex
-        // pane painting over the status bar, which is still unexplained.
-        format!("{address}  ·  与十六进制视图同步")
+        // Address plus a short instruction. Longer text drew the hex pane over the
+        // status bar, so the code is clipped before it reaches the layout.
+        let full = parts.next().unwrap_or_default().trim();
+        let mut code: String = full.chars().take(20).collect();
+        if full.chars().count() > 20 {
+            // Cut on a token boundary so the status never ends mid-instruction.
+            if let Some(space) = code.rfind(char::is_whitespace) {
+                code.truncate(space);
+            }
+            code.push('…');
+        }
+        if code.is_empty() {
+            address.to_owned()
+        } else {
+            format!("{address}: {code}")
+        }
     }
     /// The listing text attached to a question (cursor row, or nothing).
     fn selection_for_ai(&self, cx: &Context<Self>) -> Option<String> {
