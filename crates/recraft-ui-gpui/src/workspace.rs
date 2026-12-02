@@ -833,7 +833,8 @@ impl Workspace {
         let Some(address) = row.split_whitespace().next() else {
             return String::new();
         };
-        // Keep it short: the full row made the status line overlap the hex pane.
+        // Only the address: a longer line makes the offscreen capture show the hex
+        // pane painting over the status bar, which is still unexplained.
         format!("{address}  ·  与十六进制视图同步")
     }
     /// The listing text attached to a question (cursor row, or nothing).
