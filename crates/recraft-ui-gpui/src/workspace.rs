@@ -102,6 +102,9 @@ pub struct Workspace {
     pub disasm: Entity<DisasmView>,
     pub functions: Rows,
     pub names: Rows,
+    /// Last xref list, mirrored into the Xrefs pane (IDA keeps it as a tab).
+    pub xrefs: Rows,
+    pub xrefs_title: String,
     pub strings: Rows,
     pub segments: Rows,
     /// Pseudo-C of the function that owns the current listing anchor.
@@ -162,6 +165,7 @@ impl Workspace {
         match key {
             "pane_functions" => self.functions.clone(),
             "pane_names" => self.names.clone(),
+            "pane_xrefs" => self.xrefs.clone(),
             "pane_strings" => self.strings.clone(),
             "pane_segments" => self.segments.clone(),
             "pane_imports" => self.imports.clone(),
@@ -232,6 +236,8 @@ impl Workspace {
         Self {
             disasm,
             functions: Arc::new(Vec::new()),
+            xrefs: Arc::new(Vec::new()),
+            xrefs_title: String::new(),
             names: Arc::new(Vec::new()),
             strings: Arc::new(Vec::new()),
             segments: Arc::new(Vec::new()),
@@ -1059,7 +1065,7 @@ impl Workspace {
     }
 
     /// `X` / `Ctrl+J`: list the xrefs of `addr` in IDA's window shape.
-    fn show_xrefs(&mut self, addr: Address, incoming: bool, cx: &mut Context<Self>) {
+    pub fn show_xrefs(&mut self, addr: Address, incoming: bool, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -1091,6 +1097,8 @@ impl Workspace {
             },
             addr.0
         );
+        self.xrefs = std::sync::Arc::new(rows.clone());
+        self.xrefs_title = title.clone();
         let count = rows.len();
         self.disasm.update(cx, |disasm, cx| {
             disasm.show_xrefs(format!("{title}（{count} 处）"), rows);

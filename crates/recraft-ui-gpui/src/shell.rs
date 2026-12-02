@@ -140,10 +140,22 @@ impl Shell {
             );
         // Screenshot hook: open with the graph tab active.
         let graph_first = std::env::var("RECRAFT_GPUI_GRAPH").is_ok();
-        let center_tabs = if graph_first {
-            DockLayout::tabs().panel(view).panel(graph).active_index(1)
+        let xrefs = make(Pane::Xrefs, workspace.clone(), cx);
+        let xrefs_tab = std::env::var("RECRAFT_GPUI_XREFS_TAB").is_ok();
+        let center_tabs = if xrefs_tab {
+            DockLayout::tabs()
+                .panel(view)
+                .panel(graph)
+                .panel(xrefs)
+                .active_index(2)
+        } else if graph_first {
+            DockLayout::tabs()
+                .panel(view)
+                .panel(graph)
+                .panel(xrefs)
+                .active_index(1)
         } else {
-            DockLayout::tabs().panel(view).panel(graph)
+            DockLayout::tabs().panel(view).panel(graph).panel(xrefs)
         };
         let center = DockLayout::v_split()
             .child(center_tabs, None)
@@ -771,7 +783,8 @@ fn layout_from_panes(panes: &[(Pane, Entity<PaneView>)]) -> DockLayout {
         .child(
             DockLayout::tabs()
                 .panel(pane(Pane::View))
-                .panel(pane(Pane::GraphOverview)),
+                .panel(pane(Pane::GraphOverview))
+                .panel(pane(Pane::Xrefs)),
             None,
         )
         .child(
@@ -938,6 +951,37 @@ mod tests {
                 crate::theme::ThemeKind::Light => crate::theme::DARK.surface_0,
             }
         );
+    }
+    #[gpui_kit::test]
+    #[ignore]
+    fn xrefs_pane_mirrors_the_last_xref_query(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/w3-notepad.rcraft");
+        let (handle, shell) = open_shell_with(cx, Some(path));
+        cx.update(|cx| cx.background_executor().run_until_parked());
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let filled = cx.update(|cx| {
+            shell.update(cx, |shell, cx| {
+                let workspace = shell.workspace.clone();
+                workspace.update(cx, |workspace, cx| {
+                    workspace.show_xrefs(recraft_common::Address(0x1400_01008), true, cx);
+                });
+                let workspace = shell.workspace.read(cx);
+                (
+                    workspace.xrefs.len(),
+                    workspace.rows_for("pane_xrefs").len(),
+                    workspace.xrefs_title.clone(),
+                )
+            })
+        });
+        assert!(
+            filled.0 > 0,
+            "the xref query should return rows: {filled:?}"
+        );
+        assert_eq!(filled.0, filled.1, "the pane must read the same rows");
+        assert!(filled.2.contains("交叉引用"), "title: {}", filled.2);
     }
     #[gpui_kit::test]
     #[ignore]

@@ -502,6 +502,11 @@ impl DisasmView {
         self.prompt = Some(Prompt { kind, text, addr });
     }
 
+    /// Close the xref window (the Xrefs pane shows the same rows).
+    pub fn close_xref(&mut self) {
+        self.xref = None;
+    }
+
     /// The cursor row as plain text (the AI panel attaches this).
     pub fn cursor_row_text(&self) -> String {
         self.copy_text()

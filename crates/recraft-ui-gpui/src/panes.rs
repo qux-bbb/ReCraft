@@ -31,6 +31,7 @@ pub enum Pane {
     Segments,
     Structs,
     GraphOverview,
+    Xrefs,
     Mcp,
     Ai,
     Output,
@@ -40,7 +41,7 @@ pub enum Pane {
 #[allow(dead_code)]
 impl Pane {
     /// Dock order in the default workspace layout, mirroring IDA.
-    pub fn all() -> [Pane; 12] {
+    pub fn all() -> [Pane; 13] {
         [
             Pane::View,
             Pane::Pseudo,
@@ -53,6 +54,7 @@ impl Pane {
             Pane::Segments,
             Pane::Functions,
             Pane::GraphOverview,
+            Pane::Xrefs,
             Pane::Output,
         ]
     }
@@ -72,6 +74,7 @@ impl Pane {
             Pane::Segments => "pane_segments",
             Pane::Structs => "pane_structs",
             Pane::GraphOverview => "pane_graph_overview",
+            Pane::Xrefs => "pane_xrefs",
             Pane::Mcp => "pane_mcp",
             Pane::Ai => "pane_ai",
             Pane::Output => "pane_output",
@@ -92,6 +95,7 @@ impl Pane {
             Pane::Segments => pick(lang, "段", "Segments"),
             Pane::Structs => pick(lang, "结构体", "Structs"),
             Pane::GraphOverview => pick(lang, "图形概览", "Graph"),
+            Pane::Xrefs => pick(lang, "交叉引用", "Xrefs"),
             Pane::Mcp => pick(lang, "MCP", "MCP"),
             Pane::Ai => pick(lang, "AI 助手", "AI"),
             Pane::Output => pick(lang, "输出", "Output"),
@@ -251,6 +255,13 @@ impl Render for PaneView {
                 "函数",
                 workspace.rows_for("pane_functions"),
                 workspace.filter_of("pane_functions").to_owned(),
+            ),
+            Pane::Xrefs => self.filtered_list(
+                "pane_xrefs",
+                "list-xrefs",
+                "交叉引用",
+                workspace.rows_for("pane_xrefs"),
+                workspace.filter_of("pane_xrefs").to_owned(),
             ),
             Pane::Names => self.filtered_list(
                 "pane_names",
