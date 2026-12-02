@@ -546,7 +546,7 @@ impl DisasmView {
         self.run_palette(index, cx);
     }
 
-    fn run_palette(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub fn run_palette(&mut self, index: usize, cx: &mut Context<Self>) {
         match index {
             0 => {
                 if let Some(addr) = self.cursor_addr() {

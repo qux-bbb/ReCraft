@@ -61,11 +61,15 @@ pub fn pick<T: Copy>(lang: Lang, zh: T, en: T) -> T {
     }
 }
 
-pub fn menus(lang: Lang) -> [&'static str; 6] {
+pub fn menus(lang: Lang) -> [&'static str; 9] {
     pick(
         lang,
-        ["文件", "编辑", "视图", "选项", "窗口", "帮助"],
-        ["File", "Edit", "View", "Options", "Window", "Help"],
+        [
+            "文件", "编辑", "跳转", "搜索", "视图", "选项", "窗口", "MCP", "帮助",
+        ],
+        [
+            "File", "Edit", "Go", "Search", "View", "Options", "Window", "MCP", "Help",
+        ],
     )
 }
 

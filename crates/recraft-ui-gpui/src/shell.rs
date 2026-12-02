@@ -28,7 +28,8 @@ pub struct Shell {
     /// Recent-projects menu open?
     pub recent_open: bool,
     /// Panel-navigation menu open (View menu).
-    pub view_menu_open: bool,
+    /// Index of the open menu-bar dropdown (`None` = closed).
+    pub open_menu: Option<usize>,
     /// Last status-bar cursor line; the observer only repaints when it changes.
     last_cursor_row: String,
     /// Cached recent projects (newest first).
@@ -142,6 +143,9 @@ impl Shell {
         let graph_first = std::env::var("RECRAFT_GPUI_GRAPH").is_ok();
         let xrefs = make(Pane::Xrefs, workspace.clone(), cx);
         let xrefs_tab = std::env::var("RECRAFT_GPUI_XREFS_TAB").is_ok();
+        let open_menu = std::env::var("RECRAFT_GPUI_MENUBAR")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok());
         let center_tabs = if xrefs_tab {
             DockLayout::tabs()
                 .panel(view)
@@ -218,7 +222,7 @@ impl Shell {
             focus: cx.focus_handle(),
             last_focused: None,
             recent_open: false,
-            view_menu_open: false,
+            open_menu,
             last_cursor_row: String::new(),
             recent: saved_state.recent.clone(),
             persisted: (0.0, 0.0),
@@ -228,6 +232,97 @@ impl Shell {
 
     /// IDA's pane shortcuts: F2 functions, F3 names, F6 imports, F8 segments,
     /// F9 hex, F10 AI. Selecting by name reuses the key the dock persists under.
+    /// Run one dropdown item.
+    fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            MenuAction::OpenProject => self.open_project_dialog(window, cx),
+            MenuAction::CloseProject => self.load_project(None, window, cx),
+            MenuAction::Recent => {
+                self.recent_open = true;
+                cx.notify();
+            }
+            MenuAction::Undo => {
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.undo(cx));
+            }
+            MenuAction::Redo => {
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.redo(cx));
+            }
+            MenuAction::Rename => {
+                let disasm = self.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| view.run_palette(1, cx));
+            }
+            MenuAction::Comment => {
+                let disasm = self.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| view.run_palette(2, cx));
+            }
+            MenuAction::XrefsTo => {
+                let disasm = self.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| view.run_palette(4, cx));
+            }
+            MenuAction::Goto => {
+                let disasm = self.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| view.run_palette(0, cx));
+            }
+            MenuAction::Back => {
+                let disasm = self.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| view.run_palette(6, cx));
+            }
+            MenuAction::Forward => {
+                let disasm = self.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| view.run_palette(7, cx));
+            }
+            MenuAction::Filter(kind) => {
+                let key = kind.key();
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.filters.remove(key);
+                    cx.notify();
+                });
+                self.focus_pane(kind, window, cx);
+            }
+            MenuAction::McpStart => self
+                .workspace
+                .update(cx, |workspace, cx| workspace.mcp_start(cx)),
+            MenuAction::McpStop => self
+                .workspace
+                .update(cx, |workspace, cx| workspace.mcp_stop(cx)),
+            MenuAction::Theme => self.toggle_theme(cx),
+            MenuAction::Bytes => {
+                let disasm = self.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| view.run_palette(10, cx));
+            }
+            MenuAction::ResetLayout => self.reset_layout(window, cx),
+            MenuAction::Focus(kind) => self.focus_pane(kind, window, cx),
+            MenuAction::About => {
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.push_log(
+                        "ReCraft · gpui 预览（ADR-017 功能对齐完成，ADR-018 表现层进行中）"
+                            .to_owned(),
+                    );
+                    cx.notify();
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Switch the palette and the dock chrome between dark and light.
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        let next = crate::theme::theme().other();
+        crate::theme::set_theme(next);
+        gpui_kit::component::Theme::change(
+            if next == crate::theme::ThemeKind::Light {
+                gpui_kit::component::ThemeMode::Light
+            } else {
+                gpui_kit::component::ThemeMode::Dark
+            },
+            None,
+            cx,
+        );
+        self.persist_now(cx);
+        cx.notify();
+    }
     fn focus_pane(&mut self, kind: Pane, window: &mut Window, cx: &mut Context<Self>) {
         let entity = self
             .panes
@@ -409,43 +504,42 @@ impl Render for Shell {
 
         let status = self.workspace.read(cx).status.clone();
         let lang = self.workspace.read(cx).lang;
-        let view_menu = if self.view_menu_open {
-            let mut panes: Vec<Pane> = Pane::all().to_vec();
-            panes.push(Pane::Ai);
-            panes.push(Pane::Mcp);
-            let mut list = div()
-                .absolute()
-                .top(px(38.0))
-                .left(px(96.0))
-                .w(px(220.0))
-                .flex()
-                .flex_col()
-                .bg(rgb(surface_1()))
-                .border_1()
-                .border_color(rgb(border()))
-                .rounded_sm()
-                .text_size(px(11.5))
-                .text_color(rgb(text()));
-            for (index, kind) in panes.into_iter().enumerate() {
-                list = list.child(
-                    div()
-                        .id(("view-item", index))
-                        .test_support()
-                        .h(px(22.0))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _event, window, cx| {
-                            this.view_menu_open = false;
-                            this.focus_pane(kind, window, cx);
-                        }))
-                        .child(kind.title(lang)),
-                );
+        let menu_dropdown = match self.open_menu {
+            Some(index) => {
+                let mut list = div()
+                    .absolute()
+                    .top(px(38.0))
+                    .left(px(8.0 + 64.0 * index as f32))
+                    .w(px(240.0))
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(surface_1()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .rounded_sm()
+                    .text_size(px(11.5))
+                    .text_color(rgb(text()));
+                for (item_index, (label, action)) in menu_items(index, lang).into_iter().enumerate()
+                {
+                    list = list.child(
+                        div()
+                            .id(("menu-item", item_index))
+                            .test_support()
+                            .h(px(22.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _event, window, cx| {
+                                this.open_menu = None;
+                                this.run_menu_action(action, window, cx);
+                            }))
+                            .child(label),
+                    );
+                }
+                list
             }
-            list
-        } else {
-            div()
+            None => div(),
         };
         let recent_menu =
             if self.recent_open {
@@ -531,7 +625,7 @@ impl Render for Shell {
             .child(self.menu_bar(cx))
             .child(div().flex_1().min_h_0().child(self.area.clone()))
             .child(self.status_bar(status, lang, self.workspace.read(cx).cursor_status(cx)))
-            .child(view_menu)
+            .child(menu_dropdown)
             .child(recent_menu)
     }
 }
@@ -557,20 +651,21 @@ impl Shell {
                     .into_iter()
                     .enumerate()
                     .map(|(index, label)| {
-                        let item = div().child(label).text_color(rgb(text()));
-                        if index == 2 {
-                            // The View menu lists the panes (a la IDA "Open subviews").
-                            item.id("view-menu")
-                                .test_support()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _e, _w, cx| {
-                                    this.view_menu_open = !this.view_menu_open;
-                                    cx.notify();
-                                }))
-                                .into_any_element()
-                        } else {
-                            item.into_any_element()
-                        }
+                        div()
+                            .id(("menu", index))
+                            .test_support()
+                            .cursor_pointer()
+                            .text_color(rgb(text()))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _e, _w, cx| {
+                                this.open_menu = if this.open_menu == Some(index) {
+                                    None
+                                } else {
+                                    Some(index)
+                                };
+                                this.recent_open = false;
+                                cx.notify();
+                            }))
                     }),
             )
             .child(
@@ -891,27 +986,35 @@ mod tests {
         assert_ne!(first, second, "the status should follow the cursor");
     }
     #[gpui_kit::test]
-    fn view_menu_lists_the_panes_and_focuses_one(cx: &mut TestAppContext) {
+    fn menu_bar_opens_and_every_menu_has_items(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, shell) = open_shell(cx);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("view-menu", cx);
+            window.click(("menu", 4usize), cx);
         })
         .unwrap();
-        assert!(cx.update(|cx| shell.read(cx).view_menu_open));
-        // Pick the third entry (Hex is not there; just ensure the menu closes and
-        // a pane gets focused).
+        assert_eq!(cx.update(|cx| shell.read(cx).open_menu), Some(4));
+        // Every dropdown has at least one item; View lists all panes.
+        for index in 0..9 {
+            let items = menu_items(index, crate::i18n::Lang::Zh);
+            assert!(!items.is_empty(), "menu {index} has no items");
+        }
+        assert_eq!(
+            menu_items(4, crate::i18n::Lang::Zh).len(),
+            crate::panes::Pane::all().len() + 2
+        );
+        // Picking an entry closes the menu and runs the action.
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click(("view-item", 4usize), cx);
+            window.click(("menu-item", 4usize), cx);
         })
         .unwrap();
         let (open, focused) = cx.update(|cx| {
             let shell = shell.read(cx);
-            (shell.view_menu_open, shell.last_focused)
+            (shell.open_menu, shell.last_focused)
         });
-        assert!(!open, "the menu closes after a pick");
+        assert_eq!(open, None, "the menu closes after a pick");
         assert!(focused.is_some(), "a pane should be focused");
     }
     #[gpui_kit::test]
@@ -1078,5 +1181,134 @@ mod tests {
         });
         assert!(!has_session, "closing should drop the session");
         assert!(last_project.is_none(), "closing should clear last_project");
+    }
+}
+
+/// One item in a menu-bar dropdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    OpenProject,
+    CloseProject,
+    Recent,
+    Undo,
+    Redo,
+    Rename,
+    Comment,
+    XrefsTo,
+    Goto,
+    Back,
+    Forward,
+    Filter(Pane),
+    McpStart,
+    McpStop,
+    Theme,
+    Bytes,
+    ResetLayout,
+    Focus(Pane),
+    About,
+}
+
+/// Items of the `index`-th menu-bar dropdown (0 文件 … 5 帮助).
+pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAction)> {
+    let pick = crate::i18n::pick;
+    match index {
+        0 => vec![
+            (
+                pick(lang, "打开工程…", "Open project…").to_owned(),
+                MenuAction::OpenProject,
+            ),
+            (
+                pick(lang, "关闭工程", "Close project").to_owned(),
+                MenuAction::CloseProject,
+            ),
+            (
+                pick(lang, "最近工程", "Recent projects").to_owned(),
+                MenuAction::Recent,
+            ),
+        ],
+        1 => vec![
+            ("撤销  Ctrl+Z".to_owned(), MenuAction::Undo),
+            ("重做  Ctrl+Y".to_owned(), MenuAction::Redo),
+            (
+                pick(lang, "重命名…  N", "Rename…  N").to_owned(),
+                MenuAction::Rename,
+            ),
+            (
+                pick(lang, "注释…  ;", "Comment…  ;").to_owned(),
+                MenuAction::Comment,
+            ),
+        ],
+        2 => vec![
+            (
+                pick(lang, "跳转到地址…  G", "Jump to address…  G").to_owned(),
+                MenuAction::Goto,
+            ),
+            (
+                pick(lang, "后退  Esc", "Back  Esc").to_owned(),
+                MenuAction::Back,
+            ),
+            (
+                pick(lang, "前进  Ctrl+Y", "Forward  Ctrl+Y").to_owned(),
+                MenuAction::Forward,
+            ),
+        ],
+        3 => vec![
+            (
+                pick(lang, "搜索函数", "Search functions").to_owned(),
+                MenuAction::Filter(Pane::Functions),
+            ),
+            (
+                pick(lang, "搜索字符串", "Search strings").to_owned(),
+                MenuAction::Filter(Pane::Strings),
+            ),
+            (
+                pick(lang, "搜索名称", "Search names").to_owned(),
+                MenuAction::Filter(Pane::Names),
+            ),
+        ],
+        7 => vec![
+            (
+                pick(lang, "启动 MCP 服务器", "Start MCP server").to_owned(),
+                MenuAction::McpStart,
+            ),
+            (
+                pick(lang, "停止 MCP 服务器", "Stop MCP server").to_owned(),
+                MenuAction::McpStop,
+            ),
+        ],
+        8 => vec![
+            (
+                pick(lang, "交叉引用（X）", "Xrefs to (X)").to_owned(),
+                MenuAction::XrefsTo,
+            ),
+            (
+                pick(lang, "关于 gpui 预览", "About the gpui preview").to_owned(),
+                MenuAction::About,
+            ),
+        ],
+        4 => {
+            let mut panes: Vec<Pane> = Pane::all().to_vec();
+            panes.push(Pane::Ai);
+            panes.push(Pane::Mcp);
+            panes
+                .into_iter()
+                .map(|kind| (kind.title(lang).to_owned(), MenuAction::Focus(kind)))
+                .collect()
+        }
+        5 => vec![
+            (
+                pick(lang, "浅色 / 深色", "Light / dark").to_owned(),
+                MenuAction::Theme,
+            ),
+            (
+                pick(lang, "显示 / 隐藏字节列", "Show / hide bytes").to_owned(),
+                MenuAction::Bytes,
+            ),
+        ],
+        6 => vec![(
+            pick(lang, "重置布局", "Reset layout").to_owned(),
+            MenuAction::ResetLayout,
+        )],
+        _ => Vec::new(),
     }
 }
