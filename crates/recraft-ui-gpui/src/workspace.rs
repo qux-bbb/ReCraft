@@ -105,6 +105,8 @@ pub struct Workspace {
     /// Last xref list, mirrored into the Xrefs pane (IDA keeps it as a tab).
     pub xrefs: Rows,
     pub xrefs_title: String,
+    /// Address-space navigation band (ADR-018 P1).
+    pub nav: NavModel,
     pub strings: Rows,
     pub segments: Rows,
     /// Pseudo-C of the function that owns the current listing anchor.
@@ -238,6 +240,7 @@ impl Workspace {
             functions: Arc::new(Vec::new()),
             xrefs: Arc::new(Vec::new()),
             xrefs_title: String::new(),
+            nav: NavModel::default(),
             names: Arc::new(Vec::new()),
             strings: Arc::new(Vec::new()),
             segments: Arc::new(Vec::new()),
@@ -359,6 +362,7 @@ impl Workspace {
                     .collect(),
             );
         }
+        workspace.nav = nav_model(&session, &workspace.functions, &workspace.imports);
         workspace.push_log(format!("打开 {}", path.display()));
         // Screenshot hook: open the struct-creation form with a sample row.
         if std::env::var("RECRAFT_GPUI_STRUCT_FORM").is_ok() {
@@ -1807,4 +1811,93 @@ pub fn ai_prompt(question: &str, selection: Option<&str>, attach: bool) -> Strin
         }
         _ => question.to_owned(),
     }
+}
+
+/// One coloured span of the address-space navigation band (ADR-018 P1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavKind {
+    /// Executable segment: instructions.
+    Instruction,
+    /// Readable but not executable: data.
+    Data,
+    /// Neither: unexplored.
+    Unexplored,
+}
+
+/// Everything the band needs, computed once per load.
+#[derive(Clone, Debug, Default)]
+pub struct NavModel {
+    pub base: u64,
+    pub end: u64,
+    pub segments: Vec<(u64, u64, NavKind)>,
+    /// Discovered function ranges (upper strip).
+    pub functions: Vec<(u64, u64)>,
+    /// Import thunks (IAT slots) drawn as ticks.
+    pub externals: Vec<u64>,
+}
+
+impl NavModel {
+    /// True when there is an address space to draw.
+    pub fn is_empty(&self) -> bool {
+        self.end <= self.base
+    }
+
+    /// Fraction (0..=1) of the band where `addr` sits.
+    pub fn position(&self, addr: u64) -> f32 {
+        let span = (self.end.saturating_sub(self.base)) as f32;
+        if span <= 0.0 {
+            return 0.0;
+        }
+        ((addr.saturating_sub(self.base) as f32) / span).clamp(0.0, 1.0)
+    }
+}
+
+/// Build the band model from the session: segments by permission, functions, imports.
+pub fn nav_model(
+    session: &Session,
+    functions: &[(u64, String)],
+    imports: &[(u64, String)],
+) -> NavModel {
+    let segments = session.segments();
+    let base = segments
+        .iter()
+        .map(|segment| segment.range.start.0)
+        .min()
+        .unwrap_or(0);
+    let end = segments
+        .iter()
+        .map(|segment| segment.range.end.0)
+        .max()
+        .unwrap_or(base + 1);
+    let mut model = NavModel {
+        base,
+        end: end.max(base + 1),
+        ..NavModel::default()
+    };
+    for segment in segments {
+        let kind = if segment.perm.is_executable() {
+            NavKind::Instruction
+        } else if segment.perm.is_readable() {
+            NavKind::Data
+        } else {
+            NavKind::Unexplored
+        };
+        model
+            .segments
+            .push((segment.range.start.0, segment.range.end.0, kind));
+    }
+    // Function ranges come from the listing rows: the row text carries the length.
+    for (addr, text) in functions {
+        if let Some(len) = parse_length(text) {
+            model.functions.push((*addr, addr.saturating_add(len)));
+        }
+    }
+    model.externals = imports.iter().map(|(addr, _)| *addr).collect();
+    model
+}
+
+/// The `len` written by `function_rows` as the last hex column.
+fn parse_length(text: &str) -> Option<u64> {
+    let last = text.split_whitespace().last()?;
+    u64::from_str_radix(last, 16).ok().filter(|len| *len > 0)
 }

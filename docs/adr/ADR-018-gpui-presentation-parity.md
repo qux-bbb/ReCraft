@@ -20,7 +20,7 @@ ADR-017 是按「关键词逐条对齐」做的功能清单，22 项已全部通
 
 | 编号 | 项目 | egui 行为 | gpui 现状 | 验收方式 |
 |---|---|---|---|---|
-| P1 | 地址空间导航条 + 图例 | 反汇编上方一条彩色长条，按段/分类着色，配「常函数 / 指令 / 数据 / 未探索 / 外部符号」五色图例（`app.rs` 的 navigation band + legend） | 没有 | 截图对比 + 图例文本断言 |
+| P1 | 地址空间导航条 + 图例 | 彩色长条按段/分类着色 + 五色图例（`app.rs` 的 navigation band + legend） | ✅ 菜单栏下方常驻一条 12px 导航条 + 五色图例：段按权限着色（可执行=指令、可读=数据、其余=未探索），上半条按函数范围叠加常函数色，导入 IAT 画竖线；数据来自 `nav_model(session, functions, imports)`。测试 `navigation_band_covers_the_segments_and_functions`（段/函数非空、位置映射 0..=1、跨度不越界）；截图 `spike/gpui-navband.png` | 截图 + 模型测试 |
 | P2 | 函数列表四列 | 函数名 / 段 / 偏移 / 长度，底部「行 N / 总数」 | ✅ 已改为「名字 · 段+偏移 · 长度」三组四值，函数面板不再显示地址列（与 IDA 一致）；测试 `function_rows_carry_segment_offset_and_length`；截图 `spike/gpui-columns.png`。仍缺底部的「行 N / 总数」 | 截图 + 行文本断言 |
 | P3 | 状态栏光标回显 | 右侧「地址: 字节 start.」+「（与十六进制视图同步）」；左侧「AU: 空闲」状态位 | 🟡 右侧显示「光标地址 · 与十六进制视图同步」，随光标移动刷新；测试 `status_bar_mirrors_the_listing_cursor`；截图 `spike/gpui-status.png`。**未含该行指令文本**：把完整行放上去会让状态栏与十六进制面板重叠（已实测），待排版修复后再补 | 截图 + 状态文本随光标变化的测试 |
 | P4 | xref 常驻标签 | 「交叉」作为主区标签，随时可切回 | ✅ 新增 `Pane::Xrefs`（「交叉引用」标签，位于主区第 3 个），镜像 `show_xrefs` 的结果，行可点击跳转；测试 `xrefs_pane_mirrors_the_last_xref_query`（真实工程：查询后行数 > 0、面板读到同一批行、标题含「交叉引用」）；截图 `spike/gpui-xrefs-pane.png`（标签在，空态文案）。弹窗 `X`/`Ctrl+J` 保留 | 截图 + 测试 |

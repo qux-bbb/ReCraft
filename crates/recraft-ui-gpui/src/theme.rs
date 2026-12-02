@@ -230,3 +230,39 @@ pub fn listing() -> Listing {
         ThemeKind::Light => LISTING_LIGHT,
     }
 }
+
+/// Address-space band colours (ADR-018 P1), matching the egui build's NAV_*.
+pub fn nav_function() -> u32 {
+    match theme() {
+        ThemeKind::Dark => 0x3a5a7a,
+        ThemeKind::Light => 0x8fb0cc,
+    }
+}
+
+pub fn nav_instruction() -> u32 {
+    match theme() {
+        ThemeKind::Dark => 0x2f6a6a,
+        ThemeKind::Light => 0x7fc4c4,
+    }
+}
+
+pub fn nav_data() -> u32 {
+    match theme() {
+        ThemeKind::Dark => 0x4a6a3a,
+        ThemeKind::Light => 0xa8cc92,
+    }
+}
+
+pub fn nav_unexplored() -> u32 {
+    match theme() {
+        ThemeKind::Dark => 0x5a5a5a,
+        ThemeKind::Light => 0xc4c4c4,
+    }
+}
+
+pub fn nav_external() -> u32 {
+    match theme() {
+        ThemeKind::Dark => 0x7a3a6a,
+        ThemeKind::Light => 0xc08fb4,
+    }
+}

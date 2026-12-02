@@ -504,6 +504,101 @@ impl Render for Shell {
 
         let status = self.workspace.read(cx).status.clone();
         let lang = self.workspace.read(cx).lang;
+        // ADR-018 P1: address-space navigation band + five-colour legend.
+        let nav = self.workspace.read(cx).nav.clone();
+        let band = if nav.is_empty() {
+            div()
+        } else {
+            let width = window.viewport_size().width.as_f32() - 16.0;
+            let mut strip = div()
+                .relative()
+                .h(px(12.0))
+                .w_full()
+                .rounded_sm()
+                .bg(rgb(surface_1()))
+                .overflow_hidden();
+            for (start, end, kind) in &nav.segments {
+                let left = nav.position(*start) * width;
+                let right = nav.position(*end) * width;
+                let color = match kind {
+                    crate::workspace::NavKind::Instruction => crate::theme::nav_instruction(),
+                    crate::workspace::NavKind::Data => crate::theme::nav_data(),
+                    crate::workspace::NavKind::Unexplored => crate::theme::nav_unexplored(),
+                };
+                strip = strip.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(left))
+                        .w(px((right - left).max(1.0)))
+                        .h_full()
+                        .bg(rgb(color)),
+                );
+            }
+            for (start, end) in &nav.functions {
+                let left = nav.position(*start) * width;
+                let right = nav.position(*end) * width;
+                strip = strip.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(left))
+                        .w(px((right - left).max(1.0)))
+                        .h(px(6.0))
+                        .bg(rgb(crate::theme::nav_function())),
+                );
+            }
+            for addr in &nav.externals {
+                let left = nav.position(*addr) * width;
+                strip = strip.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(left))
+                        .w(px(1.0))
+                        .h_full()
+                        .bg(rgb(crate::theme::nav_external())),
+                );
+            }
+            let legend = div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .px_2()
+                .text_size(px(10.5))
+                .text_color(rgb(muted()))
+                .child(legend_item(
+                    crate::theme::nav_function(),
+                    crate::i18n::pick(lang, "常函数", "Functions"),
+                ))
+                .child(legend_item(
+                    crate::theme::nav_instruction(),
+                    crate::i18n::pick(lang, "指令", "Instructions"),
+                ))
+                .child(legend_item(
+                    crate::theme::nav_data(),
+                    crate::i18n::pick(lang, "数据", "Data"),
+                ))
+                .child(legend_item(
+                    crate::theme::nav_unexplored(),
+                    crate::i18n::pick(lang, "未探索", "Unexplored"),
+                ))
+                .child(legend_item(
+                    crate::theme::nav_external(),
+                    crate::i18n::pick(lang, "外部符号", "Externals"),
+                ));
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_2()
+                .py_1()
+                .bg(rgb(surface_1()))
+                .border_b_1()
+                .border_color(rgb(border()))
+                .child(strip)
+                .child(legend)
+        };
         let menu_dropdown = match self.open_menu {
             Some(index) => {
                 let mut list = div()
@@ -623,6 +718,7 @@ impl Render for Shell {
                 }),
             )
             .child(self.menu_bar(cx))
+            .child(band)
             .child(div().flex_1().min_h_0().child(self.area.clone()))
             .child(self.status_bar(status, lang, self.workspace.read(cx).cursor_status(cx)))
             .child(menu_dropdown)
@@ -1057,6 +1153,30 @@ mod tests {
     }
     #[gpui_kit::test]
     #[ignore]
+    fn navigation_band_covers_the_segments_and_functions(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/w3-notepad.rcraft");
+        let (_handle, shell) = open_shell_with(cx, Some(path));
+        cx.update(|cx| cx.background_executor().run_until_parked());
+        let nav = cx.update(|cx| shell.read(cx).workspace.read(cx).nav.clone());
+        assert!(!nav.is_empty(), "the band needs an address space");
+        assert!(!nav.segments.is_empty(), "no segments classified");
+        assert!(!nav.functions.is_empty(), "no function ranges");
+        assert!(nav.base < nav.end);
+        // Positions map the address space onto 0..=1.
+        assert!((nav.position(nav.base) - 0.0).abs() < 1e-6);
+        assert!((nav.position(nav.end) - 1.0).abs() < 1e-6);
+        // Every span lies inside the band.
+        for (start, end, _) in &nav.segments {
+            assert!(
+                *start >= nav.base && *end <= nav.end,
+                "span {start:#x}..{end:#x}"
+            );
+        }
+    }
+    #[gpui_kit::test]
+    #[ignore]
     fn xrefs_pane_mirrors_the_last_xref_query(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let path =
@@ -1311,4 +1431,15 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
         )],
         _ => Vec::new(),
     }
+}
+
+/// One legend entry: a coloured square and its label.
+fn legend_item(color: u32, label: &'static str) -> gpui_kit::AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(rgb(color)))
+        .child(div().child(label))
+        .into_any_element()
 }
