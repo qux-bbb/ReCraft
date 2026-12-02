@@ -502,6 +502,11 @@ impl DisasmView {
         self.prompt = Some(Prompt { kind, text, addr });
     }
 
+    /// The cursor row as plain text (the AI panel attaches this).
+    pub fn cursor_row_text(&self) -> String {
+        self.copy_text()
+    }
+
     /// Copy text without going through the clipboard (tests the fallback path).
     #[cfg(test)]
     pub fn copy_text_preview(&self) -> String {

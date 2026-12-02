@@ -59,6 +59,8 @@ pub struct AiState {
     /// Open AI setup form (draft) and which field is focused.
     pub draft: Option<AiSettingsDraft>,
     pub focus_field: usize,
+    /// Prefix every question with the listing cursor row (egui has the same switch).
+    pub attach_selection: bool,
 }
 /// GUI-hosted MCP server (S8): bind, token and the shutdown flag.
 pub struct McpState {
@@ -265,6 +267,7 @@ impl Workspace {
                 questions: None,
                 draft: None,
                 focus_field: 0,
+                attach_selection: true,
             },
             session: None,
             strings_hint: Vec::new(),
@@ -516,7 +519,12 @@ impl Workspace {
         if self.ai.busy {
             return;
         }
-        let question = self.ai.input.trim().to_owned();
+        let selection = self.selection_for_ai(cx);
+        let question = ai_prompt(
+            self.ai.input.trim(),
+            selection.as_deref(),
+            self.ai.attach_selection,
+        );
         if question.is_empty() {
             return;
         }
@@ -792,6 +800,27 @@ impl Workspace {
         self.data_version = version;
         self.push_log("检测到外部改动，已重新载入".to_owned());
         self.refresh_after_edit(cx);
+    }
+    /// egui's "新对话": drop the transcript and restart the worker (fresh history).
+    pub fn ai_new_chat(&mut self, cx: &mut Context<Self>) {
+        self.ai.messages.clear();
+        self.ai.status.clear();
+        self.ai.busy = false;
+        self.ai.events = None;
+        self.ai.questions = None;
+        cx.notify();
+    }
+
+    /// egui's "分析" button: ask the built-in analysis question about the cursor.
+    pub fn ai_analyze(&mut self, cx: &mut Context<Self>) {
+        self.ai.input = "分析当前光标处的内容，说明它做什么、关键分支与可疑之处。".to_owned();
+        self.ai_ask(cx);
+    }
+
+    /// The listing text attached to a question (cursor row, or nothing).
+    fn selection_for_ai(&self, cx: &Context<Self>) -> Option<String> {
+        let view = self.disasm.read(cx).cursor_row_text();
+        if view.is_empty() { None } else { Some(view) }
     }
     /// Open the AI setup form, prefilled from `ai-settings.json`.
     pub fn open_ai_settings(&mut self, cx: &mut Context<Self>) {
@@ -1426,6 +1455,17 @@ mod tests {
         assert_eq!(draft.field_offset, "");
     }
     #[test]
+    fn ai_prompt_prefixes_the_attached_selection() {
+        assert_eq!(
+            ai_prompt("为什么", Some("00000001  mov rax, 1"), true),
+            "选中内容：00000001  mov rax, 1\n\n为什么"
+        );
+        // The switch off, or no selection, sends the question alone.
+        assert_eq!(ai_prompt("为什么", Some("x"), false), "为什么");
+        assert_eq!(ai_prompt("为什么", None, true), "为什么");
+        assert_eq!(ai_prompt("为什么", Some(""), true), "为什么");
+    }
+    #[test]
     fn draft_field_editing_appends_and_backspaces() {
         let mut draft = AiSettingsDraft::default();
         edit_draft_field(&mut draft, 0, Some("https://x"), false);
@@ -1740,4 +1780,14 @@ fn function_rows(session: &Session) -> Vec<(u64, String)> {
             )
         })
         .collect()
+}
+
+/// Compose the question actually sent: the attached selection goes first, as in egui.
+pub fn ai_prompt(question: &str, selection: Option<&str>, attach: bool) -> String {
+    match (attach, selection) {
+        (true, Some(selection)) if !selection.is_empty() => {
+            format!("选中内容：{selection}\n\n{question}")
+        }
+        _ => question.to_owned(),
+    }
 }

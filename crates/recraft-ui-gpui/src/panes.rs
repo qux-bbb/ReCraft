@@ -684,6 +684,66 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
     if let Some(draft) = state.draft.clone() {
         return ai_settings_pane(&draft, state.focus_field, state.focus.clone(), workspace);
     }
+    let analyze = workspace.clone();
+    let fresh = workspace.clone();
+    let attach = workspace.clone();
+    let attach_on = state.attach_selection;
+    let toolbar = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(11.0))
+        .child(
+            div()
+                .id("ai-analyze")
+                .test_support()
+                .px_2()
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .bg(rgb(crate::theme::surface_2()))
+                .cursor_pointer()
+                .child("分析")
+                .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                    analyze.update(cx, |workspace, cx| workspace.ai_analyze(cx));
+                }),
+        )
+        .child(
+            div()
+                .id("ai-new-chat")
+                .test_support()
+                .px_2()
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .bg(rgb(crate::theme::surface_2()))
+                .cursor_pointer()
+                .child("新对话")
+                .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                    fresh.update(cx, |workspace, cx| workspace.ai_new_chat(cx));
+                }),
+        )
+        .child(
+            div()
+                .id("ai-attach")
+                .test_support()
+                .px_1()
+                .cursor_pointer()
+                .text_color(rgb(crate::theme::muted()))
+                .child(if attach_on {
+                    "☑ 附带选中内容"
+                } else {
+                    "☐ 附带选中内容"
+                })
+                .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                    attach.update(cx, |workspace, cx| {
+                        workspace.ai.attach_selection = !workspace.ai.attach_selection;
+                        cx.notify();
+                    });
+                }),
+        );
     let mut list = div()
         .flex_1()
         .min_h_0()
@@ -741,6 +801,7 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
                 .text_color(rgb(crate::theme::muted()))
                 .child(state.status.clone()),
         )
+        .child(toolbar)
         .child(list)
         .child(
             div()
