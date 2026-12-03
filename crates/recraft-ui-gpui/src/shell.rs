@@ -53,6 +53,8 @@ impl Shell {
     ) -> Self {
         let (area, skin) = DockSkin::dock_area("recraft-workspace", None, window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
+        // ADR-019: egui closes tabs with a ×; the dock hides those by default.
+        skin.set_close_button_visible(true, cx);
 
         // S3: the workspace owns the session; the default pane is its listing.
         let workspace = match initial {
@@ -116,77 +118,52 @@ impl Shell {
 
         // IDA-like default workspace: tool column left, documents centre with the
         // output pane underneath, decompiler and hex on the right.
-        let left = DockLayout::v_split()
-            .child(DockLayout::tabs().panel(functions), Some(px(390.0)))
-            .child(
-                if std::env::var("RECRAFT_GPUI_STRUCTS").is_ok() {
-                    DockLayout::tabs()
-                        .panel(strings)
-                        .panel(structs)
-                        .panel(imports)
-                        .panel(exports)
-                        .panel(names)
-                        .panel(segments)
-                        .active_index(1)
-                } else {
-                    DockLayout::tabs()
-                        .panel(strings)
-                        .panel(structs)
-                        .panel(imports)
-                        .panel(exports)
-                        .panel(names)
-                        .panel(segments)
-                },
-                None,
-            );
-        // Screenshot hook: open with the graph tab active.
-        let graph_first = std::env::var("RECRAFT_GPUI_GRAPH").is_ok();
+        // ADR-019: the main area mirrors the egui build's tab strip — every content
+        // pane lives there, and only Functions (left), AI/MCP (right) and Output
+        // (bottom) stay docked at the edges.
         let xrefs = make(Pane::Xrefs, workspace.clone(), cx);
+        let graph_first = std::env::var("RECRAFT_GPUI_GRAPH").is_ok();
         let xrefs_tab = std::env::var("RECRAFT_GPUI_XREFS_TAB").is_ok();
+        let structs_tab = std::env::var("RECRAFT_GPUI_STRUCTS").is_ok();
         let open_menu = std::env::var("RECRAFT_GPUI_MENUBAR")
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
-        let center_tabs = if xrefs_tab {
-            DockLayout::tabs()
-                .panel(view)
-                .panel(graph)
-                .panel(xrefs)
-                .active_index(2)
+        let mut main_tabs = DockLayout::tabs()
+            .panel(view)
+            .panel(pseudo)
+            .panel(xrefs)
+            .panel(hex)
+            .panel(strings)
+            .panel(structs)
+            .panel(imports)
+            .panel(exports)
+            .panel(graph);
+        if xrefs_tab {
+            main_tabs = main_tabs.active_index(2);
         } else if graph_first {
-            DockLayout::tabs()
-                .panel(view)
-                .panel(graph)
-                .panel(xrefs)
-                .active_index(1)
-        } else {
-            DockLayout::tabs().panel(view).panel(graph).panel(xrefs)
-        };
+            main_tabs = main_tabs.active_index(8);
+        } else if structs_tab {
+            main_tabs = main_tabs.active_index(5);
+        }
         let center = DockLayout::v_split()
-            .child(center_tabs, None)
+            .child(main_tabs, None)
             .child(DockLayout::tabs().panel(output), Some(px(180.0)));
-        let right = DockLayout::v_split()
+        let left = DockLayout::v_split()
+            .child(DockLayout::tabs().panel(functions), None)
             .child(
-                if std::env::var("RECRAFT_GPUI_AI").is_ok() {
-                    DockLayout::tabs().panel(pseudo).panel(ai).active_index(1)
-                } else {
-                    DockLayout::tabs().panel(pseudo).panel(ai)
-                },
-                None,
-            )
-            .child(
-                if std::env::var("RECRAFT_GPUI_MCP").is_ok() {
-                    DockLayout::tabs().panel(hex).panel(mcp).active_index(1)
-                } else {
-                    DockLayout::tabs().panel(hex).panel(mcp)
-                },
+                DockLayout::tabs().panel(names).panel(segments),
                 Some(px(200.0)),
             );
+        let right = if std::env::var("RECRAFT_GPUI_MCP").is_ok() {
+            DockLayout::tabs().panel(ai).panel(mcp).active_index(1)
+        } else {
+            DockLayout::tabs().panel(ai).panel(mcp)
+        };
 
         let layout = DockLayout::h_split()
-            .child(left, Some(px(300.0)))
+            .child(left, Some(px(380.0)))
             .child(center, None)
-            .child(right, Some(px(420.0)));
-
+            .child(right, Some(px(380.0)));
         area.update(cx, |area, cx| area.set_center(layout, window, cx));
 
         // Restore a saved dock tree over the default layout when one exists.
@@ -972,48 +949,33 @@ fn layout_from_panes(panes: &[(Pane, Entity<PaneView>)]) -> DockLayout {
             .map(|(_, entity)| entity.clone())
             .expect("every pane is created by Shell::new")
     };
+    let main_tabs = DockLayout::tabs()
+        .panel(pane(Pane::View))
+        .panel(pane(Pane::Pseudo))
+        .panel(pane(Pane::Xrefs))
+        .panel(pane(Pane::Hex))
+        .panel(pane(Pane::Strings))
+        .panel(pane(Pane::Structs))
+        .panel(pane(Pane::Imports))
+        .panel(pane(Pane::Exports))
+        .panel(pane(Pane::GraphOverview));
     let left = DockLayout::v_split()
-        .child(
-            DockLayout::tabs().panel(pane(Pane::Functions)),
-            Some(px(320.0)),
-        )
+        .child(DockLayout::tabs().panel(pane(Pane::Functions)), None)
         .child(
             DockLayout::tabs()
-                .panel(pane(Pane::Strings))
-                .panel(pane(Pane::Structs))
-                .panel(pane(Pane::Imports))
-                .panel(pane(Pane::Exports))
                 .panel(pane(Pane::Names))
                 .panel(pane(Pane::Segments)),
-            None,
-        );
-    let center = DockLayout::v_split()
-        .child(
-            DockLayout::tabs()
-                .panel(pane(Pane::View))
-                .panel(pane(Pane::GraphOverview))
-                .panel(pane(Pane::Xrefs)),
-            None,
-        )
-        .child(
-            DockLayout::tabs().panel(pane(Pane::Output)),
-            Some(px(180.0)),
-        );
-    let right = DockLayout::v_split()
-        .child(
-            DockLayout::tabs()
-                .panel(pane(Pane::Pseudo))
-                .panel(pane(Pane::Ai)),
-            None,
-        )
-        .child(
-            DockLayout::tabs()
-                .panel(pane(Pane::Hex))
-                .panel(pane(Pane::Mcp)),
             Some(px(200.0)),
         );
+    let center = DockLayout::v_split().child(main_tabs, None).child(
+        DockLayout::tabs().panel(pane(Pane::Output)),
+        Some(px(180.0)),
+    );
+    let right = DockLayout::tabs()
+        .panel(pane(Pane::Ai))
+        .panel(pane(Pane::Mcp));
     DockLayout::h_split()
-        .child(left, Some(px(300.0)))
+        .child(left, Some(px(380.0)))
         .child(center, None)
         .child(right, Some(px(420.0)))
 }
