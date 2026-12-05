@@ -112,3 +112,18 @@ A2 / D5 / P8 相应转 ✅。
 `group.is_panel_closable` 的实际返回值来定位。
 
 现状：关闭能力已由「窗口 → 关闭当前面板」提供且可测（见上一条追记），× 的显示问题不影响功能。
+
+### 2026-12-05 追记（四）：`panel_view` 安装方式无效
+
+按计划试了第 1 条：把默认布局里的 `.panel(entity)` 全部换成
+`.panel_view(panel_handle(entity.clone()), cx)`（上游测试用的就是这种装法）。
+
+结果：**截图与改动前逐字节相同**（`spike/gpui-close-x2.png` 与 `gpui-close-x.png` 同哈希），
+标签上仍然没有 ×。47 项测试仍全绿，说明这只是外观差异、不是功能回归。
+
+因此第 2 条（给 suffix 加亮色背景判断"裁剪还是没渲染"）做不了——`Tab` 的 suffix 在
+`gpui-component` 里，改依赖不在本仓库范围内。结论：
+
+- **× 的显示问题不解决**，关闭能力由「窗口 → 关闭当前面板」提供（有测试覆盖）；
+- 这个实验改动已回退，代码保持原状；
+- 若将来要追，应向 gpui-component 报 issue，或在 fork 里给 `Tab::suffix` 加 `debug_selector`/背景色。
