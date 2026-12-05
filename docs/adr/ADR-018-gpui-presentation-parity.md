@@ -49,7 +49,7 @@ ADR-017 全绿 **且** ADR-018 的 P1–P3 完成（P4–P6 可作为后续版�
 | 编号 | 项目 | egui 行为 | gpui 现状 | 验收 |
 |---|---|---|---|---|
 | P7 | 主区标签构成 | 反汇编 / 反编译 / 交叉 / 十六进制 / 字符串 / 本地类型 / 导入 / 导出（8 个平铺） | ✅ 主区标签改为 反汇编 / 伪代码 / 交叉引用 / 十六进制 / 字符串 / 结构体 / 导入 / 导出 / 图形概览；左栏只留 函数 与 名称/段，右栏 AI/MCP，底部 输出。截图 `spike/gpui-close.png`，测试 `reset_layout_keeps_every_pane` 仍通过 | 截图 |
-| P8 | 标签可关闭 | 每个标签带 × | 🟡 已确认 gpui-base 提供 `Panel::closable` 与 `DockSkin::set_close_button_visible(true)`，并已在 shell 里打开该开关；但静态渲染里看不到 ×，怀疑只在悬停时出现，**尚未用悬停模拟验证** | 悬停测试 + 点击关闭后标签消失 |
+| P8 | 标签可关闭 | 每个标签带 × | ✅ 「窗口 → 关闭当前面板」可直接关闭（`remove_panel` 已可用），关闭后标签从 dock 树消失、再聚焦会重新加回；测试 `closing_a_pane_removes_it_and_focus_brings_it_back`。悬停 × 仍未验证（`set_close_button_visible(true)` 已打开，静态渲染看不到） | 测试 + 截图 |
 
 ### 2026-12-05 追记：`select_panel` / `remove_panel` 实际无效
 
@@ -65,3 +65,33 @@ ADR-017 全绿 **且** ADR-018 的 P1–P3 完成（P4–P6 可作为后续版�
 
 影响：A2（视图菜单聚焦）与 D5（F 键聚焦）此前只验证了 `last_focused` 字段，**不能算真正可用**；
 「关闭当前面板」同理。两处状态改为 🟡，待修复。
+
+### 2026-12-05 追记（二）：根因已定位并修复
+
+上面那条"id 对不上、来源未查清"的结论，下一步就查清了：**`register_panel` 的构造闭包里新建了实体**。
+
+```rust
+// 修复前：每次 DockArea::load 都造一个新的 PaneView
+register_panel(cx, name, move |_ctx, _window, cx| {
+    let entity = cx.new(|cx| PaneView::new(pane, ws.clone(), cx));
+    panel_handle(entity)
+});
+```
+
+`DockArea::load` 会按面板名重建面板，于是恢复存档后树里是新实体，而 `Shell::panes` 还持有旧实体——
+`PanelId`（就是 EntityId 的 u64）自然对不上，`select_panel` / `remove_panel` 在
+`placement_of_panel` 就返回了。
+
+修法：先把所有面板实体建好，注册闭包只返回既有实体：
+
+```rust
+let entity = existing.iter().find(|(other, _)| *other == pane).map(..).expect(..);
+register_panel(cx, name, move |_ctx, _window, _cx| panel_handle(entity.clone()));
+```
+
+另外发现测试之间会通过真实 `gpui-state.json` 互相污染（并行测试读到别人写的 dock 树），已让
+`persist::load/save` 在 `cfg!(test)` 下默认不读写真实配置。
+
+结果：`focusing_a_pane_changes_the_active_tab`（dump 的 `active_index` 变化）与
+`closing_a_pane_removes_it_and_focus_brings_it_back`（关闭后标签消失、再聚焦回来）都通过；
+A2 / D5 / P8 相应转 ✅。

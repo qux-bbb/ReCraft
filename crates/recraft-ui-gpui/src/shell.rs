@@ -82,27 +82,6 @@ impl Shell {
             entity
         };
 
-        // `DockArea::load` rebuilds panels by name, so every pane needs a builder
-        // registered before a saved layout can be restored.
-        let mut registry: Vec<Pane> = Pane::all().to_vec();
-        registry.push(Pane::Ai);
-        registry.push(Pane::Mcp);
-        // Both languages are registered: a layout saved in English must reload in
-        // English even when the app now starts in Chinese.
-        for pane in registry {
-            for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
-                let ws = workspace.clone();
-                gpui_kit::component::dock::register_panel(
-                    cx,
-                    pane.title(lang),
-                    move |_ctx, _window, cx| {
-                        let entity = cx.new(|cx| PaneView::new(pane, ws.clone(), cx));
-                        gpui_kit::component::dock::panel_handle(entity)
-                    },
-                );
-            }
-        }
-
         let view = make(Pane::View, workspace.clone(), cx);
         let graph = make(Pane::GraphOverview, workspace.clone(), cx);
         let pseudo = make(Pane::Pseudo, workspace.clone(), cx);
@@ -130,6 +109,32 @@ impl Shell {
         let open_menu = std::env::var("RECRAFT_GPUI_MENUBAR")
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
+        // `DockArea::load` rebuilds panels by name, so every pane needs a builder
+        // registered before a saved layout can be restored. The builder returns the
+        // entity created above: a fresh one would give the dock ids that no longer
+        // match `self.panes`, which is what made `select_panel`/`remove_panel` no-ops.
+        let mut registry: Vec<Pane> = Pane::all().to_vec();
+        registry.push(Pane::Ai);
+        registry.push(Pane::Mcp);
+        // Both languages are registered: a layout saved in English must reload in
+        // English even when the app now starts in Chinese.
+        let existing = panes.clone();
+        for pane in registry {
+            for lang in [crate::i18n::Lang::Zh, crate::i18n::Lang::En] {
+                let entity = existing
+                    .iter()
+                    .find(|(other, _)| *other == pane)
+                    .map(|(_, entity)| entity.clone())
+                    .expect("every registered pane is created above");
+                gpui_kit::component::dock::register_panel(
+                    cx,
+                    pane.title(lang),
+                    move |_ctx, _window, _cx| {
+                        gpui_kit::component::dock::panel_handle(entity.clone())
+                    },
+                );
+            }
+        }
         let mut main_tabs = DockLayout::tabs()
             .panel(view)
             .panel(pseudo)
@@ -1121,6 +1126,41 @@ mod tests {
         assert_eq!(crate::panes::show_count(506, 506), "共 506 条");
         assert_eq!(crate::panes::show_count(3, 506), "3 / 506 条");
         assert_eq!(crate::panes::show_count(0, 0), "共 0 条");
+    }
+    #[gpui_kit::test]
+    fn focusing_a_pane_changes_the_active_tab(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let before = dumped_names(&shell, cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.focus_pane(Pane::Hex, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let after = dumped_names(&shell, cx);
+        assert_ne!(before, after, "select_panel should change the active tab");
+    }
+
+    #[gpui_kit::test]
+    fn closing_a_pane_removes_it_and_focus_brings_it_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let before = dumped_names(&shell, cx);
+        assert!(before.contains("字符串"), "strings pane docked at start");
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.close_pane(Pane::Strings, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let closed = dumped_names(&shell, cx);
+        assert!(!closed.contains("字符串"), "close should drop the tab");
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.focus_pane(Pane::Strings, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let reopened = dumped_names(&shell, cx);
+        assert!(reopened.contains("字符串"), "focus should re-add the pane");
     }
     #[gpui_kit::test]
     fn active_index_survives_set_center(cx: &mut TestAppContext) {

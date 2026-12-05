@@ -56,6 +56,11 @@ pub fn path() -> PathBuf {
 }
 
 pub fn load() -> AppState {
+    // Tests must not read the real profile: parallel tests would see each other
+    // saved dock layouts and fail for unrelated reasons.
+    if cfg!(test) && std::env::var("RECRAFT_STATE_READ").is_err() {
+        return AppState::default();
+    }
     std::fs::read_to_string(path())
         .ok()
         // Editors and PowerShell's `Out-File` add a UTF-8 BOM; serde would trip.
@@ -65,6 +70,10 @@ pub fn load() -> AppState {
 }
 
 pub fn save(state: &AppState) {
+    // Same reason as `load`: a test run must not overwrite the user profile.
+    if cfg!(test) && std::env::var("RECRAFT_STATE_WRITE").is_err() {
+        return;
+    }
     let path = path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
