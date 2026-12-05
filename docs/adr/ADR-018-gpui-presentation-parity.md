@@ -50,3 +50,18 @@ ADR-017 全绿 **且** ADR-018 的 P1–P3 完成（P4–P6 可作为后续版�
 |---|---|---|---|---|
 | P7 | 主区标签构成 | 反汇编 / 反编译 / 交叉 / 十六进制 / 字符串 / 本地类型 / 导入 / 导出（8 个平铺） | ✅ 主区标签改为 反汇编 / 伪代码 / 交叉引用 / 十六进制 / 字符串 / 结构体 / 导入 / 导出 / 图形概览；左栏只留 函数 与 名称/段，右栏 AI/MCP，底部 输出。截图 `spike/gpui-close.png`，测试 `reset_layout_keeps_every_pane` 仍通过 | 截图 |
 | P8 | 标签可关闭 | 每个标签带 × | 🟡 已确认 gpui-base 提供 `Panel::closable` 与 `DockSkin::set_close_button_visible(true)`，并已在 shell 里打开该开关；但静态渲染里看不到 ×，怀疑只在悬停时出现，**尚未用悬停模拟验证** | 悬停测试 + 点击关闭后标签消失 |
+
+### 2026-12-05 追记：`select_panel` / `remove_panel` 实际无效
+
+在给「关闭当前面板」写测试时发现一个更严重的问题：**`focus_pane()` 从来没有真正切换过标签**。
+
+- 证据：`focusing_a_pane_changes_the_active_tab` 断言调用 `focus_pane(Pane::Hex)` 后 `DockArea::dump()`
+  里的 `active_index` 变化，**失败**——dump 始终是 `active_index: 0`；
+- 反证：同一测试基座里用 `set_center(DockLayout::tabs().panel(view).panel(hex).active_index(1))`
+  重建布局，`active_index` 能正确变成 1（测试 `active_index_survives_set_center` 通过）；
+- 结论：`DockArea::select_panel(PanelId::from(entity_id))` 与 `remove_panel(...)` 都返回得太早——
+  `placement_of_panel` 找不到该 id。用 `entity_id` 构造 id 与 `DockLayout::panel()` 内部使用的构造方式
+  一致，但实际树里的 id 对不上，具体来源尚未查清。
+
+影响：A2（视图菜单聚焦）与 D5（F 键聚焦）此前只验证了 `last_focused` 字段，**不能算真正可用**；
+「关闭当前面板」同理。两处状态改为 🟡，待修复。

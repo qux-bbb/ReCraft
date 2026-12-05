@@ -32,6 +32,8 @@ pub struct Shell {
     pub open_menu: Option<usize>,
     /// Last status-bar cursor line; the observer only repaints when it changes.
     last_cursor_row: String,
+    /// Panes the user closed; the View menu re-adds them.
+    closed: Vec<Pane>,
     /// Cached recent projects (newest first).
     pub recent: Vec<String>,
     /// Keeps the layout subscription alive for the shell's lifetime.
@@ -200,6 +202,7 @@ impl Shell {
             last_focused: None,
             recent_open: false,
             open_menu,
+            closed: Vec::new(),
             last_cursor_row: String::new(),
             recent: saved_state.recent.clone(),
             persisted: (0.0, 0.0),
@@ -270,6 +273,10 @@ impl Shell {
                 disasm.update(cx, |view, cx| view.run_palette(10, cx));
             }
             MenuAction::ResetLayout => self.reset_layout(window, cx),
+            MenuAction::ClosePane => {
+                let kind = self.last_focused.unwrap_or(Pane::View);
+                self.close_pane(kind, window, cx);
+            }
             MenuAction::Focus(kind) => self.focus_pane(kind, window, cx),
             MenuAction::About => {
                 self.workspace.update(cx, |workspace, cx| {
@@ -300,7 +307,53 @@ impl Shell {
         self.persist_now(cx);
         cx.notify();
     }
+
+    /// Close a pane (the dock refuses to close the last one in a group).
+    fn close_pane(&mut self, kind: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, entity)) = self
+            .panes
+            .iter()
+            .find(|(other, _)| *other == kind)
+            .map(|(_, entity)| (kind, entity.clone()))
+        else {
+            return;
+        };
+        self.area
+            .update(cx, |area, cx| area.remove_panel(entity, window, cx));
+        if !self.closed.contains(&kind) {
+            self.closed.push(kind);
+        }
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.push_log(format!("关闭面板 {}", kind.title(workspace.lang)));
+            cx.notify();
+        });
+    }
+
+    /// Bring `kind` back after it was closed (View menu / shortcuts).
+    fn reopen_pane(&mut self, kind: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entity) = self
+            .panes
+            .iter()
+            .find(|(other, _)| *other == kind)
+            .map(|(_, entity)| entity.clone())
+        else {
+            return;
+        };
+        self.closed.retain(|other| *other != kind);
+        self.area.update(cx, |area, cx| {
+            area.add_panel(
+                entity,
+                gpui_kit::component::dock::DockPlacement::Center,
+                None,
+                window,
+                cx,
+            );
+        });
+    }
     fn focus_pane(&mut self, kind: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closed.contains(&kind) {
+            self.reopen_pane(kind, window, cx);
+        }
         let entity = self
             .panes
             .iter()
@@ -1070,6 +1123,36 @@ mod tests {
         assert_eq!(crate::panes::show_count(0, 0), "共 0 条");
     }
     #[gpui_kit::test]
+    fn active_index_survives_set_center(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                let panes = shell.panes.clone();
+                let pane = |kind: Pane| {
+                    panes
+                        .iter()
+                        .find(|(other, _)| *other == kind)
+                        .map(|(_, entity)| entity.clone())
+                        .expect("pane")
+                };
+                let tabs = DockLayout::tabs()
+                    .panel(pane(Pane::View))
+                    .panel(pane(Pane::Hex))
+                    .active_index(1);
+                shell.area.update(cx, |area, cx| {
+                    area.set_center(tabs, window, cx);
+                });
+            });
+        })
+        .unwrap();
+        let dump = dumped_names(&shell, cx);
+        assert!(
+            dump.contains("\"active_index\":1"),
+            "active_index should be 1: {dump}"
+        );
+    }
+    #[gpui_kit::test]
     fn menu_bar_opens_and_every_menu_has_items(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, shell) = open_shell(cx);
@@ -1312,6 +1395,7 @@ pub enum MenuAction {
     Theme,
     Bytes,
     ResetLayout,
+    ClosePane,
     Focus(Pane),
     About,
 }
@@ -1413,10 +1497,16 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
                 MenuAction::Bytes,
             ),
         ],
-        6 => vec![(
-            pick(lang, "重置布局", "Reset layout").to_owned(),
-            MenuAction::ResetLayout,
-        )],
+        6 => vec![
+            (
+                pick(lang, "重置布局", "Reset layout").to_owned(),
+                MenuAction::ResetLayout,
+            ),
+            (
+                pick(lang, "关闭当前面板", "Close current panel").to_owned(),
+                MenuAction::ClosePane,
+            ),
+        ],
         _ => Vec::new(),
     }
 }
