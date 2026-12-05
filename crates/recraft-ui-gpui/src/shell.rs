@@ -520,6 +520,13 @@ impl Render for Shell {
                 .update(cx, |workspace, cx| workspace.extend(cx));
         }
 
+        // Screenshot hook: close the optional panes so the tab strip fits and the close
+        // buttons stay on screen.
+        if self.frames == 1 && std::env::var("RECRAFT_GPUI_FEW_TABS").is_ok() {
+            for kind in [Pane::Strings, Pane::Structs, Pane::Imports, Pane::Exports] {
+                self.close_pane(kind, window, cx);
+            }
+        }
         // Verification hook: `RECRAFT_GPUI_SHOT=<png>` renders the shell, saves the
         // frame through the renderer (PrintWindow cannot read a DirectX surface) and
         // exits. test-support is on, so `render_to_image` exists.
@@ -1126,6 +1133,17 @@ mod tests {
         assert_eq!(crate::panes::show_count(506, 506), "共 506 条");
         assert_eq!(crate::panes::show_count(3, 506), "3 / 506 条");
         assert_eq!(crate::panes::show_count(0, 0), "共 0 条");
+    }
+    #[gpui_kit::test]
+    fn tabs_draw_a_close_button(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_shell, mut vcx) = cx.add_window_view(|window, cx| Shell::new_with(window, cx, None));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+        let bounds = vcx.debug_bounds("dock-tab-close-button");
+        let viewport = vcx.update(|window, _cx| window.viewport_size());
+        println!("viewport: {viewport:?} close button: {bounds:?}");
+        assert!(bounds.is_some(), "closable tabs should draw a close button");
     }
     #[gpui_kit::test]
     fn focusing_a_pane_changes_the_active_tab(cx: &mut TestAppContext) {

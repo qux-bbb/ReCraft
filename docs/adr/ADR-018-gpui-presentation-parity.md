@@ -95,3 +95,20 @@ register_panel(cx, name, move |_ctx, _window, _cx| panel_handle(entity.clone()))
 结果：`focusing_a_pane_changes_the_active_tab`（dump 的 `active_index` 变化）与
 `closing_a_pane_removes_it_and_focus_brings_it_back`（关闭后标签消失、再聚焦回来）都通过；
 A2 / D5 / P8 相应转 ✅。
+
+### 2026-12-05 追记（三）：标签 × 的验证结果
+
+按要求做了验证，结论**互相矛盾**，如实记录：
+
+- 上游实现（`gpui-component/src/dock/tab_panel.rs`）里 × 的显示条件是
+  `!collapsed && skin.close_button_visible && group.is_panel_closable(..)`，**与悬停无关**，
+  不是 hover-only；
+- 我们的测试 `tabs_draw_a_close_button` 用 `debug_selector("dock-tab-close-button")` 查到了按钮：
+  `Bounds { origin: (1701, 40), size: 20×20 }`，视口 1920×1080——说明按钮**被画出来了**；
+- 但应用截图（1400 与 1920 两档、深色浅色都试过）里**看不到 ×**。
+
+可能的差异：上游测试用 `panel_view(panel_handle(..))` 包装后安装，我们用 `DockLayout::panel(entity)`
+直接装；`Tab::suffix` 也许在 raw panel 路径下被布局裁剪。下一步用带背景色的调试 suffix 或打印
+`group.is_panel_closable` 的实际返回值来定位。
+
+现状：关闭能力已由「窗口 → 关闭当前面板」提供且可测（见上一条追记），× 的显示问题不影响功能。
