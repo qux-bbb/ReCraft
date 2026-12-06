@@ -606,6 +606,29 @@ impl Render for Shell {
                 .update(cx, |workspace, cx| workspace.extend(cx));
         }
 
+        // Benchmark hook: time a few jumps in the real window (`RECRAFT_GPUI_BENCH_JUMP=1`).
+        if self.frames == 1 && std::env::var("RECRAFT_GPUI_BENCH_JUMP").is_ok() {
+            let addrs: Vec<u64> = self
+                .workspace
+                .read(cx)
+                .functions
+                .iter()
+                .take(5)
+                .map(|row| row.0)
+                .collect();
+            for addr in addrs {
+                let started = std::time::Instant::now();
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.jump_to(recraft_common::Address(addr), cx);
+                });
+                eprintln!("bench jump {addr:016X}: {:?}", started.elapsed());
+                let again = std::time::Instant::now();
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.jump_to(recraft_common::Address(addr), cx);
+                });
+                eprintln!("bench jump {addr:016X} (cached): {:?}", again.elapsed());
+            }
+        }
         // Screenshot hook: close the optional panes so the tab strip fits and the close
         // buttons stay on screen.
         if self.frames == 1 && std::env::var("RECRAFT_GPUI_FEW_TABS").is_ok() {

@@ -208,3 +208,22 @@ application().with_assets(gpui_kit::assets::Assets).run(|cx| { ... })
 
 egui 的 `DISASM_ROWS` 是 400，我们设成了 4000（十倍工作量）。改成 400 后单次跳转降到
 约 30 ms；列表到底部时仍由 `want_more` → `Workspace::extend` 追加下一页。
+
+### 2026-12-06 追记（十）：点击函数行的响应感
+
+400 行/页之后单次 `jump_to` 仍是 22–33 ms（真实窗口实测，`RECRAFT_GPUI_BENCH_JUMP=1` 可复现），
+其中反编译 7–17 ms、取行 12–26 ms。两处改进：
+
+1. **先画高亮再取页**：点击只设置 `function_cursor` 并 `notify`，取页放到**两帧之后**
+   （`on_next_frame` 回调在帧首执行，一次跳转仍会挡住高亮那一帧；两次跳转才能先让高亮出画）。
+2. **反编译/CFG 缓存**：`analysis_cache: HashMap<u64, (Rows, String, GraphData)>`，上限 32 个地址，
+   命中时省掉 7–17 ms。
+
+实测（debug，真实窗口）：
+
+| 场景 | 耗时 |
+|---|---|
+| 首次跳转（未缓存） | 20–32 ms |
+| 再次跳转（命中缓存） | 14–17 ms |
+
+自测命令：`$env:RECRAFT_GPUI_BENCH_JUMP=1` + exe 带工程启动，stderr 会打印每个地址冷/热两次耗时。

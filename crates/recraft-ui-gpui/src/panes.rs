@@ -709,12 +709,25 @@ fn functions_list(
                                     })
                                     .hover(|style| style.bg(rgb(crate::theme::surface_2())))
                                     .cursor_pointer()
-                                    .on_click(move |_, _window, cx| {
+                                    .on_click(move |_, window, cx| {
+                                        // Paint the selection first: loading the listing page
+                                        // takes ~25 ms and `on_next_frame` callbacks run at the
+                                        // *start* of a frame, so a single hop would still block
+                                        // the frame that shows the highlight. Two hops let the
+                                        // highlight frame paint, then load the page.
                                         ws.update(cx, |workspace, cx| {
                                             workspace.function_cursor = ix;
-                                            // egui jumps to the clicked function.
-                                            workspace.jump_to(recraft_common::Address(addr), cx);
                                             cx.notify();
+                                        });
+                                        let first = ws.clone();
+                                        window.on_next_frame(move |window, _cx| {
+                                            let second = first.clone();
+                                            window.on_next_frame(move |_, cx| {
+                                                second.update(cx, |workspace, cx| {
+                                                    workspace
+                                                        .jump_to(recraft_common::Address(addr), cx);
+                                                });
+                                            });
                                         });
                                     })
                                     .child(div().flex_1().min_w_0().overflow_hidden().child(label))

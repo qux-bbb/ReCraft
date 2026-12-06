@@ -112,6 +112,9 @@ pub struct Workspace {
     pub strings: Rows,
     pub segments: Rows,
     /// Pseudo-C of the function that owns the current listing anchor.
+    /// Pseudo-C and CFG per address: jumping back to a function is common, and the
+    /// decompiler is the expensive part of a jump (7–17 ms in debug).
+    analysis_cache: std::collections::HashMap<u64, (Rows, String, Arc<crate::graph::GraphData>)>,
     pub pseudo: Rows,
     pub pseudo_title: String,
     /// Pseudo-C pane (cursor + `/` trailing comment).
@@ -264,6 +267,7 @@ impl Workspace {
             names: Arc::new(Vec::new()),
             strings: Arc::new(Vec::new()),
             segments: Arc::new(Vec::new()),
+            analysis_cache: std::collections::HashMap::new(),
             pseudo: Arc::new(Vec::new()),
             pseudo_title: String::new(),
             pseudo_view: cx.new(crate::pseudo::PseudoView::new),
@@ -1165,8 +1169,23 @@ impl Workspace {
         if items.is_empty() {
             return;
         }
-        let (pseudo, pseudo_title) = pseudo_for(session, addr);
-        self.pseudo = Arc::new(pseudo);
+        // Decompiling and building the CFG cost 7–17 ms and 0.4–1 ms; visiting the same
+        // function again (going back in the list) should not pay for them twice.
+        let cached = self.analysis_cache.get(&addr.0).cloned();
+        let (pseudo, pseudo_title, graph) = match cached {
+            Some(entry) => entry,
+            None => {
+                let (pseudo, pseudo_title) = pseudo_for(session, addr);
+                let graph = graph_for(session, addr);
+                let entry = (Arc::new(pseudo), pseudo_title, graph);
+                if self.analysis_cache.len() >= 32 {
+                    self.analysis_cache.clear();
+                }
+                self.analysis_cache.insert(addr.0, entry.clone());
+                entry
+            }
+        };
+        self.pseudo = pseudo;
         self.pseudo_title = pseudo_title;
         sync_pseudo(
             &self.pseudo_view,
@@ -1174,7 +1193,7 @@ impl Workspace {
             self.pseudo_title.clone(),
             cx,
         );
-        self.graph = graph_for(session, addr);
+        self.graph = graph;
         let status = self.status.clone();
         self.disasm.update(cx, |disasm, cx| {
             disasm.replace(items, status);
