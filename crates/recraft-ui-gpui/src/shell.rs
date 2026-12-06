@@ -1139,6 +1139,39 @@ mod tests {
         assert!(bounds.is_some(), "closable tabs should draw a close button");
     }
     #[gpui_kit::test]
+    fn clicking_a_function_row_jumps_to_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/w3-notepad.rcraft");
+        let (handle, shell) = open_shell_with(cx, Some(fixture));
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let target = cx.update(|cx| {
+            let shell = shell.read(cx);
+            let workspace = shell.workspace.read(cx);
+            (5usize, workspace.functions.get(5).map(|row| row.0))
+        });
+        assert!(target.1.is_some(), "the fixture has at least six functions");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(("function-row", target.0), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (cursor, jumped) = cx.update(|cx| {
+            let shell = shell.read(cx);
+            let workspace = shell.workspace.read(cx);
+            (
+                workspace.function_cursor,
+                workspace.disasm.read(cx).cursor_row_text(),
+            )
+        });
+        assert_eq!(cursor, 5, "the row becomes the cursor row");
+        assert!(
+            !jumped.is_empty(),
+            "the listing moved to the clicked function: {jumped}"
+        );
+    }
+    #[gpui_kit::test]
     fn focusing_a_pane_changes_the_active_tab(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, shell) = open_shell(cx);

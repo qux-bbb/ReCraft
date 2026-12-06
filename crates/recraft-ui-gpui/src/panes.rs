@@ -678,7 +678,8 @@ fn functions_list(
                     move |range, _window, _cx| {
                         let mut out = Vec::with_capacity(range.len());
                         for ix in range {
-                            let (_, text) = &rows[ix];
+                            let (addr, text) = &rows[ix];
+                            let addr = *addr;
                             let (label, segment, offset, length) = split_function_row(text);
                             let ws = workspace.clone();
                             out.push(
@@ -706,6 +707,8 @@ fn functions_list(
                                     .on_click(move |_, _window, cx| {
                                         ws.update(cx, |workspace, cx| {
                                             workspace.function_cursor = ix;
+                                            // egui jumps to the clicked function.
+                                            workspace.jump_to(recraft_common::Address(addr), cx);
                                             cx.notify();
                                         });
                                     })
