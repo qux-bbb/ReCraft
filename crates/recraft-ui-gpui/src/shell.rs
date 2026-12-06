@@ -34,6 +34,8 @@ pub struct Shell {
     last_cursor_row: String,
     /// Benchmark hook ran once (it waits for a loaded project).
     bench_done: bool,
+    /// The About card is open (帮助 → 关于).
+    about_open: bool,
     /// Panes the user closed; the View menu re-adds them.
     closed: Vec<Pane>,
     /// Cached recent projects (newest first).
@@ -227,6 +229,7 @@ impl Shell {
             recent_open: false,
             open_menu,
             bench_done: false,
+            about_open: false,
             closed: Vec::new(),
             last_cursor_row: String::new(),
             recent: saved_state.recent.clone(),
@@ -317,6 +320,7 @@ impl Shell {
             }
             MenuAction::Focus(kind) => self.focus_pane(kind, window, cx),
             MenuAction::About => {
+                self.about_open = true;
                 self.workspace.update(cx, |workspace, cx| {
                     workspace.push_log(
                         "ReCraft · gpui 预览（ADR-017 功能对齐完成，ADR-018 表现层进行中）"
@@ -658,6 +662,11 @@ impl Render for Shell {
                 .update(cx, |workspace, cx| workspace.extend(cx));
         }
 
+        // Screenshot hook: open the About card on the first frame.
+        if self.frames == 1 && std::env::var("RECRAFT_GPUI_ABOUT").is_ok() {
+            self.about_open = true;
+        }
+
         // Benchmark hook: time cold and warm jumps in the real window. The exe is a
         // GUI-subsystem binary, so stderr goes nowhere; write the numbers to a file.
         if !self.bench_done && std::env::var("RECRAFT_GPUI_BENCH_JUMP").is_ok() {
@@ -968,11 +977,105 @@ impl Render for Shell {
             .child(self.status_bar(status, lang, self.workspace.read(cx).cursor_status(cx)))
             .child(menu_dropdown)
             .child(recent_menu)
+            .children(self.about_open.then(|| self.about_card(cx)))
     }
 }
 impl Shell {
     /// Menu bar plus the 中/EN language toggle (the rest of the menus are still
     /// labels; the command palette carries the actions).
+    /// The app icon, embedded once (egui's About shows the same 64×64 image).
+    fn about_icon() -> std::sync::Arc<gpui_kit::Image> {
+        static ICON: std::sync::OnceLock<std::sync::Arc<gpui_kit::Image>> =
+            std::sync::OnceLock::new();
+        ICON.get_or_init(|| {
+            std::sync::Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Png,
+                include_bytes!("../../../assets/recraft.png").to_vec(),
+            ))
+        })
+        .clone()
+    }
+
+    /// 帮助 → 关于: icon, name, version, licence — the gpui counterpart of egui's About.
+    fn about_card(&mut self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let lang = self.workspace.read(cx).lang;
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            // 0xRRGGBBAA: black at 45% so the card stays fully opaque.
+            .bg(gpui_kit::rgba(0x00000073))
+            .child(
+                div()
+                    .id("about-card")
+                    .test_support()
+                    .w(px(360.0))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded_md()
+                    .bg(rgb(surface_1()))
+                    .border_1()
+                    .border_color(rgb(border()))
+                    .text_color(rgb(text()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .h(px(64.0))
+                            .flex_none()
+                            .child(
+                                gpui_kit::img(gpui_kit::ImageSource::Image(Shell::about_icon()))
+                                    .w(px(64.0))
+                                    .h(px(64.0))
+                                    .flex_none(),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_size(px(16.0)).child("ReCraft"))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(muted()))
+                                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                    ),
+                            ),
+                    )
+                    .child(div().text_size(px(11.5)).text_color(rgb(muted())).child(
+                        crate::i18n::pick(
+                            lang,
+                            "二进制逆向工作台 · AGPL-3.0-only · 用 Rust + gpui 构建",
+                            "A binary reverse-engineering workbench · AGPL-3.0-only · Rust + gpui",
+                        ),
+                    ))
+                    .child(
+                        div().flex().justify_end().child(
+                            div()
+                                .id("about-close")
+                                .test_support()
+                                .px_3()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(accent()))
+                                .text_color(rgb(surface_0()))
+                                .cursor_pointer()
+                                .child(crate::i18n::pick(lang, "关闭", "Close"))
+                                .on_click(cx.listener(|this, _e, _w, cx| {
+                                    this.about_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
     fn menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.workspace.read(cx).lang;
         div()

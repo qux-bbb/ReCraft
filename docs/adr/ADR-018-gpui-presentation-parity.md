@@ -243,3 +243,18 @@ egui 的 `DISASM_ROWS` 是 400，我们设成了 4000（十倍工作量）。改
 
 若还要更快，只剩一招：把反编译改成按需计算（切到「反编译」标签时才算），可再省 7–17 ms；
 属于功能改动，暂不做。诊断开关保留：`RECRAFT_GPUI_FRAME_LOG` / `RECRAFT_GPUI_BENCH_JUMP`。
+
+### 2026-12-07 追记（十二）：应用图标对齐 egui
+
+egui 用 `assets/recraft.ico` + `assets/recraft-64.rgba` 设置窗口图标并在 About 里显示。
+gpui 的 `WindowOptions` **没有图标字段**，也没有设置窗口图标的 API，所以分两步补：
+
+1. **exe 资源图标**（`build.rs`）：把 `assets/recraft.ico` 通过 `embed-resource` 编进 exe
+   （`1 ICON DISCARDABLE "…/recraft.ico"`，.rc 在 OUT_DIR 生成，路径用绝对路径）。Windows 的
+   资源管理器、任务栏、Alt-Tab 在没有窗口图标时回落到 exe 图标，所以这一步就把任务栏图标补上了。
+   验证：`[System.Drawing.Icon]::ExtractAssociatedIcon(exe)` 取出 32×32 的 ReCraft 图标（`spike/gpui-exe-icon.png`）。
+2. **About 卡片**（帮助 → 关于）：`Shell::about_open` + `about_card()`，居中卡片里放 64×64 图标
+   （`include_bytes!("assets/recraft.png")` → `Image::from_bytes(Png)`）、名称、版本、许可证与说明，
+   背后是 45% 黑遮罩，右下「关闭」。截图：`spike/gpui-about2.png`。截图钩子：`RECRAFT_GPUI_ABOUT=1`。
+
+未做（用户未选）：函数列表每行的 `ƒ`、AI 面板的 `⚙`/`»`。

@@ -45,3 +45,7 @@ gpui-kit = { opt-level = 3 }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[build-dependencies]
+# Embeds assets/recraft.ico into the exe (see build.rs).
+embed-resource = "3"

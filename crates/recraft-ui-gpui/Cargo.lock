@@ -6059,6 +6059,7 @@ dependencies = [
 name = "recraft-ui-gpui"
 version = "0.3.0"
 dependencies = [
+ "embed-resource",
  "gpui-kit",
  "image",
  "recraft-ai",
