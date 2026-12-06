@@ -32,6 +32,8 @@ pub struct Shell {
     pub open_menu: Option<usize>,
     /// Last status-bar cursor line; the observer only repaints when it changes.
     last_cursor_row: String,
+    /// Benchmark hook ran once (it waits for a loaded project).
+    bench_done: bool,
     /// Panes the user closed; the View menu re-adds them.
     closed: Vec<Pane>,
     /// Cached recent projects (newest first).
@@ -206,6 +208,7 @@ impl Shell {
             last_focused: None,
             recent_open: false,
             open_menu,
+            bench_done: false,
             closed: Vec::new(),
             last_cursor_row: String::new(),
             recent: saved_state.recent.clone(),
@@ -606,8 +609,9 @@ impl Render for Shell {
                 .update(cx, |workspace, cx| workspace.extend(cx));
         }
 
-        // Benchmark hook: time a few jumps in the real window (`RECRAFT_GPUI_BENCH_JUMP=1`).
-        if self.frames == 1 && std::env::var("RECRAFT_GPUI_BENCH_JUMP").is_ok() {
+        // Benchmark hook: time cold and warm jumps in the real window. The exe is a
+        // GUI-subsystem binary, so stderr goes nowhere; write the numbers to a file.
+        if !self.bench_done && std::env::var("RECRAFT_GPUI_BENCH_JUMP").is_ok() {
             let addrs: Vec<u64> = self
                 .workspace
                 .read(cx)
@@ -616,17 +620,26 @@ impl Render for Shell {
                 .take(5)
                 .map(|row| row.0)
                 .collect();
-            for addr in addrs {
-                let started = std::time::Instant::now();
-                self.workspace.update(cx, |workspace, cx| {
-                    workspace.jump_to(recraft_common::Address(addr), cx);
-                });
-                eprintln!("bench jump {addr:016X}: {:?}", started.elapsed());
-                let again = std::time::Instant::now();
-                self.workspace.update(cx, |workspace, cx| {
-                    workspace.jump_to(recraft_common::Address(addr), cx);
-                });
-                eprintln!("bench jump {addr:016X} (cached): {:?}", again.elapsed());
+            if !addrs.is_empty() {
+                self.bench_done = true;
+                let mut report = String::new();
+                for addr in addrs {
+                    let started = std::time::Instant::now();
+                    self.workspace.update(cx, |workspace, cx| {
+                        workspace.jump_to(recraft_common::Address(addr), cx);
+                    });
+                    let cold = started.elapsed();
+                    let again = std::time::Instant::now();
+                    self.workspace.update(cx, |workspace, cx| {
+                        workspace.jump_to(recraft_common::Address(addr), cx);
+                    });
+                    let warm = again.elapsed();
+                    report.push_str(&format!("{addr:016X}: cold {cold:?} warm {warm:?}\n"));
+                }
+                let path = std::env::var("RECRAFT_GPUI_BENCH_OUT")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_else(|_| std::env::temp_dir().join("recraft-bench.txt"));
+                let _ = std::fs::write(&path, report);
             }
         }
         // Screenshot hook: close the optional panes so the tab strip fits and the close
