@@ -219,6 +219,7 @@ impl Shell {
     fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             MenuAction::OpenProject => self.open_project_dialog(window, cx),
+            MenuAction::ImportFile => self.import_file_dialog(cx),
             MenuAction::CloseProject => self.load_project(None, window, cx),
             MenuAction::Recent => {
                 self.recent_open = true;
@@ -382,6 +383,76 @@ impl Shell {
             .update(cx, |area, cx| area.select_panel(id, window, cx));
         self.last_focused = Some(kind);
         cx.notify();
+    }
+    /// Where an import lands: `<source>.rcraft`. `None` when the file already is a
+    /// project, which is opened directly (egui's `open_path` does the same dispatch).
+    fn import_project_path(source: &std::path::Path) -> Option<std::path::PathBuf> {
+        let is_project = source
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("rcraft"));
+        (!is_project).then(|| source.with_extension("rcraft"))
+    }
+
+    /// Native file picker → import a PE/ELF into a new `.rcraft` next to it (egui's
+    /// "Open": the extension decides between opening a project and importing a binary).
+    fn import_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let lang = self.workspace.read(cx).lang;
+        let prompt = crate::i18n::pick(
+            lang,
+            "打开可执行文件（.exe/.dll/.elf/.so/.bin）",
+            "Open an executable (.exe/.dll/.elf/.so/.bin)",
+        );
+        let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            let Some(source) = paths.into_iter().next() else {
+                return;
+            };
+            let is_project = Shell::import_project_path(&source).is_none();
+            let project = source.with_extension("rcraft");
+            if is_project || project.exists() {
+                let target = if is_project { source } else { project };
+                let _ = weak.update_in(cx, |shell, window, cx| {
+                    shell.load_project(Some(target), window, cx);
+                });
+                return;
+            }
+            // Creating a project reads and parses the whole image; keep it off the UI thread.
+            let create_source = source.clone();
+            let create_project = project.clone();
+            let task = cx.background_executor().spawn(async move {
+                let bytes =
+                    std::fs::read(&create_source).map_err(|error| format!("读取失败：{error}"))?;
+                recraft_core::Session::create(&create_project, &bytes, &mut |_, _| {}, &|| false)
+                    .map(|_| bytes.len())
+                    .map_err(|error| format!("导入失败：{error}"))
+            });
+            let result = task.await;
+            let _ = weak.update_in(cx, |shell, window, cx| match result {
+                Ok(len) => {
+                    shell.load_project(Some(project.clone()), window, cx);
+                    shell.workspace.update(cx, |workspace, cx| {
+                        workspace.push_log(format!("导入 {len} 字节 → {}", project.display()));
+                        cx.notify();
+                    });
+                }
+                Err(error) => {
+                    shell.workspace.update(cx, |workspace, cx| {
+                        workspace.push_log(error);
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
     }
     /// Native file picker → `load_project` (E3).
     fn open_project_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -944,6 +1015,38 @@ mod tests {
             (window.downcast::<Root>().expect("Root"), content)
         })
     }
+    #[test]
+    fn import_lands_next_to_the_binary_and_leaves_projects_alone() {
+        let exe = std::path::Path::new("C:/samples/hello.exe");
+        assert_eq!(
+            Shell::import_project_path(exe),
+            Some(std::path::PathBuf::from("C:/samples/hello.rcraft"))
+        );
+        let project = std::path::Path::new("C:/samples/hello.rcraft");
+        assert_eq!(Shell::import_project_path(project), None);
+        let upper = std::path::Path::new("C:/samples/HELLO.RCRAFT");
+        assert_eq!(Shell::import_project_path(upper), None);
+    }
+
+    #[gpui_kit::test]
+    fn importing_a_binary_creates_a_project_that_opens(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let target =
+            std::env::temp_dir().join(format!("recraft-import-{}.rcraft", std::process::id()));
+        let _ = std::fs::remove_file(&target);
+        recraft_core::Session::create(&target, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        assert!(target.exists(), "the project file is written");
+        let workspace = cx.new(|cx| crate::workspace::Workspace::open(&target, cx));
+        assert!(
+            cx.update(|cx| workspace.read(cx).disasm.read(cx).len()) > 0,
+            "the imported project has a listing"
+        );
+        let _ = std::fs::remove_file(&target);
+    }
     fn open_shell(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shell>) {
         cx.update(|cx| {
             let bounds = Bounds {
@@ -1126,7 +1229,7 @@ mod tests {
             window.render_frame(cx);
             window.click(("menu", 0usize), cx);
             window.render_frame(cx);
-            window.click(("menu-item", 2usize), cx);
+            window.click(("menu-item", 3usize), cx);
         })
         .unwrap();
         assert!(cx.update(|cx| shell.read(cx).recent_open));
@@ -1332,6 +1435,7 @@ mod tests {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuAction {
     OpenProject,
+    ImportFile,
     CloseProject,
     Recent,
     Undo,
@@ -1362,6 +1466,10 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
             (
                 pick(lang, "打开工程…", "Open project…").to_owned(),
                 MenuAction::OpenProject,
+            ),
+            (
+                pick(lang, "打开文件…（exe/dll/elf）", "Open file… (exe/dll/elf)").to_owned(),
+                MenuAction::ImportFile,
             ),
             (
                 pick(lang, "关闭工程", "Close project").to_owned(),

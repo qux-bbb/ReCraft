@@ -135,3 +135,18 @@
 > 补充（2026-12-01）：D5 的 `Tab` 也试过 `cx.bind_keys` + 自定义 Action + `on_action`，测试断言"第一下 Tab 切到伪代码"**失败**，说明焦点遍历在绑定之前就消费了 Tab；实验代码与失败测试已回退。若要支持只能换键位（如 `Ctrl+Tab`），属交互决策。
 
 > **结论调整（2026-12-01）**：本清单为**功能面**对齐，22 项已全部通过。把两版首开实机图并排看，表现层（地址空间导航条、函数列表四列、状态栏光标回显、xref 常驻标签等）仍有明显差距，已另立 [ADR-018](ADR-018-gpui-presentation-parity.md) 继续；切换默认 exe 的前提相应改为「ADR-017 全绿 且 ADR-018 的 P1–P3 完成」。
+
+## 2026-12-06 补充：打开文件（导入可执行文件）
+
+egui 的「打开」按扩展名分流：`.rcraft` 走 `Session::open`，其余走 `Session::create` 导入新工程
+（工程落在 `<源文件名>.rcraft`，已存在则直接打开它）。
+
+gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已对齐：
+
+- 「文件 → 打开文件…（exe/dll/elf）」唤起文件对话框；
+- 导入在后台线程执行 `Session::create`（读整个镜像可能很慢，不能卡 UI）；
+- 成功后 `load_project` 打开新工程并写一条「导入 N 字节 → 路径」到输出面板，失败也写输出；
+- 若同目录已存在同名 `.rcraft`，直接打开它而不是重新导入（与 egui 一致）。
+
+测试：`import_lands_next_to_the_binary_and_leaves_projects_alone`（扩展名分流）、
+`importing_a_binary_creates_a_project_that_opens`（用 `.tmp/newline.exe` 真导入再打开，断言有反汇编行）。
