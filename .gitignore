@@ -47,3 +47,5 @@ desktop.ini
 
 # Harness session state (never commit)
 /.dsh/
+
+tmp.md
