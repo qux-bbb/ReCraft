@@ -19,7 +19,9 @@ use recraft_core::{ListingHints, ListingString, Session, StringEntry};
 use crate::disasm::{self, Command, DisasmView, Item};
 
 /// Rows fetched per listing page.
-pub const WINDOW_ROWS: usize = 4_000;
+/// Rows loaded per page. egui loads 400 (`DISASM_ROWS`); 4000 made every jump take
+/// ~150 ms in debug builds, so keep the same budget.
+pub const WINDOW_ROWS: usize = 400;
 
 type Rows = Arc<Vec<(u64, String)>>;
 
@@ -1350,6 +1352,7 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     /// End-to-end prototype write-back and undo on a local project (ignored in CI).
+
     #[test]
     #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
     fn prototype_round_trips_on_a_real_project() {

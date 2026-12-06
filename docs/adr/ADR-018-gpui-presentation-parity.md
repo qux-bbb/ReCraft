@@ -193,3 +193,18 @@ application().with_assets(gpui_kit::assets::Assets).run(|cx| { ... })
   显示时 `split_function_row` 拆成四列；点击行设置 `Workspace::function_cursor`，底部计数随它走。
 
 截图：`spike/gpui-functions.png`。
+
+### 2026-12-06 追记（九）：点击函数行的延迟来自每页 4000 行
+
+点函数行要等一会儿才有反应。逐段计时（debug 构建）：
+
+| 步骤 | 4000 行/页 | 400 行/页 |
+|---|---|---|
+| `load_page` | 148–181 ms | 12–26 ms |
+| `hex_rows` | <1 ms | <1 ms |
+| `pseudo_for` | 7–17 ms | 7–17 ms |
+| `graph_for` | <1 ms | <1 ms |
+| **`jump_to` 合计** | **145–168 ms** | **22–38 ms** |
+
+egui 的 `DISASM_ROWS` 是 400，我们设成了 4000（十倍工作量）。改成 400 后单次跳转降到
+约 30 ms；列表到底部时仍由 `want_more` → `Workspace::extend` 追加下一页。
