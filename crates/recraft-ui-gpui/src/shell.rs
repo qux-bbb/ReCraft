@@ -42,6 +42,24 @@ pub struct Shell {
     _dock_subscription: gpui_kit::Subscription,
 }
 
+/// Diagnostics (`RECRAFT_GPUI_FRAME_LOG=1`): append a marker so the frame log shows how
+/// long a click waited before its frame.
+pub fn note_click() {
+    if std::env::var("RECRAFT_GPUI_FRAME_LOG").is_err() {
+        return;
+    }
+    let path = std::env::var("RECRAFT_GPUI_FRAME_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("recraft-frames.txt"));
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(b"CLICK\n");
+    }
+}
 impl Shell {
     /// Production entry: the first CLI argument is the project to open.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -573,6 +591,37 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames += 1;
 
+        // Frame pacing log (`RECRAFT_GPUI_FRAME_LOG=1`): the exe has no console, so the
+        // intervals go to %TEMP%\recraft-frames.txt. A click that "feels slow" either
+        // spends time in the handler or waits for the next frame; this tells which.
+        if std::env::var("RECRAFT_GPUI_FRAME_LOG").is_ok() {
+            static LAST: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+                std::sync::OnceLock::new();
+            let slot = LAST.get_or_init(|| std::sync::Mutex::new(None));
+            let now = std::time::Instant::now();
+            let mut guard = slot.lock().unwrap();
+            if let Some(previous) = *guard {
+                let gap = now.duration_since(previous);
+                {
+                    let path = std::env::var("RECRAFT_GPUI_FRAME_OUT")
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(|_| std::env::temp_dir().join("recraft-frames.txt"));
+                    let line = format!("frame {}: last gap {gap:?}\n", self.frames);
+                    use std::io::Write as _;
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(path)
+                    {
+                        let _ = file.write_all(line.as_bytes());
+                    }
+                }
+            }
+            *guard = Some(now);
+            // Keep frames coming so the log measures the renderer, not the idle gaps.
+            window.request_animation_frame();
+        }
+
         // Remember the window size (and graph zoom) across launches. The first
         // frame also records the default dock tree, so a layout exists to restore.
         let bounds = window.bounds();
@@ -921,7 +970,6 @@ impl Render for Shell {
             .child(recent_menu)
     }
 }
-
 impl Shell {
     /// Menu bar plus the 中/EN language toggle (the rest of the menus are still
     /// labels; the command palette carries the actions).
