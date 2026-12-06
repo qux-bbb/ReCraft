@@ -25,31 +25,35 @@ use gpui_kit::{Bounds, WindowBounds, WindowOptions, application, init, open_wind
 use crate::shell::Shell;
 
 fn main() {
-    application().run(|cx| {
-        init(cx);
-        // IDA-like dark workspace; the component library defaults to following the
-        // system theme.
-        // Component chrome follows the persisted theme; the app palette is set per window below.
-        let state = persist::load();
-        let theme_kind = theme::ThemeKind::from_code(state.theme.as_deref().unwrap_or("dark"));
-        theme::set_theme(theme_kind);
-        Theme::change(
-            match theme_kind {
-                theme::ThemeKind::Light => ThemeMode::Light,
-                theme::ThemeKind::Dark => ThemeMode::Dark,
-            },
-            None,
-            cx,
-        );
-        let bounds = Bounds::centered(None, size(px(state.width), px(state.height)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
-        };
-        open_window(options, cx, |window, cx| {
-            cx.new(|cx| Shell::new(window, cx))
-        })
-        .expect("failed to open the ReCraft window");
-        cx.activate(true);
-    });
+    // SVG icons (the dock tab × among them) only paint when an asset source is
+    // registered; without this every `Icon` draws nothing at all.
+    application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            init(cx);
+            // IDA-like dark workspace; the component library defaults to following the
+            // system theme.
+            // Component chrome follows the persisted theme; the app palette is set per window below.
+            let state = persist::load();
+            let theme_kind = theme::ThemeKind::from_code(state.theme.as_deref().unwrap_or("dark"));
+            theme::set_theme(theme_kind);
+            Theme::change(
+                match theme_kind {
+                    theme::ThemeKind::Light => ThemeMode::Light,
+                    theme::ThemeKind::Dark => ThemeMode::Dark,
+                },
+                None,
+                cx,
+            );
+            let bounds = Bounds::centered(None, size(px(state.width), px(state.height)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
+            open_window(options, cx, |window, cx| {
+                cx.new(|cx| Shell::new(window, cx))
+            })
+            .expect("failed to open the ReCraft window");
+            cx.activate(true);
+        });
 }

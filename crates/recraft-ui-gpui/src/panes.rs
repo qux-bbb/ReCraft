@@ -253,7 +253,7 @@ impl PaneView {
 impl Render for PaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.workspace.read(cx);
-        let body = match self.kind {
+        match self.kind {
             Pane::View => workspace.disasm.clone().into_any_element(),
             Pane::Functions => self.filtered_list(
                 "pane_functions",
@@ -444,35 +444,7 @@ impl Render for PaneView {
                 workspace.hex.clone(),
                 self.workspace.clone(),
             ),
-        };
-
-        // ADR-018 P8: a per-panel close button. The dock's tab suffix does not
-        // paint, so the × lives inside the panel and asks the shell to close it.
-        let key = self.kind.key();
-        let ws = self.workspace.clone();
-        div().relative().size_full().child(body).child(
-            div()
-                .id(gpui_kit::ElementId::Name(
-                    format!("pane-close-{key}").into(),
-                ))
-                .test_support()
-                .absolute()
-                .top(px(2.0))
-                .right(px(3.0))
-                .w(px(18.0))
-                .h(px(18.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .cursor_pointer()
-                .text_color(rgb(crate::theme::muted()))
-                .hover(|style| style.bg(rgb(crate::theme::surface_2())))
-                .child("×")
-                .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
-                    ws.update(cx, |workspace, cx| workspace.request_close(key, cx));
-                }),
-        )
+        }
     }
 }
 

@@ -49,7 +49,7 @@ ADR-017 全绿 **且** ADR-018 的 P1–P3 完成（P4–P6 可作为后续版�
 | 编号 | 项目 | egui 行为 | gpui 现状 | 验收 |
 |---|---|---|---|---|
 | P7 | 主区标签构成 | 反汇编 / 反编译 / 交叉 / 十六进制 / 字符串 / 本地类型 / 导入 / 导出（8 个平铺） | ✅ 主区标签改为 反汇编 / 伪代码 / 交叉引用 / 十六进制 / 字符串 / 结构体 / 导入 / 导出 / 图形概览；左栏只留 函数 与 名称/段，右栏 AI/MCP，底部 输出。截图 `spike/gpui-close.png`，测试 `reset_layout_keeps_every_pane` 仍通过 | 截图 |
-| P8 | 面板关闭 | 每个标签带 × | ✅ 改为**面板内关闭按钮**（右上角 ×，见追记五）：点击后经 `Workspace::pending_close` → `Shell::close_pane`；测试 `a_panel_close_request_removes_the_pane`、`closing_a_pane_removes_it_and_focus_brings_it_back`；截图 `spike/gpui-panel-close.png`。dock 标签自带的 × 仍不显示（上游问题，已记录但不阻塞） | 测试 + 截图 |
+| P8 | 标签可关闭 | 每个标签带 × | ✅ **标签上的 × 已显示**（根因是没注册图标资源，见追记六）：`Cargo.toml` 开 `gpui-kit` 的 `assets` feature，`main.rs` 里 `application().with_assets(gpui_kit::assets::Assets)`；面板内临时 × 已移除。测试 `closing_a_pane_removes_it_and_focus_brings_it_back`；截图 `spike/gpui-tabs-final.png` | 截图 + 测试 |
 
 ### 2026-12-05 追记：`select_panel` / `remove_panel` 实际无效
 
@@ -143,3 +143,27 @@ PaneView 里点 × → Workspace::request_close(key) → Shell::render 每帧取
 
 踩到的一个测试坑：gpui-kit 的 `window.click(id)` 对我们的绝对定位 × 命中失败（hit-test 报 ID 不匹配），
 所以测试改为直接触发 `request_close`，而不是模拟点击；点击路径在真机截图上确认可见可用。
+
+### 2026-12-06 追记（六）：× 的真正根因是没注册图标资源
+
+用户问「这是 gpui-component 的 bug 吗」，继续查发现不是：
+
+- dock 的 × 是 `Icon::new(IconName::Close)`，一个 **SVG 图标**；
+- gpui 里 SVG 依赖注册的 `AssetSource`（`gpui-kit-assets` 的文档写明了
+  `application().with_assets(Assets)`）；
+- 我们的 `main.rs` 只有 `application().run(...)`，且 `gpui-kit` 只开了 `test-support`，
+  `assets` feature 都没开——所以**所有图标都画成了空白**，× 只是最容易注意到的一个。
+
+修法两行：
+
+```toml
+gpui-kit = { version = "=0.11.0", features = ["test-support", "assets"] }
+```
+
+```rust
+application().with_assets(gpui_kit::assets::Assets).run(|cx| { ... })
+```
+
+结果：标签上直接出现 ×（截图 `spike/gpui-tabs-final.png`），顺带菜单/工具栏的图标也有了；
+方案 B 的面板内 × 与它的 `pending_close` 通道已移除，关闭统一走 dock 的 ×。
+`closing_a_pane_removes_it_and_focus_brings_it_back` 仍覆盖「关闭 + 视图菜单加回」。

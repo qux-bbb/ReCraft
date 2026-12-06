@@ -546,20 +546,6 @@ impl Render for Shell {
 
         // The dock paints its panels in a deferred pass that ignores ancestor clipping,
         // so it is given an explicit height that stops above the status bar.
-        // A panel's × asks the shell to close it (the pane has no shell handle).
-        let pending_close = self
-            .workspace
-            .update(cx, |workspace, _cx| workspace.pending_close.take());
-        if let Some(key) = pending_close {
-            let kind = Pane::all()
-                .iter()
-                .copied()
-                .chain([Pane::Ai, Pane::Mcp])
-                .find(|pane| pane.key() == key);
-            if let Some(kind) = kind {
-                self.close_pane(kind, window, cx);
-            }
-        }
         let has_nav = !self.workspace.read(cx).nav.is_empty();
         let band_h = if has_nav { 40.0 } else { 0.0 };
         let body_h = (window.viewport_size().height.as_f32() - 34.0 - band_h - 24.0).max(80.0);
@@ -1158,31 +1144,6 @@ mod tests {
         let viewport = vcx.update(|window, _cx| window.viewport_size());
         println!("viewport: {viewport:?} close button: {bounds:?}");
         assert!(bounds.is_some(), "closable tabs should draw a close button");
-    }
-    #[gpui_kit::test]
-    fn a_panel_close_request_removes_the_pane(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (handle, shell) = open_shell(cx);
-        let before = dumped_names(&shell, cx);
-        assert!(before.contains("字符串"), "strings pane starts docked");
-        cx.update_window(handle.into(), |_, window, cx| {
-            shell.update(cx, |shell, cx| {
-                shell.workspace.update(cx, |workspace, cx| {
-                    workspace.request_close(Pane::Strings.key(), cx);
-                });
-            });
-            window.render_frame(cx);
-        })
-        .unwrap();
-        let after = dumped_names(&shell, cx);
-        assert!(
-            !after.contains("字符串"),
-            "the × should close the pane: {after:?}"
-        );
-        assert!(
-            cx.update(|cx| shell.read(cx).workspace.read(cx).pending_close.is_none()),
-            "the request is drained"
-        );
     }
     #[gpui_kit::test]
     fn focusing_a_pane_changes_the_active_tab(cx: &mut TestAppContext) {

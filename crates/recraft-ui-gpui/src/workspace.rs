@@ -105,8 +105,6 @@ pub struct Workspace {
     /// Last xref list, mirrored into the Xrefs pane (IDA keeps it as a tab).
     pub xrefs: Rows,
     pub xrefs_title: String,
-    /// A pane the user asked to close; the shell drains it each frame.
-    pub pending_close: Option<&'static str>,
     /// Address-space navigation band (ADR-018 P1).
     pub nav: NavModel,
     pub strings: Rows,
@@ -248,7 +246,6 @@ impl Workspace {
             xrefs: Arc::new(Vec::new()),
             xrefs_title: String::new(),
             nav: NavModel::default(),
-            pending_close: None,
             names: Arc::new(Vec::new()),
             strings: Arc::new(Vec::new()),
             segments: Arc::new(Vec::new()),
@@ -835,11 +832,6 @@ impl Workspace {
         self.ai_ask(cx);
     }
 
-    /// Ask the shell to close the pane with this key (the × on a panel).
-    pub fn request_close(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        self.pending_close = Some(key);
-        cx.notify();
-    }
     /// Status-bar right side: the cursor row plus the hex-view sync hint (IDA parity).
     pub fn cursor_status(&self, cx: &gpui_kit::App) -> String {
         let row = self.disasm.read(cx).cursor_row_text();
