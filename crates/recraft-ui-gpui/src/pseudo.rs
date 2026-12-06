@@ -1,19 +1,34 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ReCraft contributors
 
-//! Pseudo-C pane (ADR-017 C3): row cursor, `/` for the trailing comment.
+//! Pseudo-C pane (ADR-017 C3): line-number gutter, syntax colouring, row cursor,
+//! `/` for the trailing comment and `V` for a stack-variable rename.
 //!
 //! The pane owns its cursor so the same widget can later host stack-variable
 //! renames (C5). Commands go through the shell like every other edit.
+//!
+//! The listing follows IDA's pseudocode window: the gutter shows **line
+//! numbers**, not addresses (the address of a row is on the gutter's tooltip),
+//! and the C text is painted per token by [`crate::syntax`].
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Focusable, IntoElement, TestSupportExt, Window, div, px, rgb, uniform_list,
+    Context, Focusable, HighlightStyle, IntoElement, MouseButton, SharedString, StyledText,
+    TestSupportExt, TextAlign, UniformListScrollHandle, Window, div, px, rgb, uniform_list,
 };
 
 use recraft_common::Address;
 
+use crate::syntax;
+
 pub const ROW_H: f32 = 19.0;
+
+/// Width reserved for one gutter digit. The font is 12 px Consolas (~6.6 px per
+/// character); the margin keeps a five-digit count inside the gutter when the
+/// system falls back to a wider monospace face. The number is right-aligned, so
+/// a little slack only widens the empty space left of it.
+const DIGIT_W: f32 = 8.0;
 
 /// Edits the pane raises; the workspace executes them against the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,11 +39,49 @@ pub enum Command {
     VarName(Address, i64, String),
 }
 
+/// One decompiled row: the address it maps back to, its text, and the coloured
+/// slices of it. The spans are found once when the body is installed, not on
+/// every frame.
+pub struct Row {
+    pub addr: u64,
+    /// `SharedString` so a frame clones a refcount, not the text.
+    pub text: SharedString,
+    spans: Vec<syntax::Span>,
+}
+
+impl Row {
+    pub fn new(addr: u64, text: impl Into<SharedString>) -> Self {
+        let text: SharedString = text.into();
+        let spans = syntax::spans(&text);
+        Self { addr, text, spans }
+    }
+
+    /// What [`StyledText`] paints for this row: every token's byte range and its
+    /// class colour. Kept separate from `render` so the colouring can be asserted
+    /// without a window.
+    fn highlights(&self) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+        self.spans
+            .iter()
+            .map(|span| {
+                (
+                    span.start..span.end,
+                    HighlightStyle {
+                        color: Some(rgb(span.kind.color()).into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
 pub struct PseudoView {
-    rows: std::sync::Arc<Vec<(u64, String)>>,
+    rows: std::sync::Arc<Vec<Row>>,
     title: String,
     pub cursor: usize,
     focus: gpui_kit::FocusHandle,
+    /// Keeps the row cursor on screen while the arrow keys walk the body.
+    scroll: UniformListScrollHandle,
     /// Open quick-input bar: `(address, text)`.
     prompt: Option<PromptState>,
     pending: Vec<Command>,
@@ -41,6 +94,7 @@ impl PseudoView {
             title: String::new(),
             cursor: 0,
             focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
             prompt: None,
             pending: Vec::new(),
         }
@@ -53,9 +107,14 @@ impl PseudoView {
         title: String,
         cx: &mut Context<Self>,
     ) {
-        self.rows = rows;
+        self.rows = std::sync::Arc::new(
+            rows.iter()
+                .map(|(addr, text)| Row::new(*addr, text.clone()))
+                .collect(),
+        );
         self.title = title;
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+        self.scroll_to_cursor();
         cx.notify();
     }
 
@@ -66,7 +125,20 @@ impl PseudoView {
     pub fn cursor_row(&self) -> Option<(Address, String)> {
         self.rows
             .get(self.cursor)
-            .map(|(addr, text)| (Address(*addr), text.clone()))
+            .map(|row| (Address(row.addr), row.text.to_string()))
+    }
+
+    /// Keep the current row inside the viewport; the list only scrolls when the
+    /// row is out of view.
+    fn scroll_to_cursor(&self) {
+        self.scroll
+            .scroll_to_item(self.cursor, gpui_kit::ScrollStrategy::Nearest);
+    }
+
+    /// Move the row cursor, clamped to the body, and bring it into view.
+    fn move_cursor(&mut self, to: usize) {
+        self.cursor = to.min(self.rows.len().saturating_sub(1));
+        self.scroll_to_cursor();
     }
 
     fn open_prompt(&mut self, kind: PromptKind, prefill: String) {
@@ -84,43 +156,80 @@ impl Render for PseudoView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.rows.clone();
         let count = rows.len();
+        let cursor = self.cursor;
+        // Fixed gutter width for the whole body: the numbers stay put while the
+        // code clips at the pane edge, and two digits keep small functions from
+        // producing a gutter narrower than their neighbours.
+        let digits = count.max(1).to_string().len().max(2);
+        let gutter_w = digits as f32 * DIGIT_W;
+        let focus = self.focus.clone();
+        let entity = cx.entity();
         let list = uniform_list("pseudo-lines", count, move |range, _window, _cx| {
             let mut out = Vec::with_capacity(range.len());
             for ix in range {
-                let (addr, text) = &rows[ix];
-                let addr = *addr;
+                let row = &rows[ix];
+                let number = format!("{:>width$}", ix + 1, width = digits);
+                let text = StyledText::new(row.text.clone()).with_highlights(row.highlights());
+                let addr = row.addr;
+                let this = entity.clone();
+                let row_focus = focus.clone();
+                let mut line = div()
+                    .id(("pseudo-row", ix))
+                    .test_support()
+                    .h(px(ROW_H))
+                    .w(px(0.0))
+                    .min_w_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.0))
+                    .font_family("Consolas")
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                        // Clicking a row puts the cursor there, the way IDA's
+                        // listing does, and keeps the pane's key handlers bound.
+                        window.focus(&row_focus, cx);
+                        this.update(cx, |this, cx| {
+                            this.move_cursor(ix);
+                            cx.notify();
+                        });
+                    });
+                if ix == cursor {
+                    line = line.bg(rgb(crate::theme::listing().cursor_bg));
+                } else {
+                    line = line.hover(|style| style.bg(rgb(crate::theme::listing().alt)));
+                }
                 out.push(
-                    div()
-                        .id(("pseudo-row", ix))
-                        .test_support()
-                        .h(px(ROW_H))
-                        .w(px(0.0))
-                        .min_w_full()
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .text_size(px(12.0))
-                        .font_family("Consolas")
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .w(px(140.0))
-                                .text_color(rgb(crate::theme::muted()))
-                                .child(format!("{:016X}", addr)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(rgb(crate::theme::text()))
-                                .child(text.clone()),
-                        ),
+                    line.child(
+                        // The address the row maps back to stays available on the
+                        // gutter's tooltip without spending a second column.
+                        div()
+                            .id(("pseudo-gutter", ix))
+                            .test_support()
+                            .w(px(gutter_w))
+                            .text_align(TextAlign::Right)
+                            .text_color(rgb(crate::theme::listing().line_number))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(format!("{addr:016X}")).build(window, cx)
+                            })
+                            .child(number),
+                    )
+                    .child(
+                        div()
+                            .id(("pseudo-code", ix))
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .pl(px(10.0))
+                            .text_color(rgb(crate::theme::text()))
+                            .child(text),
+                    ),
                 );
             }
             out
-        });
+        })
+        .track_scroll(&self.scroll);
 
         let mut body = div()
             .size_full()
@@ -168,15 +277,14 @@ impl Render for PseudoView {
                         cx.notify();
                         return;
                     }
+                    let rows = this.rows.len().saturating_sub(1);
                     match event.keystroke.key.as_str() {
-                        "down" => {
-                            this.cursor = (this.cursor + 1).min(this.rows.len().saturating_sub(1))
-                        }
-                        "up" => this.cursor = this.cursor.saturating_sub(1),
-                        "pagedown" => {
-                            this.cursor = (this.cursor + 20).min(this.rows.len().saturating_sub(1))
-                        }
-                        "pageup" => this.cursor = this.cursor.saturating_sub(20),
+                        "down" => this.move_cursor(this.cursor + 1),
+                        "up" => this.move_cursor(this.cursor.saturating_sub(1)),
+                        "pagedown" => this.move_cursor(this.cursor + 20),
+                        "pageup" => this.move_cursor(this.cursor.saturating_sub(20)),
+                        "home" => this.move_cursor(0),
+                        "end" => this.move_cursor(rows),
                         "/" => this.open_prompt(PromptKind::Comment, String::new()),
                         "v" => {
                             if let Some((_, text)) = this.cursor_row() {
@@ -283,8 +391,8 @@ mod tests {
                     cx.new(|cx| {
                         let mut view = PseudoView::new(cx);
                         view.rows = std::sync::Arc::new(vec![
-                            (0x140001000, "int main(int argc)".to_owned()),
-                            (0x140001008, "  var_30 = 0;".to_owned()),
+                            Row::new(0x140001000, "int main(int argc)".to_owned()),
+                            Row::new(0x140001008, "  var_30 = 0;".to_owned()),
                         ]);
                         view.title = "sub_140001000".to_owned();
                         view
@@ -379,11 +487,94 @@ mod tests {
             )]
         );
     }
+
+    #[gpui_kit::test]
+    fn rows_draw_a_line_number_gutter_without_an_address_column(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, _view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = |id: (&'static str, usize)| window.find(id).bounds();
+            let row = bounds(("pseudo-row", 0));
+            let gutter = bounds(("pseudo-gutter", 0));
+            let code = bounds(("pseudo-code", 0));
+            let other = bounds(("pseudo-gutter", 1));
+            assert!(
+                gutter.origin.x < code.origin.x,
+                "the line number must sit left of the code: {gutter:?} vs {code:?}"
+            );
+            assert!(
+                gutter.origin.x + gutter.size.width <= code.origin.x,
+                "the gutter must not run into the code: {gutter:?} vs {code:?}"
+            );
+            // The old layout spent 140 px on an address column; with line numbers
+            // the code starts right after a two-digit gutter.
+            assert!(
+                code.origin.x <= px(40.0),
+                "the code must start at the gutter, not after an address column: {code:?}"
+            );
+            assert_eq!(
+                gutter.size.width, other.size.width,
+                "both rows must reserve the same gutter width"
+            );
+            assert_eq!(other.origin.x, gutter.origin.x);
+            assert!(
+                row.size.width > code.origin.x,
+                "the row must span the pane, got {row:?}"
+            );
+            // The gutter carries the row address as a tooltip; hovering it must
+            // keep hit-testing intact and the next frame must still paint.
+            window.hover(("pseudo-gutter", 0usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_row_moves_the_cursor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("pseudo-row", 1usize), cx);
+            assert_eq!(view.read(cx).cursor, 1);
+            window.press("up", cx);
+            assert_eq!(view.read(cx).cursor, 0, "arrows walk from the clicked row");
+        })
+        .unwrap();
+        // Stepping past the end clamps to the last row instead of panicking.
+        cx.update(|cx| view.update(cx, |view, _| view.move_cursor(999)));
+        assert_eq!(cx.update(|cx| view.read(cx).cursor), 1);
+    }
+
     #[test]
-    fn cursor_clamps_to_the_body() {
-        // Rows empty: the cursor row is `None`, not a panic.
-        let rows: Vec<(u64, String)> = Vec::new();
-        assert!(rows.get(0).is_none());
+    fn every_row_carries_the_spans_and_colours_of_its_own_text() {
+        let row = Row::new(0x140001008, "  v5 = 0x20; // note".to_owned());
+        let kinds: Vec<_> = row.spans.iter().map(|span| span.kind).collect();
+        assert_eq!(kinds, vec![syntax::Kind::Number, syntax::Kind::Comment]);
+        for span in &row.spans {
+            assert!(!span.text(&row.text).is_empty());
+        }
+        // The paint path gets exactly those ranges, in the class colours.
+        let highlights = row.highlights();
+        assert_eq!(highlights.len(), 2);
+        assert_eq!(highlights[0].0, 7..11);
+        assert_eq!(
+            highlights[0].1.color,
+            Some(rgb(syntax::Kind::Number.color()).into())
+        );
+        assert_eq!(highlights[1].0, 13..20);
+        assert_eq!(
+            highlights[1].1.color,
+            Some(rgb(syntax::Kind::Comment.color()).into())
+        );
+        // An empty row has nothing to colour and must not be a special case.
+        assert!(Row::new(0, String::new()).spans.is_empty());
+        assert!(Row::new(0, String::new()).highlights().is_empty());
     }
 }
 

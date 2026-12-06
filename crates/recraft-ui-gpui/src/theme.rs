@@ -201,6 +201,14 @@ pub struct Listing {
     pub literal: u32,
     pub comment: u32,
     pub label: u32,
+    /// Pseudo-C line-number gutter (dim, like IDA's listing gutter).
+    pub line_number: u32,
+    /// Numeric literals inside decompiled C.
+    pub number: u32,
+    /// Registers inside decompiled C.
+    pub register: u32,
+    /// Function, label and global names inside decompiled C.
+    pub name: u32,
 }
 
 pub const LISTING_DARK: Listing = Listing {
@@ -215,6 +223,10 @@ pub const LISTING_DARK: Listing = Listing {
     literal: 0x6a9955,
     comment: 0x6a9955,
     label: 0xdcdcaa,
+    line_number: 0x6b7482,
+    number: 0xb5cea8,
+    register: 0xc586c0,
+    name: 0xd7d787,
 };
 
 /// IDA's classic scheme: white listing, navy mnemonics, olive labels.
@@ -230,6 +242,10 @@ pub const LISTING_LIGHT: Listing = Listing {
     literal: 0x0a7a0a,
     comment: 0x0a7a0a,
     label: 0x8a6d00,
+    line_number: 0x707070,
+    number: 0x0f6f9f,
+    register: 0x7a3e9d,
+    name: 0x805000,
 };
 
 pub fn listing() -> Listing {

@@ -15,6 +15,7 @@ mod panes;
 mod persist;
 mod pseudo;
 mod shell;
+mod syntax;
 mod theme;
 mod workspace;
 

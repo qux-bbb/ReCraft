@@ -258,3 +258,37 @@ gpui 的 `WindowOptions` **没有图标字段**，也没有设置窗口图标的
    背后是 45% 黑遮罩，右下「关闭」。截图：`spike/gpui-about2.png`。截图钩子：`RECRAFT_GPUI_ABOUT=1`。
 
 未做（用户未选）：函数列表每行的 `ƒ`、AI 面板的 `⚙`/`»`。
+
+### 2026-12-07 追记（十三）：反编译视图的行号与语法高亮
+
+gpui 版的「反编译」原本是「16 个十六进制字符的地址列 + 单色文本」，既不像 IDA 的伪代码窗口，也不像
+egui 的 `pseudo_view`（那边早就是行号槽 + `append_pseudo_line` 的 C 语法着色）。这一轮按 egui 的成品对齐：
+
+1. **行号槽**：每行左侧是 1 起的行号，右对齐、暗色（`Listing::line_number`）、整段等宽（按总行数
+   位数取宽，至少两位），取代原来的地址列；地址改挂到行号槽的 tooltip 上，不再占正文宽度。
+2. **语法高亮**：新增 `src/syntax.rs`，把一行伪代码切成 `Keyword` / `Type` / `Register` / `Name` /
+   `Number` / `String` / `Comment` 七类 token（关键字与类型同色，字符串与注释同色，与 egui 一致）。
+   行文本用 `StyledText::with_highlights` 按 token 范围上色，仍是**一段文本**排版，所以字符宽度、
+   空格与对齐不受影响。深/浅两套 `Listing` 各补了 `line_number` / `number` / `register` / `name`
+   四色（取值对齐 egui 的 `Palette`）。
+3. **行游标可见**：当前行整行铺 `Listing::cursor_bg`（之前有游标却画不出来），其余行悬停铺
+   `Listing::alt`；点击某行把游标移过去，`↑`/`↓`/`PgUp`/`PgDn`/`Home`/`End` 移动后列表会自动滚到
+   该行（`UniformListScrollHandle::scroll_to_item(Nearest)`）。
+
+验证：
+
+- 测试 `rows_draw_a_line_number_gutter_without_an_address_column`：行号在代码左侧、两行行号等宽同起点、
+  正文从行号后开始（不再是 140 px 地址列之后）；
+- 测试 `clicking_a_row_moves_the_cursor`：点第 2 行后游标为 1，`↑` 回到 0；
+- 测试 `every_row_carries_the_spans_and_colours_of_its_own_text`：行内 span 与 `StyledText` 的
+  `(range, HighlightStyle)` 一一对应，颜色取自对应类别；
+- `syntax` 模块 9 项单元测试：关键字/类型/寄存器/数字、`sub_`/`loc_` 与调用名、字符串转义与未闭合、
+  注释吞到行尾、`0x`/浮点/后缀、span 顺序与 UTF-8 字符边界、两套主题下七类颜色互不相同；
+- 截图 `spike/gpui-decompile.png`（深色）与 `spike/gpui-decompile-light.png`（浅色），钩子
+  `RECRAFT_GPUI_DECOMPILE=1` 让截图直接停在「反编译」标签；
+- `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml`：**62 项通过、6 项本地夹具忽略**；
+  该 crate 的 clippy 告警与改动前一致（`pseudo.rs` 那条 collapsible-if 是原有代码搬过来的）。
+
+已知边界：正文过长时仍靠 `overflow_hidden` 截断，没有 egui 的横向滚动；行号槽宽度按 8 px/位估算
+（12 px Consolas 约 6.6 px/字符，行号右对齐，多出的余量只是行号左侧的空白，不会挤到正文），
+未做字体度量。

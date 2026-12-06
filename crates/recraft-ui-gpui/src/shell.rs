@@ -130,6 +130,8 @@ impl Shell {
         let graph_first = std::env::var("RECRAFT_GPUI_GRAPH").is_ok();
         let xrefs_tab = std::env::var("RECRAFT_GPUI_XREFS_TAB").is_ok();
         let structs_tab = std::env::var("RECRAFT_GPUI_STRUCTS").is_ok();
+        // Screenshot hook: open on the decompile tab (line numbers + syntax colours).
+        let decompile_tab = std::env::var("RECRAFT_GPUI_DECOMPILE").is_ok();
         let open_menu = std::env::var("RECRAFT_GPUI_MENUBAR")
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
@@ -174,6 +176,8 @@ impl Shell {
             main_tabs = main_tabs.active_index(8);
         } else if structs_tab {
             main_tabs = main_tabs.active_index(5);
+        } else if decompile_tab {
+            main_tabs = main_tabs.active_index(1);
         }
         let center = DockLayout::v_split()
             .child(main_tabs, None)

@@ -29,7 +29,7 @@
 |---|---|---|---|---|
 | C1 | 重命名 | ✅ | ✅ | 已有 `N` 测试 |
 | C2 | 常规注释 | ✅ | ✅ | 已有 `;` 测试 |
-| C3 | 伪代码行尾注释（`/`） | ✅ | ✅ | 测试 `slash_opens_the_trailing_comment_bar_and_enter_emits_it`；截图 `spike/gpui-pseudo.png`（PseudoView 带地址列与行游标）；写回走 `SetComment{kind:Pseudo}`，可 `Ctrl+Z` |
+| C3 | 伪代码行尾注释（`/`） | ✅ | ✅ | 测试 `slash_opens_the_trailing_comment_bar_and_enter_emits_it`；截图 `spike/gpui-pseudo.png`（旧：PseudoView 带地址列与行游标）。2026-12-07 起该视图改为 IDA/egui 的「行号槽 + C 语法高亮」，见 ADR-018 追记（十三）；写回走 `SetComment{kind:Pseudo}`，可 `Ctrl+Z` |
 | C4 | 函数原型编辑 | ✅ | ✅ | `Y` 打开原型条（工作区从会话取当前原型预填）；测试 `y_requests_the_prototype_and_enter_writes_it_back` + 端到端 `prototype_round_trips_on_a_real_project` |
 | C5 | 栈变量改名（`var_XX`） | ✅ | ✅ | 伪代码行内 `V`：解析 `var_XX`（十六进制）→ 预填 → `VarName(addr, offset, name)` → 工作区解析所属函数后执行 `RenameVar`；测试 `var_tokens_parse_as_hex_offsets`、`v_opens_the_stack_variable_bar_and_enter_emits_it` |
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
