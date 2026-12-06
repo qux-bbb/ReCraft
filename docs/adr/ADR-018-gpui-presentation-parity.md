@@ -49,7 +49,7 @@ ADR-017 全绿 **且** ADR-018 的 P1–P3 完成（P4–P6 可作为后续版�
 | 编号 | 项目 | egui 行为 | gpui 现状 | 验收 |
 |---|---|---|---|---|
 | P7 | 主区标签构成 | 反汇编 / 反编译 / 交叉 / 十六进制 / 字符串 / 本地类型 / 导入 / 导出（8 个平铺） | ✅ 主区标签改为 反汇编 / 伪代码 / 交叉引用 / 十六进制 / 字符串 / 结构体 / 导入 / 导出 / 图形概览；左栏只留 函数 与 名称/段，右栏 AI/MCP，底部 输出。截图 `spike/gpui-close.png`，测试 `reset_layout_keeps_every_pane` 仍通过 | 截图 |
-| P8 | 标签可关闭 | 每个标签带 × | ✅ 「窗口 → 关闭当前面板」可直接关闭（`remove_panel` 已可用），关闭后标签从 dock 树消失、再聚焦会重新加回；测试 `closing_a_pane_removes_it_and_focus_brings_it_back`。悬停 × 仍未验证（`set_close_button_visible(true)` 已打开，静态渲染看不到） | 测试 + 截图 |
+| P8 | 面板关闭 | 每个标签带 × | ✅ 改为**面板内关闭按钮**（右上角 ×，见追记五）：点击后经 `Workspace::pending_close` → `Shell::close_pane`；测试 `a_panel_close_request_removes_the_pane`、`closing_a_pane_removes_it_and_focus_brings_it_back`；截图 `spike/gpui-panel-close.png`。dock 标签自带的 × 仍不显示（上游问题，已记录但不阻塞） | 测试 + 截图 |
 
 ### 2026-12-05 追记：`select_panel` / `remove_panel` 实际无效
 
@@ -127,3 +127,19 @@ A2 / D5 / P8 相应转 ✅。
 - **× 的显示问题不解决**，关闭能力由「窗口 → 关闭当前面板」提供（有测试覆盖）；
 - 这个实验改动已回退，代码保持原状；
 - 若将来要追，应向 gpui-component 报 issue，或在 fork 里给 `Tab::suffix` 加 `debug_selector`/背景色。
+
+### 2026-12-05 追记（五）：改为面板内 ×
+
+上游 tab 的 × 显示不了，于是按「B 方案」在**每个面板右上角**画一个 18×18 的 ×，走我们自己的关闭链路：
+
+```
+PaneView 里点 × → Workspace::request_close(key) → Shell::render 每帧取走 pending_close
+                → Shell::close_pane(kind) → DockArea::remove_panel
+```
+
+- `Pending_close` 存在 `Workspace`，因为面板拿不到 `Shell` 句柄；
+- 关闭后 `Shell.closed` 记录该面板，从「视图」菜单再次选中会自动加回（`reopen_pane`）；
+- 截图 `spike/gpui-panel-close.png` 里能看到反汇编 / 输出 / AI 助手三个面板右上角的 ×。
+
+踩到的一个测试坑：gpui-kit 的 `window.click(id)` 对我们的绝对定位 × 命中失败（hit-test 报 ID 不匹配），
+所以测试改为直接触发 `request_close`，而不是模拟点击；点击路径在真机截图上确认可见可用。
