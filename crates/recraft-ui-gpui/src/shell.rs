@@ -396,46 +396,46 @@ impl Shell {
 
     /// Native file picker → import a PE/ELF into a new `.rcraft` next to it (egui's
     /// "Open": the extension decides between opening a project and importing a binary).
+    /// Native picker (rfd, so the dialog carries egui's filters) → import a PE/ELF into a
+    /// new `.rcraft` next to it. The extension decides between opening and importing.
     fn import_file_dialog(&mut self, cx: &mut Context<Self>) {
         let lang = self.workspace.read(cx).lang;
-        let prompt = crate::i18n::pick(
-            lang,
-            "打开可执行文件（.exe/.dll/.elf/.so/.bin）",
-            "Open an executable (.exe/.dll/.elf/.so/.bin)",
-        );
-        let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(prompt.into()),
+        let task = cx.background_executor().spawn(async move {
+            rfd::FileDialog::new()
+                .add_filter(
+                    crate::i18n::pick(lang, "可执行文件 (PE/ELF)", "Executables (PE/ELF)"),
+                    &["exe", "dll", "sys", "elf", "so", "bin", "out"],
+                )
+                .add_filter(crate::i18n::pick(lang, "所有文件", "All files"), &["*"])
+                .pick_file()
         });
         cx.spawn(async move |weak, cx| {
-            let Ok(Ok(Some(paths))) = receiver.await else {
+            let Some(source) = task.await else {
                 return;
             };
-            let Some(source) = paths.into_iter().next() else {
-                return;
-            };
-            let is_project = Shell::import_project_path(&source).is_none();
-            let project = source.with_extension("rcraft");
-            if is_project || project.exists() {
-                let target = if is_project { source } else { project };
+            let Some(project) = Shell::import_project_path(&source) else {
                 let _ = weak.update_in(cx, |shell, window, cx| {
-                    shell.load_project(Some(target), window, cx);
+                    shell.load_project(Some(source), window, cx);
+                });
+                return;
+            };
+            if project.exists() {
+                let _ = weak.update_in(cx, |shell, window, cx| {
+                    shell.load_project(Some(project), window, cx);
                 });
                 return;
             }
             // Creating a project reads and parses the whole image; keep it off the UI thread.
-            let create_source = source.clone();
-            let create_project = project.clone();
-            let task = cx.background_executor().spawn(async move {
-                let bytes =
-                    std::fs::read(&create_source).map_err(|error| format!("读取失败：{error}"))?;
-                recraft_core::Session::create(&create_project, &bytes, &mut |_, _| {}, &|| false)
+            let source_for_task = source.clone();
+            let project_for_task = project.clone();
+            let create = cx.background_executor().spawn(async move {
+                let bytes = std::fs::read(&source_for_task)
+                    .map_err(|error| format!("读取失败：{error}"))?;
+                recraft_core::Session::create(&project_for_task, &bytes, &mut |_, _| {}, &|| false)
                     .map(|_| bytes.len())
                     .map_err(|error| format!("导入失败：{error}"))
             });
-            let result = task.await;
+            let result = create.await;
             let _ = weak.update_in(cx, |shell, window, cx| match result {
                 Ok(len) => {
                     shell.load_project(Some(project.clone()), window, cx);
@@ -454,27 +454,31 @@ impl Shell {
         })
         .detach();
     }
+
     /// Native file picker → `load_project` (E3).
+    /// Native picker (rfd, carrying egui's filters) → `load_project`.
     fn open_project_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let lang = self.workspace.read(cx).lang;
-        let prompt = crate::i18n::pick(lang, "打开 .rcraft 工程", "Open .rcraft project");
-        let receiver = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(prompt.into()),
+        let task = cx.background_executor().spawn(async move {
+            rfd::FileDialog::new()
+                .add_filter(
+                    crate::i18n::pick(lang, "ReCraft 工程", "ReCraft project"),
+                    &["rcraft"],
+                )
+                .add_filter(crate::i18n::pick(lang, "所有文件", "All files"), &["*"])
+                .pick_file()
         });
         cx.spawn(async move |weak, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(path) = paths.into_iter().next() {
-                    let _ = weak.update_in(cx, |shell, window, cx| {
-                        shell.load_project(Some(path), window, cx);
-                    });
-                }
-            }
+            let Some(path) = task.await else {
+                return;
+            };
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                shell.load_project(Some(path), window, cx);
+            });
         })
         .detach();
     }
+
     /// Swap the whole workspace (open a project, or go back to the demo screen).
     fn load_project(
         &mut self,
@@ -627,6 +631,21 @@ impl Render for Shell {
 
         // The dock paints its panels in a deferred pass that ignores ancestor clipping,
         // so it is given an explicit height that stops above the status bar.
+        // The welcome page cannot reach the shell, so it queues its request here.
+        let welcome = self
+            .workspace
+            .update(cx, |workspace, _cx| workspace.pending_request.take());
+        match welcome {
+            Some(crate::workspace::WelcomeRequest::OpenProject) => {
+                self.open_project_dialog(window, cx)
+            }
+            Some(crate::workspace::WelcomeRequest::ImportFile) => self.import_file_dialog(cx),
+            Some(crate::workspace::WelcomeRequest::OpenRecent(path)) => {
+                self.load_project(Some(path), window, cx)
+            }
+            None => {}
+        }
+
         let has_nav = !self.workspace.read(cx).nav.is_empty();
         let band_h = if has_nav { 40.0 } else { 0.0 };
         let body_h = (window.viewport_size().height.as_f32() - 34.0 - band_h - 24.0).max(80.0);
@@ -1418,7 +1437,7 @@ mod tests {
             window.render_frame(cx);
             window.click(("menu", 0usize), cx);
             window.render_frame(cx);
-            window.click(("menu-item", 1usize), cx);
+            window.click(("menu-item", 2usize), cx);
         })
         .unwrap();
         let (has_session, last_project) = cx.update(|cx| {

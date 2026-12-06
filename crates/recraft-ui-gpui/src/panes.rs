@@ -254,6 +254,9 @@ impl Render for PaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.workspace.read(cx);
         match self.kind {
+            Pane::View if !workspace.has_session() => {
+                welcome(&self.workspace, &workspace.recent, workspace.lang).into_any_element()
+            }
             Pane::View => workspace.disasm.clone().into_any_element(),
             Pane::Functions => self.filtered_list(
                 "pane_functions",
@@ -448,6 +451,120 @@ impl Render for PaneView {
     }
 }
 
+/// The start screen egui shows when no project is loaded: what the app is, the two
+/// open paths, the recent list and the shortcut card.
+fn welcome(
+    workspace: &gpui_kit::Entity<crate::workspace::Workspace>,
+    recent: &[std::path::PathBuf],
+    lang: crate::i18n::Lang,
+) -> impl IntoElement {
+    let pick = |zh: &'static str, en: &'static str| crate::i18n::pick(lang, zh, en);
+    let request = {
+        let workspace = workspace.clone();
+        move |wanted: crate::workspace::WelcomeRequest| {
+            let workspace = workspace.clone();
+            move |_event: &gpui_kit::ClickEvent,
+                  _window: &mut gpui_kit::Window,
+                  cx: &mut gpui_kit::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.pending_request = Some(wanted.clone());
+                    cx.notify();
+                });
+            }
+        }
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_6()
+        .child(
+            div()
+                .text_size(px(20.0))
+                .text_color(rgb(crate::theme::text()))
+                .child(pick(
+                    "ReCraft —— 二进制逆向工作台",
+                    "ReCraft — a binary reverse-engineering workbench",
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(pick(
+                    "把 .rcraft 项目或 PE/ELF 二进制拖进窗口，或：",
+                    "Drop a .rcraft project or a PE/ELF binary here, or:",
+                )),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    div()
+                        .id("welcome-import")
+                        .test_support()
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(crate::theme::accent()))
+                        .text_color(rgb(crate::theme::surface_0()))
+                        .cursor_pointer()
+                        .child(pick("导入可执行文件…", "Import executable…"))
+                        .on_click(request(crate::workspace::WelcomeRequest::ImportFile)),
+                )
+                .child(
+                    div()
+                        .id("welcome-open")
+                        .test_support()
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(crate::theme::border()))
+                        .text_color(rgb(crate::theme::text()))
+                        .cursor_pointer()
+                        .child(pick("打开项目…", "Open project…"))
+                        .on_click(request(crate::workspace::WelcomeRequest::OpenProject)),
+                ),
+        )
+        .child(
+            div()
+                .mt_2()
+                .text_size(px(11.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(pick("最近打开", "Recently opened")),
+        )
+        .children(recent.iter().take(6).cloned().map(|path| {
+            let label = path.display().to_string();
+            div()
+                .id(gpui_kit::ElementId::Name(
+                    format!("welcome-recent-{label}").into(),
+                ))
+                .test_support()
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .border_1()
+                .border_color(rgb(crate::theme::border()))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(crate::theme::surface_2())))
+                .child(div().text_size(px(12.0)).child(label))
+                .on_click(request(crate::workspace::WelcomeRequest::OpenRecent(
+                    path.clone(),
+                )))
+        }))
+        .child(
+            div()
+                .mt_2()
+                .text_size(px(11.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(pick(
+                    "快捷键：F5 反汇编 · Tab 切换视图 · G 跳转 · N 改名 · ; 注释",
+                    "Keys: F5 disassembly · Tab switch view · G goto · N rename · ; comment",
+                )),
+        )
+}
 /// A clickable address list (functions, names, strings, segments).
 ///
 /// `uniform_list` is the framework's virtualized list: it only builds the

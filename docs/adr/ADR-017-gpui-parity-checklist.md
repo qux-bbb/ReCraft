@@ -150,3 +150,18 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
 
 测试：`import_lands_next_to_the_binary_and_leaves_projects_alone`（扩展名分流）、
 `importing_a_binary_creates_a_project_that_opens`（用 `.tmp/newline.exe` 真导入再打开，断言有反汇编行）。
+
+## 2026-12-06 补充（二）：欢迎页与文件对话框筛选
+
+对照 egui 的欢迎页补齐两件事：
+
+1. **未打开工程时的引导页**（`Pane::View` 在无会话时渲染 `welcome()`）：标题、拖放提示、
+   「导入可执行文件…」「打开项目…」两个按钮、「最近打开」列表（最多 6 条，点击直接打开）、
+   快捷键提示。面板拿不到 shell 句柄，所以按钮只写 `Workspace::pending_request`，
+   由 `Shell::render` 每帧取走并调用对应的对话框/加载。
+2. **文件对话框带筛选**：gpui 自带的 `prompt_for_paths` 没有扩展名过滤（`PathPromptOptions`
+   只有 files/directories/multiple/prompt 四个字段），改用 `rfd`，与 egui 一致：
+   - 打开文件：`可执行文件 (PE/ELF) (*.exe;*.dll;*.sys;*.elf;*.so;*.bin;*.out)` + `所有文件 (*.*)`
+   - 打开工程：`ReCraft 工程 (*.rcraft)` + `所有文件 (*.*)`
+
+截图：`spike/gpui-welcome.png`（无工程启动）。

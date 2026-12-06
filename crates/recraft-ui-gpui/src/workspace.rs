@@ -152,6 +152,10 @@ pub struct Workspace {
     /// AI sidebar (S8).
     pub ai: AiState,
     session: Option<Session>,
+    /// What the welcome page asked the shell to do (panes have no shell handle).
+    pub pending_request: Option<WelcomeRequest>,
+    /// Recent projects, mirrored from the shell so the welcome page can list them.
+    pub recent: Vec<std::path::PathBuf>,
     /// Strings the row walk resolves literals with.
     strings_hint: Vec<ListingString>,
     /// Address the next page starts at; `None` = end of the walk.
@@ -161,6 +165,13 @@ pub struct Workspace {
 }
 
 #[allow(dead_code)]
+/// A command the welcome page asks the shell to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WelcomeRequest {
+    OpenProject,
+    ImportFile,
+    OpenRecent(std::path::PathBuf),
+}
 impl Workspace {
     /// Row source for a list pane, before filtering.
     fn source_rows(&self, key: &str) -> Arc<Vec<(u64, String)>> {
@@ -284,6 +295,12 @@ impl Workspace {
                 attach_selection: true,
             },
             session: None,
+            pending_request: None,
+            recent: crate::persist::load()
+                .recent
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .collect(),
             strings_hint: Vec::new(),
             next_start: None,
             anchor: Address::ZERO,
