@@ -258,6 +258,17 @@ impl Render for PaneView {
                 welcome(&self.workspace, &workspace.recent, workspace.lang).into_any_element()
             }
             Pane::View => workspace.disasm.clone().into_any_element(),
+            Pane::Functions if !workspace.has_session() => div()
+                .size_full()
+                .p_4()
+                .text_size(px(12.5))
+                .text_color(rgb(crate::theme::muted()))
+                .child(crate::i18n::pick(
+                    workspace.lang,
+                    "还没有函数 —— 导入可执行文件后会自动分析。",
+                    "No functions yet — importing an executable analyses it automatically.",
+                ))
+                .into_any_element(),
             Pane::Functions => self.filtered_list(
                 "pane_functions",
                 "list-functions",
@@ -553,6 +564,17 @@ fn welcome(
                 .on_click(request(crate::workspace::WelcomeRequest::OpenRecent(
                     path.clone(),
                 )))
+        }))
+        .children(recent.is_empty().then(|| {
+            div()
+                .px_2()
+                .py_1()
+                .text_size(px(11.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(pick(
+                    "（导入一个文件后会出现在这里）",
+                    "(opened files show up here)",
+                ))
         }))
         .child(
             div()
