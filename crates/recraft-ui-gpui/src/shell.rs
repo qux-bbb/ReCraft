@@ -155,12 +155,10 @@ impl Shell {
         let center = DockLayout::v_split()
             .child(main_tabs, None)
             .child(DockLayout::tabs().panel(output), Some(px(180.0)));
-        let left = DockLayout::v_split()
-            .child(DockLayout::tabs().panel(functions), None)
-            .child(
-                DockLayout::tabs().panel(names).panel(segments),
-                Some(px(200.0)),
-            );
+        // egui keeps only the functions window on the left; names and segments are
+        // available from the View menu.
+        let left = DockLayout::tabs().panel(functions);
+        let _ = (&names, &segments);
         let right = if std::env::var("RECRAFT_GPUI_MCP").is_ok() {
             DockLayout::tabs().panel(ai).panel(mcp).active_index(1)
         } else {
@@ -273,6 +271,18 @@ impl Shell {
                 .workspace
                 .update(cx, |workspace, cx| workspace.mcp_stop(cx)),
             MenuAction::Theme => self.toggle_theme(cx),
+            MenuAction::ToggleLang => {
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.lang = workspace.lang.other();
+                    workspace.lang_cell.store(
+                        workspace.lang.code_u8(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    cx.notify();
+                });
+                self.persist_now(cx);
+                cx.notify();
+            }
             MenuAction::Bytes => {
                 let disasm = self.workspace.read(cx).disasm.clone();
                 disasm.update(cx, |view, cx| view.run_palette(10, cx));
@@ -790,7 +800,6 @@ impl Shell {
     /// labels; the command palette carries the actions).
     fn menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.workspace.read(cx).lang;
-        let toggle = crate::i18n::pick(lang, "EN", "中");
         div()
             .h(px(34.0))
             .flex()
@@ -822,137 +831,6 @@ impl Shell {
                                 cx.notify();
                             }))
                     }),
-            )
-            .child(
-                div()
-                    .id("recent-toggle")
-                    .test_support()
-                    .ml_auto()
-                    .px_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .text_color(rgb(muted()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _e, _window, cx| {
-                        this.recent_open = !this.recent_open;
-                        cx.notify();
-                    }))
-                    .child(crate::i18n::pick(lang, "最近", "Recent")),
-            )
-            .child(
-                div()
-                    .id("theme-toggle")
-                    .test_support()
-                    .ml_2()
-                    .px_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .text_color(rgb(muted()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _e, _window, cx| {
-                        let next = crate::theme::theme().other();
-                        crate::theme::set_theme(next);
-                        // The dock/panel chrome comes from the component theme.
-                        gpui_kit::component::Theme::change(
-                            if next == crate::theme::ThemeKind::Light {
-                                gpui_kit::component::ThemeMode::Light
-                            } else {
-                                gpui_kit::component::ThemeMode::Dark
-                            },
-                            None,
-                            cx,
-                        );
-                        this.persist_now(cx);
-                        cx.notify();
-                    }))
-                    .child(crate::i18n::pick(
-                        lang,
-                        if crate::theme::theme() == crate::theme::ThemeKind::Dark {
-                            "浅色"
-                        } else {
-                            "深色"
-                        },
-                        if crate::theme::theme() == crate::theme::ThemeKind::Dark {
-                            "Light"
-                        } else {
-                            "Dark"
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .id("reset-layout")
-                    .test_support()
-                    .ml_auto()
-                    .px_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .text_color(rgb(muted()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _e, window, cx| {
-                        this.reset_layout(window, cx);
-                    }))
-                    .child(crate::i18n::pick(lang, "重置布局", "Reset layout")),
-            )
-            .child(
-                div()
-                    .id("close-project")
-                    .test_support()
-                    .ml_2()
-                    .px_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .text_color(rgb(muted()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _e, window, cx| {
-                        this.load_project(None, window, cx);
-                    }))
-                    .child(crate::i18n::pick(lang, "关闭工程", "Close project")),
-            )
-            .child(
-                div()
-                    .id("open-project")
-                    .test_support()
-                    .ml_2()
-                    .px_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .text_color(rgb(muted()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _e, window, cx| {
-                        this.open_project_dialog(window, cx);
-                    }))
-                    .child(crate::i18n::pick(lang, "打开工程…", "Open project…")),
-            )
-            .child(
-                div()
-                    .id("lang-toggle")
-                    .test_support()
-                    .ml_2()
-                    .px_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .text_color(rgb(accent()))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _e, _window, cx| {
-                        this.workspace.update(cx, |workspace, cx| {
-                            workspace.lang = workspace.lang.other();
-                            workspace.lang_cell.store(
-                                workspace.lang.code_u8(),
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                            cx.notify();
-                        });
-                        this.persist_now(cx);
-                        cx.notify();
-                    }))
-                    .child(toggle),
             )
     }
 
@@ -1024,14 +902,7 @@ fn layout_from_panes(panes: &[(Pane, Entity<PaneView>)]) -> DockLayout {
         .panel(pane(Pane::Imports))
         .panel(pane(Pane::Exports))
         .panel(pane(Pane::GraphOverview));
-    let left = DockLayout::v_split()
-        .child(DockLayout::tabs().panel(pane(Pane::Functions)), None)
-        .child(
-            DockLayout::tabs()
-                .panel(pane(Pane::Names))
-                .panel(pane(Pane::Segments)),
-            Some(px(200.0)),
-        );
+    let left = DockLayout::tabs().panel(pane(Pane::Functions));
     let center = DockLayout::v_split().child(main_tabs, None).child(
         DockLayout::tabs().panel(pane(Pane::Output)),
         Some(px(180.0)),
@@ -1253,7 +1124,9 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("recent-toggle", cx);
+            window.click(("menu", 0usize), cx);
+            window.render_frame(cx);
+            window.click(("menu-item", 2usize), cx);
         })
         .unwrap();
         assert!(cx.update(|cx| shell.read(cx).recent_open));
@@ -1266,7 +1139,9 @@ mod tests {
         let before = cx.update(|_| crate::theme::theme());
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("theme-toggle", cx);
+            window.click(("menu", 5usize), cx);
+            window.render_frame(cx);
+            window.click(("menu-item", 0usize), cx);
         })
         .unwrap();
         let after = cx.update(|_| crate::theme::theme());
@@ -1396,14 +1271,32 @@ mod tests {
     fn reset_layout_keeps_every_pane(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, shell) = open_shell(cx);
+        // Names and segments are not part of the default layout any more (egui keeps
+        // only the functions window on the left), so the list is explicit.
         let mut names = Vec::new();
-        for pane in Pane::all().iter().copied().chain([Pane::Ai, Pane::Mcp]) {
+        for pane in [
+            Pane::View,
+            Pane::Pseudo,
+            Pane::Xrefs,
+            Pane::Hex,
+            Pane::Strings,
+            Pane::Structs,
+            Pane::Imports,
+            Pane::Exports,
+            Pane::GraphOverview,
+            Pane::Functions,
+            Pane::Output,
+            Pane::Ai,
+            Pane::Mcp,
+        ] {
             names.push(pane.title(crate::i18n::Lang::Zh));
         }
         let before = dumped_names(&shell, cx);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("reset-layout", cx);
+            window.click(("menu", 6usize), cx);
+            window.render_frame(cx);
+            window.click(("menu-item", 0usize), cx);
         })
         .unwrap();
         let after = dumped_names(&shell, cx);
@@ -1420,7 +1313,9 @@ mod tests {
         let (handle, shell) = open_shell(cx);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("close-project", cx);
+            window.click(("menu", 0usize), cx);
+            window.render_frame(cx);
+            window.click(("menu-item", 1usize), cx);
         })
         .unwrap();
         let (has_session, last_project) = cx.update(|cx| {
@@ -1451,6 +1346,7 @@ pub enum MenuAction {
     McpStart,
     McpStop,
     Theme,
+    ToggleLang,
     Bytes,
     ResetLayout,
     ClosePane,
@@ -1549,6 +1445,10 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
             (
                 pick(lang, "浅色 / 深色", "Light / dark").to_owned(),
                 MenuAction::Theme,
+            ),
+            (
+                pick(lang, "切换语言 中/EN", "Switch language 中/EN").to_owned(),
+                MenuAction::ToggleLang,
             ),
             (
                 pick(lang, "显示 / 隐藏字节列", "Show / hide bytes").to_owned(),

@@ -85,7 +85,7 @@ impl Pane {
         use crate::i18n::pick;
         match self {
             Pane::View => pick(lang, "反汇编", "Listing"),
-            Pane::Pseudo => pick(lang, "伪代码", "Pseudo-C"),
+            Pane::Pseudo => pick(lang, "反编译", "Decompile"),
             Pane::Hex => pick(lang, "十六进制", "Hex"),
             Pane::Functions => pick(lang, "函数", "Functions"),
             Pane::Strings => pick(lang, "字符串", "Strings"),
@@ -93,9 +93,9 @@ impl Pane {
             Pane::Exports => pick(lang, "导出", "Exports"),
             Pane::Names => pick(lang, "名称", "Names"),
             Pane::Segments => pick(lang, "段", "Segments"),
-            Pane::Structs => pick(lang, "结构体", "Structs"),
+            Pane::Structs => pick(lang, "本地类型", "Local types"),
             Pane::GraphOverview => pick(lang, "图形概览", "Graph"),
-            Pane::Xrefs => pick(lang, "交叉引用", "Xrefs"),
+            Pane::Xrefs => pick(lang, "交叉", "Xrefs"),
             Pane::Mcp => pick(lang, "MCP", "MCP"),
             Pane::Ai => pick(lang, "AI 助手", "AI"),
             Pane::Output => pick(lang, "输出", "Output"),
