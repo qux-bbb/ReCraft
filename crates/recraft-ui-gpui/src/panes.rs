@@ -12,11 +12,11 @@ use std::sync::Arc;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render,
-    TestSupportExt, Window, div, px, rgb, uniform_list,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    MouseButton, Render, TestSupportExt, Window, div, px, rgb, uniform_list,
 };
 
-use crate::workspace::Workspace;
+use crate::workspace::{StringRow, Workspace};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
@@ -111,6 +111,12 @@ pub struct PaneView {
     lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
+/// Strings window column widths. egui fits its columns to the widest literal;
+/// fixed widths keep every row aligned without measuring each string.
+const STRING_ADDR_W: f32 = 180.0;
+const STRING_LEN_W: f32 = 64.0;
+const STRING_TYPE_W: f32 = 34.0;
+
 #[allow(dead_code)]
 impl PaneView {
     pub fn new(kind: Pane, workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
@@ -173,9 +179,38 @@ impl PaneView {
         lang: crate::i18n::Lang,
         filter: String,
     ) -> AnyElement {
+        div()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(self.filter_bar(key, id, rows.len(), total, &filter))
+            .child(div().flex_1().min_h_0().child(list_pane(
+                id,
+                empty,
+                rows,
+                total,
+                cursor,
+                lang,
+                self.workspace.clone(),
+            )))
+            .into_any_element()
+    }
+
+    /// The substring filter bar a list pane carries: focus ring, typed text and
+    /// the `M / N` count.
+    fn filter_bar(
+        &self,
+        key: &'static str,
+        id: &'static str,
+        shown: usize,
+        total: usize,
+        filter: &str,
+    ) -> AnyElement {
         let ws = self.workspace.clone();
         let focus = self.focus.clone();
-        let bar = div()
+        div()
             .id(gpui_kit::ElementId::Name(
                 format!("list-filter-{id}").into(),
             ))
@@ -197,8 +232,7 @@ impl PaneView {
                 let focus = focus.clone();
                 move |_event, window, cx| window.focus(&focus, cx)
             })
-            .on_key_down({
-                let ws = ws.clone();
+            .on_key_down(
                 move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut gpui_kit::App| {
                     let mut text = ws.read(cx).filter_of(key).to_owned();
                     match event.keystroke.key.as_str() {
@@ -221,8 +255,8 @@ impl PaneView {
                         workspace.set_filter(key, text);
                         cx.notify();
                     });
-                }
-            })
+                },
+            )
             .child(div().child("过滤"))
             .child(
                 div()
@@ -230,31 +264,298 @@ impl PaneView {
                     .min_w_0()
                     .whitespace_nowrap()
                     .text_color(rgb(crate::theme::text()))
-                    .child(filter),
+                    .child(filter.to_owned()),
+            )
+            .child(div().text_size(px(10.5)).child(show_count(shown, total)))
+            .child(div().text_size(px(10.5)).child("Esc 清空"))
+            .into_any_element()
+    }
+
+    /// IDA's Strings window (egui's `strings_list`): filter bar, a column header,
+    /// the rows, and the minimum-length controls with `行 N / 总数`.
+    ///
+    /// A click selects the row and syncs the disassembly cursor (egui's
+    /// `SyncDisasm`); a double click also raises the listing tab, which is how
+    /// IDA's Strings window opens a string.
+    fn strings_pane(
+        &self,
+        rows: Arc<Vec<StringRow>>,
+        selected: Option<u64>,
+        min_len: usize,
+        filter: String,
+    ) -> AnyElement {
+        let lang = lang_of(&self.lang_cell);
+        let mut visible: Vec<usize> = Vec::with_capacity(rows.len());
+        if filter.is_empty() {
+            visible.extend(0..rows.len());
+        } else {
+            let needle = filter.to_lowercase();
+            for (index, row) in rows.iter().enumerate() {
+                if row.text.to_lowercase().contains(&needle) {
+                    visible.push(index);
+                }
+            }
+        }
+        let visible = Arc::new(visible);
+        let bar = self.filter_bar(
+            "pane_strings",
+            "list-strings",
+            visible.len(),
+            rows.len(),
+            &filter,
+        );
+        if rows.is_empty() {
+            return div()
+                .size_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(bar)
+                .child(
+                    div()
+                        .p_4()
+                        .text_size(px(12.5))
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(crate::i18n::pick(
+                            lang,
+                            "字符串：空（未打开工程或没有条目）",
+                            "Strings: empty (no project or no entries)",
+                        )),
+                )
+                .into_any_element();
+        }
+
+        let header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .h(px(20.0))
+            .px_2()
+            .bg(rgb(crate::theme::surface_1()))
+            .border_b_1()
+            .border_color(rgb(crate::theme::border()))
+            .text_size(px(11.0))
+            .text_color(rgb(crate::theme::muted()))
+            .child(
+                div()
+                    .w(px(STRING_ADDR_W))
+                    .flex_none()
+                    .child(crate::i18n::pick(lang, "地址", "Address")),
             )
             .child(
                 div()
-                    .text_size(px(10.5))
-                    .child(show_count(rows.len(), total)),
+                    .w(px(STRING_LEN_W))
+                    .flex_none()
+                    .text_right()
+                    .child(crate::i18n::pick(lang, "长度", "Length")),
             )
-            .child(div().text_size(px(10.5)).child("Esc 清空"));
+            .child(
+                div()
+                    .w(px(STRING_TYPE_W))
+                    .flex_none()
+                    .child(crate::i18n::pick(lang, "类型", "Type")),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(crate::i18n::pick(lang, "字符串", "String")),
+            );
+
+        let body = if visible.is_empty() {
+            div()
+                .size_full()
+                .p_4()
+                .text_size(px(12.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(crate::i18n::pick(
+                    lang,
+                    "（过滤后没有匹配项）",
+                    "(no match for this filter)",
+                ))
+                .into_any_element()
+        } else {
+            let listing = crate::theme::listing();
+            let list_rows = rows.clone();
+            let list_visible = visible.clone();
+            let ws = self.workspace.clone();
+            div()
+                .size_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    uniform_list(
+                        "list-strings-rows",
+                        visible.len(),
+                        move |range, _window, _cx| {
+                            let mut out = Vec::with_capacity(range.len());
+                            for slot in range {
+                                let row = &list_rows[list_visible[slot]];
+                                let addr = row.addr;
+                                let ws = ws.clone();
+                                out.push(
+                                    div()
+                                        .id(("string-row", slot))
+                                        .test_support()
+                                        .h(px(20.0))
+                                        .w(px(0.0))
+                                        .min_w_full()
+                                        .px_2()
+                                        .flex()
+                                        .flex_row()
+                                        .gap_2()
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .font_family("Consolas")
+                                        .line_height(px(18.0))
+                                        .whitespace_nowrap()
+                                        .when(selected == Some(addr), |row| {
+                                            row.bg(rgb(crate::theme::selection()))
+                                        })
+                                        .hover(|style| style.bg(rgb(crate::theme::surface_2())))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            move |event, _window, cx| {
+                                                let open = event.click_count >= 2;
+                                                ws.update(cx, |workspace, cx| {
+                                                    workspace.strings_selected = Some(addr);
+                                                    if open {
+                                                        // The listing shares this pane's tab strip, so
+                                                        // opening the address has to raise that tab.
+                                                        workspace.focus_request = Some(Pane::View);
+                                                    }
+                                                    workspace
+                                                        .jump_to(recraft_common::Address(addr), cx);
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("string-addr", slot))
+                                                .test_support()
+                                                .w(px(STRING_ADDR_W))
+                                                .flex_none()
+                                                .text_color(rgb(listing.addr))
+                                                .child(row.address_text()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("string-len", slot))
+                                                .test_support()
+                                                .w(px(STRING_LEN_W))
+                                                .flex_none()
+                                                .text_right()
+                                                .text_color(rgb(listing.bytes))
+                                                .child(format!("{:08X}", row.len)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("string-kind", slot))
+                                                .test_support()
+                                                .w(px(STRING_TYPE_W))
+                                                .flex_none()
+                                                .text_color(rgb(listing.mnemonic))
+                                                .child(row.encoding_text()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("string-text", slot))
+                                                .test_support()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .text_color(rgb(crate::theme::text()))
+                                                .child(row.text.clone()),
+                                        ),
+                                );
+                            }
+                            out
+                        },
+                    )
+                    .h_full()
+                    .w_full(),
+                )
+                .into_any_element()
+        };
+
+        // egui's footer: `行 N / 总数`, then the Setup controls this UI keeps inline.
+        let line = selected
+            .and_then(|addr| visible.iter().position(|&index| rows[index].addr == addr))
+            .map(|position| position + 1)
+            .unwrap_or(1);
+        let up = self.workspace.clone();
+        let down = self.workspace.clone();
+        let rebuild = self.workspace.clone();
+        let footer = div()
+            .h(px(24.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(rgb(crate::theme::surface_1()))
+            .border_t_1()
+            .border_color(rgb(crate::theme::border()))
+            .text_size(px(11.0))
+            .text_color(rgb(crate::theme::muted()))
+            .child(format!(
+                "{} {line} / {}",
+                crate::i18n::pick(lang, "行", "Row"),
+                visible.len()
+            ))
+            .child(div().flex_1())
+            .child(format!("最小长度 {min_len}"))
+            .child(
+                div()
+                    .id("strings-minus")
+                    .cursor_pointer()
+                    .px_1()
+                    .child("-")
+                    .on_click(move |_e, _w, cx: &mut App| {
+                        up.update(cx, |workspace, cx| {
+                            let next = workspace.strings_min_len.saturating_sub(1);
+                            workspace.rebuild_strings(next, cx);
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .id("strings-plus")
+                    .cursor_pointer()
+                    .px_1()
+                    .child("+")
+                    .on_click(move |_e, _w, cx: &mut App| {
+                        down.update(cx, |workspace, cx| {
+                            let next = workspace.strings_min_len + 1;
+                            workspace.rebuild_strings(next, cx);
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .id("strings-rebuild")
+                    .cursor_pointer()
+                    .px_1()
+                    .child("重建")
+                    .on_click(move |_e, _w, cx: &mut App| {
+                        rebuild.update(cx, |workspace, cx| {
+                            let min = workspace.strings_min_len;
+                            workspace.rebuild_strings(min, cx);
+                        });
+                    }),
+            );
 
         div()
             .size_full()
             .min_w_0()
-            .overflow_hidden()
             .flex()
             .flex_col()
             .child(bar)
-            .child(div().flex_1().min_h_0().child(list_pane(
-                id,
-                empty,
-                rows,
-                total,
-                cursor,
-                lang,
-                self.workspace.clone(),
-            )))
+            .child(header)
+            .child(div().flex_1().min_h_0().child(body))
+            .child(footer)
             .into_any_element()
     }
 }
@@ -308,81 +609,12 @@ impl Render for PaneView {
                 workspace.lang,
                 workspace.filter_of("pane_names").to_owned(),
             ),
-            Pane::Strings => {
-                let min_len = workspace.strings_min_len;
-                let ws = self.workspace.clone();
-                let list = self.filtered_list(
-                    "pane_strings",
-                    "list-strings",
-                    "字符串",
-                    workspace.rows_for("pane_strings"),
-                    workspace.total_rows("pane_strings"),
-                    workspace.function_cursor,
-                    workspace.lang,
-                    workspace.filter_of("pane_strings").to_owned(),
-                );
-                let up = ws.clone();
-                let down = ws.clone();
-                let rebuild = ws.clone();
-                div()
-                    .size_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(div().flex_1().min_h_0().child(list))
-                    .child(
-                        div()
-                            .h(px(24.0))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .bg(rgb(crate::theme::surface_1()))
-                            .text_size(px(11.0))
-                            .text_color(rgb(crate::theme::muted()))
-                            .child(div().child(format!("最小长度 {min_len}")))
-                            .child(
-                                div()
-                                    .id("strings-minus")
-                                    .cursor_pointer()
-                                    .px_1()
-                                    .child("-")
-                                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
-                                        up.update(cx, |workspace, cx| {
-                                            let next = workspace.strings_min_len.saturating_sub(1);
-                                            workspace.rebuild_strings(next, cx);
-                                        });
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("strings-plus")
-                                    .cursor_pointer()
-                                    .px_1()
-                                    .child("+")
-                                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
-                                        down.update(cx, |workspace, cx| {
-                                            let next = workspace.strings_min_len + 1;
-                                            workspace.rebuild_strings(next, cx);
-                                        });
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("strings-rebuild")
-                                    .cursor_pointer()
-                                    .px_1()
-                                    .child("重建")
-                                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
-                                        rebuild.update(cx, |workspace, cx| {
-                                            let min = workspace.strings_min_len;
-                                            workspace.rebuild_strings(min, cx);
-                                        });
-                                    }),
-                            ),
-                    )
-                    .into_any_element()
-            }
+            Pane::Strings => self.strings_pane(
+                workspace.strings_rows.clone(),
+                workspace.strings_selected,
+                workspace.strings_min_len,
+                workspace.filter_of("pane_strings").to_owned(),
+            ),
             Pane::Structs => {
                 if let Some(draft) = workspace.struct_draft.clone() {
                     struct_form(&draft, self.focus.clone(), self.workspace.clone())
@@ -1255,6 +1487,7 @@ fn lang_of(cell: &std::sync::Arc<std::sync::atomic::AtomicU8>) -> crate::i18n::L
 mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt;
     use std::sync::atomic::Ordering;
 
     #[gpui_kit::test]
@@ -1295,6 +1528,127 @@ mod tests {
             );
             assert!(keys.insert(pane.key()), "duplicate key");
         }
+    }
+
+    fn sample_strings() -> Arc<Vec<StringRow>> {
+        Arc::new(vec![
+            StringRow {
+                addr: 0x1_4000_2000,
+                segment: ".rdata".to_owned(),
+                len: 0x14,
+                enc: 0,
+                text: "hello".to_owned(),
+            },
+            StringRow {
+                addr: 0x1_4000_2020,
+                segment: "HEADER".to_owned(),
+                len: 0x2C,
+                enc: recraft_analysis::STRING_ENC_UTF16LE,
+                text: "%s(%d)".to_owned(),
+            },
+        ])
+    }
+
+    /// Opens a window that renders one PaneView, the way the dock hosts it.
+    fn open_pane(
+        cx: &mut TestAppContext,
+        workspace: Entity<Workspace>,
+        pane: Pane,
+    ) -> (
+        gpui_kit::WindowHandle<gpui_kit::base::Root>,
+        Entity<PaneView>,
+    ) {
+        let view = cx.update(|cx| cx.new(|cx| PaneView::new(pane, workspace, cx)));
+        let handle = cx.update(|cx| {
+            let bounds = gpui_kit::Bounds {
+                origin: Default::default(),
+                size: gpui_kit::size(px(900.0), px(600.0)),
+            };
+            let (window, _content) = gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |_window, _cx| view.clone(),
+            )
+            .expect("open test window");
+            window.downcast::<gpui_kit::base::Root>().expect("Root")
+        });
+        (handle, view)
+    }
+
+    #[test]
+    fn string_rows_spell_idas_columns() {
+        let rows = sample_strings();
+        assert_eq!(rows[0].address_text(), ".rdata:0000000140002000");
+        assert_eq!(rows[0].encoding_text(), "C");
+        assert_eq!(rows[1].address_text(), "HEADER:0000000140002020");
+        assert_eq!(rows[1].encoding_text(), "C16");
+        let bare = StringRow {
+            segment: String::new(),
+            ..rows[0].clone()
+        };
+        assert_eq!(bare.address_text(), "0000000140002000");
+    }
+
+    #[gpui_kit::test]
+    fn strings_pane_aligns_columns_and_rows_are_clickable(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let rows = sample_strings();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.strings_rows = rows.clone();
+            })
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = |id: (&'static str, usize)| window.find(id).bounds();
+            let addr = bounds(("string-addr", 0));
+            let len = bounds(("string-len", 0));
+            let kind = bounds(("string-kind", 0));
+            let text = bounds(("string-text", 0));
+            assert!(
+                addr.origin.x < len.origin.x && len.origin.x < kind.origin.x,
+                "IDA's columns run address, length, type: {addr:?} {len:?} {kind:?}"
+            );
+            assert!(
+                kind.origin.x + kind.size.width <= text.origin.x,
+                "the literal follows the type column: {kind:?} {text:?}"
+            );
+            assert!(
+                text.origin.x + text.size.width <= 900.0.into(),
+                "the literal must stay inside the pane: {text:?}"
+            );
+            assert!(
+                text.size.width > px(100.0),
+                "the literal column keeps the remaining width: {text:?}"
+            );
+            // A click selects the row; a double click opens it in the listing.
+            window.click(("string-row", 1usize), cx);
+            assert_eq!(workspace.read(cx).strings_selected, Some(0x1_4000_2020));
+            window.double_click(("string-row", 0usize), cx);
+            assert_eq!(workspace.read(cx).strings_selected, Some(0x1_4000_2000));
+            assert_eq!(
+                workspace.read(cx).focus_request,
+                Some(Pane::View),
+                "double-clicking a string raises the listing tab"
+            );
+            // The filter narrows the list to the matching literal.
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_filter("pane_strings", "hello".to_owned());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find(("string-row", 0usize)).is_some());
+            assert!(
+                window.try_find(("string-row", 1usize)).is_none(),
+                "the filtered-out row must not paint"
+            );
+        })
+        .unwrap();
     }
 }
 

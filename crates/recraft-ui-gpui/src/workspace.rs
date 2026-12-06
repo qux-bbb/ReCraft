@@ -25,6 +25,41 @@ pub const WINDOW_ROWS: usize = 400;
 
 type Rows = Arc<Vec<(u64, String)>>;
 
+/// One row of the Strings pane: IDA's Strings window columns plus the decoded
+/// text. Kept here (not reformatted into one string) so the pane can align the
+/// address / length / type / text columns the way egui does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StringRow {
+    pub addr: u64,
+    /// Segment the address sits in; IDA prints `seg:addr` (`""` when none).
+    pub segment: String,
+    /// Text length in bytes (terminator excluded).
+    pub len: u32,
+    /// Encoding: see `recraft_analysis`'s `STRING_ENC_*`; UTF-16LE prints `C16`.
+    pub enc: i64,
+    pub text: String,
+}
+
+impl StringRow {
+    /// `seg:addr`, or the bare 16-digit address when the row has no segment.
+    pub fn address_text(&self) -> String {
+        if self.segment.is_empty() {
+            format!("{:016X}", self.addr)
+        } else {
+            format!("{}:{:016X}", self.segment, self.addr)
+        }
+    }
+
+    /// IDA's type letter: `C16` for UTF-16LE, `C` for everything else.
+    pub fn encoding_text(&self) -> &'static str {
+        if self.enc == recraft_analysis::STRING_ENC_UTF16LE {
+            "C16"
+        } else {
+            "C"
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AiRole {
     User,
@@ -109,7 +144,11 @@ pub struct Workspace {
     pub xrefs_title: String,
     /// Address-space navigation band (ADR-018 P1).
     pub nav: NavModel,
-    pub strings: Rows,
+    /// Strings pane rows (IDA's Strings window: address, length, type, text).
+    pub strings_rows: Arc<Vec<StringRow>>,
+    /// Address of the selected Strings row, the way egui keys `list_sel`: by
+    /// address, so filtering and rebuilding keep the selection on the same item.
+    pub strings_selected: Option<u64>,
     pub segments: Rows,
     /// Pseudo-C of the function that owns the current listing anchor.
     /// Pseudo-C and CFG per address: jumping back to a function is common, and the
@@ -159,6 +198,8 @@ pub struct Workspace {
     session: Option<Session>,
     /// What the welcome page asked the shell to do (panes have no shell handle).
     pub pending_request: Option<WelcomeRequest>,
+    /// Pane a click asked the shell to raise (panes cannot reach the dock).
+    pub focus_request: Option<crate::panes::Pane>,
     /// Selected row of the functions list (the footer shows `行 N / 总数`).
     pub function_cursor: usize,
     /// Recent projects, mirrored from the shell so the welcome page can list them.
@@ -186,7 +227,6 @@ impl Workspace {
             "pane_functions" => self.functions.clone(),
             "pane_names" => self.names.clone(),
             "pane_xrefs" => self.xrefs.clone(),
-            "pane_strings" => self.strings.clone(),
             "pane_segments" => self.segments.clone(),
             "pane_imports" => self.imports.clone(),
             "pane_exports" => self.exports.clone(),
@@ -211,6 +251,21 @@ impl Workspace {
         } else {
             self.filters.insert(key, text);
         }
+    }
+
+    /// Install freshly read Strings rows: the pane shows them and the listing
+    /// walk resolves literals with them.
+    fn set_string_rows(&mut self, rows: Vec<StringRow>) {
+        self.strings_hint = rows
+            .iter()
+            .map(|row| ListingString {
+                addr: Address(row.addr),
+                len: row.len,
+                enc: row.enc,
+                text: row.text.clone(),
+            })
+            .collect();
+        self.strings_rows = Arc::new(rows);
     }
 
     /// Whether a project is mounted (used by tests and the close-project path).
@@ -265,7 +320,8 @@ impl Workspace {
             xrefs_title: String::new(),
             nav: NavModel::default(),
             names: Arc::new(Vec::new()),
-            strings: Arc::new(Vec::new()),
+            strings_rows: Arc::new(Vec::new()),
+            strings_selected: None,
             segments: Arc::new(Vec::new()),
             analysis_cache: std::collections::HashMap::new(),
             pseudo: Arc::new(Vec::new()),
@@ -304,6 +360,7 @@ impl Workspace {
             },
             session: None,
             pending_request: None,
+            focus_request: None,
             function_cursor: 0,
             recent: crate::persist::load()
                 .recent
@@ -326,7 +383,7 @@ impl Workspace {
             }
         };
 
-        workspace.strings_hint = read_strings(&session);
+        workspace.set_string_rows(read_strings(&session));
         workspace.functions = Arc::new(function_rows(&session));
         workspace.names = Arc::new(
             session
@@ -334,13 +391,6 @@ impl Workspace {
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(addr, name)| (addr.0, name))
-                .collect(),
-        );
-        workspace.strings = Arc::new(
-            workspace
-                .strings_hint
-                .iter()
-                .map(|row| (row.addr.0, format!("{:?}  ({} B)", row.text, row.len)))
                 .collect(),
         );
         workspace.segments = Arc::new(
@@ -982,17 +1032,11 @@ impl Workspace {
         match rx.try_recv() {
             Ok(Ok(count)) => {
                 self.push_log(format!("重建完成：{count} 条字符串"));
-                let hints = match self.session.as_ref() {
+                let rows = match self.session.as_ref() {
                     Some(session) => read_strings(session),
                     None => Vec::new(),
                 };
-                self.strings = std::sync::Arc::new(
-                    hints
-                        .iter()
-                        .map(|hint| (hint.addr.0, hint.text.clone()))
-                        .collect(),
-                );
-                self.strings_hint = hints;
+                self.set_string_rows(rows);
                 cx.notify();
             }
             Ok(Err(error)) => {
@@ -1299,14 +1343,20 @@ fn load_page(
     (disasm::items_from_lines(&lines), next)
 }
 
-/// The strings the listing resolves literals with (`lea rcx, aEnterFlag`).
-fn read_strings(session: &Session) -> Vec<ListingString> {
+/// The strings the listing resolves literals with (`lea rcx, aEnterFlag`), read
+/// as the Strings pane's rows: IDA's address / length / type / text columns plus
+/// the segment each address sits in.
+fn read_strings(session: &Session) -> Vec<StringRow> {
     let rows: Vec<StringEntry> = session.strings().unwrap_or_default();
     rows.into_iter()
         .filter_map(|entry| {
             let text = session.string_at(entry.addr).ok().flatten()?;
-            Some(ListingString {
-                addr: entry.addr,
+            Some(StringRow {
+                addr: entry.addr.0,
+                segment: session
+                    .segment_containing(entry.addr)
+                    .map(|segment| segment.name.clone())
+                    .unwrap_or_default(),
                 len: entry.len,
                 enc: entry.enc,
                 text,

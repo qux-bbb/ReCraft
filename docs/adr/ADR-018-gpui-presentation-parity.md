@@ -292,3 +292,41 @@ egui 的 `pseudo_view`（那边早就是行号槽 + `append_pseudo_line` 的 C �
 已知边界：正文过长时仍靠 `overflow_hidden` 截断，没有 egui 的横向滚动；行号槽宽度按 8 px/位估算
 （12 px Consolas 约 6.6 px/字符，行号右对齐，多出的余量只是行号左侧的空白，不会挤到正文），
 未做字体度量。
+
+### 2026-12-07 追记（十四）：字符串窗口对齐 egui
+
+用户反馈「字符串窗口内容是灰色的，无法点击」。根因两条：
+
+1. **灰**：列表行把整行文字写死成 `0xd4d4d4`（深色主题下看着没毛病，浅色主题就是白底浅灰），
+   而且每行只是 `format!("{:?}  ({} B)", text, len)` 的一个字符串，没有列；
+2. **点不动**：行有 `on_click → jump_to`，但反汇编和字符串在**同一个标签条**里，点击只同步了背后
+   那个看不见的标签，界面上没有任何反馈（没有选中态、没有跳转），看上去就是死行。
+
+按 egui 的 `strings_list` 重做这个窗格：
+
+1. **四列 + 列头**：地址（`段:16位地址`，无段时纯地址）/ 长度（8 位十六进制，右对齐）/ 类型
+   （`C` / `C16`）/ 字符串；标题为「地址 / 长度 / 类型 / 字符串」。颜色全部走主题：
+   `Listing` 的 `addr` / `bytes` / `mnemonic`，正文用 `theme::text()`，浅色主题下是深色字。
+   数据不再是拼好的字符串，而是 `StringRow { addr, segment, len, enc, kind, text }`
+   （`Workspace::strings_rows`），由 `read_strings` 一次读出，重建字符串后同样刷新。
+2. **可点击**：行有悬停底色与 `cursor_pointer`；选中态按**地址**记（`Workspace::strings_selected`，
+   与 egui 的 `list_sel` 一样按 key 存，过滤/重建后仍指着同一条），点击即选中并同步反汇编
+   （egui 的 `SyncDisasm`），双击再通过 `Workspace::focus_request` → `Shell::focus_pane` 抬起
+   「反汇编」标签（IDA 的字符串窗口就是这样打开地址的）。
+3. **页脚与过滤**：底部「行 N / 总数」+ 原来的「最小长度 N - + 重建」；过滤条抽成
+   `PaneView::filter_bar` 供各列表复用，过滤按字符串正文匹配，无匹配时提示
+   「（过滤后没有匹配项）」。
+
+验证：
+
+- 测试 `strings_pane_aligns_columns_and_rows_are_clickable`：列头四列从左到右、正文列占满剩余宽度；
+  单击选中第 2 行（`strings_selected` 为该地址）、双击置 `focus_request = Some(Pane::View)`；
+  过滤 `hello` 后只剩一行（被过滤的行不再绘制）；
+- 测试 `string_rows_spell_idas_columns`：`段:地址`、无段时纯地址、`C` / `C16` 类型字母；
+- 截图 `spike/gpui-strings.png`（浅色）与 `spike/gpui-strings-dark.png`（深色，列细节见
+  `spike/gpui-strings-dark-detail.png`），钩子 `RECRAFT_GPUI_STRINGS_TAB=1` 停在「字符串」标签；
+- `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml`：**64 项通过、6 项本地夹具忽略**。
+
+与 egui 仍有的差别（本轮不做）：没有「隐藏表头」勾选（HEADER 段的字符串照常列出）、没有
+「编辑 / 删除 / 恢复字符串」按钮与右键菜单（gpui 侧还没有字符串编辑的写回通道）、没有横向滚动、
+行上没有 hover tooltip。

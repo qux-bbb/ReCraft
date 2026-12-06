@@ -132,6 +132,8 @@ impl Shell {
         let structs_tab = std::env::var("RECRAFT_GPUI_STRUCTS").is_ok();
         // Screenshot hook: open on the decompile tab (line numbers + syntax colours).
         let decompile_tab = std::env::var("RECRAFT_GPUI_DECOMPILE").is_ok();
+        // Screenshot hook: open on the strings tab (IDA's columns).
+        let strings_tab = std::env::var("RECRAFT_GPUI_STRINGS_TAB").is_ok();
         let open_menu = std::env::var("RECRAFT_GPUI_MENUBAR")
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
@@ -178,6 +180,8 @@ impl Shell {
             main_tabs = main_tabs.active_index(5);
         } else if decompile_tab {
             main_tabs = main_tabs.active_index(1);
+        } else if strings_tab {
+            main_tabs = main_tabs.active_index(4);
         }
         let center = DockLayout::v_split()
             .child(main_tabs, None)
@@ -743,6 +747,15 @@ impl Render for Shell {
                 self.load_project(Some(path), window, cx)
             }
             None => {}
+        }
+
+        // Panes cannot reach the dock: a double-clicked list row asks for the pane
+        // that shows its address (the Strings window opens the listing).
+        let focus_request = self
+            .workspace
+            .update(cx, |workspace, _cx| workspace.focus_request.take());
+        if let Some(kind) = focus_request {
+            self.focus_pane(kind, window, cx);
         }
 
         let has_nav = !self.workspace.read(cx).nav.is_empty();
