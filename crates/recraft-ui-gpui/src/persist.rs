@@ -83,6 +83,9 @@ pub fn save(state: &AppState) {
     }
 }
 
+/// Theme used when the state file has none (first run): light, like egui.
+pub const DEFAULT_THEME: &str = "light";
+
 /// How many recent projects are remembered.
 pub const RECENT_MAX: usize = 8;
 
@@ -95,6 +98,18 @@ pub fn push_recent(recent: &mut Vec<String>, path: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_theme_is_light() {
+        assert_eq!(
+            crate::theme::ThemeKind::from_code(DEFAULT_THEME),
+            crate::theme::ThemeKind::Light
+        );
+        assert!(
+            AppState::default().theme.is_none(),
+            "no saved choice means the default applies"
+        );
+    }
 
     #[test]
     fn recent_list_dedupes_and_caps() {

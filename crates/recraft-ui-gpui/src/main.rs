@@ -35,7 +35,9 @@ fn main() {
             // system theme.
             // Component chrome follows the persisted theme; the app palette is set per window below.
             let state = persist::load();
-            let theme_kind = theme::ThemeKind::from_code(state.theme.as_deref().unwrap_or("dark"));
+            let theme_kind = theme::ThemeKind::from_code(
+                state.theme.as_deref().unwrap_or(persist::DEFAULT_THEME),
+            );
             theme::set_theme(theme_kind);
             Theme::change(
                 match theme_kind {
