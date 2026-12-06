@@ -72,6 +72,8 @@ pub struct Palette {
     pub text: u32,
     pub muted: u32,
     pub accent: u32,
+    /// Row selection wash: dark tint on light, light tint on dark.
+    pub selection: u32,
     #[allow(dead_code)]
     pub danger: u32,
     #[allow(dead_code)]
@@ -87,6 +89,7 @@ pub const DARK: Palette = Palette {
     text: 0xe4e7eb,
     muted: 0x98a2b3,
     accent: 0x40cde0,
+    selection: 0x1d3a4a,
     danger: 0xf87171,
     success: 0x4ade80,
 };
@@ -101,6 +104,7 @@ pub const LIGHT: Palette = Palette {
     text: 0x1f2328,
     muted: 0x5c6672,
     accent: 0x0d7fa8,
+    selection: 0xd3e9f3,
     danger: 0xb42318,
     success: 0x1a7f37,
 };
@@ -152,6 +156,10 @@ pub fn muted() -> u32 {
 
 pub fn accent() -> u32 {
     palette().accent
+}
+
+pub fn selection() -> u32 {
+    palette().selection
 }
 
 #[allow(dead_code)] // used once more panels/adoption lands

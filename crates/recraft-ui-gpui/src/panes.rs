@@ -115,6 +115,10 @@ pub struct PaneView {
 impl PaneView {
     pub fn new(kind: Pane, workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         let lang_cell = workspace.read(cx).lang_cell.clone();
+        // Repaint whenever the workspace changes: the dock caches panel views, so a
+        // workspace-only change (filter text, selected function row) would otherwise
+        // not reach the panel until something else invalidates it.
+        cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
         Self {
             kind,
             workspace,
@@ -700,7 +704,8 @@ fn functions_list(
                                     .whitespace_nowrap()
                                     .text_color(rgb(crate::theme::text()))
                                     .when(ix == cursor, |row| {
-                                        row.bg(rgb(crate::theme::surface_2()))
+                                        row.bg(rgb(crate::theme::selection()))
+                                            .text_color(rgb(crate::theme::text()))
                                     })
                                     .hover(|style| style.bg(rgb(crate::theme::surface_2())))
                                     .cursor_pointer()
