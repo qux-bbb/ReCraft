@@ -154,6 +154,8 @@ pub struct Workspace {
     session: Option<Session>,
     /// What the welcome page asked the shell to do (panes have no shell handle).
     pub pending_request: Option<WelcomeRequest>,
+    /// Selected row of the functions list (the footer shows `行 N / 总数`).
+    pub function_cursor: usize,
     /// Recent projects, mirrored from the shell so the welcome page can list them.
     pub recent: Vec<std::path::PathBuf>,
     /// Strings the row walk resolves literals with.
@@ -296,6 +298,7 @@ impl Workspace {
             },
             session: None,
             pending_request: None,
+            function_cursor: 0,
             recent: crate::persist::load()
                 .recent
                 .into_iter()

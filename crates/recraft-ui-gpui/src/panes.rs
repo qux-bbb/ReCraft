@@ -165,6 +165,8 @@ impl PaneView {
         empty: &'static str,
         rows: Arc<Vec<(u64, String)>>,
         total: usize,
+        cursor: usize,
+        lang: crate::i18n::Lang,
         filter: String,
     ) -> AnyElement {
         let ws = self.workspace.clone();
@@ -244,6 +246,9 @@ impl PaneView {
                 id,
                 empty,
                 rows,
+                total,
+                cursor,
+                lang,
                 self.workspace.clone(),
             )))
             .into_any_element()
@@ -275,6 +280,8 @@ impl Render for PaneView {
                 "函数",
                 workspace.rows_for("pane_functions"),
                 workspace.total_rows("pane_functions"),
+                workspace.function_cursor,
+                workspace.lang,
                 workspace.filter_of("pane_functions").to_owned(),
             ),
             Pane::Xrefs => self.filtered_list(
@@ -283,6 +290,8 @@ impl Render for PaneView {
                 "交叉引用",
                 workspace.rows_for("pane_xrefs"),
                 workspace.total_rows("pane_xrefs"),
+                workspace.function_cursor,
+                workspace.lang,
                 workspace.filter_of("pane_xrefs").to_owned(),
             ),
             Pane::Names => self.filtered_list(
@@ -291,6 +300,8 @@ impl Render for PaneView {
                 "名称",
                 workspace.rows_for("pane_names"),
                 workspace.total_rows("pane_names"),
+                workspace.function_cursor,
+                workspace.lang,
                 workspace.filter_of("pane_names").to_owned(),
             ),
             Pane::Strings => {
@@ -302,6 +313,8 @@ impl Render for PaneView {
                     "字符串",
                     workspace.rows_for("pane_strings"),
                     workspace.total_rows("pane_strings"),
+                    workspace.function_cursor,
+                    workspace.lang,
                     workspace.filter_of("pane_strings").to_owned(),
                 );
                 let up = ws.clone();
@@ -427,6 +440,8 @@ impl Render for PaneView {
                 "导入",
                 workspace.rows_for("pane_imports"),
                 workspace.total_rows("pane_imports"),
+                workspace.function_cursor,
+                workspace.lang,
                 workspace.filter_of("pane_imports").to_owned(),
             ),
             Pane::Exports => self.filtered_list(
@@ -435,6 +450,8 @@ impl Render for PaneView {
                 "导出",
                 workspace.rows_for("pane_exports"),
                 workspace.total_rows("pane_exports"),
+                workspace.function_cursor,
+                workspace.lang,
                 workspace.filter_of("pane_exports").to_owned(),
             ),
             Pane::Output => text_pane(
@@ -449,6 +466,8 @@ impl Render for PaneView {
                 "段",
                 workspace.rows_for("pane_segments"),
                 workspace.total_rows("pane_segments"),
+                workspace.function_cursor,
+                workspace.lang,
                 workspace.filter_of("pane_segments").to_owned(),
             ),
             Pane::Pseudo => workspace.pseudo_view.clone().into_any_element(),
@@ -591,12 +610,189 @@ fn welcome(
 ///
 /// `uniform_list` is the framework's virtualized list: it only builds the
 /// visible rows, so a 3.5k-string sample costs the same as a 20-row one.
+/// IDA's function window: a column header (name / segment / offset / length), the
+/// rows, and a `行 N / 总数` footer. The row text is `name seg+off len`.
+fn functions_list(
+    empty: &'static str,
+    rows: Arc<Vec<(u64, String)>>,
+    total: usize,
+    cursor: usize,
+    lang: crate::i18n::Lang,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .h(px(20.0))
+        .px_2()
+        .bg(rgb(crate::theme::surface_1()))
+        .border_b_1()
+        .border_color(rgb(crate::theme::border()))
+        .text_size(px(11.0))
+        .text_color(rgb(crate::theme::muted()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(crate::i18n::pick(lang, "函数名", "Function")),
+        )
+        .child(
+            div()
+                .w(px(64.0))
+                .flex_none()
+                .child(crate::i18n::pick(lang, "段", "Segment")),
+        )
+        .child(
+            div()
+                .w(px(52.0))
+                .flex_none()
+                .text_right()
+                .child(crate::i18n::pick(lang, "偏移", "Offset")),
+        )
+        .child(
+            div()
+                .w(px(44.0))
+                .flex_none()
+                .text_right()
+                .child(crate::i18n::pick(lang, "长度", "Length")),
+        );
+    let body = if rows.is_empty() {
+        div()
+            .size_full()
+            .p_4()
+            .text_size(px(12.5))
+            .text_color(rgb(crate::theme::muted()))
+            .child(format!("{empty}：空（未打开工程或没有条目）"))
+            .into_any_element()
+    } else {
+        div()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(
+                uniform_list(
+                    "list-functions-rows",
+                    rows.len(),
+                    move |range, _window, _cx| {
+                        let mut out = Vec::with_capacity(range.len());
+                        for ix in range {
+                            let (_, text) = &rows[ix];
+                            let (label, segment, offset, length) = split_function_row(text);
+                            let ws = workspace.clone();
+                            out.push(
+                                div()
+                                    .id(("function-row", ix))
+                                    .test_support()
+                                    .h(px(20.0))
+                                    .w(px(0.0))
+                                    .min_w_full()
+                                    .px_2()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .items_center()
+                                    .text_size(px(12.0))
+                                    .font_family("Consolas")
+                                    .line_height(px(18.0))
+                                    .whitespace_nowrap()
+                                    .text_color(rgb(crate::theme::text()))
+                                    .when(ix == cursor, |row| {
+                                        row.bg(rgb(crate::theme::surface_2()))
+                                    })
+                                    .hover(|style| style.bg(rgb(crate::theme::surface_2())))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _window, cx| {
+                                        ws.update(cx, |workspace, cx| {
+                                            workspace.function_cursor = ix;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(div().flex_1().min_w_0().overflow_hidden().child(label))
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .flex_none()
+                                            .text_color(rgb(crate::theme::muted()))
+                                            .child(segment),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(52.0))
+                                            .flex_none()
+                                            .text_right()
+                                            .text_color(rgb(crate::theme::muted()))
+                                            .child(offset),
+                                    )
+                                    .child(
+                                        div().w(px(44.0)).flex_none().text_right().child(length),
+                                    ),
+                            );
+                        }
+                        out
+                    },
+                )
+                .h_full()
+                .w_full(),
+            )
+            .into_any_element()
+    };
+    let shown = if total == 0 {
+        0
+    } else {
+        cursor.min(total.saturating_sub(1)) + 1
+    };
+    div()
+        .size_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(div().flex_1().min_h_0().child(body))
+        .child(
+            div()
+                .h(px(20.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .bg(rgb(crate::theme::surface_1()))
+                .border_t_1()
+                .border_color(rgb(crate::theme::border()))
+                .text_size(px(11.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(format!(
+                    "{} {shown} / {total}",
+                    crate::i18n::pick(lang, "行", "Row")
+                )),
+        )
+        .into_any_element()
+}
+
+/// Split `name seg+off len` back into its four display columns.
+fn split_function_row(text: &str) -> (String, String, String, String) {
+    let mut parts = text.rsplitn(3, ' ');
+    let length = parts.next().unwrap_or_default().to_owned();
+    let middle = parts.next().unwrap_or_default();
+    let label = parts.next().unwrap_or_default().to_owned();
+    let (segment, offset) = middle
+        .rsplit_once('+')
+        .map(|(segment, offset)| (segment.to_owned(), offset.to_owned()))
+        .unwrap_or_else(|| (middle.to_owned(), String::new()));
+    (label, segment, offset, length)
+}
 fn list_pane(
     id: &'static str,
     empty: &'static str,
     rows: Arc<Vec<(u64, String)>>,
+    total: usize,
+    cursor: usize,
+    lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
 ) -> AnyElement {
+    if id == "list-functions" {
+        return functions_list(empty, rows, total, cursor, lang, workspace);
+    }
     // IDA's function window has no address column: name/segment/offset/length.
     let show_addr = id != "list-functions";
     if rows.is_empty() {

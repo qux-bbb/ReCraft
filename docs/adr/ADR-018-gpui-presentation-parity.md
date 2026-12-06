@@ -184,3 +184,12 @@ application().with_assets(gpui_kit::assets::Assets).run(|cx| { ... })
 - 函数面板缺列头（函数名 / 段 / 偏移 / 长度）与底部「行 N / 总数」；
 - 状态栏文案：egui 是「AU: 空闲 | 已加载 …」+「地址: 字节 指令 （与十六进制视图同步）」；
 - AI 面板缺「分析助手 / 结果」两个分组标题。
+
+### 2026-12-06 追记（八）：函数面板列头与行计数、图形概览移出
+
+- **图形概览**不再进默认标签条（egui 没有这个标签）；面板仍注册，可从「视图」菜单打开；
+- **函数面板**改为 IDA/egui 的列式布局：列头「函数名 / 段 / 偏移 / 长度」、四列对齐的行、
+  底部「行 N / 506」。行文本仍是 `name seg+off len`（`workspace.functions` 不动，其它地方照用），
+  显示时 `split_function_row` 拆成四列；点击行设置 `Workspace::function_cursor`，底部计数随它走。
+
+截图：`spike/gpui-functions.png`。

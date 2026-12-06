@@ -83,7 +83,9 @@ impl Shell {
         };
 
         let view = make(Pane::View, workspace.clone(), cx);
-        let graph = make(Pane::GraphOverview, workspace.clone(), cx);
+        // The graph overview is no longer in the default tab strip (egui has no such tab);
+        // the pane stays registered so the View menu can still open it.
+        let _graph = make(Pane::GraphOverview, workspace.clone(), cx);
         let pseudo = make(Pane::Pseudo, workspace.clone(), cx);
         let hex = make(Pane::Hex, workspace.clone(), cx);
         let functions = make(Pane::Functions, workspace.clone(), cx);
@@ -143,8 +145,7 @@ impl Shell {
             .panel(strings)
             .panel(structs)
             .panel(imports)
-            .panel(exports)
-            .panel(graph);
+            .panel(exports);
         if xrefs_tab {
             main_tabs = main_tabs.active_index(2);
         } else if graph_first {
@@ -990,8 +991,7 @@ fn layout_from_panes(panes: &[(Pane, Entity<PaneView>)]) -> DockLayout {
         .panel(pane(Pane::Strings))
         .panel(pane(Pane::Structs))
         .panel(pane(Pane::Imports))
-        .panel(pane(Pane::Exports))
-        .panel(pane(Pane::GraphOverview));
+        .panel(pane(Pane::Exports));
     let left = DockLayout::tabs().panel(pane(Pane::Functions));
     let center = DockLayout::v_split().child(main_tabs, None).child(
         DockLayout::tabs().panel(pane(Pane::Output)),
@@ -1405,7 +1405,6 @@ mod tests {
             Pane::Structs,
             Pane::Imports,
             Pane::Exports,
-            Pane::GraphOverview,
             Pane::Functions,
             Pane::Output,
             Pane::Ai,
