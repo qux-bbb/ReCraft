@@ -330,3 +330,20 @@ egui 的 `pseudo_view`（那边早就是行号槽 + `append_pseudo_line` 的 C �
 与 egui 仍有的差别（本轮不做）：没有「隐藏表头」勾选（HEADER 段的字符串照常列出）、没有
 「编辑 / 删除 / 恢复字符串」按钮与右键菜单（gpui 侧还没有字符串编辑的写回通道）、没有横向滚动、
 行上没有 hover tooltip。
+
+### 2026-12-07 追记（十五）：无工程启动落在「反汇编」
+
+用户反馈「在没有项目打开时，默认在反汇编窗口」。复现：先用工程停在「字符串」标签，退出后不带工程
+再启动，窗口会按持久化的 dock 树恢复成「字符串」标签（空态），而不是反汇编里的欢迎页。
+
+修法：`Shell::render` 的第一帧，如果还没有会话（没打开工程），把主区切到 `Pane::View`
+（`focus_pane`）——欢迎页就在这个标签里；之后不再干预，用户点别的标签不会被抢回去。关闭工程走
+`load_project(None)`，本来就用默认布局（反汇编在最前），这条路径不变。
+
+验证：
+
+- 测试 `startup_without_a_project_opens_on_the_listing`：无工程启动后 `last_focused == Pane::View`
+  且欢迎页按钮已画（`welcome-import`），随后手动切到「字符串」保持不动；
+- `closing_the_project_falls_back_to_the_demo_workspace` 补一条断言：关闭工程后欢迎页重新出现；
+- 截图 `spike/gpui-start-no-project.png`（持久化布局停在字符串、无工程启动 → 反汇编 + 欢迎页）；
+- `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml`：**65 项通过、6 项本地夹具忽略**。

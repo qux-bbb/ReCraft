@@ -603,6 +603,15 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames += 1;
 
+        // IDA and egui open on the listing; with no project that tab hosts the
+        // welcome page. A restored dock layout can be left on another tab
+        // (strings, hex, …), which would then be the first thing shown instead,
+        // so the first frame pulls the listing back. Later frames leave the tab
+        // the user picks alone.
+        if self.frames == 1 && !self.workspace.read(cx).has_session() {
+            self.focus_pane(Pane::View, window, cx);
+        }
+
         // Frame pacing log (`RECRAFT_GPUI_FRAME_LOG=1`): the exe has no console, so the
         // intervals go to %TEMP%\recraft-frames.txt. A click that "feels slow" either
         // spends time in the handler or waits for the next frame; this tells which.
@@ -1627,6 +1636,35 @@ mod tests {
         );
     }
     #[gpui_kit::test]
+    fn startup_without_a_project_opens_on_the_listing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // A restored dock layout can be left on any tab; with no project the window
+        // must still open on the listing, which hosts the welcome page.
+        let (handle, shell) = open_shell(cx); // demo workspace: no project open
+        assert_eq!(
+            cx.update(|cx| shell.read(cx).last_focused),
+            Some(Pane::View),
+            "the first frame selects the listing"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("welcome-import").is_some(),
+                "the listing must show the welcome page"
+            );
+            // After startup the rule backs off: a tab picked by the user stays.
+            shell.update(cx, |shell, cx| shell.focus_pane(Pane::Strings, window, cx));
+            window.render_frame(cx);
+            assert!(window.try_find("welcome-import").is_none());
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| shell.read(cx).last_focused),
+            Some(Pane::Strings)
+        );
+    }
+
+    #[gpui_kit::test]
     fn reset_layout_keeps_every_pane(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, shell) = open_shell(cx);
@@ -1683,6 +1721,15 @@ mod tests {
         });
         assert!(!has_session, "closing should drop the session");
         assert!(last_project.is_none(), "closing should clear last_project");
+        // With no project the window goes back to the listing's welcome page.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("welcome-import").is_some(),
+                "closing the project must show the listing's welcome page"
+            );
+        })
+        .unwrap();
     }
 }
 
