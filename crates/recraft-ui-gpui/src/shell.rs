@@ -6,8 +6,8 @@
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelStyle};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, Bounds, Context, Entity, IntoElement, Render, TestSupportExt, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowOptions, div, px, rgb, size,
+    AnyWindowHandle, Bounds, Context, Entity, Font, IntoElement, Render, TestSupportExt, TextRun,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
 
 use crate::mcp_panel::McpPanel;
@@ -689,6 +689,24 @@ impl Shell {
     }
 }
 
+/// Shaped width of one menu-bar title at the bar's 13 px text size. The titles are bare
+/// text, so this is also the width the flex row gives them; the dropdown is placed with it.
+fn menu_title_width(window: &mut Window, label: &str) -> f32 {
+    let run = TextRun {
+        len: label.len(),
+        font: Font::default(),
+        // Only the family and size shape the run, so the colour cannot move the width.
+        color: gpui_kit::hsla(0.0, 0.0, 0.0, 1.0),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .layout_line(label, px(13.0), std::slice::from_ref(&run), None);
+    line.width.as_f32()
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frames += 1;
@@ -1012,10 +1030,11 @@ impl Render for Shell {
         };
         let menu_dropdown = match self.open_menu {
             Some(index) => {
+                let left = self.menu_anchor_x(window, lang, index);
                 let mut list = div()
                     .absolute()
                     .top(px(38.0))
-                    .left(px(8.0 + 64.0 * index as f32))
+                    .left(px(left))
                     .w(px(240.0))
                     .flex()
                     .flex_col()
@@ -1242,6 +1261,26 @@ impl Shell {
                     ),
             )
             .into_any_element()
+    }
+
+    /// Left edge of the `index`-th menu title: the bar's `px_3` padding, the shaped titles
+    /// and the `gap_5` between them, clamped so a 240 px dropdown stays inside the window.
+    /// The dropdown used to assume a 64 px pitch that the flex row never had, so it drifted
+    /// right of the title it belonged to (and out of a narrow window).
+    fn menu_anchor_x(&self, window: &mut Window, lang: crate::i18n::Lang, index: usize) -> f32 {
+        const BAR_PAD: f32 = 12.0; // `.px_3()`
+        const GAP: f32 = 20.0; // `.gap_5()`
+        const DROPDOWN_W: f32 = 240.0;
+        const EDGE: f32 = 8.0;
+        let mut x = BAR_PAD;
+        for (slot, label) in crate::i18n::menus(lang).iter().enumerate() {
+            if slot == index {
+                break;
+            }
+            x += menu_title_width(window, label) + GAP;
+        }
+        let limit = window.viewport_size().width.as_f32() - DROPDOWN_W - EDGE;
+        x.clamp(EDGE, limit.max(EDGE))
     }
     fn menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.workspace.read(cx).lang;
