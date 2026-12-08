@@ -25,7 +25,7 @@ ADR-017 是按「关键词逐条对齐」做的功能清单，22 项已全部通
 | P3 | 状态栏光标回显 | 右侧「地址: 字节 start.」+「（与十六进制视图同步）」；左侧「AU: 空闲」状态位 | ✅ 右侧显示「光标地址: 指令 · 与十六进制视图同步」，随光标移动刷新，指令按词边界截断；测试 `status_bar_mirrors_the_listing_cursor`；截图 `spike/gpui-status-final.png`。**根因已定位并修复**：dock 的面板是延迟绘制（deferred），会越过祖先的裁剪画到状态栏上；把 dock 容器改成显式高度（`viewport - 菜单栏 34 - 导航条 40 - 状态栏 24`）后不再重叠 | 截图 + 状态文本随光标变化的测试 |
 | P4 | xref 常驻标签 | 「交叉」作为主区标签，随时可切回 | ✅ 新增 `Pane::Xrefs`（「交叉引用」标签，位于主区第 3 个），镜像 `show_xrefs` 的结果，行可点击跳转；测试 `xrefs_pane_mirrors_the_last_xref_query`（真实工程：查询后行数 > 0、面板读到同一批行、标题含「交叉引用」）；截图 `spike/gpui-xrefs-pane.png`（标签在，空态文案）。弹窗 `X`/`Ctrl+J` 保留 | 截图 + 测试 |
 | P5 | AI 面板操作项 | 「分析」按钮、「新对话」、「附带选中内容」勾选 | ✅ 「分析」用内置问题提问、「新对话」清空对话并重建 worker（history 归零）、「☑/☐ 附带选中内容」把光标行作为前缀；测试 `ai_prompt_prefixes_the_attached_selection`；截图 `spike/gpui-ai-toolbar.png` | 截图 + 点击后状态变化 |
-| P6 | 菜单项数量与可用性 | 文件 / 编辑 / 跳转 / 搜索 / 视图 / 选项 / 窗口 / MCP / 帮助（9 项，多数有子项） | ✅ 9 项菜单全部可点开且有可执行条目：文件（打开/关闭/最近）、编辑（撤销/重做/重命名/注释）、跳转（跳转地址/后退/前进）、搜索（函数/字符串/名称）、视图（13 个面板）、选项（主题/字节列）、窗口（重置布局）、MCP（启动/停止）、帮助（交叉引用/关于）；测试 `menu_bar_opens_and_every_menu_has_items`；截图 `spike/gpui-menubar.png` | 截图 + 点击展开测试 |
+| P6 | 菜单项数量与可用性 | 文件 / 编辑 / 跳转 / 搜索 / 视图 / 选项 / 窗口 / MCP / 帮助（9 项，多数有子项） | ✅ 9 项菜单全部可点开且有可执行条目：文件（打开/关闭/最近）、编辑（撤销/重做/重命名/注释）、跳转（跳转地址/后退/前进）、搜索（函数/字符串/名称）、视图（13 个面板）、选项（主题/字节列）、窗口（重置布局）、MCP（服务器…/启动/停止）、帮助（交叉引用/关于）；测试 `menu_bar_opens_and_every_menu_has_items`；截图 `spike/gpui-menubar.png` | 截图 + 点击展开测试 |
 | P7 | 标签可关闭 | 每个标签带 × | 未验证（本 ADR 不含） | 待定 |
 
 P7 先不列入本轮范围：需要先确认 gpui-kit dock 是否支持关闭标签，未验证前不写实现。
@@ -48,7 +48,7 @@ ADR-017 全绿 **且** ADR-018 的 P1–P3 完成（P4–P6 可作为后续版�
 
 | 编号 | 项目 | egui 行为 | gpui 现状 | 验收 |
 |---|---|---|---|---|
-| P7 | 主区标签构成 | 反汇编 / 反编译 / 交叉 / 十六进制 / 字符串 / 本地类型 / 导入 / 导出（8 个平铺） | ✅ 主区标签改为 反汇编 / 伪代码 / 交叉引用 / 十六进制 / 字符串 / 结构体 / 导入 / 导出 / 图形概览；左栏只留 函数 与 名称/段，右栏 AI/MCP，底部 输出。截图 `spike/gpui-close.png`，测试 `reset_layout_keeps_every_pane` 仍通过 | 截图 |
+| P7 | 主区标签构成 | 反汇编 / 反编译 / 交叉 / 十六进制 / 字符串 / 本地类型 / 导入 / 导出（8 个平铺） | ✅ 主区标签改为 反汇编 / 伪代码 / 交叉引用 / 十六进制 / 字符串 / 结构体 / 导入 / 导出 / 图形概览；左栏只留 函数 与 名称/段，右栏只留 AI，底部 输出；MCP 面板改为独立窗口（菜单 MCP → MCP 服务器…，见 ADR-017 F3）。截图 `spike/gpui-close.png`，测试 `reset_layout_keeps_every_pane` 仍通过 | 截图 |
 | P8 | 标签可关闭 | 每个标签带 × | ✅ **标签上的 × 已显示**（根因是没注册图标资源，见追记六）：`Cargo.toml` 开 `gpui-kit` 的 `assets` feature，`main.rs` 里 `application().with_assets(gpui_kit::assets::Assets)`；面板内临时 × 已移除。测试 `closing_a_pane_removes_it_and_focus_brings_it_back`；截图 `spike/gpui-tabs-final.png` | 截图 + 测试 |
 
 ### 2026-12-05 追记：`select_panel` / `remove_panel` 实际无效

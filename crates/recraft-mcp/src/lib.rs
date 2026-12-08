@@ -81,12 +81,14 @@ fn instructions(write: bool) -> &'static str {
     }
 }
 
+mod catalog_zh;
 mod http;
 mod instances;
 mod resources;
 mod schema;
 mod write;
 
+pub use catalog_zh::{catalog_localized, description_zh};
 #[cfg(test)]
 pub(crate) use http::serve_http_listener_mode;
 pub use http::{serve_http, serve_http_listener_until, serve_http_writable};

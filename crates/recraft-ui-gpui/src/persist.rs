@@ -31,6 +31,10 @@ pub struct AppState {
     /// Dock tree (DockArea::dump) as JSON, restored through the panel registry.
     #[serde(default)]
     pub dock: Option<serde_json::Value>,
+    /// MCP panel settings (transport, port, token, auto-start, write tools). Kept here so
+    /// the gpui preview remembers what the egui build keeps in `layout.json`.
+    #[serde(default)]
+    pub mcp: Option<crate::mcp::Settings>,
 }
 
 impl Default for AppState {
@@ -44,6 +48,7 @@ impl Default for AppState {
             theme: None,
             recent: Vec::new(),
             dock: None,
+            mcp: None,
         }
     }
 }
@@ -109,6 +114,31 @@ mod tests {
             AppState::default().theme.is_none(),
             "no saved choice means the default applies"
         );
+    }
+
+    #[test]
+    fn mcp_settings_round_trip_and_an_old_file_still_loads() {
+        let settings = crate::mcp::Settings {
+            standard_port: false,
+            port: 9000,
+            write: true,
+            ..crate::mcp::Settings::default()
+        };
+        let state = AppState {
+            mcp: Some(settings),
+            ..AppState::default()
+        };
+        let json = serde_json::to_string(&state).expect("serialize");
+        let back: AppState = serde_json::from_str(&json).expect("deserialize");
+        let mcp = back.mcp.expect("the pane settings survive");
+        assert_eq!(mcp.effective_port(), 9000);
+        assert!(mcp.write);
+        // A file written before the MCP panel existed has no `mcp` key at all.
+        let legacy: AppState = serde_json::from_str(
+            r#"{"width":1400.0,"height":900.0,"graph_zoom":1.0,"last_project":null}"#,
+        )
+        .expect("legacy file parses");
+        assert!(legacy.mcp.is_none());
     }
 
     #[test]

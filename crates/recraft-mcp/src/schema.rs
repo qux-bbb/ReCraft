@@ -20,7 +20,9 @@ pub(crate) fn tools(write: bool) -> Vec<Value> {
 }
 
 /// `(name, description)` of every tool advertised with this write setting, in advertisement
-/// order. The GUI's MCP panel lists this, so it cannot drift from what a client sees.
+/// order. These are the protocol texts: `tools/list` sends exactly these, so a client and the
+/// GUI cannot disagree. The GUI shows [`crate::catalog_localized`], which keeps them for an
+/// English UI and swaps in [`crate::description_zh`] for a Chinese one.
 pub fn catalog(write: bool) -> Vec<(String, String)> {
     tools(write)
         .iter()

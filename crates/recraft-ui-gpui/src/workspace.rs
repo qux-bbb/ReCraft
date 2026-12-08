@@ -99,42 +99,52 @@ pub struct AiState {
     /// Prefix every question with the listing cursor row (egui has the same switch).
     pub attach_selection: bool,
 }
-/// GUI-hosted MCP server (S8): bind, token and the shutdown flag.
+/// GUI-hosted MCP server (S8): the panel model, the bound listener and its thread.
+///
+/// The values the pane edits live in [`crate::mcp::Settings`] (the same type the egui build
+/// uses); this struct adds what a running server needs — the endpoint it bound, the stop
+/// flag and the accept loop — plus the port field being typed into.
 pub struct McpState {
+    /// What the pane edits and `gpui-state.json` remembers.
+    pub settings: crate::mcp::Settings,
     pub running: bool,
-    pub bind: String,
-    pub token: String,
+    /// Endpoint of the running server (the pane prints it while it listens).
+    pub endpoint: String,
     pub status: String,
+    /// Digits typed into the port field; applied to `settings.port` on every keystroke.
+    pub port_text: String,
+    /// Focus handle for the port field (only live while the standard port is unpinned).
+    pub port_focus: gpui_kit::FocusHandle,
+    /// `随 ReCraft 启动` runs once per launch.
+    pub auto_start_tried: bool,
     shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    join: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Default for McpState {
-    fn default() -> Self {
+impl McpState {
+    /// Apply the persisted settings (or the defaults on a fresh profile) and take the focus
+    /// handle the port field needs. `cx` is the workspace context the state is built in.
+    fn new(cx: &mut Context<Workspace>, mut settings: crate::mcp::Settings) -> Self {
+        // egui's panel does the same: a stored file from before tokens existed must not
+        // leave the server without a bearer token.
+        if settings.token.trim().is_empty() {
+            settings.token = crate::mcp::new_token();
+        }
+        let port_text = settings.effective_port().to_string();
         Self {
+            settings,
             running: false,
-            bind: "127.0.0.1:8765".to_owned(),
-            token: String::new(),
+            endpoint: String::new(),
             status: "未启动".to_owned(),
+            port_text,
+            port_focus: cx.focus_handle(),
+            auto_start_tried: false,
             shutdown: None,
+            join: None,
         }
     }
 }
 
-/// A 32-hex-char bearer token; `rand` is not a dependency, so hash the clock.
-fn new_token() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x1234_5678_9abc_def0);
-    let mut x = nanos ^ 0x9E37_79B9_7F4A_7C15;
-    let mut out = String::with_capacity(32);
-    for _ in 0..4 {
-        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        out.push_str(&format!("{:08x}", (x ^ (x >> 31)) as u32));
-    }
-    out
-}
 pub struct Workspace {
     pub disasm: Entity<DisasmView>,
     pub functions: Rows,
@@ -193,6 +203,11 @@ pub struct Workspace {
     pub last_project: Option<String>,
     /// GUI-hosted MCP server state.
     pub mcp: McpState,
+    /// A pane changed a persisted setting (MCP transport/port/token/…); the shell writes
+    /// `gpui-state.json` on the next frame and clears it.
+    pub settings_dirty: bool,
+    /// The MCP launcher pane asked the shell to open the panel's window.
+    pub request_mcp_window: bool,
     /// AI sidebar (S8).
     pub ai: AiState,
     session: Option<Session>,
@@ -313,6 +328,8 @@ impl Workspace {
                 cx,
             )
         });
+        // One read: the MCP settings and the language come from the same state file.
+        let saved = crate::persist::load();
         Self {
             disasm,
             functions: Arc::new(Vec::new()),
@@ -339,13 +356,15 @@ impl Workspace {
             strings_min_len: recraft_analysis::MIN_STRING_LEN_FLOOR,
             strings_job: None,
             data_version: 0,
-            lang: crate::i18n::Lang::from_code(&crate::persist::load().lang.unwrap_or_default()),
+            lang: crate::i18n::Lang::from_code(saved.lang.as_deref().unwrap_or_default()),
             lang_cell: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             history: Vec::new(),
             history_ix: 0,
             filters: std::collections::HashMap::new(),
             last_project: None,
-            mcp: McpState::default(),
+            mcp: McpState::new(cx, saved.mcp.clone().unwrap_or_default()),
+            settings_dirty: false,
+            request_mcp_window: false,
             ai: AiState {
                 messages: Vec::new(),
                 input: String::new(),
@@ -362,11 +381,7 @@ impl Workspace {
             pending_request: None,
             focus_request: None,
             function_cursor: 0,
-            recent: crate::persist::load()
-                .recent
-                .into_iter()
-                .map(std::path::PathBuf::from)
-                .collect(),
+            recent: saved.recent.iter().map(std::path::PathBuf::from).collect(),
             strings_hint: Vec::new(),
             next_start: None,
             anchor: Address::ZERO,
@@ -541,68 +556,210 @@ impl Workspace {
         });
     }
 
-    /// Start the GUI-hosted MCP server on `mcp.bind` (read-only tools).
+    /// Start the GUI-hosted MCP server on the pane's bind address.
+    ///
+    /// The port is bound here, not inside the worker, so "port already in use" is reported at
+    /// the button that asked for it. Like the egui build's host, the server starts with an
+    /// empty registry — it is not tied to the open project; a client calls `open_program`.
     pub fn mcp_start(&mut self, cx: &mut Context<Self>) {
         if self.mcp.running {
             return;
         }
-        let Some(project) = self.last_project.clone().map(std::path::PathBuf::from) else {
-            self.mcp.status = "先打开一个工程".to_owned();
-            cx.notify();
-            return;
-        };
-        let bind = self.mcp.bind.clone();
+        if self.mcp.settings.token.trim().is_empty() {
+            self.mcp.settings.token = crate::mcp::new_token();
+        }
+        let settings = self.mcp.settings.clone();
+        let bind = settings.bind_address();
         let listener = match std::net::TcpListener::bind(&bind) {
             Ok(listener) => listener,
             Err(error) => {
-                self.mcp.status = format!("端口不可用：{error}");
+                self.mcp.status = format!("无法监听 {bind}：{error}");
+                self.push_log(format!("MCP 服务器启动失败：{bind}：{error}"));
                 cx.notify();
                 return;
             }
         };
-        if self.mcp.token.is_empty() {
-            self.mcp.token = new_token();
-        }
-        let token = self.mcp.token.clone();
+        let token = settings.token.trim().to_owned();
+        let write = settings.write;
+        let endpoint = settings.endpoint();
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.mcp.shutdown = Some(shutdown.clone());
-        std::thread::spawn(move || {
-            let _ = recraft_mcp::serve_http_listener_until(
-                listener,
-                Some(&project),
-                &token,
-                false,
-                shutdown,
-            );
-        });
+        self.mcp.join = Some(std::thread::spawn(move || {
+            // Everything the pane could report lives in the window; if this thread dies with
+            // an error there is nobody left to read it, so leave the same stderr breadcrumb
+            // the CLI prints.
+            if let Err(error) =
+                recraft_mcp::serve_http_listener_until(listener, None, &token, write, shutdown)
+            {
+                eprintln!("[mcp] {error}");
+            }
+        }));
         self.mcp.running = true;
-        self.mcp.status = format!("监听 http://{bind}/mcp");
-        self.push_log(format!("MCP 服务器启动 {bind}"));
+        self.mcp.endpoint = endpoint.clone();
+        self.mcp.status = format!("正在监听 {endpoint}");
+        self.push_log(format!("MCP 服务器启动 {endpoint}"));
         cx.notify();
     }
 
-    /// Stop accepting new MCP connections (in-flight ones finish on their own).
+    /// Stop accepting new MCP connections and wait for the accept loop to return, so a
+    /// restart on the same port cannot race the old listener (in-flight connections finish
+    /// on their own).
     pub fn mcp_stop(&mut self, cx: &mut Context<Self>) {
         if let Some(flag) = self.mcp.shutdown.take() {
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        if let Some(join) = self.mcp.join.take() {
+            let _ = join.join();
+        }
         self.mcp.running = false;
+        self.mcp.endpoint.clear();
         self.mcp.status = "已停止".to_owned();
         self.push_log("MCP 服务器停止".to_owned());
         cx.notify();
     }
 
-    /// The client config snippet shown in the MCP panel.
-    pub fn mcp_snippet(&self) -> String {
-        let token = if self.mcp.token.is_empty() {
-            "<token>"
-        } else {
-            &self.mcp.token
-        };
-        format!(
-            "{{ \"mcp\": {{ \"servers\": {{ \"recraft\": {{ \"type\": \"remote\", \"url\": \"http://{}/mcp\", \"oauth\": false, \"headers\": {{ \"Authorization\": \"Bearer {}\" }} }} }} }} }}",
-            self.mcp.bind, token
-        )
+    /// A server that stopped on its own (the accept loop died) must not leave the pane
+    /// showing "running" for the rest of the session.
+    pub fn poll_mcp_server(&mut self, cx: &mut Context<Self>) {
+        if !self.mcp.running {
+            return;
+        }
+        let stopped = self
+            .mcp
+            .join
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished);
+        if !stopped {
+            return;
+        }
+        if let Some(join) = self.mcp.join.take() {
+            let _ = join.join();
+        }
+        self.mcp.running = false;
+        self.mcp.endpoint.clear();
+        self.mcp.status = "服务器意外停止".to_owned();
+        self.push_log("MCP 服务器意外停止".to_owned());
+        cx.notify();
+    }
+
+    /// Start the server at launch when the pane was left with "start with ReCraft" on.
+    pub fn maybe_auto_start_mcp(&mut self, cx: &mut Context<Self>) {
+        if self.mcp.auto_start_tried || !self.mcp.settings.auto_start || cfg!(test) {
+            return;
+        }
+        self.mcp.auto_start_tried = true;
+        self.mcp_start(cx);
+    }
+
+    /// Pin or unpin the standard port; the field text follows the effective port.
+    pub fn mcp_set_standard_port(&mut self, pinned: bool, cx: &mut Context<Self>) {
+        if self.mcp.settings.standard_port == pinned {
+            return;
+        }
+        self.mcp.settings.standard_port = pinned;
+        if pinned {
+            self.mcp.settings.port = crate::mcp::STANDARD_PORT;
+        }
+        self.mcp.port_text = self.mcp.settings.effective_port().to_string();
+        self.mark_settings_dirty(cx);
+    }
+
+    /// Type into the port field: digits only, five at most, and the value applies at once
+    /// (an empty field means the standard port, as the hint beside it says).
+    pub fn mcp_edit_port(&mut self, typed: Option<char>, backspace: bool, cx: &mut Context<Self>) {
+        if self.mcp.settings.standard_port {
+            return;
+        }
+        if backspace {
+            self.mcp.port_text.pop();
+        } else if let Some(ch) = typed
+            && ch.is_ascii_digit()
+            && self.mcp.port_text.len() < 5
+        {
+            self.mcp.port_text.push(ch);
+        }
+        // egui's `DragValue::range(1..=65535)` clamps a typed value; 0 stays "the default".
+        let value = self.mcp.port_text.trim().parse::<u32>().unwrap_or(0);
+        let port = u16::try_from(value).unwrap_or(u16::MAX);
+        if value > u32::from(u16::MAX) {
+            // Show the clamped port instead of leaving a number the server cannot bind.
+            self.mcp.port_text = port.to_string();
+        }
+        self.mcp.settings.port = port;
+        self.mark_settings_dirty(cx);
+    }
+
+    /// Pick the transport the printed client entry describes (the host itself is always HTTP;
+    /// the choice only decides what an stdio client is told to run).
+    pub fn mcp_set_transport(&mut self, transport: crate::mcp::Transport, cx: &mut Context<Self>) {
+        if self.mcp.settings.transport == transport {
+            return;
+        }
+        self.mcp.settings.transport = transport;
+        self.mark_settings_dirty(cx);
+    }
+
+    /// "Start with ReCraft" (the next launch, like egui's checkbox).
+    pub fn mcp_set_auto_start(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.mcp.settings.auto_start == on {
+            return;
+        }
+        self.mcp.settings.auto_start = on;
+        self.mark_settings_dirty(cx);
+    }
+
+    /// Allow the journaled write tools. Takes effect on the next start, because the running
+    /// server read the switch when its state was built.
+    pub fn mcp_set_write(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.mcp.settings.write == on {
+            return;
+        }
+        self.mcp.settings.write = on;
+        self.push_log("MCP 写工具开关已更新（下次启动生效）".to_owned());
+        self.mark_settings_dirty(cx);
+    }
+
+    /// Rotate the bearer token. A running server keeps the token it started with; say so
+    /// instead of letting the pane imply the old clients still work.
+    pub fn mcp_new_token(&mut self, cx: &mut Context<Self>) {
+        self.mcp.settings.token = crate::mcp::new_token();
+        if self.mcp.running {
+            self.mcp.status = "令牌已更换；重启服务器后客户端才会用上新的令牌。".to_owned();
+        }
+        self.push_log("MCP 令牌已更换".to_owned());
+        self.mark_settings_dirty(cx);
+    }
+
+    /// The `opencode.json` entry for the pane's current settings (client order preserved).
+    pub fn mcp_config_json(&self) -> String {
+        self.mcp.settings.config_json(&crate::mcp::cli_path())
+    }
+
+    /// The `opencode mcp add …` command that writes the same entry.
+    pub fn mcp_opencode_command(&self) -> String {
+        self.mcp.settings.opencode_command(&crate::mcp::cli_path())
+    }
+
+    /// Write a persisted-setting change: the shell flushes `gpui-state.json` next frame.
+    fn mark_settings_dirty(&mut self, cx: &mut Context<Self>) {
+        self.settings_dirty = true;
+        cx.notify();
+    }
+
+    /// Move the MCP panel state (including a running accept loop) into a caller that will hand
+    /// it to a replacement workspace. The panel is installation-wide, exactly like egui's: it
+    /// survives switching projects, so the old workspace must not take the server down with it.
+    pub fn take_mcp(&mut self, cx: &mut Context<Self>) -> McpState {
+        let fresh = McpState::new(cx, self.mcp.settings.clone());
+        std::mem::replace(&mut self.mcp, fresh)
+    }
+
+    /// Adopt the MCP state carried over by [`Workspace::take_mcp`].
+    pub fn adopt_mcp(&mut self, state: McpState, cx: &mut Context<Self>) {
+        self.mcp = state;
+        // The carried settings may include edits that were not flushed yet.
+        self.settings_dirty = true;
+        cx.notify();
     }
 
     /// Send the AI input to the agent worker (single-turn; history resets each ask).
@@ -1668,6 +1825,29 @@ mod tests {
         record_history(&mut history, &mut ix, Address(0x9000));
         assert_eq!(history.len(), 3);
     }
+    #[gpui_kit::test]
+    fn switching_projects_carries_the_mcp_panel_state(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let old = cx.update(|cx| cx.new(Workspace::demo));
+        old.update(cx, |workspace, _| {
+            workspace.mcp.settings.write = true;
+            workspace.mcp.settings.standard_port = false;
+            workspace.mcp.settings.port = 9002;
+            workspace.mcp.port_text = "9002".to_owned();
+        });
+        let carried = old.update(cx, |workspace, cx| workspace.take_mcp(cx));
+        let new = cx.update(|cx| cx.new(Workspace::demo));
+        new.update(cx, |workspace, cx| workspace.adopt_mcp(carried, cx));
+        cx.update(|cx| {
+            let state = new.read(cx);
+            assert!(state.mcp.settings.write);
+            assert_eq!(state.mcp.settings.effective_port(), 9002);
+            assert_eq!(state.mcp.port_text, "9002");
+            // The carried edits reach `gpui-state.json` through the shell's next flush.
+            assert!(state.settings_dirty);
+        });
+    }
+
     #[gpui_kit::test]
     fn list_filter_narrows_rows_and_clears(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);

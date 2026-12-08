@@ -7946,9 +7946,10 @@ impl ReCraftApp {
 
         ui.add_space(8.0);
         ui.strong(self.t("ui_mcp_section_tools"));
-        let tools = recraft_mcp::catalog(self.mcp.write);
+        let tools = recraft_mcp::catalog_localized(self.mcp.write, self.lang == Lang::Zh);
         egui::Grid::new("mcp_tool_grid")
             .num_columns(2)
+            .striped(true)
             .spacing([12.0, 4.0])
             .show(ui, |ui| {
                 for (name, description) in &tools {

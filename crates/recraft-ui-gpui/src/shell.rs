@@ -5,8 +5,12 @@
 
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelStyle};
 use gpui_kit::prelude::*;
-use gpui_kit::{Context, Entity, IntoElement, Render, TestSupportExt, Window, div, px, rgb};
+use gpui_kit::{
+    AnyWindowHandle, Bounds, Context, Entity, IntoElement, Render, TestSupportExt, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowOptions, div, px, rgb, size,
+};
 
+use crate::mcp_panel::McpPanel;
 use crate::panes::{Pane, PaneView};
 use crate::workspace::Workspace;
 
@@ -40,6 +44,11 @@ pub struct Shell {
     closed: Vec<Pane>,
     /// Cached recent projects (newest first).
     pub recent: Vec<String>,
+    /// The MCP panel's own window (菜单 MCP → MCP 服务器…); `None` while it is closed.
+    mcp_window: Option<AnyWindowHandle>,
+    /// The panel view inside that window. Weak, because closing the window drops the view;
+    /// a failed upgrade is how the shell notices it can open a fresh window.
+    mcp_panel: Option<WeakEntity<McpPanel>>,
     /// Keeps the layout subscription alive for the shell's lifetime.
     _dock_subscription: gpui_kit::Subscription,
 }
@@ -85,6 +94,9 @@ impl Shell {
             Some(path) => cx.new(|cx| Workspace::open(&path, cx)),
             None => cx.new(Workspace::demo),
         };
+        // `随 ReCraft 启动`: the panel's auto-start switch starts the hosted MCP server once
+        // the window exists (egui's `maybe_auto_start_mcp` does the same at launch).
+        workspace.update(cx, |workspace, cx| workspace.maybe_auto_start_mcp(cx));
 
         // The status bar mirrors the listing cursor: repaint only when the row
         // changes, otherwise the observer would request a frame from inside render.
@@ -118,14 +130,15 @@ impl Shell {
         let names = make(Pane::Names, workspace.clone(), cx);
         let segments = make(Pane::Segments, workspace.clone(), cx);
         let output = make(Pane::Output, workspace.clone(), cx);
-        let mcp = make(Pane::Mcp, workspace.clone(), cx);
         let ai = make(Pane::Ai, workspace.clone(), cx);
 
         // IDA-like default workspace: tool column left, documents centre with the
         // output pane underneath, decompiler and hex on the right.
         // ADR-019: the main area mirrors the egui build's tab strip — every content
-        // pane lives there, and only Functions (left), AI/MCP (right) and Output
+        // pane lives there, and only Functions (left), AI (right) and Output
         // (bottom) stay docked at the edges.
+        // The MCP panel is not a dock pane: it lives in its own window (egui opens it
+        // with `egui::Window` too), opened from the MCP menu.
         let xrefs = make(Pane::Xrefs, workspace.clone(), cx);
         let graph_first = std::env::var("RECRAFT_GPUI_GRAPH").is_ok();
         let xrefs_tab = std::env::var("RECRAFT_GPUI_XREFS_TAB").is_ok();
@@ -143,7 +156,7 @@ impl Shell {
         // match `self.panes`, which is what made `select_panel`/`remove_panel` no-ops.
         let mut registry: Vec<Pane> = Pane::all().to_vec();
         registry.push(Pane::Ai);
-        registry.push(Pane::Mcp);
+        crate::mcp_panel::register_launcher(cx, workspace.clone());
         // Both languages are registered: a layout saved in English must reload in
         // English even when the app now starts in Chinese.
         let existing = panes.clone();
@@ -190,11 +203,7 @@ impl Shell {
         // available from the View menu.
         let left = DockLayout::tabs().panel(functions);
         let _ = (&names, &segments);
-        let right = if std::env::var("RECRAFT_GPUI_MCP").is_ok() {
-            DockLayout::tabs().panel(ai).panel(mcp).active_index(1)
-        } else {
-            DockLayout::tabs().panel(ai).panel(mcp)
-        };
+        let right = DockLayout::tabs().panel(ai);
 
         let layout = DockLayout::h_split()
             .child(left, Some(px(380.0)))
@@ -226,6 +235,18 @@ impl Shell {
             },
         );
 
+        // The MCP window belongs to this window: closing the main window closes it too, so
+        // the app never keeps running with only the panel on screen.
+        {
+            let shell = cx.weak_entity();
+            window.on_window_should_close(cx, move |_, cx| {
+                if let Ok(Some(handle)) = shell.read_with(&*cx, |shell, _| shell.mcp_window) {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+                true
+            });
+        }
+
         Self {
             area,
             workspace,
@@ -242,6 +263,8 @@ impl Shell {
             last_cursor_row: String::new(),
             recent: saved_state.recent.clone(),
             persisted: (0.0, 0.0),
+            mcp_window: None,
+            mcp_panel: None,
             _dock_subscription: dock_subscription,
         }
     }
@@ -298,6 +321,7 @@ impl Shell {
                 });
                 self.focus_pane(kind, window, cx);
             }
+            MenuAction::McpWindow => self.open_mcp_window(window, cx),
             MenuAction::McpStart => self
                 .workspace
                 .update(cx, |workspace, cx| workspace.mcp_start(cx)),
@@ -524,9 +548,20 @@ impl Shell {
             Some(path) => cx.new(|cx| Workspace::open(path, cx)),
             None => cx.new(Workspace::demo),
         };
+        // The MCP panel is installation-wide (egui's panel is the same window's server): carry
+        // its state — and a server that is already listening — to the new workspace instead of
+        // leaving the accept loop bound to a workspace nobody can reach any more.
+        let carried = self.workspace.update(cx, |old, cx| old.take_mcp(cx));
+        workspace.update(cx, |new, cx| new.adopt_mcp(carried, cx));
+        // An open MCP window follows the switch: its panel shows the new workspace, and a
+        // server that is already listening keeps doing so.
+        if let Some(panel) = self.mcp_panel.as_ref().and_then(WeakEntity::upgrade) {
+            let workspace = workspace.clone();
+            panel.update(cx, |panel, cx| panel.set_workspace(workspace, cx));
+        }
         let mut registry: Vec<Pane> = Pane::all().to_vec();
         registry.push(Pane::Ai);
-        registry.push(Pane::Mcp);
+        crate::mcp_panel::register_launcher(cx, workspace.clone());
         // Re-register the builders against the new workspace, so a later
         // `DockArea::load` rebuilds panes that share its session.
         for pane in &registry {
@@ -578,6 +613,56 @@ impl Shell {
         cx.notify();
     }
 
+    /// Open the MCP panel's window, or raise the one that is already open.
+    ///
+    /// The panel state lives in the workspace (the server is installation-wide and the MCP
+    /// menu can start it without this window), so the window only has to show it; closing the
+    /// window leaves the server running and the menu entry reopens a fresh one.
+    fn open_mcp_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.mcp_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let lang = workspace.read(cx).lang;
+        // Centred over this window, the way a dialog opens over its owner.
+        let panel_size = size(px(760.0), px(620.0));
+        let centre = window.bounds().center();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: gpui_kit::point(
+                    centre.x - panel_size.width / 2.0,
+                    centre.y - panel_size.height / 2.0,
+                ),
+                size: panel_size,
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some(McpPanel::title(lang).into()),
+                ..Default::default()
+            }),
+            is_resizable: true,
+            window_min_size: Some(size(px(560.0), px(320.0))),
+            ..Default::default()
+        };
+        match gpui_kit::open_window(options, cx, move |_window, cx| {
+            cx.new(|cx| McpPanel::new(workspace.clone(), cx))
+        }) {
+            Ok((handle, panel)) => {
+                self.mcp_window = Some(handle);
+                self.mcp_panel = Some(panel.downgrade());
+            }
+            Err(error) => {
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.push_log(format!("MCP 窗口打开失败：{error}"));
+                    cx.notify();
+                });
+            }
+        }
+    }
+
     /// Write window size, graph zoom, language, last project and the dock tree.
     ///
     /// Skipped for the first frames: the dock measures its slots during the first
@@ -595,6 +680,7 @@ impl Shell {
             theme: Some(crate::theme::theme().code().to_owned()),
             recent: self.recent.clone(),
             dock,
+            mcp: Some(workspace.mcp.settings.clone()),
         });
     }
 }
@@ -610,6 +696,29 @@ impl Render for Shell {
         // the user picks alone.
         if self.frames == 1 && !self.workspace.read(cx).has_session() {
             self.focus_pane(Pane::View, window, cx);
+        }
+
+        // Screenshot hook: open the MCP panel's window on the first frame
+        // (`RECRAFT_GPUI_MCP=1`; pair it with `RECRAFT_GPUI_MCP_SHOT` to capture it).
+        if self.frames == 1 && std::env::var("RECRAFT_GPUI_MCP").is_ok() {
+            let shell = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.open_mcp_window(window, cx))
+                    .ok();
+            });
+        }
+        // The old "MCP" dock tab (kept as a launcher for saved layouts) asks for the same
+        // window. Deferred: opening a window from inside a frame would re-enter the renderer.
+        if self.workspace.read(cx).request_mcp_window {
+            self.workspace
+                .update(cx, |workspace, _| workspace.request_mcp_window = false);
+            let shell = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.open_mcp_window(window, cx))
+                    .ok();
+            });
         }
 
         // Frame pacing log (`RECRAFT_GPUI_FRAME_LOG=1`): the exe has no console, so the
@@ -661,6 +770,16 @@ impl Render for Shell {
             .update(cx, |workspace, cx| workspace.poll_ai(cx));
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_strings_job(cx));
+        // A hosted MCP server that died must stop claiming to listen.
+        self.workspace
+            .update(cx, |workspace, cx| workspace.poll_mcp_server(cx));
+        // Pane edits to persisted settings (MCP transport/port/token/…) land on disk once.
+        // Same frame guard as the size write: the dock has not measured its slots before that.
+        if self.frames >= 3 && self.workspace.read(cx).settings_dirty {
+            self.persist_now(cx);
+            self.workspace
+                .update(cx, |workspace, _| workspace.settings_dirty = false);
+        }
         // Another connection (MCP server, second GUI) may have committed.
         if self.frames % 30 == 0 {
             self.workspace
@@ -735,6 +854,24 @@ impl Render for Shell {
                         let _ = img.save(&path);
                     }
                     Err(e) => println!("shot failed: {e:#}"),
+                }
+                std::process::exit(0);
+            }
+            window.request_animation_frame();
+        }
+        // Same hook for the MCP window (`RECRAFT_GPUI_MCP_SHOT=<png>`), which is a second
+        // window and therefore not what `window` above belongs to.
+        if let Ok(path) = std::env::var("RECRAFT_GPUI_MCP_SHOT") {
+            if self.frames >= 6 {
+                if let Some(handle) = self.mcp_window {
+                    match handle.update(cx, |_, window, _| window.render_to_image()) {
+                        Ok(Ok(img)) => {
+                            println!("mcp shot: {}x{} -> {path}", img.width(), img.height());
+                            let _ = img.save(&path);
+                        }
+                        Ok(Err(error)) => println!("mcp shot failed: {error:#}"),
+                        Err(error) => println!("mcp shot failed: {error:#}"),
+                    }
                 }
                 std::process::exit(0);
             }
@@ -1210,9 +1347,7 @@ fn layout_from_panes(panes: &[(Pane, Entity<PaneView>)]) -> DockLayout {
         DockLayout::tabs().panel(pane(Pane::Output)),
         Some(px(180.0)),
     );
-    let right = DockLayout::tabs()
-        .panel(pane(Pane::Ai))
-        .panel(pane(Pane::Mcp));
+    let right = DockLayout::tabs().panel(pane(Pane::Ai));
     DockLayout::h_split()
         .child(left, Some(px(380.0)))
         .child(center, None)
@@ -1459,14 +1594,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cx.update(|cx| shell.read(cx).open_menu), Some(4));
-        // Every dropdown has at least one item; View lists all panes.
+        // Every dropdown has at least one item; View lists all panes plus the AI sidebar
+        // (the MCP panel is a window now, opened from the MCP menu).
         for index in 0..9 {
             let items = menu_items(index, crate::i18n::Lang::Zh);
             assert!(!items.is_empty(), "menu {index} has no items");
         }
         assert_eq!(
             menu_items(4, crate::i18n::Lang::Zh).len(),
-            crate::panes::Pane::all().len() + 2
+            crate::panes::Pane::all().len() + 1
         );
         // Picking an entry closes the menu and runs the action.
         cx.update_window(handle.into(), |_, window, cx| {
@@ -1481,6 +1617,28 @@ mod tests {
         assert_eq!(open, None, "the menu closes after a pick");
         assert!(focused.is_some(), "a pane should be focused");
     }
+
+    #[gpui_kit::test]
+    fn the_mcp_window_opens_once_and_raises_the_same_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let handle: gpui_kit::AnyWindowHandle = handle.into();
+        let before = cx.update(|cx| cx.windows().len());
+        cx.update_window(handle, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.open_mcp_window(window, cx));
+        })
+        .unwrap();
+        let opened = cx.update(|cx| cx.windows().len());
+        assert_eq!(opened, before + 1, "the panel opens in its own window");
+        assert!(cx.update(|cx| shell.read(cx).mcp_window.is_some()));
+        // The menu entry raises the window that is already open instead of stacking another.
+        cx.update_window(handle, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.open_mcp_window(window, cx));
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| cx.windows().len()), opened);
+    }
+
     #[gpui_kit::test]
     fn recent_menu_toggles_and_lists_entries(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -1683,7 +1841,6 @@ mod tests {
             Pane::Functions,
             Pane::Output,
             Pane::Ai,
-            Pane::Mcp,
         ] {
             names.push(pane.title(crate::i18n::Lang::Zh));
         }
@@ -1749,6 +1906,7 @@ pub enum MenuAction {
     Back,
     Forward,
     Filter(Pane),
+    McpWindow,
     McpStart,
     McpStop,
     Theme,
@@ -1824,6 +1982,10 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
         ],
         7 => vec![
             (
+                pick(lang, "MCP 服务器…", "MCP server…").to_owned(),
+                MenuAction::McpWindow,
+            ),
+            (
                 pick(lang, "启动 MCP 服务器", "Start MCP server").to_owned(),
                 MenuAction::McpStart,
             ),
@@ -1845,7 +2007,6 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
         4 => {
             let mut panes: Vec<Pane> = Pane::all().to_vec();
             panes.push(Pane::Ai);
-            panes.push(Pane::Mcp);
             panes
                 .into_iter()
                 .map(|kind| (kind.title(lang).to_owned(), MenuAction::Focus(kind)))

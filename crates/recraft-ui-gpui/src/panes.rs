@@ -10,10 +10,11 @@
 use std::sync::Arc;
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    MouseButton, Render, TestSupportExt, Window, div, px, rgb, uniform_list,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    IntoElement, MouseButton, Render, TestSupportExt, Window, div, px, rgb, uniform_list,
 };
 
 use crate::workspace::{StringRow, Workspace};
@@ -32,7 +33,6 @@ pub enum Pane {
     Structs,
     GraphOverview,
     Xrefs,
-    Mcp,
     Ai,
     Output,
 }
@@ -75,7 +75,6 @@ impl Pane {
             Pane::Structs => "pane_structs",
             Pane::GraphOverview => "pane_graph_overview",
             Pane::Xrefs => "pane_xrefs",
-            Pane::Mcp => "pane_mcp",
             Pane::Ai => "pane_ai",
             Pane::Output => "pane_output",
         }
@@ -96,7 +95,6 @@ impl Pane {
             Pane::Structs => pick(lang, "本地类型", "Local types"),
             Pane::GraphOverview => pick(lang, "图形概览", "Graph"),
             Pane::Xrefs => pick(lang, "交叉", "Xrefs"),
-            Pane::Mcp => pick(lang, "MCP", "MCP"),
             Pane::Ai => pick(lang, "AI 助手", "AI"),
             Pane::Output => pick(lang, "输出", "Output"),
         }
@@ -660,11 +658,6 @@ impl Render for PaneView {
                 }
             }
             Pane::Ai => ai_pane(&workspace.ai, self.workspace.clone()),
-            Pane::Mcp => mcp_pane(
-                &workspace.mcp,
-                workspace.mcp_snippet(),
-                self.workspace.clone(),
-            ),
             Pane::GraphOverview => crate::graph::pane(
                 &workspace.graph,
                 &workspace.graph_view,
@@ -1170,110 +1163,647 @@ fn text_pane(
         .into_any_element()
 }
 
-/// The MCP panel: start/stop the GUI-hosted server and show the client config.
-fn mcp_pane(
-    state: &crate::workspace::McpState,
-    snippet: String,
-    workspace: Entity<Workspace>,
+/// A flat chip in the MCP panel, in the same style as the AI pane's toolbar.
+fn mcp_button(
+    id: &'static str,
+    label: String,
+    enabled: bool,
+    primary: bool,
+    on_click: impl Fn(&mut gpui_kit::App) + 'static,
 ) -> AnyElement {
-    let running = state.running;
-    let start_ws = workspace.clone();
-    let stop_ws = workspace.clone();
-    let line = |label: &'static str, value: String| {
-        div()
-            .flex()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(56.0))
-                    .text_color(rgb(crate::theme::muted()))
-                    .child(label),
-            )
-            .child(div().text_color(rgb(0xd4d4d4)).child(value))
+    let fg = if !enabled {
+        crate::theme::muted()
+    } else if primary {
+        crate::theme::surface_1()
+    } else {
+        crate::theme::text()
     };
     div()
-        .size_full()
-        .min_w_0()
-        .overflow_hidden()
-        .p_3()
+        .id(id)
+        .test_support()
+        .px_2()
+        .h(px(22.0))
         .flex()
-        .flex_col()
-        .gap_2()
-        .text_size(px(12.0))
-        .child(line("状态", state.status.clone()))
-        .child(line("监听", state.bind.clone()))
-        .child(line(
-            "令牌",
-            if state.token.is_empty() {
-                "（启动后生成）".to_owned()
-            } else {
-                state.token.clone()
-            },
-        ))
+        .items_center()
+        .rounded_sm()
+        .text_size(px(11.0))
+        .bg(rgb(if primary && enabled {
+            crate::theme::accent()
+        } else {
+            crate::theme::surface_2()
+        }))
+        .text_color(rgb(fg))
+        .when(enabled, move |this| {
+            this.cursor_pointer()
+                .on_click(move |_e, _w, cx| on_click(cx))
+        })
+        .child(label)
+        .into_any_element()
+}
+
+/// `☑` / `☐` toggle row (the egui panel's checkbox), clickable as a whole line.
+fn mcp_toggle(
+    id: &'static str,
+    label: String,
+    checked: bool,
+    on_click: impl Fn(&mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_1()
+        .cursor_pointer()
+        .text_color(rgb(crate::theme::text()))
         .child(
             div()
+                .w(px(14.0))
+                .text_color(rgb(if checked {
+                    crate::theme::accent()
+                } else {
+                    crate::theme::muted()
+                }))
+                .child(if checked { "☑" } else { "☐" }),
+        )
+        .child(label)
+        .on_click(move |_e, _w, cx| on_click(cx))
+        .into_any_element()
+}
+
+/// `◉` / `○` transport radio (the egui panel's `radio_value`).
+fn mcp_radio(
+    id: &'static str,
+    label: String,
+    selected: bool,
+    on_click: impl Fn(&mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .test_support()
+        .flex()
+        .items_center()
+        .gap_1()
+        .cursor_pointer()
+        .text_color(rgb(if selected {
+            crate::theme::accent()
+        } else {
+            crate::theme::text()
+        }))
+        .child(if selected { "◉" } else { "○" })
+        .child(label)
+        .on_click(move |_e, _w, cx| on_click(cx))
+        .into_any_element()
+}
+
+/// A verbatim block: the client entry and the `opencode mcp add` command.
+fn mcp_code_block(text: String) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .bg(rgb(crate::theme::surface_1()))
+        .border_1()
+        .border_color(rgb(crate::theme::border()))
+        .rounded_sm()
+        .p_2()
+        .font_family("Consolas")
+        .text_size(px(10.5))
+        .text_color(rgb(crate::theme::text()))
+        .child(text)
+        .into_any_element()
+}
+
+/// A section heading (egui's `ui.strong`).
+fn mcp_section(title: String) -> AnyElement {
+    div()
+        .pt_1()
+        .font_weight(gpui_kit::FontWeight::BOLD)
+        .text_color(rgb(crate::theme::text()))
+        .child(title)
+        .into_any_element()
+}
+
+/// The port field: editable digits only while the standard port is unpinned.
+fn mcp_port_field(
+    focus: FocusHandle,
+    value: String,
+    editable: bool,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
+    let keys = workspace.clone();
+    div()
+        .id("mcp-port")
+        .test_support()
+        .w(px(64.0))
+        .h(px(22.0))
+        .px_2()
+        .flex()
+        .items_center()
+        .rounded_sm()
+        .font_family("Consolas")
+        .bg(rgb(if editable {
+            crate::theme::surface_2()
+        } else {
+            crate::theme::surface_1()
+        }))
+        .border_1()
+        .border_color(rgb(if editable {
+            crate::theme::border_strong()
+        } else {
+            crate::theme::border()
+        }))
+        .text_color(rgb(if editable {
+            crate::theme::text()
+        } else {
+            crate::theme::muted()
+        }))
+        .track_focus(&focus)
+        .when(editable, move |this| {
+            this.cursor_text()
+                .on_mouse_down(gpui_kit::MouseButton::Left, move |_e, window, cx| {
+                    window.focus(&focus, cx);
+                })
+                .on_key_down(
+                    move |event: &gpui_kit::KeyDownEvent, _w, cx: &mut gpui_kit::App| match event
+                        .keystroke
+                        .key
+                        .as_str()
+                    {
+                        "backspace" => {
+                            keys.update(cx, |workspace, cx| {
+                                workspace.mcp_edit_port(None, true, cx);
+                            });
+                        }
+                        "enter" | "escape" | "tab" => {}
+                        _ => {
+                            let typed = event
+                                .keystroke
+                                .key_char
+                                .as_deref()
+                                .and_then(|text| text.chars().next());
+                            if let Some(ch) = typed {
+                                keys.update(cx, |workspace, cx| {
+                                    workspace.mcp_edit_port(Some(ch), false, cx);
+                                });
+                            }
+                        }
+                    },
+                )
+        })
+        .child(value)
+        .into_any_element()
+}
+
+/// The MCP panel, aligned with the egui panel's `mcp_panel_ui`: the hosted server, the
+/// OpenCode client entry and the tool catalog. It is rendered by [`crate::mcp_panel::McpPanel`],
+/// which lives in its own window (egui opens the same panel with `egui::Window`).
+pub(crate) fn mcp_panel_body(
+    state: &crate::workspace::McpState,
+    snippet: String,
+    command: String,
+    lang: crate::i18n::Lang,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
+    use crate::mcp::Transport;
+
+    let t = |zh: &'static str, en: &'static str| crate::i18n::pick(lang, zh, en);
+    let settings = &state.settings;
+    let running = state.running;
+    let pinned = settings.standard_port;
+    let hint = |text: String| {
+        div()
+            .text_size(px(10.5))
+            .text_color(rgb(crate::theme::muted()))
+            .child(text)
+            .into_any_element()
+    };
+
+    // --- 服务器 -------------------------------------------------------------
+    let start_ws = workspace.clone();
+    let stop_ws = workspace.clone();
+    let start_stop = if running {
+        mcp_button(
+            "mcp-stop",
+            t("停止服务器", "Stop server").to_owned(),
+            true,
+            false,
+            move |cx| stop_ws.update(cx, |workspace, cx| workspace.mcp_stop(cx)),
+        )
+    } else {
+        mcp_button(
+            "mcp-start",
+            t("启动服务器", "Start server").to_owned(),
+            true,
+            true,
+            move |cx| start_ws.update(cx, |workspace, cx| workspace.mcp_start(cx)),
+        )
+    };
+    let status = if running {
+        format!("{} {}", t("正在运行：", "Running:"), state.endpoint)
+    } else {
+        state.status.clone()
+    };
+    // A running server still has something to say (the token was rotated, …): its status
+    // field then carries a warning instead of the "listening on" line printed at start.
+    let status_note = (running && state.status != format!("正在监听 {}", state.endpoint))
+        .then(|| state.status.clone());
+
+    let standard_ws = workspace.clone();
+    let standard_toggle = mcp_toggle(
+        "mcp-standard-port",
+        t("使用标准端口", "Use the standard port").to_owned(),
+        pinned,
+        move |cx| {
+            standard_ws.update(cx, |workspace, cx| {
+                workspace.mcp_set_standard_port(!pinned, cx);
+            })
+        },
+    );
+    let auto_ws = workspace.clone();
+    let auto_start = settings.auto_start;
+    let auto_toggle = mcp_toggle(
+        "mcp-auto-start",
+        t("随 ReCraft 启动", "Start with ReCraft").to_owned(),
+        auto_start,
+        move |cx| {
+            auto_ws.update(cx, |workspace, cx| {
+                workspace.mcp_set_auto_start(!auto_start, cx);
+            })
+        },
+    );
+    let port_value = if pinned {
+        settings.effective_port().to_string()
+    } else {
+        state.port_text.clone()
+    };
+    let port_row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            div()
+                .w(px(52.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(t("端口", "Port")),
+        )
+        .child(mcp_port_field(
+            state.port_focus.clone(),
+            port_value,
+            !pinned,
+            workspace.clone(),
+        ))
+        .child(standard_toggle)
+        .child(auto_toggle);
+
+    let copy_token = settings.token.clone();
+    let token_value = settings.token.clone();
+    let copy_token_ws = workspace.clone();
+    let copy_token_button = mcp_button(
+        "mcp-copy-token",
+        t("复制", "Copy").to_owned(),
+        true,
+        false,
+        move |cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_token.clone()));
+            copy_token_ws.update(cx, |workspace, cx| {
+                workspace.push_log("已复制 MCP 令牌".to_owned());
+                cx.notify();
+            });
+        },
+    );
+    let new_token_ws = workspace.clone();
+    let new_token_button = mcp_button(
+        "mcp-new-token",
+        t("重新生成", "New token").to_owned(),
+        true,
+        false,
+        move |cx| new_token_ws.update(cx, |workspace, cx| workspace.mcp_new_token(cx)),
+    );
+
+    let write_on = settings.write;
+    let write_ws = workspace.clone();
+    let write_toggle = mcp_toggle(
+        "mcp-write",
+        t("允许写工具（可撤销）", "Allow write tools (undoable)").to_owned(),
+        write_on,
+        move |cx| {
+            write_ws.update(cx, |workspace, cx| {
+                workspace.mcp_set_write(!write_on, cx);
+            })
+        },
+    );
+
+    // --- OpenCode 配置 ------------------------------------------------------
+    let http_ws = workspace.clone();
+    let http_radio = mcp_radio(
+        "mcp-transport-http",
+        t("本地 HTTP", "Local HTTP").to_owned(),
+        settings.transport == Transport::Http,
+        move |cx| {
+            http_ws.update(cx, |workspace, cx| {
+                workspace.mcp_set_transport(Transport::Http, cx);
+            })
+        },
+    );
+    let stdio_ws = workspace.clone();
+    let stdio_radio = mcp_radio(
+        "mcp-transport-stdio",
+        t("标准输入/输出", "Standard input/output").to_owned(),
+        settings.transport == Transport::Stdio,
+        move |cx| {
+            stdio_ws.update(cx, |workspace, cx| {
+                workspace.mcp_set_transport(Transport::Stdio, cx);
+            })
+        },
+    );
+    let copy_snippet = snippet.clone();
+    let copy_snippet_ws = workspace.clone();
+    let copy_snippet_button = mcp_button(
+        "mcp-copy-config",
+        t("复制", "Copy").to_owned(),
+        true,
+        false,
+        move |cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_snippet.clone()));
+            copy_snippet_ws.update(cx, |workspace, cx| {
+                workspace.push_log("已复制 OpenCode 配置".to_owned());
+                cx.notify();
+            });
+        },
+    );
+    let save_ws = workspace.clone();
+    let save_text = snippet.clone();
+    let save_button = mcp_button(
+        "mcp-save-config",
+        t("保存…", "Save…").to_owned(),
+        true,
+        false,
+        move |cx| {
+            // The native dialog blocks its thread, so it runs off the UI thread like the
+            // shell's open/import pickers.
+            let dialog = cx.background_executor().spawn(async move {
+                rfd::FileDialog::new()
+                    .set_file_name("opencode.json")
+                    .add_filter("JSON", &["json"])
+                    .save_file()
+            });
+            let workspace = save_ws.clone();
+            let text = save_text.clone();
+            cx.spawn(async move |cx| {
+                let Some(path) = dialog.await else {
+                    return;
+                };
+                let result = std::fs::write(&path, text);
+                cx.update(|cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        match result {
+                            Ok(()) => workspace.push_log(format!("已保存：{}", path.display())),
+                            Err(error) => workspace.push_log(format!("保存失败：{error}")),
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+            .detach();
+        },
+    );
+    let copy_command = command.clone();
+    let copy_command_ws = workspace.clone();
+    let copy_command_button = mcp_button(
+        "mcp-copy-command",
+        t("复制命令", "Copy command").to_owned(),
+        true,
+        false,
+        move |cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(copy_command.clone()));
+            copy_command_ws.update(cx, |workspace, cx| {
+                workspace.push_log("已复制 opencode mcp add 命令".to_owned());
+                cx.notify();
+            });
+        },
+    );
+    let endpoint_line = match settings.transport {
+        Transport::Http => format!(
+            "{} {}",
+            t("把 JSON-RPC 发送到", "POST JSON-RPC to"),
+            settings.endpoint()
+        ),
+        Transport::Stdio => format!(
+            "{} {}",
+            t("客户端运行", "The client runs"),
+            settings.stdio_invocation(&crate::mcp::cli_path())
+        ),
+    };
+
+    // --- 工具 ---------------------------------------------------------------
+    let tools = recraft_mcp::catalog_localized(write_on, lang == crate::i18n::Lang::Zh);
+    // A short description wraps to two or three lines, so plain rows run together; IDA's
+    // lists separate them with an alternating row band. The card's border and the stripe
+    // together make each tool a visible block without adding another scrollbar.
+    let mut tool_rows = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(crate::theme::border()))
+        .overflow_hidden()
+        .bg(rgb(crate::theme::surface_2()));
+    for (index, (name, description)) in tools.iter().enumerate() {
+        tool_rows = tool_rows.child(
+            div()
+                .id(("mcp-tool", index))
+                .test_support()
+                .w_full()
                 .flex()
-                .gap_2()
+                .gap_3()
+                .px_2()
+                .py_1()
+                .bg(rgb(if index % 2 == 1 {
+                    crate::theme::surface_1()
+                } else {
+                    crate::theme::surface_2()
+                }))
+                // A hairline keeps the boundary visible in the dark palette too, where the
+                // two band greys are closer together than in the light one.
+                .when(index + 1 < tools.len(), |this| {
+                    this.border_b_1().border_color(rgb(crate::theme::border()))
+                })
                 .child(
                     div()
-                        .px_3()
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .rounded_sm()
-                        .bg(rgb(if running { 0x1a1e24 } else { 0x1f6f7a }))
-                        .text_color(rgb(if running { 0x5a6472 } else { 0xe4e7eb }))
-                        .cursor_pointer()
-                        .id("mcp-start")
-                        .when(!running, |this| {
-                            this.on_click(move |_, _window, cx| {
-                                start_ws.update(cx, |workspace, cx| workspace.mcp_start(cx));
-                            })
-                        })
-                        .child("启动服务器"),
+                        .w(px(136.0))
+                        .flex_shrink_0()
+                        .font_family("Consolas")
+                        .text_color(rgb(crate::theme::listing().name))
+                        .child(name.clone()),
                 )
                 .child(
                     div()
-                        .px_3()
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .rounded_sm()
-                        .bg(rgb(if running { 0x7a3a3a } else { 0x1a1e24 }))
-                        .text_color(rgb(if running { 0xe4e7eb } else { 0x5a6472 }))
-                        .cursor_pointer()
-                        .id("mcp-stop")
-                        .when(running, |this| {
-                            this.on_click(move |_, _window, cx| {
-                                stop_ws.update(cx, |workspace, cx| workspace.mcp_stop(cx));
-                            })
-                        })
-                        .child("停止服务器"),
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(description.clone()),
+                ),
+        );
+    }
+    let tool_count = format!(
+        "{} {}",
+        tools.len(),
+        t(
+            "个工具。每个工具都可以用 instance 参数选择已打开的项目。",
+            "tools. Every tool accepts an instance argument to pick an open project."
+        )
+    );
+
+    let body = div()
+        .id("mcp-scroll")
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .text_size(px(11.5))
+        .text_color(rgb(crate::theme::text()))
+        .child(
+            div()
+                .id("mcp-protocol")
+                .cursor_pointer()
+                .text_color(rgb(crate::theme::accent()))
+                .child(t(
+                    "模型上下文协议（modelcontextprotocol.io）",
+                    "Model Context Protocol (modelcontextprotocol.io)",
+                ))
+                .on_click(|_e, _w, cx: &mut gpui_kit::App| {
+                    cx.open_url("https://modelcontextprotocol.io");
+                }),
+        )
+        .child(hint(t(
+            "整个安装只配置一次。它不绑定任何项目或程序：客户端请求时，服务器会打开任意程序。",
+            "One setup for the whole installation. It is not tied to a project or a program: the server opens any program when a client asks for it.",
+        )
+        .to_owned()))
+        .child(hint(t(
+            "配置按用户保存一次，并且从不包含程序路径。",
+            "The configuration is stored once per user and never contains a program path.",
+        )
+        .to_owned()))
+        .child(mcp_section(t("服务器", "Server").to_owned()))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(start_stop)
+                .child(div().text_color(rgb(crate::theme::muted())).child(status)),
+        )
+        .when(status_note.is_some(), |this| {
+            this.child(hint(status_note.clone().unwrap_or_default()))
+        })
+        .child(port_row)
+        .child(hint(t(
+            "勾选时固定使用标准端口并禁用输入框；取消勾选即可自行输入（0 等同于空着不填）。",
+            "On pins the standard port and disables the field; off lets the port be typed (0 is the same as an empty field).",
+        )
+        .to_owned()))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(52.0))
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(t("令牌", "Token")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family("Consolas")
+                        .text_size(px(10.5))
+                        .child(token_value),
                 ),
         )
         .child(
             div()
-                .text_color(rgb(crate::theme::muted()))
-                .child("客户端配置（opencode.json 的 mcp.servers.recraft）："),
+                .flex()
+                .gap_2()
+                .child(copy_token_button)
+                .child(new_token_button),
         )
+        .child(hint(t(
+            "HTTP 客户端用 Authorization: Bearer … 携带此令牌。",
+            "HTTP clients send this token as Authorization: Bearer …",
+        )
+        .to_owned()))
+        .child(write_toggle)
+        .child(hint(t(
+            "默认关闭，服务器只读。打开后还会注册 rename/set_comment/… 等写工具，改动走与本窗口相同的命令总线、可以撤销；下次启动生效。",
+            "Off by default, the server is read-only. On also registers rename/set_comment/…, whose edits go through the same command bus as this window and can be undone; it takes effect on the next start.",
+        )
+        .to_owned()))
+        .when(running, |this| {
+            this.child(hint(format!(
+                "{} {}",
+                t("正在监听", "Listening on"),
+                state.endpoint
+            )))
+        })
+        .child(mcp_section(t("OpenCode 配置", "OpenCode configuration").to_owned()))
+        .child(hint(t(
+            "把下面的内容放进项目的 opencode.json，或全局的 ~/.config/opencode/opencode.json。OpenCode V2 从 mcp.servers 下读取服务器。",
+            "Paste this into a project's opencode.json, or the global ~/.config/opencode/opencode.json. OpenCode V2 reads servers under mcp.servers.",
+        )
+        .to_owned()))
+        .child(hint(t(
+            "OpenCode 会在文件变化时重新加载，不需要重启。",
+            "OpenCode reloads the file when it changes; no restart is needed.",
+        )
+        .to_owned()))
         .child(
             div()
-                .bg(rgb(crate::theme::surface_1()))
-                .border_1()
-                .border_color(rgb(crate::theme::border()))
-                .rounded_sm()
-                .p_2()
-                .font_family("Consolas")
-                .text_size(px(10.5))
-                .text_color(rgb(0xd4d4d4))
-                .child(snippet),
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(http_radio)
+                .child(stdio_radio),
         )
+        .child(mcp_code_block(snippet))
         .child(
             div()
-                .text_size(px(11.0))
-                .text_color(rgb(crate::theme::muted()))
-                .child("默认只读工具；可撤销的写工具留在 CLI 的 --write 开关后面。"),
+                .flex()
+                .gap_2()
+                .child(copy_snippet_button)
+                .child(save_button),
         )
+        .child(hint(t(
+            "也可以让 OpenCode 自己写入这一项：",
+            "Or let OpenCode write the entry:",
+        )
+        .to_owned()))
+        .child(mcp_code_block(command))
+        .child(div().flex().gap_2().child(copy_command_button))
+        .child(hint(endpoint_line))
+        .child(hint(t(
+            "任何 MCP 客户端都可以读取函数、反汇编、伪代码、字符串、交叉引用和字节。服务器默认只读（打开写工具后才可改写），从不运行被分析的程序。",
+            "Any MCP client can read functions, disassembly, pseudo-code, strings, cross references and bytes. The server is read-only unless write tools are enabled, and never runs the program.",
+        )
+        .to_owned()))
+        .child(mcp_section(t("工具", "Tools").to_owned()))
+        .child(tool_rows)
+        .child(hint(tool_count))
+        // The component library's scroll area: it owns the wheel handling and the
+        // overlay scrollbar (a bare `overflow_y_scroll` div has neither).
+        .overflow_y_scrollbar();
+    div()
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .child(body)
         .into_any_element()
 }
 
@@ -1517,7 +2047,7 @@ mod tests {
         let mut zh = HashSet::new();
         let mut en = HashSet::new();
         let mut keys = HashSet::new();
-        for pane in Pane::all().iter().copied().chain([Pane::Ai, Pane::Mcp]) {
+        for pane in Pane::all().iter().copied().chain([Pane::Ai]) {
             assert!(
                 zh.insert(pane.title(crate::i18n::Lang::Zh)),
                 "duplicate zh name"

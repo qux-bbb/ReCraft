@@ -11,6 +11,8 @@
 mod disasm;
 mod graph;
 mod i18n;
+mod mcp;
+mod mcp_panel;
 mod panes;
 mod persist;
 mod pseudo;
