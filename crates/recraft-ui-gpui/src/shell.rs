@@ -299,6 +299,10 @@ impl Shell {
             }
             MenuAction::XrefsTo => {
                 let disasm = self.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| view.run_palette(3, cx));
+            }
+            MenuAction::XrefsFrom => {
+                let disasm = self.workspace.read(cx).disasm.clone();
                 disasm.update(cx, |view, cx| view.run_palette(4, cx));
             }
             MenuAction::Goto => {
@@ -1618,6 +1622,77 @@ mod tests {
         assert!(focused.is_some(), "a pane should be focused");
     }
 
+    #[test]
+    fn xrefs_sit_in_the_jump_menu_and_help_keeps_only_about() {
+        // IDA lists both directions in its Jump menu and leaves Help for About; the
+        // gpui bar had the `to` item filed under Help, which this pins down.
+        let jump: Vec<MenuAction> = menu_items(2, crate::i18n::Lang::Zh)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
+        assert_eq!(
+            jump.first(),
+            Some(&MenuAction::Goto),
+            "jump order: {jump:?}"
+        );
+        assert!(
+            jump.contains(&MenuAction::XrefsTo),
+            "`xrefs to` belongs to the Jump menu: {jump:?}"
+        );
+        assert!(
+            jump.contains(&MenuAction::XrefsFrom),
+            "`xrefs from` belongs to the Jump menu: {jump:?}"
+        );
+        let help: Vec<MenuAction> = menu_items(8, crate::i18n::Lang::Zh)
+            .into_iter()
+            .map(|(_, action)| action)
+            .collect();
+        assert_eq!(
+            help,
+            vec![MenuAction::About],
+            "Help holds About only: {help:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_jump_menu_xrefs_items_query_the_cursor_address(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/w3-notepad.rcraft");
+        let (handle, shell) = open_shell_with(cx, Some(path));
+        cx.update(|cx| cx.background_executor().run_until_parked());
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let cursor = cx.update(|cx| {
+            shell
+                .read(cx)
+                .workspace
+                .read(cx)
+                .disasm
+                .read(cx)
+                .cursor_addr()
+        });
+        assert!(cursor.is_some(), "the listing needs a cursor address");
+        // `交叉引用` must run the `to` query and `引用出去` the `from` one: the menu used
+        // to point both ends at the same palette index.
+        for (action, label) in [
+            (MenuAction::XrefsTo, "交叉引用"),
+            (MenuAction::XrefsFrom, "引用出去"),
+        ] {
+            cx.update_window(handle.into(), |_, window, cx| {
+                shell.update(cx, |shell, cx| shell.run_menu_action(action, window, cx));
+            })
+            .unwrap();
+            cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            let title = cx.update(|cx| shell.read(cx).workspace.read(cx).xrefs_title.clone());
+            assert!(
+                title.starts_with(label),
+                "menu {action:?} should ask `{label}`, got {title:?}"
+            );
+        }
+    }
+
     #[gpui_kit::test]
     fn the_mcp_window_opens_once_and_raises_the_same_window(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -1902,6 +1977,7 @@ pub enum MenuAction {
     Rename,
     Comment,
     XrefsTo,
+    XrefsFrom,
     Goto,
     Back,
     Forward,
@@ -1918,7 +1994,7 @@ pub enum MenuAction {
     About,
 }
 
-/// Items of the `index`-th menu-bar dropdown (0 文件 … 5 帮助).
+/// Items of the `index`-th menu-bar dropdown (0 文件 … 8 帮助, see [`crate::i18n::menus`]).
 pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAction)> {
     let pick = crate::i18n::pick;
     match index {
@@ -1958,6 +2034,14 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
                 MenuAction::Goto,
             ),
             (
+                pick(lang, "交叉引用  X", "Xrefs to  X").to_owned(),
+                MenuAction::XrefsTo,
+            ),
+            (
+                pick(lang, "引用出去  Ctrl+J", "Xrefs from  Ctrl+J").to_owned(),
+                MenuAction::XrefsFrom,
+            ),
+            (
                 pick(lang, "后退  Esc", "Back  Esc").to_owned(),
                 MenuAction::Back,
             ),
@@ -1994,16 +2078,10 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
                 MenuAction::McpStop,
             ),
         ],
-        8 => vec![
-            (
-                pick(lang, "交叉引用（X）", "Xrefs to (X)").to_owned(),
-                MenuAction::XrefsTo,
-            ),
-            (
-                pick(lang, "关于 gpui 预览", "About the gpui preview").to_owned(),
-                MenuAction::About,
-            ),
-        ],
+        8 => vec![(
+            pick(lang, "关于 gpui 预览", "About the gpui preview").to_owned(),
+            MenuAction::About,
+        )],
         4 => {
             let mut panes: Vec<Pane> = Pane::all().to_vec();
             panes.push(Pane::Ai);
