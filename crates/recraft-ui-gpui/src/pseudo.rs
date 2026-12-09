@@ -85,10 +85,16 @@ pub struct PseudoView {
     /// Open quick-input bar: `(address, text)`.
     prompt: Option<PromptState>,
     pending: Vec<Command>,
+    /// Shared language cell (0 = zh, 1 = en): the title fallback and the prompt
+    /// labels follow a switch on the next frame.
+    lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 impl PseudoView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             rows: std::sync::Arc::new(Vec::new()),
             title: String::new(),
@@ -97,6 +103,7 @@ impl PseudoView {
             scroll: UniformListScrollHandle::new(),
             prompt: None,
             pending: Vec::new(),
+            lang_cell,
         }
     }
 
@@ -154,6 +161,7 @@ impl PseudoView {
 
 impl Render for PseudoView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = crate::i18n::lang_of(&self.lang_cell);
         let rows = self.rows.clone();
         let count = rows.len();
         let cursor = self.cursor;
@@ -312,7 +320,7 @@ impl Render for PseudoView {
                     .text_size(px(11.0))
                     .text_color(rgb(crate::theme::muted()))
                     .child(if self.title.is_empty() {
-                        "伪代码".to_owned()
+                        crate::i18n::pick_owned(lang, "伪代码".to_owned(), "Pseudo-code".to_owned())
                     } else {
                         self.title.clone()
                     }),
@@ -320,32 +328,41 @@ impl Render for PseudoView {
 
         if let Some(prompt) = &self.prompt {
             let label = match prompt.kind {
-                PromptKind::Comment => format!("行尾注释 {:016X}", prompt.addr.0),
-                PromptKind::Var(offset) => {
-                    format!("栈变量 var_{offset:X} @ {:016X}", prompt.addr.0)
-                }
+                PromptKind::Comment => crate::i18n::pick_owned(
+                    lang,
+                    format!("行尾注释 {:016X}", prompt.addr.0),
+                    format!("Trailing comment {:016X}", prompt.addr.0),
+                ),
+                PromptKind::Var(offset) => crate::i18n::pick_owned(
+                    lang,
+                    format!("栈变量 var_{offset:X} @ {:016X}", prompt.addr.0),
+                    format!("Stack slot var_{offset:X} @ {:016X}", prompt.addr.0),
+                ),
             };
             let text = &prompt.text;
-            body = body.child(
-                div()
-                    .h(px(24.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .bg(rgb(crate::theme::surface_1()))
-                    .border_b_1()
-                    .border_color(rgb(crate::theme::border_strong()))
-                    .text_size(px(11.5))
-                    .text_color(rgb(crate::theme::text()))
-                    .child(label)
-                    .child(div().flex_1().min_w_0().child(format!("{text}|")))
-                    .child(
-                        div()
-                            .text_color(rgb(crate::theme::muted()))
-                            .child("Enter 写回 · Esc 取消"),
-                    ),
-            );
+            body =
+                body.child(
+                    div()
+                        .h(px(24.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .bg(rgb(crate::theme::surface_1()))
+                        .border_b_1()
+                        .border_color(rgb(crate::theme::border_strong()))
+                        .text_size(px(11.5))
+                        .text_color(rgb(crate::theme::text()))
+                        .child(label)
+                        .child(div().flex_1().min_w_0().child(format!("{text}|")))
+                        .child(div().text_color(rgb(crate::theme::muted())).child(
+                            crate::i18n::pick(
+                                lang,
+                                "Enter 写回 · Esc 取消",
+                                "Enter writes back · Esc cancels",
+                            ),
+                        )),
+                );
         }
 
         body.child(
@@ -389,7 +406,10 @@ mod tests {
                 cx,
                 |_window, cx| {
                     cx.new(|cx| {
-                        let mut view = PseudoView::new(cx);
+                        let mut view = PseudoView::new(
+                            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                            cx,
+                        );
                         view.rows = std::sync::Arc::new(vec![
                             Row::new(0x140001000, "int main(int argc)".to_owned()),
                             Row::new(0x140001008, "  var_30 = 0;".to_owned()),

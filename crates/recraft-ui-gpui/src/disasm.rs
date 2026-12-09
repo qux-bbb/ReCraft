@@ -18,6 +18,10 @@ use gpui_kit::{
 };
 use recraft_common::Address;
 use recraft_core::DisasmLine;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU8;
+
+use crate::i18n::{Lang, lang_of, pick, pick_owned};
 
 pub const ROW_H: f32 = 20.0;
 /// IDA moves anything that would overrun the comment column to the next line.
@@ -184,7 +188,7 @@ pub fn items_from_lines(lines: &[DisasmLine]) -> Vec<Item> {
 }
 
 /// Demo rows for the empty state (`recraft-gpui` with no project).
-pub fn demo_items() -> Vec<Item> {
+pub fn demo_items(lang: Lang) -> Vec<Item> {
     (0..5_000)
         .map(|i| {
             let addr = Address(0x1400_0000 + i * 4);
@@ -206,8 +210,17 @@ pub fn demo_items() -> Vec<Item> {
                 ],
                 extra: if i % 7 == 0 {
                     vec![
-                        "; 网络回调初始化，保持原寄存器状态".to_owned(),
-                        format!("; 第 {i} 行的注释"),
+                        pick(
+                            lang,
+                            "; 网络回调初始化，保持原寄存器状态",
+                            "; network callback init, registers preserved",
+                        )
+                        .to_owned(),
+                        pick_owned(
+                            lang,
+                            format!("; 第 {i} 行的注释"),
+                            format!("; comment at line {i}"),
+                        ),
                     ]
                 } else {
                     Vec::new()
@@ -264,12 +277,12 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    fn title(&self) -> &'static str {
+    fn title(&self, lang: Lang) -> &'static str {
         match self.kind {
-            PromptKind::Goto => "跳转到地址",
-            PromptKind::Rename => "重命名",
-            PromptKind::Comment => "注释",
-            PromptKind::Prototype => "函数原型",
+            PromptKind::Goto => pick(lang, "跳转到地址", "Jump to address"),
+            PromptKind::Rename => pick(lang, "重命名", "Rename"),
+            PromptKind::Comment => pick(lang, "注释", "Comment"),
+            PromptKind::Prototype => pick(lang, "函数原型", "Function prototype"),
         }
     }
 }
@@ -290,77 +303,90 @@ struct MenuState {
     y: f32,
 }
 
-/// One entry of the `Ctrl+P` command palette.
+/// One entry of the `Ctrl+P` command palette. Both texts exist in every
+/// language so a switch re-renders the open palette instead of rebuilding it.
 #[derive(Clone, Copy)]
 pub struct PaletteEntry {
-    pub label: &'static str,
-    pub hint: &'static str,
+    label: (&'static str, &'static str),
+    hint: (&'static str, &'static str),
+}
+
+impl PaletteEntry {
+    /// Entry text in `lang`.
+    pub fn label(self, lang: Lang) -> &'static str {
+        pick(lang, self.label.0, self.label.1)
+    }
+
+    /// Shortcut shown at the right edge, in `lang`.
+    pub fn hint(self, lang: Lang) -> &'static str {
+        pick(lang, self.hint.0, self.hint.1)
+    }
 }
 
 pub const PALETTE: [PaletteEntry; 16] = [
     PaletteEntry {
-        label: "跳转到地址",
-        hint: "G",
+        label: ("跳转到地址", "Jump to address"),
+        hint: ("G", "G"),
     },
     PaletteEntry {
-        label: "重命名",
-        hint: "N",
+        label: ("重命名", "Rename"),
+        hint: ("N", "N"),
     },
     PaletteEntry {
-        label: "注释",
-        hint: ";",
+        label: ("注释", "Comment"),
+        hint: (";", ";"),
     },
     PaletteEntry {
-        label: "交叉引用",
-        hint: "X",
+        label: ("交叉引用", "Cross references"),
+        hint: ("X", "X"),
     },
     PaletteEntry {
-        label: "引用出去",
-        hint: "Ctrl+J",
+        label: ("引用出去", "References out"),
+        hint: ("Ctrl+J", "Ctrl+J"),
     },
     PaletteEntry {
-        label: "复制选中行",
-        hint: "Ctrl+C",
+        label: ("复制选中行", "Copy selected rows"),
+        hint: ("Ctrl+C", "Ctrl+C"),
     },
     PaletteEntry {
-        label: "后退",
-        hint: "Esc",
+        label: ("后退", "Back"),
+        hint: ("Esc", "Esc"),
     },
     PaletteEntry {
-        label: "前进",
-        hint: "Ctrl+Y",
+        label: ("前进", "Forward"),
+        hint: ("Ctrl+Y", "Ctrl+Y"),
     },
     PaletteEntry {
-        label: "撤销",
-        hint: "Ctrl+Z",
+        label: ("撤销", "Undo"),
+        hint: ("Ctrl+Z", "Ctrl+Z"),
     },
     PaletteEntry {
-        label: "重做",
-        hint: "Ctrl+Y",
+        label: ("重做", "Redo"),
+        hint: ("Ctrl+Y", "Ctrl+Y"),
     },
     PaletteEntry {
-        label: "显示/隐藏字节列",
-        hint: "字节",
+        label: ("显示/隐藏字节列", "Show/hide bytes column"),
+        hint: ("字节", "bytes"),
     },
     PaletteEntry {
-        label: "标为代码",
-        hint: "C",
+        label: ("标为代码", "Mark as code"),
+        hint: ("C", "C"),
     },
     PaletteEntry {
-        label: "标为数据",
-        hint: "D",
+        label: ("标为数据", "Mark as data"),
+        hint: ("D", "D"),
     },
     PaletteEntry {
-        label: "未定义",
-        hint: "U",
+        label: ("未定义", "Undefined"),
+        hint: ("U", "U"),
     },
     PaletteEntry {
-        label: "定义为函数",
-        hint: "P",
+        label: ("定义为函数", "Define as function"),
+        hint: ("P", "P"),
     },
     PaletteEntry {
-        label: "取消函数",
-        hint: "U",
+        label: ("取消函数", "Undefine function"),
+        hint: ("U", "U"),
     },
 ];
 
@@ -371,16 +397,16 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// Indices of the entries whose label or hint contains the filter.
-    pub fn matches(&self) -> Vec<usize> {
+    /// Indices of the entries whose label or hint contains the filter, in `lang`.
+    pub fn matches(&self, lang: Lang) -> Vec<usize> {
         let needle = self.filter.to_lowercase();
         PALETTE
             .iter()
             .enumerate()
             .filter(|(_, entry)| {
                 needle.is_empty()
-                    || entry.label.to_lowercase().contains(&needle)
-                    || entry.hint.to_lowercase().contains(&needle)
+                    || entry.label(lang).to_lowercase().contains(&needle)
+                    || entry.hint(lang).to_lowercase().contains(&needle)
             })
             .map(|(ix, _)| ix)
             .collect()
@@ -437,12 +463,20 @@ pub struct DisasmView {
     pub show_bytes: bool,
     /// Right-click menu (index into `PALETTE` plus where it opened); `None` = closed.
     menu: Option<MenuState>,
+    /// Shared language cell (0 = zh, 1 = en): the status line, the palette and
+    /// the overlays read it on every frame so a switch is live.
+    lang_cell: Arc<AtomicU8>,
 }
 
 // Accessors are used by the tests and by the S3 session wiring.
 #[allow(dead_code)]
 impl DisasmView {
-    pub fn new(items: Vec<Item>, status: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        items: Vec<Item>,
+        status: String,
+        lang_cell: Arc<AtomicU8>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let prefix = Self::prefix_of(&items);
         Self {
             items,
@@ -471,7 +505,19 @@ impl DisasmView {
             } else {
                 None
             },
+            lang_cell,
         }
+    }
+
+    /// The language the listing renders in.
+    fn lang(&self) -> Lang {
+        lang_of(&self.lang_cell)
+    }
+
+    /// Repaint after a language switch: the status line, the palette and the
+    /// overlays read the shared cell, so a frame is all they need.
+    pub fn relocalize(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
     }
 
     /// Replace the whole window (open project, jump to an address).
@@ -745,6 +791,7 @@ impl DisasmView {
 
 impl Render for DisasmView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = self.lang();
         let viewport_h = window.viewport_size().height.as_f32();
         self.last_viewport_h = viewport_h;
         let total = *self.prefix.last().unwrap_or(&0.0);
@@ -926,15 +973,17 @@ impl Render for DisasmView {
                             "escape" => this.palette = None,
                             "enter" => {
                                 if let Some(palette) = this.palette.take() {
-                                    if let Some(ix) = palette.matches().get(palette.cursor).copied()
+                                    if let Some(ix) =
+                                        palette.matches(this.lang()).get(palette.cursor).copied()
                                     {
                                         this.run_palette(ix, cx);
                                     }
                                 }
                             }
                             "down" => {
+                                let lang = this.lang();
                                 if let Some(palette) = this.palette.as_mut() {
-                                    let count = palette.matches().len();
+                                    let count = palette.matches(lang).len();
                                     if count > 0 {
                                         palette.cursor = (palette.cursor + 1).min(count - 1);
                                     }
@@ -1164,28 +1213,40 @@ impl Render for DisasmView {
                     .text_size(px(11.0))
                     .text_color(rgb(crate::theme::muted()))
                     .child(format!(
-                        "{} · {} 行 · {}",
+                        "{} · {} · {}",
                         self.status,
-                        self.line_count(),
+                        pick_owned(
+                            lang,
+                            format!("{} 行", self.line_count()),
+                            format!("{} lines", self.line_count()),
+                        ),
                         if self.is_empty() {
-                            "空"
+                            pick(lang, "空", "empty")
                         } else {
-                            "X 引用 · Ctrl+J 引用出去 · Ctrl+C 复制 · 拖动选择 · Shift+滚轮横移"
+                            pick(
+                                lang,
+                                "X 引用 · Ctrl+J 引用出去 · Ctrl+C 复制 · 拖动选择 · Shift+滚轮横移",
+                                "X xrefs · Ctrl+J xrefs from · Ctrl+C copy · drag to select · Shift+wheel pans",
+                            )
                         }
                     )),
             )
             // Cross-reference window (IDA's `xrefs to …` / `xrefs from …`).
-            .children(self.xref.as_ref().map(xref_panel))
+            .children(self.xref.as_ref().map(|xref| xref_panel(xref, lang)))
             // Quick-input bar (G / N / ;).
-            .children(self.prompt.as_ref().map(prompt_panel))
+            .children(
+                self.prompt
+                    .as_ref()
+                    .map(|prompt| prompt_panel(prompt, lang)),
+            )
             // Command palette (Ctrl+P).
-            .children(self.menu.map(|menu| menu_panel(menu, cx)))
-            .children(self.palette.as_ref().map(palette_panel))
+            .children(self.menu.map(|menu| menu_panel(menu, lang, cx)))
+            .children(self.palette.as_ref().map(|palette| palette_panel(palette, lang)))
     }
 }
 
 /// Render the cross-reference window as an overlay on the listing.
-fn xref_panel(xref: &XrefView) -> AnyElement {
+fn xref_panel(xref: &XrefView, lang: Lang) -> AnyElement {
     let mut panel = div()
         .absolute()
         .right_2()
@@ -1217,7 +1278,7 @@ fn xref_panel(xref: &XrefView) -> AnyElement {
             div()
                 .p_2()
                 .text_color(rgb(crate::theme::muted()))
-                .child("没有引用"),
+                .child(pick(lang, "没有引用", "No cross references")),
         );
     }
     for (ix, (addr, text)) in xref.rows.iter().enumerate() {
@@ -1245,7 +1306,11 @@ fn xref_panel(xref: &XrefView) -> AnyElement {
                 .border_color(rgb(crate::theme::border()))
                 .text_size(px(11.0))
                 .text_color(rgb(crate::theme::muted()))
-                .child("↑↓ 选择 · Enter 跟随 · Esc 关闭"),
+                .child(pick(
+                    lang,
+                    "↑↓ 选择 · Enter 跟随 · Esc 关闭",
+                    "↑↓ select · Enter follow · Esc close",
+                )),
         )
         .into_any_element()
 }
@@ -1271,7 +1336,16 @@ mod tests {
                     ..Default::default()
                 },
                 cx,
-                |_window, cx| cx.new(|cx| DisasmView::new(demo_items(), "demo".to_owned(), cx)),
+                |_window, cx| {
+                    cx.new(|cx| {
+                        DisasmView::new(
+                            demo_items(Lang::Zh),
+                            "demo".to_owned(),
+                            Arc::new(AtomicU8::new(Lang::Zh.code_u8())),
+                            cx,
+                        )
+                    })
+                },
             )
             .expect("open test window");
             (window.downcast::<Root>().expect("Root"), content)
@@ -1283,7 +1357,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (_handle, view) = open(cx);
         let before = cx.update(|cx| view.read(cx).len());
-        cx.update(|cx| view.update(cx, |view, _| view.append(demo_items())));
+        cx.update(|cx| view.update(cx, |view, _| view.append(demo_items(Lang::Zh))));
         let after = cx.update(|cx| view.read(cx).len());
         assert_eq!(after, before * 2);
         let want_more = cx.update(|cx| view.read(cx).want_more());
@@ -1365,22 +1439,22 @@ mod tests {
             filter: String::new(),
             cursor: 0,
         };
-        assert_eq!(all.matches().len(), PALETTE.len());
+        assert_eq!(all.matches(Lang::Zh).len(), PALETTE.len());
         let rename = Palette {
             filter: "n".to_owned(),
             cursor: 0,
         };
-        assert_eq!(rename.matches(), vec![1]);
+        assert_eq!(rename.matches(Lang::Zh), vec![1]);
         let copy = Palette {
             filter: "ctrl+c".to_owned(),
             cursor: 0,
         };
-        assert_eq!(copy.matches(), vec![5]);
+        assert_eq!(copy.matches(Lang::Zh), vec![5]);
         let none = Palette {
             filter: "zzz".to_owned(),
             cursor: 0,
         };
-        assert!(none.matches().is_empty());
+        assert!(none.matches(Lang::Zh).is_empty());
     }
     #[gpui_kit::test]
     fn ctrl_p_runs_the_filtered_command(cx: &mut TestAppContext) {
@@ -1610,7 +1684,7 @@ mod tests {
 }
 
 /// The quick-input bar: a small dialog anchored above the status line.
-fn prompt_panel(prompt: &Prompt) -> AnyElement {
+fn prompt_panel(prompt: &Prompt, lang: Lang) -> AnyElement {
     div()
         .absolute()
         .left_0()
@@ -1635,7 +1709,7 @@ fn prompt_panel(prompt: &Prompt) -> AnyElement {
                 .child(
                     div()
                         .text_color(rgb(crate::theme::muted()))
-                        .child(prompt.title()),
+                        .child(prompt.title(lang)),
                 )
                 .child(
                     div()
@@ -1644,20 +1718,20 @@ fn prompt_panel(prompt: &Prompt) -> AnyElement {
                         .text_color(rgb(crate::theme::text()))
                         .child(format!("{}▌", prompt.text)),
                 )
-                .child(
-                    div()
-                        .text_color(rgb(crate::theme::muted()))
-                        .child("Enter 确认 · Esc 取消"),
-                ),
+                .child(div().text_color(rgb(crate::theme::muted())).child(pick(
+                    lang,
+                    "Enter 确认 · Esc 取消",
+                    "Enter confirms · Esc cancels",
+                ))),
         )
         .into_any_element()
 }
 
 /// The command palette overlay (`Ctrl+P`).
-fn palette_panel(palette: &Palette) -> AnyElement {
-    let matches = palette.matches();
+fn palette_panel(palette: &Palette, lang: Lang) -> AnyElement {
+    let matches = palette.matches(lang);
     let filter = if palette.filter.is_empty() {
-        "输入命令…".to_owned()
+        pick(lang, "输入命令…", "Type a command…").to_owned()
     } else {
         palette.filter.clone()
     };
@@ -1704,11 +1778,11 @@ fn palette_panel(palette: &Palette) -> AnyElement {
                 .items_center()
                 .justify_between()
                 .bg(bg)
-                .child(div().text_color(rgb(0xd4d4d4)).child(entry.label))
+                .child(div().text_color(rgb(0xd4d4d4)).child(entry.label(lang)))
                 .child(
                     div()
                         .text_color(rgb(crate::theme::muted()))
-                        .child(entry.hint),
+                        .child(entry.hint(lang)),
                 ),
         );
     }
@@ -1724,7 +1798,7 @@ fn palette_panel(palette: &Palette) -> AnyElement {
 }
 
 /// The right-click menu overlay at the cursor row.
-fn menu_panel(menu: MenuState, cx: &mut Context<DisasmView>) -> AnyElement {
+fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyElement {
     let cursor = menu.cursor;
     let mut list = div().flex().flex_col();
     for (index, entry) in PALETTE.iter().enumerate() {
@@ -1745,12 +1819,12 @@ fn menu_panel(menu: MenuState, cx: &mut Context<DisasmView>) -> AnyElement {
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.run_menu(index, cx);
                 }))
-                .child(div().flex_1().child(entry.label))
+                .child(div().flex_1().child(entry.label(lang)))
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(rgb(crate::theme::muted()))
-                        .child(entry.hint),
+                        .child(entry.hint(lang)),
                 ),
         );
     }

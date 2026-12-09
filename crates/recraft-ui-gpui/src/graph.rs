@@ -15,6 +15,7 @@ use gpui_kit::{AnyElement, Entity, TestSupportExt, div, px, rgb};
 use recraft_analysis::{Cfg, EdgeKind};
 use recraft_common::Address;
 
+use crate::i18n::{Lang, pick, pick_owned};
 use crate::workspace::Workspace;
 
 pub const NODE_W: f32 = 240.0;
@@ -79,7 +80,7 @@ impl Default for GraphViewState {
 
 /// Lay out a CFG. Nodes keep block order; ranks come from longest-path
 /// relaxation, which converges in at most `blocks` passes.
-pub fn layout(cfg: &Cfg) -> GraphData {
+pub fn layout(cfg: &Cfg, lang: Lang) -> GraphData {
     let n = cfg.blocks.len();
     if n == 0 {
         return GraphData::default();
@@ -133,13 +134,21 @@ pub fn layout(cfg: &Cfg) -> GraphData {
         let more = block.insns.len().saturating_sub(shown.len());
         let mut lines = shown;
         if more > 0 {
-            lines.push(format!("… 还有 {more} 条"));
+            lines.push(pick_owned(
+                lang,
+                format!("… 还有 {more} 条"),
+                format!("… {more} more"),
+            ));
         }
         let h = HEAD_H + lines.len() as f32 * LINE_H + 8.0;
         nodes.push(Node {
             block: block.index,
             addr: block.start,
-            title: format!("loc_{:X}  ({} 条)", block.start.0, block.insns.len()),
+            title: pick_owned(
+                lang,
+                format!("loc_{:X}  ({} 条)", block.start.0, block.insns.len()),
+                format!("loc_{:X}  ({} insns)", block.start.0, block.insns.len()),
+            ),
             lines,
             x: col as f32 * (NODE_W + COL_GAP) + 24.0,
             y: row as f32 * 0.0 + 20.0,
@@ -208,14 +217,23 @@ fn seg(x: f32, y: f32, w: f32, h: f32, color: u32) -> AnyElement {
 
 /// The graph pane: edges behind, block cards on top; wheel pans, `Ctrl+wheel`
 /// zooms, a card click follows the block's address in the listing.
-pub fn pane(data: &GraphData, view: &GraphViewState, workspace: Entity<Workspace>) -> AnyElement {
+pub fn pane(
+    data: &GraphData,
+    view: &GraphViewState,
+    lang: Lang,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
     if data.truncated {
         return div()
             .size_full()
             .p_4()
             .text_size(px(12.5))
             .text_color(rgb(0xd0a020))
-            .child("函数超过 400 个基本块，图视图暂不绘制（S6 的后续：分块/延迟布局）")
+            .child(pick(
+                lang,
+                "函数超过 400 个基本块，图视图暂不绘制（S6 的后续：分块/延迟布局）",
+                "This function has more than 400 basic blocks, so the graph is not drawn yet (S6 follow-up: windowed / lazy layout)",
+            ))
             .into_any_element();
     }
     if data.nodes.is_empty() {
@@ -224,7 +242,11 @@ pub fn pane(data: &GraphData, view: &GraphViewState, workspace: Entity<Workspace
             .p_4()
             .text_size(px(12.5))
             .text_color(rgb(crate::theme::muted()))
-            .child("图形：空（未打开工程，或当前地址不在函数内）")
+            .child(pick(
+                lang,
+                "图形：空（未打开工程，或当前地址不在函数内）",
+                "Graph: empty (no project open, or the current address is not inside a function)",
+            ))
             .into_any_element();
     }
 
@@ -253,14 +275,28 @@ pub fn pane(data: &GraphData, view: &GraphViewState, workspace: Entity<Workspace
         .text_size(px(11.0))
         .text_color(rgb(crate::theme::muted()))
         .child(match data.function {
-            Some(addr) => format!(
-                "函数 {:X} · {} 块 · {} 条边 · {}%",
-                addr.0,
-                data.nodes.len(),
-                data.edges.len(),
-                (zoom * 100.0).round() as i32
+            Some(addr) => pick_owned(
+                lang,
+                format!(
+                    "函数 {:X} · {} 块 · {} 条边 · {}%",
+                    addr.0,
+                    data.nodes.len(),
+                    data.edges.len(),
+                    (zoom * 100.0).round() as i32
+                ),
+                format!(
+                    "Function {:X} · {} blocks · {} edges · {}%",
+                    addr.0,
+                    data.nodes.len(),
+                    data.edges.len(),
+                    (zoom * 100.0).round() as i32
+                ),
             ),
-            None => format!("{} 块", data.nodes.len()),
+            None => pick_owned(
+                lang,
+                format!("{} 块", data.nodes.len()),
+                format!("{} blocks", data.nodes.len()),
+            ),
         });
     children.push(header.into_any_element());
 
@@ -403,7 +439,7 @@ mod tests {
             external: Vec::new(),
             jump_tables: Default::default(),
         };
-        let data = layout(&cfg);
+        let data = layout(&cfg, Lang::Zh);
         assert_eq!(data.nodes.len(), 4);
         assert_eq!(data.edges.len(), 5);
         let x = |i: usize| data.nodes[i].x;

@@ -17,6 +17,7 @@ use recraft_common::Address;
 use recraft_core::{ListingHints, ListingString, Session, StringEntry};
 
 use crate::disasm::{self, Command, DisasmView, Item};
+use crate::i18n::{Lang, pick_owned};
 
 /// Rows fetched per listing page.
 /// Rows loaded per page. egui loads 400 (`DISASM_ROWS`); 4000 made every jump take
@@ -88,7 +89,7 @@ pub struct AiState {
     pub messages: Vec<AiMessage>,
     pub input: String,
     pub busy: bool,
-    pub status: String,
+    pub status: AiStatus,
     pub focus: gpui_kit::FocusHandle,
     events: Option<std::sync::mpsc::Receiver<AiEvent>>,
     /// Question channel to the persistent worker (keeps the history).
@@ -99,6 +100,116 @@ pub struct AiState {
     /// Prefix every question with the listing cursor row (egui has the same switch).
     pub attach_selection: bool,
 }
+/// One Output line. Both languages are kept, so switching language re-renders the
+/// log instead of leaving lines behind in the language they were written in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogLine {
+    zh: String,
+    en: String,
+}
+
+impl LogLine {
+    fn new(zh: impl Into<String>, en: impl Into<String>) -> Self {
+        Self {
+            zh: zh.into(),
+            en: en.into(),
+        }
+    }
+
+    /// The line in `lang`.
+    pub fn text(&self, lang: Lang) -> String {
+        pick_owned(lang, self.zh.clone(), self.en.clone())
+    }
+}
+
+/// What the AI sidebar's status line says. Kept as a value (not a rendered string)
+/// so a language switch re-renders it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AiStatus {
+    /// No provider configured yet.
+    Disabled,
+    /// New chat; nothing to say yet.
+    Empty,
+    Ready,
+    Thinking,
+    /// Asked with no project open.
+    NoProject,
+    /// Saved, but the endpoint or key is still incomplete.
+    SavedIncomplete,
+    /// Path of `ai-settings.json` shown while the form is open.
+    SettingsPath(String),
+    SaveFailed(String),
+}
+
+impl AiStatus {
+    pub fn text(&self, lang: Lang) -> String {
+        match self {
+            AiStatus::Disabled => pick_owned(
+                lang,
+                "AI：设置 RECRAFT_AI_* 或 ai-settings.json 后可用",
+                "AI: set RECRAFT_AI_* or ai-settings.json to enable",
+            ),
+            AiStatus::Empty => String::new(),
+            AiStatus::Ready => pick_owned(lang, "就绪", "Ready"),
+            AiStatus::Thinking => pick_owned(lang, "思考中…", "Thinking…"),
+            AiStatus::NoProject => pick_owned(lang, "先打开一个工程", "Open a project first"),
+            AiStatus::SavedIncomplete => pick_owned(
+                lang,
+                "已保存，但端点或密钥仍不完整",
+                "Saved, but the endpoint or key is still incomplete",
+            ),
+            AiStatus::SettingsPath(path) => pick_owned(
+                lang,
+                format!("设置文件：{path}"),
+                format!("Settings file: {path}"),
+            ),
+            AiStatus::SaveFailed(error) => pick_owned(
+                lang,
+                format!("保存失败：{error}"),
+                format!("Save failed: {error}"),
+            ),
+        }
+    }
+}
+
+/// The hosted MCP server's status line, as a value for the same reason as [`AiStatus`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpStatus {
+    NotStarted,
+    Listening(String),
+    Stopped,
+    StoppedUnexpectedly,
+    BindFailed { addr: String, error: String },
+    TokenRotated,
+}
+
+impl McpStatus {
+    pub fn text(&self, lang: Lang) -> String {
+        match self {
+            McpStatus::NotStarted => pick_owned(lang, "未启动", "Not started"),
+            McpStatus::Listening(endpoint) => pick_owned(
+                lang,
+                format!("正在监听 {endpoint}"),
+                format!("Listening on {endpoint}"),
+            ),
+            McpStatus::Stopped => pick_owned(lang, "已停止", "Stopped"),
+            McpStatus::StoppedUnexpectedly => {
+                pick_owned(lang, "服务器意外停止", "Server stopped unexpectedly")
+            }
+            McpStatus::BindFailed { addr, error } => pick_owned(
+                lang,
+                format!("无法监听 {addr}：{error}"),
+                format!("Cannot listen on {addr}: {error}"),
+            ),
+            McpStatus::TokenRotated => pick_owned(
+                lang,
+                "令牌已更换；重启服务器后客户端才会用上新的令牌。",
+                "Token rotated; clients pick it up after the server restarts.",
+            ),
+        }
+    }
+}
+
 /// GUI-hosted MCP server (S8): the panel model, the bound listener and its thread.
 ///
 /// The values the pane edits live in [`crate::mcp::Settings`] (the same type the egui build
@@ -110,7 +221,7 @@ pub struct McpState {
     pub running: bool,
     /// Endpoint of the running server (the pane prints it while it listens).
     pub endpoint: String,
-    pub status: String,
+    pub status: McpStatus,
     /// Digits typed into the port field; applied to `settings.port` on every keystroke.
     pub port_text: String,
     /// Focus handle for the port field (only live while the standard port is unpinned).
@@ -135,7 +246,7 @@ impl McpState {
             settings,
             running: false,
             endpoint: String::new(),
-            status: "未启动".to_owned(),
+            status: McpStatus::NotStarted,
             port_text,
             port_focus: cx.focus_handle(),
             auto_start_tried: false,
@@ -152,6 +263,9 @@ pub struct Workspace {
     /// Last xref list, mirrored into the Xrefs pane (IDA keeps it as a tab).
     pub xrefs: Rows,
     pub xrefs_title: String,
+    /// The last `X` / `Ctrl+J` query: re-run after a language switch, because the
+    /// window title is rendered text ("交叉引用 140001008（3 处）").
+    xrefs_query: Option<(Address, bool)>,
     /// Address-space navigation band (ADR-018 P1).
     pub nav: NavModel,
     /// Strings pane rows (IDA's Strings window: address, length, type, text).
@@ -176,8 +290,8 @@ pub struct Workspace {
     pub graph_view: crate::graph::GraphViewState,
     pub imports: Rows,
     pub exports: Rows,
-    /// Rolling action log (the Output pane).
-    pub log: Rows,
+    /// Rolling action log (the Output pane), bilingual so a switch re-renders it.
+    pub log: Arc<Vec<(u64, LogLine)>>,
     pub status: String,
     /// SQLite `data_version` last seen: a different value means another connection
     /// (MCP server, second GUI, background analysis) committed to the project.
@@ -292,7 +406,14 @@ impl Workspace {
     pub fn struct_rows(&self) -> Arc<Vec<(u64, String)>> {
         let mut rows = Vec::new();
         for def in self.structs.iter() {
-            rows.push((def.size, format!("{}  ({} 字节)", def.name, def.size)));
+            rows.push((
+                def.size,
+                pick_owned(
+                    self.lang,
+                    format!("{}  ({} 字节)", def.name, def.size),
+                    format!("{}  ({} bytes)", def.name, def.size),
+                ),
+            ));
             for field in &def.fields {
                 rows.push((
                     field.offset,
@@ -321,20 +442,33 @@ impl Workspace {
 
     /// Empty workspace (no project): demo rows so the UI is explorable.
     pub fn demo(cx: &mut Context<Self>) -> Self {
-        let disasm = cx.new(|cx| {
-            DisasmView::new(
-                disasm::demo_items(),
-                "示例数据（传 <项目.rcraft> 打开真实工程）".to_owned(),
-                cx,
-            )
-        });
         // One read: the MCP settings and the language come from the same state file.
         let saved = crate::persist::load();
+        let lang = Lang::from_code(saved.lang.as_deref().unwrap_or_default());
+        // The shared cell starts at the persisted choice too: the dock labels read it,
+        // so seeding it with the default made a saved English start render Chinese.
+        let lang_cell = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(lang.code_u8()));
+        let disasm = {
+            let cell = lang_cell.clone();
+            cx.new(|cx| {
+                DisasmView::new(
+                    disasm::demo_items(lang),
+                    pick_owned(
+                        lang,
+                        "示例数据（传 <项目.rcraft> 打开真实工程）",
+                        "Sample data (pass a <project.rcraft> to open a real project)",
+                    ),
+                    cell,
+                    cx,
+                )
+            })
+        };
         Self {
             disasm,
             functions: Arc::new(Vec::new()),
             xrefs: Arc::new(Vec::new()),
             xrefs_title: String::new(),
+            xrefs_query: None,
             nav: NavModel::default(),
             names: Arc::new(Vec::new()),
             strings_rows: Arc::new(Vec::new()),
@@ -343,21 +477,24 @@ impl Workspace {
             analysis_cache: std::collections::HashMap::new(),
             pseudo: Arc::new(Vec::new()),
             pseudo_title: String::new(),
-            pseudo_view: cx.new(crate::pseudo::PseudoView::new),
+            pseudo_view: {
+                let cell = lang_cell.clone();
+                cx.new(|cx| crate::pseudo::PseudoView::new(cell, cx))
+            },
             hex: Arc::new(Vec::new()),
             graph: Arc::new(crate::graph::GraphData::default()),
             graph_view: crate::graph::GraphViewState::default(),
             imports: Arc::new(Vec::new()),
             exports: Arc::new(Vec::new()),
             log: Arc::new(Vec::new()),
-            status: "示例数据".to_owned(),
+            status: pick_owned(lang, "示例数据", "Sample data"),
             structs: Arc::new(Vec::new()),
             struct_draft: None,
             strings_min_len: recraft_analysis::MIN_STRING_LEN_FLOOR,
             strings_job: None,
             data_version: 0,
-            lang: crate::i18n::Lang::from_code(saved.lang.as_deref().unwrap_or_default()),
-            lang_cell: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            lang,
+            lang_cell,
             history: Vec::new(),
             history_ix: 0,
             filters: std::collections::HashMap::new(),
@@ -369,7 +506,7 @@ impl Workspace {
                 messages: Vec::new(),
                 input: String::new(),
                 busy: false,
-                status: "AI：设置 RECRAFT_AI_* 或 ai-settings.json 后可用".to_owned(),
+                status: AiStatus::Disabled,
                 focus: cx.focus_handle(),
                 events: None,
                 questions: None,
@@ -393,7 +530,11 @@ impl Workspace {
         let mut session = match Session::open(path) {
             Ok(session) => session,
             Err(error) => {
-                workspace.status = format!("打开失败：{error}");
+                workspace.status = pick_owned(
+                    workspace.lang,
+                    format!("打开失败：{error}"),
+                    format!("Open failed: {error}"),
+                );
                 return workspace;
             }
         };
@@ -459,7 +600,10 @@ impl Workspace {
             );
         }
         workspace.nav = nav_model(&session, &workspace.functions, &workspace.imports);
-        workspace.push_log(format!("打开 {}", path.display()));
+        workspace.push_log(
+            format!("打开 {}", path.display()),
+            format!("Opened {}", path.display()),
+        );
         // Screenshot hook: open the struct-creation form with a sample row.
         if std::env::var("RECRAFT_GPUI_STRUCT_FORM").is_ok() {
             let mut draft = StructDraft::with_defaults();
@@ -467,7 +611,7 @@ impl Workspace {
             draft.field_offset = "8".to_owned();
             draft.field_kind = "ptr".to_owned();
             draft.field_name = "next".to_owned();
-            let _ = draft.push_field();
+            let _ = draft.push_field(workspace.lang);
             workspace.struct_draft = Some(draft);
         }
         // Screenshot hook: open the AI setup form.
@@ -500,10 +644,10 @@ impl Workspace {
         workspace.next_start = next;
         workspace.anchor = start;
         workspace.hex = Arc::new(hex_rows(&session, start));
-        let (pseudo, pseudo_title) = pseudo_for(&mut session, start);
+        let (pseudo, pseudo_title) = pseudo_for(&mut session, start, workspace.lang);
         workspace.pseudo = Arc::new(pseudo);
         workspace.pseudo_title = pseudo_title;
-        workspace.graph = graph_for(&mut session, start);
+        workspace.graph = graph_for(&mut session, start, workspace.lang);
         workspace.structs = Arc::new(session.structs().unwrap_or_default());
         workspace.session = Some(session);
         workspace.data_version = workspace
@@ -573,8 +717,14 @@ impl Workspace {
         let listener = match std::net::TcpListener::bind(&bind) {
             Ok(listener) => listener,
             Err(error) => {
-                self.mcp.status = format!("无法监听 {bind}：{error}");
-                self.push_log(format!("MCP 服务器启动失败：{bind}：{error}"));
+                self.mcp.status = McpStatus::BindFailed {
+                    addr: bind.clone(),
+                    error: error.to_string(),
+                };
+                self.push_log(
+                    format!("MCP 服务器启动失败：{bind}：{error}"),
+                    format!("MCP server failed to start: {bind}: {error}"),
+                );
                 cx.notify();
                 return;
             }
@@ -596,8 +746,11 @@ impl Workspace {
         }));
         self.mcp.running = true;
         self.mcp.endpoint = endpoint.clone();
-        self.mcp.status = format!("正在监听 {endpoint}");
-        self.push_log(format!("MCP 服务器启动 {endpoint}"));
+        self.mcp.status = McpStatus::Listening(endpoint.clone());
+        self.push_log(
+            format!("MCP 服务器启动 {endpoint}"),
+            format!("MCP server started {endpoint}"),
+        );
         cx.notify();
     }
 
@@ -613,8 +766,8 @@ impl Workspace {
         }
         self.mcp.running = false;
         self.mcp.endpoint.clear();
-        self.mcp.status = "已停止".to_owned();
-        self.push_log("MCP 服务器停止".to_owned());
+        self.mcp.status = McpStatus::Stopped;
+        self.push_log("MCP 服务器停止".to_owned(), "MCP server stopped".to_owned());
         cx.notify();
     }
 
@@ -637,8 +790,11 @@ impl Workspace {
         }
         self.mcp.running = false;
         self.mcp.endpoint.clear();
-        self.mcp.status = "服务器意外停止".to_owned();
-        self.push_log("MCP 服务器意外停止".to_owned());
+        self.mcp.status = McpStatus::StoppedUnexpectedly;
+        self.push_log(
+            "MCP 服务器意外停止".to_owned(),
+            "MCP server stopped unexpectedly".to_owned(),
+        );
         cx.notify();
     }
 
@@ -715,7 +871,10 @@ impl Workspace {
             return;
         }
         self.mcp.settings.write = on;
-        self.push_log("MCP 写工具开关已更新（下次启动生效）".to_owned());
+        self.push_log(
+            "MCP 写工具开关已更新（下次启动生效）".to_owned(),
+            "MCP write-tool switch updated (applies on the next start)".to_owned(),
+        );
         self.mark_settings_dirty(cx);
     }
 
@@ -724,9 +883,9 @@ impl Workspace {
     pub fn mcp_new_token(&mut self, cx: &mut Context<Self>) {
         self.mcp.settings.token = crate::mcp::new_token();
         if self.mcp.running {
-            self.mcp.status = "令牌已更换；重启服务器后客户端才会用上新的令牌。".to_owned();
+            self.mcp.status = McpStatus::TokenRotated;
         }
-        self.push_log("MCP 令牌已更换".to_owned());
+        self.push_log("MCP 令牌已更换".to_owned(), "MCP token rotated".to_owned());
         self.mark_settings_dirty(cx);
     }
 
@@ -772,12 +931,13 @@ impl Workspace {
             self.ai.input.trim(),
             selection.as_deref(),
             self.ai.attach_selection,
+            self.lang,
         );
         if question.is_empty() {
             return;
         }
         let Some(project) = self.last_project.clone().map(std::path::PathBuf::from) else {
-            self.ai.status = "先打开一个工程".to_owned();
+            self.ai.status = AiStatus::NoProject;
             cx.notify();
             return;
         };
@@ -787,7 +947,7 @@ impl Workspace {
             text: question.clone(),
         });
         self.ai.busy = true;
-        self.ai.status = "思考中…".to_owned();
+        self.ai.status = AiStatus::Thinking;
         // A persistent worker keeps the conversation history across questions.
         let question_tx = match &self.ai.questions {
             Some(tx) => tx.clone(),
@@ -795,7 +955,7 @@ impl Workspace {
                 let (question_tx, question_rx) = std::sync::mpsc::channel::<String>();
                 let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
                 self.ai.events = Some(rx);
-                crate::workspace::spawn_ai_worker(project.clone(), question_rx, tx);
+                crate::workspace::spawn_ai_worker(project.clone(), question_rx, tx, self.lang);
                 self.ai.questions = Some(question_tx.clone());
                 question_tx
             }
@@ -855,7 +1015,7 @@ impl Workspace {
         }
         if finished {
             self.ai.busy = false;
-            self.ai.status = "就绪".to_owned();
+            self.ai.status = AiStatus::Ready;
         } else {
             self.ai.events = Some(rx);
         }
@@ -864,15 +1024,26 @@ impl Workspace {
         }
     }
 
-    /// Append one line to the Output pane (capped at 500 lines).
-    pub fn push_log(&mut self, text: String) {
-        let mut rows: Vec<(u64, String)> = (*self.log).clone();
+    /// Append one line to the Output pane (capped at 500 lines). Both languages are
+    /// stored: the pane picks by the active one, so a switch re-renders the log.
+    pub fn push_log(&mut self, zh: impl Into<String>, en: impl Into<String>) {
+        let mut rows: Vec<(u64, LogLine)> = (*self.log).clone();
         let ix = rows.len() as u64;
-        rows.push((ix, text));
+        rows.push((ix, LogLine::new(zh, en)));
         if rows.len() > 500 {
             rows.remove(0);
         }
         self.log = Arc::new(rows);
+    }
+
+    /// The log as rows for the Output pane, in `lang`.
+    pub fn log_rows(&self, lang: Lang) -> Arc<Vec<(u64, String)>> {
+        Arc::new(
+            self.log
+                .iter()
+                .map(|(index, line)| (*index, line.text(lang)))
+                .collect(),
+        )
     }
 
     /// Drain the listing view's commands and execute them against the session.
@@ -892,7 +1063,10 @@ impl Workspace {
                         })
                     });
                     if let Some(func) = func {
-                        self.push_log(format!("栈变量 var_{offset:X} 改名", offset = offset));
+                        self.push_log(
+                            format!("栈变量 var_{offset:X} 改名"),
+                            format!("Renamed stack slot var_{offset:X}"),
+                        );
                         self.edit(
                             cx,
                             recraft_core::Command::RenameVar {
@@ -904,7 +1078,10 @@ impl Workspace {
                     }
                 }
                 crate::pseudo::Command::Trailing(addr, text) => {
-                    self.push_log(format!("行尾注释 {:016X}", addr.0));
+                    self.push_log(
+                        format!("行尾注释 {:016X}", addr.0),
+                        format!("Trailing comment {:016X}", addr.0),
+                    );
                     self.edit(
                         cx,
                         recraft_core::Command::SetComment {
@@ -920,11 +1097,17 @@ impl Workspace {
         for command in commands {
             match command {
                 Command::XrefsTo(addr) => {
-                    self.push_log(format!("交叉引用 {:016X}", addr.0));
+                    self.push_log(
+                        format!("交叉引用 {:016X}", addr.0),
+                        format!("Cross references {:016X}", addr.0),
+                    );
                     self.show_xrefs(addr, true, cx);
                 }
                 Command::XrefsFrom(addr) => {
-                    self.push_log(format!("引用出去 {:016X}", addr.0));
+                    self.push_log(
+                        format!("引用出去 {:016X}", addr.0),
+                        format!("References out {:016X}", addr.0),
+                    );
                     self.show_xrefs(addr, false, cx);
                 }
                 Command::Back => self.back(cx),
@@ -941,7 +1124,10 @@ impl Workspace {
                     });
                 }
                 Command::Prototype(addr, text) => {
-                    self.push_log(format!("原型 {:016X}", addr.0));
+                    self.push_log(
+                        format!("原型 {:016X}", addr.0),
+                        format!("Prototype {:016X}", addr.0),
+                    );
                     self.edit(
                         cx,
                         recraft_core::Command::SetPrototype {
@@ -951,15 +1137,24 @@ impl Workspace {
                     );
                 }
                 Command::DefineFunction(start, end) => {
-                    self.push_log(format!("定义函数 {:016X}..{:016X}", start.0, end.0));
+                    self.push_log(
+                        format!("定义函数 {:016X}..{:016X}", start.0, end.0),
+                        format!("Defined function {:016X}..{:016X}", start.0, end.0),
+                    );
                     self.edit(cx, recraft_core::Command::DefineFunc { start, end });
                 }
                 Command::UndefineFunction(start) => {
-                    self.push_log(format!("取消函数 {:016X}", start.0));
+                    self.push_log(
+                        format!("取消函数 {:016X}", start.0),
+                        format!("Undefined function {:016X}", start.0),
+                    );
                     self.edit(cx, recraft_core::Command::UndefineFunc { start });
                 }
                 Command::SetKind(addr, kind) => {
-                    self.push_log(format!("标记 {:016X}", addr.0));
+                    self.push_log(
+                        format!("标记 {:016X}", addr.0),
+                        format!("Marked {:016X}", addr.0),
+                    );
                     self.edit(
                         cx,
                         recraft_core::Command::SetCodeData {
@@ -974,11 +1169,17 @@ impl Workspace {
                 Command::Undo => self.undo(cx),
                 Command::Redo => self.redo(cx),
                 Command::Follow(addr) | Command::Goto(addr) => {
-                    self.push_log(format!("跳转到 {:016X}", addr.0));
+                    self.push_log(
+                        format!("跳转到 {:016X}", addr.0),
+                        format!("Jump to {:016X}", addr.0),
+                    );
                     self.jump_to(addr, cx);
                 }
                 Command::Rename(addr, name) => {
-                    self.push_log(format!("改名 {:016X} → {name}", addr.0));
+                    self.push_log(
+                        format!("改名 {:016X} → {name}", addr.0),
+                        format!("Renamed {:016X} → {name}", addr.0),
+                    );
                     self.edit(
                         cx,
                         recraft_core::Command::Rename {
@@ -988,7 +1189,10 @@ impl Workspace {
                     );
                 }
                 Command::Comment(addr, text) => {
-                    self.push_log(format!("注释 {:016X}", addr.0));
+                    self.push_log(
+                        format!("注释 {:016X}", addr.0),
+                        format!("Comment {:016X}", addr.0),
+                    );
                     self.edit(
                         cx,
                         recraft_core::Command::SetComment {
@@ -1009,7 +1213,11 @@ impl Workspace {
                 return;
             };
             if let Err(error) = session.execute(command) {
-                let status = format!("命令失败：{error}");
+                let status = pick_owned(
+                    self.lang,
+                    format!("命令失败：{error}"),
+                    format!("Command failed: {error}"),
+                );
                 self.disasm.update(cx, |disasm, cx| {
                     disasm.replace(Vec::new(), status);
                     cx.notify();
@@ -1046,13 +1254,16 @@ impl Workspace {
             return;
         }
         self.data_version = version;
-        self.push_log("检测到外部改动，已重新载入".to_owned());
+        self.push_log(
+            "检测到外部改动，已重新载入".to_owned(),
+            "External change detected, reloaded".to_owned(),
+        );
         self.refresh_after_edit(cx);
     }
     /// egui's "新对话": drop the transcript and restart the worker (fresh history).
     pub fn ai_new_chat(&mut self, cx: &mut Context<Self>) {
         self.ai.messages.clear();
-        self.ai.status.clear();
+        self.ai.status = AiStatus::Empty;
         self.ai.busy = false;
         self.ai.events = None;
         self.ai.questions = None;
@@ -1061,7 +1272,12 @@ impl Workspace {
 
     /// egui's "分析" button: ask the built-in analysis question about the cursor.
     pub fn ai_analyze(&mut self, cx: &mut Context<Self>) {
-        self.ai.input = "分析当前光标处的内容，说明它做什么、关键分支与可疑之处。".to_owned();
+        self.ai.input = pick_owned(
+            self.lang,
+            "分析当前光标处的内容，说明它做什么、关键分支与可疑之处。".to_owned(),
+            "Analyze what is at the cursor: what it does, its key branches and anything suspicious."
+                .to_owned(),
+        );
         self.ai_ask(cx);
     }
 
@@ -1083,7 +1299,11 @@ impl Workspace {
             }
             code.push('…');
         }
-        let sync = "与十六进制视图同步";
+        let sync = pick_owned(
+            self.lang,
+            "与十六进制视图同步".to_owned(),
+            "synced with the hex view".to_owned(),
+        );
         if code.is_empty() {
             format!("{address}  ·  {sync}")
         } else {
@@ -1100,11 +1320,10 @@ impl Workspace {
         let settings = recraft_ai::ProviderSettings::load();
         self.ai.draft = Some(AiSettingsDraft::from_settings(&settings));
         self.ai.focus_field = 0;
-        self.ai.status = format!(
-            "设置文件：{}",
+        self.ai.status = AiStatus::SettingsPath(
             recraft_ai::ProviderSettings::settings_path()
                 .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "（无路径）".to_owned())
+                .unwrap_or_else(|| "（无路径）".to_owned()),
         );
         cx.notify();
     }
@@ -1118,16 +1337,19 @@ impl Workspace {
         draft.apply_to(&mut settings);
         match settings.save() {
             Ok(()) => {
-                self.push_log("AI 设置已保存".to_owned());
+                self.push_log("AI 设置已保存".to_owned(), "AI settings saved".to_owned());
                 self.ai.status = if settings.enabled {
-                    "就绪".to_owned()
+                    AiStatus::Ready
                 } else {
-                    "已保存，但端点或密钥仍不完整".to_owned()
+                    AiStatus::SavedIncomplete
                 };
             }
             Err(error) => {
-                self.push_log(format!("AI 设置保存失败：{error}"));
-                self.ai.status = format!("保存失败：{error}");
+                self.push_log(
+                    format!("AI 设置保存失败：{error}"),
+                    format!("Failed to save AI settings: {error}"),
+                );
+                self.ai.status = AiStatus::SaveFailed(error.to_string());
             }
         }
         self.ai.focus_field = 0;
@@ -1138,16 +1360,22 @@ impl Workspace {
         let Some(draft) = self.struct_draft.clone() else {
             return;
         };
-        let def = match draft.build() {
+        let def = match draft.build(self.lang) {
             Ok(def) => def,
             Err(error) => {
-                self.push_log(format!("结构体未保存：{error}"));
+                self.push_log(
+                    format!("结构体未保存：{error}"),
+                    format!("Struct not saved: {error}"),
+                );
                 cx.notify();
                 return;
             }
         };
         self.struct_draft = None;
-        self.push_log(format!("定义结构体 {}", def.name));
+        self.push_log(
+            format!("定义结构体 {}", def.name),
+            format!("Defined struct {}", def.name),
+        );
         self.edit(cx, recraft_core::Command::DefineStruct { def });
     }
     /// Re-extract the string table with `min_len` on a worker thread, then reload.
@@ -1156,13 +1384,19 @@ impl Workspace {
             return;
         }
         let Some(project) = self.last_project.clone().map(std::path::PathBuf::from) else {
-            self.push_log("先打开一个工程".to_owned());
+            self.push_log(
+                "先打开一个工程".to_owned(),
+                "Open a project first".to_owned(),
+            );
             cx.notify();
             return;
         };
         let min_len = recraft_analysis::clamp_min_string_len(min_len);
         self.strings_min_len = min_len;
-        self.push_log(format!("重建字符串（最小长度 {min_len}）…"));
+        self.push_log(
+            format!("重建字符串（最小长度 {min_len}）…"),
+            format!("Rebuilding strings (min length {min_len})…"),
+        );
         let (tx, rx) = std::sync::mpsc::channel();
         self.strings_job = Some(rx);
         std::thread::spawn(move || {
@@ -1188,7 +1422,10 @@ impl Workspace {
         };
         match rx.try_recv() {
             Ok(Ok(count)) => {
-                self.push_log(format!("重建完成：{count} 条字符串"));
+                self.push_log(
+                    format!("重建完成：{count} 条字符串"),
+                    format!("Rebuilt {count} strings"),
+                );
                 let rows = match self.session.as_ref() {
                     Some(session) => read_strings(session),
                     None => Vec::new(),
@@ -1197,7 +1434,10 @@ impl Workspace {
                 cx.notify();
             }
             Ok(Err(error)) => {
-                self.push_log(format!("重建失败：{error}"));
+                self.push_log(
+                    format!("重建失败：{error}"),
+                    format!("Rebuild failed: {error}"),
+                );
                 cx.notify();
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -1212,14 +1452,17 @@ impl Workspace {
             Some(session) => match session.undo() {
                 Ok(effect) => effect.is_some(),
                 Err(error) => {
-                    self.push_log(format!("撤销失败：{error}"));
+                    self.push_log(
+                        format!("撤销失败：{error}"),
+                        format!("Undo failed: {error}"),
+                    );
                     false
                 }
             },
             None => false,
         };
         if changed {
-            self.push_log("撤销".to_owned());
+            self.push_log("撤销".to_owned(), "Undo".to_owned());
             self.refresh_after_edit(cx);
         }
     }
@@ -1230,14 +1473,17 @@ impl Workspace {
             Some(session) => match session.redo() {
                 Ok(effect) => effect.is_some(),
                 Err(error) => {
-                    self.push_log(format!("重做失败：{error}"));
+                    self.push_log(
+                        format!("重做失败：{error}"),
+                        format!("Redo failed: {error}"),
+                    );
                     false
                 }
             },
             None => false,
         };
         if changed {
-            self.push_log("重做".to_owned());
+            self.push_log("重做".to_owned(), "Redo".to_owned());
             self.refresh_after_edit(cx);
         }
     }
@@ -1259,6 +1505,34 @@ impl Workspace {
         self.reload(cx);
     }
 
+    /// Follow a language switch for the one status that is still a plain string — the
+    /// listing's, which is a project path or the sample-data label. The AI and MCP status
+    /// lines are values ([`AiStatus`], [`McpStatus`]) and re-render themselves.
+    fn retranslate_status(&mut self) {
+        let lang = self.lang;
+        if self.status == "示例数据" || self.status == "Sample data" {
+            self.status = pick_owned(lang, "示例数据", "Sample data");
+        }
+    }
+
+    /// Drop the per-language analysis cache (graph node titles, pseudo title) after a
+    /// language switch and rebuild the panes that show them.
+    pub fn clear_analysis_cache(&mut self, cx: &mut Context<Self>) {
+        self.retranslate_status();
+        self.analysis_cache.clear();
+        self.reload(cx);
+        // The graph is a snapshot too: its node titles and its header carry text.
+        if let Some(session) = self.session.as_mut() {
+            let anchor = self.anchor;
+            self.graph = graph_for(session, anchor, self.lang);
+        }
+        // The xref window's title is rendered text; re-running the query re-renders it.
+        if let Some((addr, incoming)) = self.xrefs_query {
+            self.show_xrefs(addr, incoming, cx);
+        }
+        cx.notify();
+    }
+
     /// Re-read the listing window at the current anchor (after an edit).
     fn reload(&mut self, cx: &mut Context<Self>) {
         let anchor = self.anchor;
@@ -1267,7 +1541,7 @@ impl Workspace {
         };
         let (items, next) = load_page(&self.strings_hint, session, anchor);
         self.next_start = next;
-        let (pseudo, pseudo_title) = pseudo_for(session, anchor);
+        let (pseudo, pseudo_title) = pseudo_for(session, anchor, self.lang);
         self.pseudo = Arc::new(pseudo);
         self.pseudo_title = pseudo_title;
         sync_pseudo(
@@ -1343,17 +1617,31 @@ impl Workspace {
         let title = format!(
             "{} {:016X}",
             if incoming {
-                "交叉引用"
+                pick_owned(
+                    self.lang,
+                    "交叉引用".to_owned(),
+                    "Cross references".to_owned(),
+                )
             } else {
-                "引用出去"
+                pick_owned(
+                    self.lang,
+                    "引用出去".to_owned(),
+                    "References out".to_owned(),
+                )
             },
             addr.0
         );
         self.xrefs = std::sync::Arc::new(rows.clone());
         self.xrefs_title = title.clone();
+        self.xrefs_query = Some((addr, incoming));
         let count = rows.len();
+        let window_title = pick_owned(
+            self.lang,
+            format!("{title}（{count} 处）"),
+            format!("{title} ({count} refs)"),
+        );
         self.disasm.update(cx, |disasm, cx| {
-            disasm.show_xrefs(format!("{title}（{count} 处）"), rows);
+            disasm.show_xrefs(window_title, rows);
             cx.notify();
         });
     }
@@ -1376,8 +1664,8 @@ impl Workspace {
         let (pseudo, pseudo_title, graph) = match cached {
             Some(entry) => entry,
             None => {
-                let (pseudo, pseudo_title) = pseudo_for(session, addr);
-                let graph = graph_for(session, addr);
+                let (pseudo, pseudo_title) = pseudo_for(session, addr, self.lang);
+                let graph = graph_for(session, addr, self.lang);
                 let entry = (Arc::new(pseudo), pseudo_title, graph);
                 if self.analysis_cache.len() >= 32 {
                     self.analysis_cache.clear();
@@ -1458,7 +1746,7 @@ fn step_history(history: &mut [Address], ix: &mut usize, forward: bool) -> Optio
 ///
 /// `pseudocode_l2` falls back to the raw listing when the function is not in
 /// the analysed set, so this always yields something to show.
-fn pseudo_for(session: &mut Session, at: Address) -> (Vec<(u64, String)>, String) {
+fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> (Vec<(u64, String)>, String) {
     let function_start = session
         .functions()
         .ok()
@@ -1477,7 +1765,14 @@ fn pseudo_for(session: &mut Session, at: Address) -> (Vec<(u64, String)>, String
                 .collect(),
             format!("sub_{:X}", function_start.0),
         ),
-        Err(error) => (Vec::new(), format!("反编译失败：{error}")),
+        Err(error) => (
+            Vec::new(),
+            pick_owned(
+                lang,
+                format!("反编译失败：{error}"),
+                format!("Decompilation failed: {error}"),
+            ),
+        ),
     }
 }
 
@@ -1557,7 +1852,7 @@ fn hex_rows(session: &Session, at: Address) -> Vec<(u64, String)> {
 }
 
 /// Build the function graph for the function containing `at`.
-fn graph_for(session: &mut Session, at: Address) -> Arc<crate::graph::GraphData> {
+fn graph_for(session: &mut Session, at: Address, lang: Lang) -> Arc<crate::graph::GraphData> {
     let function = session.functions().ok().and_then(|functions| {
         functions
             .into_iter()
@@ -1567,7 +1862,7 @@ fn graph_for(session: &mut Session, at: Address) -> Arc<crate::graph::GraphData>
         return Arc::new(crate::graph::GraphData::default());
     };
     match recraft_analysis::build_cfg(session, function.start, function.end) {
-        Ok(cfg) => Arc::new(crate::graph::layout(&cfg)),
+        Ok(cfg) => Arc::new(crate::graph::layout(&cfg, lang)),
         Err(_) => Arc::new(crate::graph::GraphData::default()),
     }
 }
@@ -1576,6 +1871,40 @@ fn graph_for(session: &mut Session, at: Address) -> Arc<crate::graph::GraphData>
 mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
+
+    /// The reported bug: part of the window kept its Chinese after switching to
+    /// English. The status lines are shown, not logged, so they follow the switch.
+    #[gpui_kit::test]
+    fn switching_language_retranslates_the_visible_status_lines(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        workspace.update(cx, |workspace, cx| {
+            workspace.lang = Lang::Zh;
+            workspace
+                .lang_cell
+                .store(Lang::Zh.code_u8(), std::sync::atomic::Ordering::Relaxed);
+            workspace.status = "示例数据".to_owned();
+            workspace.mcp.status = McpStatus::NotStarted;
+            workspace.ai.status = AiStatus::Ready;
+            workspace.push_log("打开 /tmp/x.rcraft", "Opened /tmp/x.rcraft");
+            workspace.clear_analysis_cache(cx);
+            assert_eq!(workspace.status, "示例数据");
+            assert_eq!(workspace.mcp.status.text(Lang::Zh), "未启动");
+            assert_eq!(workspace.ai.status.text(Lang::Zh), "就绪");
+            assert_eq!(workspace.log_rows(Lang::Zh)[0].1, "打开 /tmp/x.rcraft");
+
+            workspace.lang = Lang::En;
+            workspace
+                .lang_cell
+                .store(Lang::En.code_u8(), std::sync::atomic::Ordering::Relaxed);
+            workspace.clear_analysis_cache(cx);
+            assert_eq!(workspace.status, "Sample data");
+            assert_eq!(workspace.mcp.status.text(Lang::En), "Not started");
+            assert_eq!(workspace.ai.status.text(Lang::En), "Ready");
+            // The log is stored per language: no line is left in the old one.
+            assert_eq!(workspace.log_rows(Lang::En)[0].1, "Opened /tmp/x.rcraft");
+        });
+    }
 
     /// End-to-end prototype write-back and undo on a local project (ignored in CI).
 
@@ -1717,18 +2046,18 @@ mod tests {
         draft.name = "Probe".to_owned();
         draft.size = "16".to_owned();
         assert!(
-            draft.build().is_ok(),
+            draft.build(Lang::Zh).is_ok(),
             "a named struct with a size should build"
         );
         // A nameless struct is rejected with a message rather than panicking.
         let mut nameless = draft.clone();
         nameless.name = "   ".to_owned();
-        assert!(nameless.build().is_err());
+        assert!(nameless.build(Lang::Zh).is_err());
         // Fields are parsed from the pending row and cleared afterwards.
         draft.field_offset = "8".to_owned();
         draft.field_kind = "ptr".to_owned();
         draft.field_name = "next".to_owned();
-        draft.push_field().expect("field pushes");
+        draft.push_field(Lang::Zh).expect("field pushes");
         assert_eq!(draft.fields.len(), 1);
         assert_eq!(draft.fields[0].offset, 8);
         assert_eq!(draft.fields[0].name, "next");
@@ -1736,7 +2065,7 @@ mod tests {
             draft.field_name.is_empty(),
             "the row is cleared after adding"
         );
-        let def = draft.build().expect("build with a field");
+        let def = draft.build(Lang::Zh).expect("build with a field");
         assert_eq!(def.fields.len(), 1);
         // Typing goes into the focused slot.
         draft.focus = 2;
@@ -1748,13 +2077,13 @@ mod tests {
     #[test]
     fn ai_prompt_prefixes_the_attached_selection() {
         assert_eq!(
-            ai_prompt("为什么", Some("00000001  mov rax, 1"), true),
+            ai_prompt("为什么", Some("00000001  mov rax, 1"), true, Lang::Zh),
             "选中内容：00000001  mov rax, 1\n\n为什么"
         );
         // The switch off, or no selection, sends the question alone.
-        assert_eq!(ai_prompt("为什么", Some("x"), false), "为什么");
-        assert_eq!(ai_prompt("为什么", None, true), "为什么");
-        assert_eq!(ai_prompt("为什么", Some(""), true), "为什么");
+        assert_eq!(ai_prompt("为什么", Some("x"), false, Lang::Zh), "为什么");
+        assert_eq!(ai_prompt("为什么", None, true, Lang::Zh), "为什么");
+        assert_eq!(ai_prompt("为什么", Some(""), true, Lang::Zh), "为什么");
     }
     #[test]
     fn draft_field_editing_appends_and_backspaces() {
@@ -1891,12 +2220,17 @@ fn spawn_ai_worker(
     project: std::path::PathBuf,
     questions: std::sync::mpsc::Receiver<String>,
     events: std::sync::mpsc::Sender<AiEvent>,
+    lang: Lang,
 ) {
     std::thread::spawn(move || {
         let mut session = match Session::open(&project) {
             Ok(session) => session,
             Err(error) => {
-                let _ = events.send(AiEvent::Error(format!("打开工程失败：{error}")));
+                let _ = events.send(AiEvent::Error(pick_owned(
+                    lang,
+                    format!("打开工程失败：{error}"),
+                    format!("Failed to open the project: {error}"),
+                )));
                 return;
             }
         };
@@ -2006,18 +2340,28 @@ impl StructDraft {
     }
 
     /// Turn the text fields into a `StructDef`, or explain what is missing.
-    pub fn build(&self) -> Result<recraft_core::StructDef, String> {
+    pub fn build(&self, lang: Lang) -> Result<recraft_core::StructDef, String> {
         let name = self.name.trim();
         if name.is_empty() {
-            return Err("结构体名不能为空".to_owned());
+            return Err(pick_owned(
+                lang,
+                "结构体名不能为空".to_owned(),
+                "The struct name is empty".to_owned(),
+            ));
         }
-        let size: u64 = self
-            .size
-            .trim()
-            .parse()
-            .map_err(|_| "大小必须是数字".to_owned())?;
+        let size: u64 = self.size.trim().parse().map_err(|_| {
+            pick_owned(
+                lang,
+                "大小必须是数字".to_owned(),
+                "The size must be a number".to_owned(),
+            )
+        })?;
         if size == 0 {
-            return Err("大小必须大于 0".to_owned());
+            return Err(pick_owned(
+                lang,
+                "大小必须大于 0".to_owned(),
+                "The size must be greater than 0".to_owned(),
+            ));
         }
         let def = recraft_core::StructDef {
             name: name.to_owned(),
@@ -2028,16 +2372,22 @@ impl StructDraft {
     }
 
     /// Parse the pending field row and append it.
-    pub fn push_field(&mut self) -> Result<(), String> {
-        let offset: u64 = self
-            .field_offset
-            .trim()
-            .parse()
-            .map_err(|_| "偏移必须是数字".to_owned())?;
+    pub fn push_field(&mut self, lang: Lang) -> Result<(), String> {
+        let offset: u64 = self.field_offset.trim().parse().map_err(|_| {
+            pick_owned(
+                lang,
+                "偏移必须是数字".to_owned(),
+                "The offset must be a number".to_owned(),
+            )
+        })?;
         let kind = self.field_kind.trim();
         let name = self.field_name.trim();
         if name.is_empty() {
-            return Err("字段名不能为空".to_owned());
+            return Err(pick_owned(
+                lang,
+                "字段名不能为空".to_owned(),
+                "The field name is empty".to_owned(),
+            ));
         }
         self.fields.push(recraft_core::StructField {
             offset,
@@ -2097,11 +2447,13 @@ fn function_rows(session: &Session) -> Vec<(u64, String)> {
 }
 
 /// Compose the question actually sent: the attached selection goes first, as in egui.
-pub fn ai_prompt(question: &str, selection: Option<&str>, attach: bool) -> String {
+pub fn ai_prompt(question: &str, selection: Option<&str>, attach: bool, lang: Lang) -> String {
     match (attach, selection) {
-        (true, Some(selection)) if !selection.is_empty() => {
-            format!("选中内容：{selection}\n\n{question}")
-        }
+        (true, Some(selection)) if !selection.is_empty() => pick_owned(
+            lang,
+            format!("选中内容：{selection}\n\n{question}"),
+            format!("Selection:\n{selection}\n\n{question}"),
+        ),
         _ => question.to_owned(),
     }
 }

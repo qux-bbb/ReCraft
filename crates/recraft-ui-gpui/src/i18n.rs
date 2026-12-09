@@ -61,6 +61,20 @@ pub fn pick<T: Copy>(lang: Lang, zh: T, en: T) -> T {
     }
 }
 
+/// [`pick`] for owned text: formatted messages cannot be `Copy`.
+pub fn pick_owned(lang: Lang, zh: impl Into<String>, en: impl Into<String>) -> String {
+    match lang {
+        Lang::Zh => zh.into(),
+        Lang::En => en.into(),
+    }
+}
+
+/// Read the shared language cell (0 = zh, 1 = en). Panes, the listing and the
+/// shell all keep a handle to it so a switch reaches every view on the next frame.
+pub fn lang_of(cell: &std::sync::Arc<std::sync::atomic::AtomicU8>) -> Lang {
+    Lang::from_u8(cell.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 pub fn menus(lang: Lang) -> [&'static str; 9] {
     pick(
         lang,

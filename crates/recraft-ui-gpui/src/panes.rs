@@ -208,6 +208,7 @@ impl PaneView {
     ) -> AnyElement {
         let ws = self.workspace.clone();
         let focus = self.focus.clone();
+        let lang = lang_of(&self.lang_cell);
         div()
             .id(gpui_kit::ElementId::Name(
                 format!("list-filter-{id}").into(),
@@ -255,7 +256,7 @@ impl PaneView {
                     });
                 },
             )
-            .child(div().child("过滤"))
+            .child(div().child(crate::i18n::pick(lang, "过滤", "Filter")))
             .child(
                 div()
                     .flex_1()
@@ -264,8 +265,16 @@ impl PaneView {
                     .text_color(rgb(crate::theme::text()))
                     .child(filter.to_owned()),
             )
-            .child(div().text_size(px(10.5)).child(show_count(shown, total)))
-            .child(div().text_size(px(10.5)).child("Esc 清空"))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .child(show_count(lang, shown, total)),
+            )
+            .child(div().text_size(px(10.5)).child(crate::i18n::pick(
+                lang,
+                "Esc 清空",
+                "Esc clears",
+            )))
             .into_any_element()
     }
 
@@ -504,7 +513,11 @@ impl PaneView {
                 visible.len()
             ))
             .child(div().flex_1())
-            .child(format!("最小长度 {min_len}"))
+            .child(crate::i18n::pick_owned(
+                lang,
+                format!("最小长度 {min_len}"),
+                format!("Min length {min_len}"),
+            ))
             .child(
                 div()
                     .id("strings-minus")
@@ -536,7 +549,7 @@ impl PaneView {
                     .id("strings-rebuild")
                     .cursor_pointer()
                     .px_1()
-                    .child("重建")
+                    .child(crate::i18n::pick(lang, "重建", "Rebuild"))
                     .on_click(move |_e, _w, cx: &mut App| {
                         rebuild.update(cx, |workspace, cx| {
                             let min = workspace.strings_min_len;
@@ -561,6 +574,7 @@ impl PaneView {
 impl Render for PaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.workspace.read(cx);
+        let lang = workspace.lang;
         match self.kind {
             Pane::View if !workspace.has_session() => {
                 welcome(&self.workspace, &workspace.recent, workspace.lang).into_any_element()
@@ -580,7 +594,7 @@ impl Render for PaneView {
             Pane::Functions => self.filtered_list(
                 "pane_functions",
                 "list-functions",
-                "函数",
+                Pane::Functions.title(lang),
                 workspace.rows_for("pane_functions"),
                 workspace.total_rows("pane_functions"),
                 workspace.function_cursor,
@@ -590,7 +604,7 @@ impl Render for PaneView {
             Pane::Xrefs => self.filtered_list(
                 "pane_xrefs",
                 "list-xrefs",
-                "交叉引用",
+                Pane::Xrefs.title(lang),
                 workspace.rows_for("pane_xrefs"),
                 workspace.total_rows("pane_xrefs"),
                 workspace.function_cursor,
@@ -600,7 +614,7 @@ impl Render for PaneView {
             Pane::Names => self.filtered_list(
                 "pane_names",
                 "list-names",
-                "名称",
+                Pane::Names.title(lang),
                 workspace.rows_for("pane_names"),
                 workspace.total_rows("pane_names"),
                 workspace.function_cursor,
@@ -615,7 +629,7 @@ impl Render for PaneView {
             ),
             Pane::Structs => {
                 if let Some(draft) = workspace.struct_draft.clone() {
-                    struct_form(&draft, self.focus.clone(), self.workspace.clone())
+                    struct_form(&draft, self.focus.clone(), lang, self.workspace.clone())
                 } else {
                     let ws = self.workspace.clone();
                     div()
@@ -625,8 +639,9 @@ impl Render for PaneView {
                         .flex_col()
                         .child(div().flex_1().min_h_0().child(text_pane(
                             "pane-structs-lines",
-                            "结构体",
+                            crate::i18n::pick(lang, "结构体", "Structs"),
                             workspace.struct_rows(),
+                            lang,
                             self.workspace.clone(),
                         )))
                         .child(
@@ -643,7 +658,7 @@ impl Render for PaneView {
                                         .id("struct-new")
                                         .test_support()
                                         .cursor_pointer()
-                                        .child("新建结构体")
+                                        .child(crate::i18n::pick(lang, "新建结构体", "New struct"))
                                         .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
                                             ws.update(cx, |workspace, cx| {
                                                 workspace.struct_draft = Some(
@@ -657,16 +672,17 @@ impl Render for PaneView {
                         .into_any_element()
                 }
             }
-            Pane::Ai => ai_pane(&workspace.ai, self.workspace.clone()),
+            Pane::Ai => ai_pane(&workspace.ai, lang, self.workspace.clone()),
             Pane::GraphOverview => crate::graph::pane(
                 &workspace.graph,
                 &workspace.graph_view,
+                lang,
                 self.workspace.clone(),
             ),
             Pane::Imports => self.filtered_list(
                 "pane_imports",
                 "list-imports",
-                "导入",
+                Pane::Imports.title(lang),
                 workspace.rows_for("pane_imports"),
                 workspace.total_rows("pane_imports"),
                 workspace.function_cursor,
@@ -676,7 +692,7 @@ impl Render for PaneView {
             Pane::Exports => self.filtered_list(
                 "pane_exports",
                 "list-exports",
-                "导出",
+                Pane::Exports.title(lang),
                 workspace.rows_for("pane_exports"),
                 workspace.total_rows("pane_exports"),
                 workspace.function_cursor,
@@ -685,14 +701,15 @@ impl Render for PaneView {
             ),
             Pane::Output => text_pane(
                 "pane-output-lines",
-                "输出",
-                workspace.log.clone(),
+                Pane::Output.title(lang),
+                workspace.log_rows(lang),
+                lang,
                 self.workspace.clone(),
             ),
             Pane::Segments => self.filtered_list(
                 "pane_segments",
                 "list-segments",
-                "段",
+                Pane::Segments.title(lang),
                 workspace.rows_for("pane_segments"),
                 workspace.total_rows("pane_segments"),
                 workspace.function_cursor,
@@ -702,8 +719,9 @@ impl Render for PaneView {
             Pane::Pseudo => workspace.pseudo_view.clone().into_any_element(),
             Pane::Hex => text_pane(
                 "pane-hex-lines",
-                "十六进制",
+                Pane::Hex.title(lang),
                 workspace.hex.clone(),
+                lang,
                 self.workspace.clone(),
             ),
         }
@@ -893,7 +911,11 @@ fn functions_list(
             .p_4()
             .text_size(px(12.5))
             .text_color(rgb(crate::theme::muted()))
-            .child(format!("{empty}：空（未打开工程或没有条目）"))
+            .child(crate::i18n::pick_owned(
+                lang,
+                format!("{empty}：空（未打开工程或没有条目）"),
+                format!("{empty}: empty (no project open, or no entries)"),
+            ))
             .into_any_element()
     } else {
         div()
@@ -1034,7 +1056,11 @@ fn list_pane(
             .p_4()
             .text_size(px(12.5))
             .text_color(rgb(crate::theme::muted()))
-            .child(format!("{empty}：空（未打开工程或没有条目）"))
+            .child(crate::i18n::pick_owned(
+                lang,
+                format!("{empty}：空（未打开工程或没有条目）"),
+                format!("{empty}: empty (no project open, or no entries)"),
+            ))
             .into_any_element();
     }
     div()
@@ -1109,6 +1135,7 @@ fn text_pane(
     id: &'static str,
     empty: &'static str,
     rows: Arc<Vec<(u64, String)>>,
+    lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
 ) -> AnyElement {
     if rows.is_empty() {
@@ -1117,7 +1144,11 @@ fn text_pane(
             .p_4()
             .text_size(px(12.5))
             .text_color(rgb(crate::theme::muted()))
-            .child(format!("{empty}：空（未打开工程或没有内容）"))
+            .child(crate::i18n::pick_owned(
+                lang,
+                format!("{empty}：空（未打开工程或没有内容）"),
+                format!("{empty}: empty (no project open, or nothing to show)"),
+            ))
             .into_any_element();
     }
     div()
@@ -1401,12 +1432,13 @@ pub(crate) fn mcp_panel_body(
     let status = if running {
         format!("{} {}", t("正在运行：", "Running:"), state.endpoint)
     } else {
-        state.status.clone()
+        state.status.text(lang)
     };
     // A running server still has something to say (the token was rotated, …): its status
-    // field then carries a warning instead of the "listening on" line printed at start.
-    let status_note = (running && state.status != format!("正在监听 {}", state.endpoint))
-        .then(|| state.status.clone());
+    // is then a warning rather than the "listening on" line printed at start.
+    let status_note = (running
+        && !matches!(state.status, crate::workspace::McpStatus::Listening(_)))
+    .then(|| state.status.text(lang));
 
     let standard_ws = workspace.clone();
     let standard_toggle = mcp_toggle(
@@ -1467,7 +1499,10 @@ pub(crate) fn mcp_panel_body(
         move |cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(copy_token.clone()));
             copy_token_ws.update(cx, |workspace, cx| {
-                workspace.push_log("已复制 MCP 令牌".to_owned());
+                workspace.push_log(
+                    "已复制 MCP 令牌".to_owned(),
+                    "Copied the MCP token".to_owned(),
+                );
                 cx.notify();
             });
         },
@@ -1527,7 +1562,10 @@ pub(crate) fn mcp_panel_body(
         move |cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(copy_snippet.clone()));
             copy_snippet_ws.update(cx, |workspace, cx| {
-                workspace.push_log("已复制 OpenCode 配置".to_owned());
+                workspace.push_log(
+                    "已复制 OpenCode 配置".to_owned(),
+                    "Copied the OpenCode configuration".to_owned(),
+                );
                 cx.notify();
             });
         },
@@ -1558,8 +1596,14 @@ pub(crate) fn mcp_panel_body(
                 cx.update(|cx| {
                     workspace.update(cx, |workspace, cx| {
                         match result {
-                            Ok(()) => workspace.push_log(format!("已保存：{}", path.display())),
-                            Err(error) => workspace.push_log(format!("保存失败：{error}")),
+                            Ok(()) => workspace.push_log(
+                                format!("已保存：{}", path.display()),
+                                format!("Saved: {}", path.display()),
+                            ),
+                            Err(error) => workspace.push_log(
+                                format!("保存失败：{error}"),
+                                format!("Save failed: {error}"),
+                            ),
                         }
                         cx.notify();
                     });
@@ -1578,7 +1622,10 @@ pub(crate) fn mcp_panel_body(
         move |cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(copy_command.clone()));
             copy_command_ws.update(cx, |workspace, cx| {
-                workspace.push_log("已复制 opencode mcp add 命令".to_owned());
+                workspace.push_log(
+                    "已复制 opencode mcp add 命令".to_owned(),
+                    "Copied the opencode mcp add command".to_owned(),
+                );
                 cx.notify();
             });
         },
@@ -1808,10 +1855,20 @@ pub(crate) fn mcp_panel_body(
 }
 
 /// The AI sidebar: message list, input bar, status line.
-fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> AnyElement {
+fn ai_pane(
+    state: &crate::workspace::AiState,
+    lang: crate::i18n::Lang,
+    workspace: Entity<Workspace>,
+) -> AnyElement {
     use crate::workspace::AiRole;
     if let Some(draft) = state.draft.clone() {
-        return ai_settings_pane(&draft, state.focus_field, state.focus.clone(), workspace);
+        return ai_settings_pane(
+            &draft,
+            state.focus_field,
+            state.focus.clone(),
+            lang,
+            workspace,
+        );
     }
     let analyze = workspace.clone();
     let fresh = workspace.clone();
@@ -1833,7 +1890,7 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
                 .rounded_sm()
                 .bg(rgb(crate::theme::surface_2()))
                 .cursor_pointer()
-                .child("分析")
+                .child(crate::i18n::pick(lang, "分析", "Analyze"))
                 .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
                     analyze.update(cx, |workspace, cx| workspace.ai_analyze(cx));
                 }),
@@ -1849,7 +1906,7 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
                 .rounded_sm()
                 .bg(rgb(crate::theme::surface_2()))
                 .cursor_pointer()
-                .child("新对话")
+                .child(crate::i18n::pick(lang, "新对话", "New chat"))
                 .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
                     fresh.update(cx, |workspace, cx| workspace.ai_new_chat(cx));
                 }),
@@ -1862,9 +1919,9 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
                 .cursor_pointer()
                 .text_color(rgb(crate::theme::muted()))
                 .child(if attach_on {
-                    "☑ 附带选中内容"
+                    crate::i18n::pick(lang, "☑ 附带选中内容", "☑ attach selection")
                 } else {
-                    "☐ 附带选中内容"
+                    crate::i18n::pick(lang, "☐ 附带选中内容", "☐ attach selection")
                 })
                 .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
                     attach.update(cx, |workspace, cx| {
@@ -1886,22 +1943,26 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
             div()
                 .text_size(px(11.5))
                 .text_color(rgb(crate::theme::muted()))
-                .child("问这个二进制里的问题，例如「这个函数在做什么」。"),
+                .child(crate::i18n::pick(
+                    lang,
+                    "问这个二进制里的问题，例如「这个函数在做什么」。",
+                    "Ask about this binary, e.g. \"what does this function do?\"",
+                )),
         );
     }
     for message in &state.messages[start..] {
         let (label, color) = match message.role {
-            AiRole::User => ("你", 0x40cde0),
+            AiRole::User => (crate::i18n::pick(lang, "你", "You"), 0x40cde0),
             AiRole::Assistant => ("AI", 0xd4d4d4),
-            AiRole::Tool => ("工具", 0x98a2b3),
-            AiRole::System => ("错误", 0xf87171),
+            AiRole::Tool => (crate::i18n::pick(lang, "工具", "Tool"), 0x98a2b3),
+            AiRole::System => (crate::i18n::pick(lang, "错误", "Error"), 0xf87171),
         };
         list = list.child(
             div()
                 .flex()
                 .gap_2()
                 .text_size(px(11.5))
-                .child(div().w(px(28.0)).text_color(rgb(color)).child(label))
+                .child(div().w(px(34.0)).text_color(rgb(color)).child(label))
                 .child(
                     div()
                         .flex_1()
@@ -1928,7 +1989,7 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
         .child(
             div()
                 .text_color(rgb(crate::theme::muted()))
-                .child(state.status.clone()),
+                .child(state.status.text(lang)),
         )
         .child(toolbar)
         .child(list)
@@ -1999,9 +2060,13 @@ fn ai_pane(state: &crate::workspace::AiState, workspace: Entity<Workspace>) -> A
                         .text_size(px(10.5))
                         .text_color(rgb(crate::theme::muted()))
                         .child(if busy {
-                            "运行中…"
+                            crate::i18n::pick(lang, "运行中…", "Running…")
                         } else {
-                            "Enter 提问 · Esc 清空"
+                            crate::i18n::pick(
+                                lang,
+                                "Enter 提问 · Esc 清空",
+                                "Enter asks · Esc clears",
+                            )
                         }),
                 ),
         )
@@ -2058,6 +2123,28 @@ mod tests {
             );
             assert!(keys.insert(pane.key()), "duplicate key");
         }
+    }
+
+    /// The reported bug: a control that only ever got a Chinese literal kept showing
+    /// Chinese after switching. Every label the panels render must exist in English,
+    /// so the English branch must not fall back to a CJK string.
+    #[test]
+    fn english_labels_contain_no_cjk() {
+        fn cjk(text: &str) -> bool {
+            text.chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+        }
+        for pane in Pane::all().iter().copied().chain([Pane::Ai]) {
+            assert!(!cjk(pane.title(crate::i18n::Lang::En)), "{:?}", pane);
+        }
+        for entry in crate::disasm::PALETTE.iter() {
+            let label = entry.label(crate::i18n::Lang::En);
+            let hint = entry.hint(crate::i18n::Lang::En);
+            assert!(!cjk(label), "palette label: {label}");
+            assert!(!cjk(hint), "palette hint: {hint}");
+        }
+        assert!(!cjk(&show_count(crate::i18n::Lang::En, 3, 506)));
+        assert!(!cjk(&show_count(crate::i18n::Lang::En, 506, 506)));
     }
 
     fn sample_strings() -> Arc<Vec<StringRow>> {
@@ -2187,16 +2274,26 @@ fn ai_settings_pane(
     draft: &crate::workspace::AiSettingsDraft,
     focus_index: usize,
     focus: gpui_kit::FocusHandle,
+    lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
 ) -> AnyElement {
     let rows = [
-        ("端点", draft.endpoint.clone()),
-        ("模型", draft.model.clone()),
-        ("密钥变量", draft.api_key_env.clone()),
         (
-            "密钥",
+            crate::i18n::pick(lang, "端点", "Endpoint"),
+            draft.endpoint.clone(),
+        ),
+        (
+            crate::i18n::pick(lang, "模型", "Model"),
+            draft.model.clone(),
+        ),
+        (
+            crate::i18n::pick(lang, "密钥变量", "Key variable"),
+            draft.api_key_env.clone(),
+        ),
+        (
+            crate::i18n::pick(lang, "密钥", "API key"),
             if draft.api_key.is_empty() {
-                "（未设置）".to_owned()
+                crate::i18n::pick_owned(lang, "（未设置）".to_owned(), "(not set)".to_owned())
             } else {
                 "********".to_owned()
             },
@@ -2273,7 +2370,11 @@ fn ai_settings_pane(
     body = body.child(
         div()
             .text_color(rgb(crate::theme::muted()))
-            .child("AI 设置（写入 ai-settings.json）"),
+            .child(crate::i18n::pick(
+                lang,
+                "AI 设置（写入 ai-settings.json）",
+                "AI settings (written to ai-settings.json)",
+            )),
     );
     for (index, (label, value)) in rows.iter().enumerate() {
         let active = index == focus_index;
@@ -2327,7 +2428,7 @@ fn ai_settings_pane(
                         .bg(rgb(crate::theme::accent()))
                         .text_color(rgb(crate::theme::surface_1()))
                         .cursor_pointer()
-                        .child("保存")
+                        .child(crate::i18n::pick(lang, "保存", "Save"))
                         .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
                             save.update(cx, |workspace, cx| workspace.save_ai_settings(cx));
                         }),
@@ -2344,7 +2445,7 @@ fn ai_settings_pane(
                         .bg(rgb(crate::theme::surface_2()))
                         .text_color(rgb(crate::theme::muted()))
                         .cursor_pointer()
-                        .child("取消")
+                        .child(crate::i18n::pick(lang, "取消", "Cancel"))
                         .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
                             cancel.update(cx, |workspace, cx| {
                                 workspace.ai.draft = None;
@@ -2357,7 +2458,11 @@ fn ai_settings_pane(
             div()
                 .text_size(px(10.5))
                 .text_color(rgb(crate::theme::muted()))
-                .child("Tab 切换字段 · 直接键入修改 · Esc 取消"),
+                .child(crate::i18n::pick(
+                    lang,
+                    "Tab 切换字段 · 直接键入修改 · Esc 取消",
+                    "Tab moves between fields · type to edit · Esc cancels",
+                )),
         );
     let _ = focus_ws;
     body.into_any_element()
@@ -2367,14 +2472,24 @@ fn ai_settings_pane(
 fn struct_form(
     draft: &crate::workspace::StructDraft,
     focus: gpui_kit::FocusHandle,
+    lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
 ) -> AnyElement {
     let slots = [
-        ("名字", draft.name.clone()),
-        ("大小", draft.size.clone()),
-        ("偏移", draft.field_offset.clone()),
-        ("类型", draft.field_kind.clone()),
-        ("字段名", draft.field_name.clone()),
+        (crate::i18n::pick(lang, "名字", "Name"), draft.name.clone()),
+        (crate::i18n::pick(lang, "大小", "Size"), draft.size.clone()),
+        (
+            crate::i18n::pick(lang, "偏移", "Offset"),
+            draft.field_offset.clone(),
+        ),
+        (
+            crate::i18n::pick(lang, "类型", "Kind"),
+            draft.field_kind.clone(),
+        ),
+        (
+            crate::i18n::pick(lang, "字段名", "Field name"),
+            draft.field_name.clone(),
+        ),
     ];
     let keys = workspace.clone();
     let mut body = div()
@@ -2442,7 +2557,11 @@ fn struct_form(
         .child(
             div()
                 .text_color(rgb(crate::theme::muted()))
-                .child("新建结构体（Enter 保存 · Esc 取消 · Tab 切换）"),
+                .child(crate::i18n::pick(
+                    lang,
+                    "新建结构体（Enter 保存 · Esc 取消 · Tab 切换）",
+                    "New struct (Enter saves · Esc cancels · Tab moves)",
+                )),
         );
     for (index, (label, value)) in slots.iter().enumerate() {
         let active = index == draft.focus;
@@ -2503,12 +2622,15 @@ fn struct_form(
                     .rounded_sm()
                     .bg(rgb(crate::theme::surface_2()))
                     .cursor_pointer()
-                    .child("添加字段")
+                    .child(crate::i18n::pick(lang, "添加字段", "Add field"))
                     .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
                         add.update(cx, |workspace, cx| {
                             if let Some(draft) = workspace.struct_draft.as_mut() {
-                                if let Err(error) = draft.push_field() {
-                                    workspace.push_log(format!("字段未添加：{error}"));
+                                if let Err(error) = draft.push_field(lang) {
+                                    workspace.push_log(
+                                        format!("字段未添加：{error}"),
+                                        format!("Field not added: {error}"),
+                                    );
                                 }
                             }
                             cx.notify();
@@ -2527,7 +2649,7 @@ fn struct_form(
                     .bg(rgb(crate::theme::accent()))
                     .text_color(rgb(crate::theme::surface_1()))
                     .cursor_pointer()
-                    .child("保存")
+                    .child(crate::i18n::pick(lang, "保存", "Save"))
                     .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
                         save.update(cx, |workspace, cx| workspace.save_struct_form(cx));
                     }),
@@ -2537,10 +2659,14 @@ fn struct_form(
 }
 
 /// Row count shown in a list's filter bar: filtered rows out of the loaded total.
-pub(crate) fn show_count(shown: usize, total: usize) -> String {
+pub(crate) fn show_count(lang: crate::i18n::Lang, shown: usize, total: usize) -> String {
     if shown == total {
-        format!("共 {total} 条")
+        crate::i18n::pick_owned(lang, format!("共 {total} 条"), format!("{total} rows"))
     } else {
-        format!("{shown} / {total} 条")
+        crate::i18n::pick_owned(
+            lang,
+            format!("{shown} / {total} 条"),
+            format!("{shown} / {total} rows"),
+        )
     }
 }

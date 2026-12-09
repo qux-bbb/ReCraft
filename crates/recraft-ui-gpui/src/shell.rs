@@ -340,8 +340,21 @@ impl Shell {
                         workspace.lang.code_u8(),
                         std::sync::atomic::Ordering::Relaxed,
                     );
+                    // The listing caches per-language text (graph node titles, the
+                    // pseudo title), and panes read the cell on their next frame.
+                    workspace.clear_analysis_cache(cx);
                     cx.notify();
                 });
+                // The listing is its own entity: the workspace notify does not reach it.
+                let disasm = self.workspace.read(cx).disasm.clone();
+                disasm.update(cx, |view, cx| {
+                    view.relocalize(cx);
+                });
+                let pseudo = self.workspace.read(cx).pseudo_view.clone();
+                pseudo.update(cx, |_view, cx| cx.notify());
+                // Tab labels are the panels' `panel_name`s: repaint the dock so they
+                // are read again in the new language.
+                self.area.update(cx, |_area, cx| cx.notify());
                 self.persist_now(cx);
                 cx.notify();
             }
@@ -360,6 +373,8 @@ impl Shell {
                 self.workspace.update(cx, |workspace, cx| {
                     workspace.push_log(
                         "ReCraft · gpui 预览（ADR-017 功能对齐完成，ADR-018 表现层进行中）"
+                            .to_owned(),
+                        "ReCraft · gpui preview (ADR-017 feature parity done, ADR-018 presentation in progress)"
                             .to_owned(),
                     );
                     cx.notify();
@@ -402,7 +417,10 @@ impl Shell {
             self.closed.push(kind);
         }
         self.workspace.update(cx, |workspace, cx| {
-            workspace.push_log(format!("关闭面板 {}", kind.title(workspace.lang)));
+            workspace.push_log(
+                format!("关闭面板 {}", kind.title(crate::i18n::Lang::Zh)),
+                format!("Closed pane {}", kind.title(crate::i18n::Lang::En)),
+            );
             cx.notify();
         });
     }
@@ -491,24 +509,36 @@ impl Shell {
             let source_for_task = source.clone();
             let project_for_task = project.clone();
             let create = cx.background_executor().spawn(async move {
-                let bytes = std::fs::read(&source_for_task)
-                    .map_err(|error| format!("读取失败：{error}"))?;
+                let bytes = std::fs::read(&source_for_task).map_err(|error| {
+                    (
+                        format!("读取失败：{error}"),
+                        format!("Read failed: {error}"),
+                    )
+                })?;
                 recraft_core::Session::create(&project_for_task, &bytes, &mut |_, _| {}, &|| false)
                     .map(|_| bytes.len())
-                    .map_err(|error| format!("导入失败：{error}"))
+                    .map_err(|error| {
+                        (
+                            format!("导入失败：{error}"),
+                            format!("Import failed: {error}"),
+                        )
+                    })
             });
             let result = create.await;
             let _ = weak.update_in(cx, |shell, window, cx| match result {
                 Ok(len) => {
                     shell.load_project(Some(project.clone()), window, cx);
                     shell.workspace.update(cx, |workspace, cx| {
-                        workspace.push_log(format!("导入 {len} 字节 → {}", project.display()));
+                        workspace.push_log(
+                            format!("导入 {len} 字节 → {}", project.display()),
+                            format!("Imported {len} bytes → {}", project.display()),
+                        );
                         cx.notify();
                     });
                 }
-                Err(error) => {
+                Err((zh, en)) => {
                     shell.workspace.update(cx, |workspace, cx| {
-                        workspace.push_log(error);
+                        workspace.push_log(zh, en);
                         cx.notify();
                     });
                 }
@@ -660,7 +690,10 @@ impl Shell {
             }
             Err(error) => {
                 self.workspace.update(cx, |workspace, cx| {
-                    workspace.push_log(format!("MCP 窗口打开失败：{error}"));
+                    workspace.push_log(
+                        format!("MCP 窗口打开失败：{error}"),
+                        format!("Failed to open the MCP window: {error}"),
+                    );
                     cx.notify();
                 });
             }
@@ -1514,14 +1547,23 @@ mod tests {
     }
     #[test]
     fn list_count_reports_shown_and_total() {
-        assert_eq!(crate::panes::show_count(506, 506), "共 506 条");
-        assert_eq!(crate::panes::show_count(3, 506), "3 / 506 条");
-        assert_eq!(crate::panes::show_count(0, 0), "共 0 条");
+        assert_eq!(
+            crate::panes::show_count(crate::i18n::Lang::Zh, 506, 506),
+            "共 506 条"
+        );
+        assert_eq!(
+            crate::panes::show_count(crate::i18n::Lang::Zh, 3, 506),
+            "3 / 506 条"
+        );
+        assert_eq!(
+            crate::panes::show_count(crate::i18n::Lang::Zh, 0, 0),
+            "共 0 条"
+        );
     }
     #[gpui_kit::test]
     fn tabs_draw_a_close_button(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (_shell, mut vcx) = cx.add_window_view(|window, cx| Shell::new_with(window, cx, None));
+        let (_shell, vcx) = cx.add_window_view(|window, cx| Shell::new_with(window, cx, None));
         vcx.run_until_parked();
         vcx.update(|window, cx| window.render_frame(cx));
         let bounds = vcx.debug_bounds("dock-tab-close-button");
@@ -1730,6 +1772,62 @@ mod tests {
                 "menu {action:?} should ask `{label}`, got {title:?}"
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn the_language_toggle_reaches_every_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let handle: gpui_kit::AnyWindowHandle = handle.into();
+        let zh = crate::i18n::Lang::Zh;
+        // A saved Chinese start, the way the toggle would find it.
+        cx.update(|cx| {
+            shell.update(cx, |shell, cx| {
+                shell.workspace.update(cx, |workspace, cx| {
+                    workspace.lang = zh;
+                    workspace
+                        .lang_cell
+                        .store(zh.code_u8(), std::sync::atomic::Ordering::Relaxed);
+                    cx.notify();
+                });
+            });
+        });
+        cx.update_window(handle, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.run_menu_action(MenuAction::ToggleLang, window, cx)
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let en = crate::i18n::Lang::En;
+        use gpui_kit::component::dock::BasePanel as _;
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            let workspace = shell.workspace.read(cx);
+            assert_eq!(workspace.lang, en, "the toggle must reach the workspace");
+            assert_eq!(
+                workspace
+                    .lang_cell
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                en.code_u8(),
+                "the shared cell feeds the dock and the listing"
+            );
+            // The AI status is a value, so it renders in the new language too.
+            assert_eq!(
+                workspace.ai.status.text(en),
+                "AI: set RECRAFT_AI_* or ai-settings.json to enable"
+            );
+            // The log is stored per language: old lines follow the switch as well.
+            assert_eq!(workspace.log_rows(en).len(), workspace.log_rows(zh).len());
+            let functions = shell
+                .panes
+                .iter()
+                .find(|(kind, _)| *kind == Pane::Functions)
+                .expect("the functions pane exists")
+                .1
+                .read(cx);
+            assert_eq!(functions.panel_name(), "Functions");
+        });
     }
 
     #[gpui_kit::test]
@@ -2056,8 +2154,14 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
             ),
         ],
         1 => vec![
-            ("撤销  Ctrl+Z".to_owned(), MenuAction::Undo),
-            ("重做  Ctrl+Y".to_owned(), MenuAction::Redo),
+            (
+                pick(lang, "撤销  Ctrl+Z", "Undo  Ctrl+Z").to_owned(),
+                MenuAction::Undo,
+            ),
+            (
+                pick(lang, "重做  Ctrl+Y", "Redo  Ctrl+Y").to_owned(),
+                MenuAction::Redo,
+            ),
             (
                 pick(lang, "重命名…  N", "Rename…  N").to_owned(),
                 MenuAction::Rename,
