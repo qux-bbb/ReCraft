@@ -250,6 +250,8 @@ pub enum Command {
     DefineFunction(recraft_common::Address, recraft_common::Address),
     /// Undefine the function starting at the cursor address.
     UndefineFunction(recraft_common::Address),
+    /// IDA's `A`: turn the cursor address into an ASCII string item.
+    MarkString(recraft_common::Address),
     /// `Ctrl+Z`: undo the last session edit.
     Undo,
     /// `Ctrl+Y`: redo the last undone edit.
@@ -323,7 +325,7 @@ impl PaletteEntry {
     }
 }
 
-pub const PALETTE: [PaletteEntry; 16] = [
+pub const PALETTE: [PaletteEntry; 17] = [
     PaletteEntry {
         label: ("跳转到地址", "Jump to address"),
         hint: ("G", "G"),
@@ -387,6 +389,10 @@ pub const PALETTE: [PaletteEntry; 16] = [
     PaletteEntry {
         label: ("取消函数", "Undefine function"),
         hint: ("U", "U"),
+    },
+    PaletteEntry {
+        label: ("标为字符串", "Mark as string"),
+        hint: ("A", "A"),
     },
 ];
 
@@ -651,6 +657,11 @@ impl DisasmView {
             15 => {
                 if let Some(start) = self.cursor_addr() {
                     self.pending.push(Command::UndefineFunction(start));
+                }
+            }
+            16 => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending.push(Command::MarkString(addr));
                 }
             }
             5 => {

@@ -56,6 +56,7 @@
 | E4 | 拖放打开工程 / 二进制 | ✅ | ✅ | gpui 根元素接 `ExternalPaths`：`on_drag_move` 画「松开以打开…」遮罩、`on_file_drop_exit` 撤掉、`on_drop` 把第一个路径交给 `Shell::import_source`（`.rcraft` 直接打开，其余先导入到同目录同名 `.rcraft`，已存在则直接打开，与选择器同一条分流）；测试 `dropping_a_project_opens_it_and_shows_the_hint` 模拟 `FileDropEvent::Entered/Submit`，断言遮罩出现、工程打开、落点后遮罩消失 |
 | E5 | 重新分析（选项菜单，带取消） | ✅ | ✅ | 「选项」菜单末尾一项在空闲时是「重新分析」、运行中变成「取消分析」；任务在后台线程用第二个连接跑 `analyze_with_options` + `persist` + `apply_builtin`，状态栏显示「分析中… N.Ns」并在完成时刷新函数/名称/字符串/结构体/导航条/图；运行期间 shell 请求动画帧，结果无需等下一次输入；测试 `reanalysis_refreshes_the_function_list`、`analysis_without_a_project_asks_to_open_one` |
 | E6 | 字符串编辑 / 隐藏 / 隐藏表头 | ✅ | ✅ | 行右键菜单「编辑 / 隐藏（文本覆盖后可恢复）」，编辑条预填原文、`Enter` 走 `Command::SetString` 写回、`Esc` 取消；页脚「☑ 隐藏表头」默认开启（HEADER 段是编译器元数据）；`read_strings` 合并 `string_override`（文本覆盖替换解码结果，隐藏行由 `Session::strings` 过滤）；测试 `editing_a_string_writes_it_back`、`hiding_a_string_removes_the_row_and_undo_brings_it_back`（均 `#[ignore]`，本地夹具）、`string_edit_bar_prefills_and_escape_cancels`、`strings_hide_header_toggle_filters_metadata_rows` |
+| E7 | 标为字符串（`A`） | ✅ | ✅ | 命令面板与右键菜单新增「标为字符串」，移植 egui 的 ASCII 探测（可打印 + `\a\b\t\n\v\f\r ESC`，必须以 NUL 收尾）、终止符长度与「落在已有字符串内则拒绝」；已有条目只解除 Hide，新建走 `DefineString` + `SetCodeData(Data)`；测试 `marking_a_hidden_string_restores_the_row`（`#[ignore]` 本地夹具）、`marking_a_string_without_a_project_asks_to_open_one` |
 
 ### F. AI 与 MCP
 
@@ -212,3 +213,16 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
   （UI）；`editing_a_string_writes_it_back`、`hiding_a_string_removes_the_row_and_undo_brings_it_back`
   （`#[ignore]`，复制 `.tmp/w3-notepad.rcraft` 到临时目录后真写回/撤销，避免污染夹具）。
   全套 87 passed / 8 ignored。
+
+## 2026-12-13 补充（四）：标为字符串（E7）
+
+- 命令面板（`Ctrl+P`）与列表右键菜单都多了一项「标为字符串（A）」，命令经 disasm 的
+  `Command::MarkString` 交给 workspace 执行。
+- `Workspace::mark_as_string` 与 egui 的 `create_string_item` 同一条规则：地址落在已有字符串内部则
+  拒绝（不产生重叠条目）；已有条目只把 Hide 标记解除（替换文本保留）；没有条目时探测
+  NUL 收尾的可打印 ASCII 段（IDA 的 `StrlitChars` 控制字符算正文），再发
+  `DefineString` + `SetCodeData(Data)`，范围含终止符。
+- 验收：`infer_ascii_string` 在真实工程上读出的长度与字符串行一致；
+  `marking_a_hidden_string_restores_the_row`（隐藏后再 `A`，行、原文与 `overridden=false` 都回来）、
+  `marking_a_string_without_a_project_asks_to_open_one`（只写提示）。
+  全套 88 passed / 9 ignored（9 项本地夹具全部通过）。

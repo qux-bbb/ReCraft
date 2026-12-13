@@ -1190,6 +1190,13 @@ impl Workspace {
                     );
                     self.edit(cx, recraft_core::Command::UndefineFunc { start });
                 }
+                Command::MarkString(addr) => {
+                    self.push_log(
+                        format!("标为字符串 {:016X}", addr.0),
+                        format!("Marked as string {:016X}", addr.0),
+                    );
+                    self.mark_as_string(addr, cx);
+                }
                 Command::SetKind(addr, kind) => {
                     self.push_log(
                         format!("标记 {:016X}", addr.0),
@@ -1740,6 +1747,109 @@ impl Workspace {
         cx.notify();
     }
 
+    /// IDA's `A` / "标为字符串": create an ASCII string item at `addr`, or un-hide an
+    /// existing one. An address inside another string item is refused (no overlap).
+    pub fn mark_as_string(&mut self, addr: Address, cx: &mut Context<Self>) {
+        let Some(mut session) = self.session.take() else {
+            self.push_log(
+                "先打开一个工程".to_owned(),
+                "Open a project first".to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        enum Outcome {
+            Created,
+            InsideString(Address),
+            NoText,
+        }
+        let outcome = (|| -> recraft_common::Result<Outcome> {
+            if let Some(row) = session
+                .strings()?
+                .into_iter()
+                .find(|row| addr.0 > row.addr.0 && addr.0 < row.addr.0 + u64::from(row.len))
+            {
+                return Ok(Outcome::InsideString(row.addr));
+            }
+            let existing = session.string_meta_at(addr).ok().flatten();
+            let (text_len, enc) = match existing {
+                Some((text_len, enc)) => (text_len, enc),
+                None => match infer_ascii_string(&mut session, addr) {
+                    Some(text_len) => (text_len, recraft_analysis::STRING_ENC_ASCII),
+                    None => return Ok(Outcome::NoText),
+                },
+            };
+            let item = recraft_common::AddressRange::new(
+                addr,
+                Address::new(
+                    addr.0 + u64::from(text_len) + recraft_core::string_terminator_len(enc),
+                ),
+            );
+            let mut commands = Vec::with_capacity(2);
+            if existing.is_some() {
+                // Undo a previous Hide only; a replacement text stays.
+                if let Some(edit) = session
+                    .string_override_at(addr)
+                    .ok()
+                    .flatten()
+                    .filter(|edit| edit.hidden)
+                {
+                    commands.push(recraft_core::Command::SetString {
+                        addr,
+                        text: edit.text,
+                        hidden: false,
+                    });
+                }
+            } else {
+                commands.push(recraft_core::Command::DefineString {
+                    addr,
+                    len: text_len,
+                    enc,
+                });
+            }
+            commands.push(recraft_core::Command::SetCodeData {
+                range: item,
+                kind: recraft_core::CodeData::Data,
+            });
+            session.execute_batch(&commands)?;
+            Ok(Outcome::Created)
+        })();
+        self.session = Some(session);
+        match outcome {
+            Ok(Outcome::Created) => {
+                self.push_log(
+                    format!("已标为字符串：{:016X}", addr.0),
+                    format!("Marked as string: {:016X}", addr.0),
+                );
+                self.refresh_after_string_change(cx);
+            }
+            Ok(Outcome::InsideString(start)) => {
+                self.push_log(
+                    format!("{:016X} 落在字符串 {:016X} 内，未创建", addr.0, start.0),
+                    format!(
+                        "{:016X} is inside string {:016X}; nothing created",
+                        addr.0, start.0
+                    ),
+                );
+                cx.notify();
+            }
+            Ok(Outcome::NoText) => {
+                self.push_log(
+                    format!("{:016X} 处没有可识别的 ASCII 字符串", addr.0),
+                    format!("No recognisable ASCII string at {:016X}", addr.0),
+                );
+                cx.notify();
+            }
+            Err(error) => {
+                self.push_log(
+                    format!("标为字符串失败：{error}"),
+                    format!("Mark as string failed: {error}"),
+                );
+                cx.notify();
+            }
+        }
+    }
+
     /// Undo the last session edit (`Ctrl+Z`), then refresh everything.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         let changed = match self.session.as_mut() {
@@ -2130,6 +2240,30 @@ fn read_strings(session: &Session) -> Vec<StringRow> {
         .collect()
 }
 
+/// Text length of the NUL-terminated printable run at `addr`, if there is one.
+/// IDA's default `StrlitChars` control characters count as text, so a CRLF-separated
+/// message stays one string.
+fn infer_ascii_string(session: &mut Session, addr: Address) -> Option<u32> {
+    const MAX_CHARS: usize = 4096;
+    let mut bytes = vec![0u8; MAX_CHARS + 1];
+    let read = session.read_at(addr, &mut bytes).ok()?;
+    bytes.truncate(read);
+    let len = bytes
+        .iter()
+        .take_while(|byte| is_string_text_byte(**byte))
+        .count();
+    if len == 0 || bytes.get(len) != Some(&0) {
+        return None;
+    }
+    u32::try_from(len).ok()
+}
+
+/// Bytes an ASCII literal accepts: printable ASCII plus IDA's `StrlitChars`
+/// (`\a \b \t \n \v \f \r ESC`).
+fn is_string_text_byte(byte: u8) -> bool {
+    matches!(byte, 0x20..=0x7e | 0x07..=0x0d | 0x1b)
+}
+
 /// IDA-style hex dump around `at`: 16 bytes per row, ASCII gutter on the right.
 fn hex_rows(session: &Session, at: Address) -> Vec<(u64, String)> {
     let mut rows = Vec::new();
@@ -2442,6 +2576,70 @@ mod tests {
         });
         assert_eq!(restored, Some(before), "undo restores the hidden row");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// `A` on a hidden string un-hides the item; the ASCII probe matches the decoded row.
+    #[gpui_kit::test]
+    #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
+    fn marking_a_hidden_string_restores_the_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let Some(project) = copy_notepad_fixture() else {
+            return;
+        };
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        let (addr, text) = cx.update(|cx| {
+            let row = &workspace.read(cx).strings_rows[0];
+            (row.addr, row.text.clone())
+        });
+        // The probe reads the very bytes analysis decoded into the row.
+        {
+            let mut session = Session::open(&project).expect("second connection");
+            assert_eq!(
+                infer_ascii_string(&mut session, Address(addr)),
+                Some(text.len() as u32)
+            );
+        }
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_string_hidden(addr, true, cx)
+        });
+        assert!(
+            !cx.update(|cx| {
+                workspace
+                    .read(cx)
+                    .strings_rows
+                    .iter()
+                    .any(|row| row.addr == addr)
+            }),
+            "the row is hidden first"
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.mark_as_string(Address(addr), cx)
+        });
+        let row = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .strings_rows
+                .iter()
+                .find(|row| row.addr == addr)
+                .map(|row| (row.text.clone(), row.overridden))
+        });
+        assert_eq!(row, Some((text, false)), "A restores the hidden string");
+        let _ = std::fs::remove_file(&project);
+    }
+
+    /// With no project, "标为字符串" explains itself instead of touching a session.
+    #[gpui_kit::test]
+    fn marking_a_string_without_a_project_asks_to_open_one(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        workspace.update(cx, |workspace, cx| {
+            workspace.mark_as_string(Address::new(0x1000), cx)
+        });
+        let log = cx.update(|cx| workspace.read(cx).log_rows(Lang::Zh));
+        assert!(
+            log.iter().any(|(_, line)| line.contains("先打开一个工程")),
+            "the log should point at the welcome page: {log:?}"
+        );
     }
 
     /// End-to-end undo against a local project; ignored because CI has no fixture.
