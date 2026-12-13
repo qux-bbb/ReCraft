@@ -709,6 +709,9 @@ impl Workspace {
         // Screenshot hook: show the cross-reference window for the first row.
         if std::env::var("RECRAFT_GPUI_XREF").is_ok() {
             workspace.show_xrefs(start, true, cx);
+            // The window is an overlay of the listing, so a restored layout that
+            // opens on the decompile tab would hide it: raise the listing too.
+            workspace.focus_request = Some(crate::panes::Pane::View);
         }
         // Screenshot hook: open the rename bar on the first row.
         if std::env::var("RECRAFT_GPUI_PROMPT").is_ok() {

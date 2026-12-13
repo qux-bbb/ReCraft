@@ -445,6 +445,12 @@ impl XrefView {
             .map(|(index, _)| index)
             .collect()
     }
+
+    /// The row (`rows` index) the cursor is on. `cursor` counts rows among the
+    /// visible ones, the way egui's dialog numbers them; `visible()` maps it back.
+    pub fn current(&self) -> Option<usize> {
+        self.visible().get(self.cursor).copied()
+    }
 }
 
 pub struct DisasmView {
@@ -1126,8 +1132,8 @@ impl Render for DisasmView {
                             }
                             "down" => {
                                 if let Some(xref) = this.xref.as_mut() {
-                                    xref.cursor =
-                                        (xref.cursor + 1).min(xref.rows.len().saturating_sub(1));
+                                    let count = xref.visible().len();
+                                    xref.cursor = (xref.cursor + 1).min(count.saturating_sub(1));
                                 }
                                 cx.notify();
                                 return;
@@ -1141,7 +1147,7 @@ impl Render for DisasmView {
                             }
                             "enter" => {
                                 if let Some(xref) = this.xref.take() {
-                                    if let Some(ix) = xref.visible().get(xref.cursor).copied() {
+                                    if let Some(ix) = xref.current() {
                                         let (addr, _) = &xref.rows[ix];
                                         this.pending.push(Command::Follow(Address(*addr)));
                                     }
@@ -1266,7 +1272,7 @@ impl Render for DisasmView {
                     )),
             )
             // Cross-reference window (IDA's `xrefs to …` / `xrefs from …`).
-            .children(self.xref.as_ref().map(|xref| xref_panel(xref, lang)))
+            .children(self.xref.as_ref().map(|xref| xref_panel(xref, lang, cx)))
             // Quick-input bar (G / N / ;).
             .children(
                 self.prompt
@@ -1280,8 +1286,20 @@ impl Render for DisasmView {
 }
 
 /// Render the cross-reference window as an overlay on the listing.
-fn xref_panel(xref: &XrefView, lang: Lang) -> AnyElement {
+///
+/// The window is a floating box, so it has to take the mouse itself: a click
+/// selects the row, a double click follows it (IDA and the egui dialog both
+/// work that way), and `block_mouse_except_scroll` keeps a click on the box's
+/// own background from reaching the listing row underneath.
+fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyElement {
+    let visible = xref.visible();
+    let listing = crate::theme::listing();
     let mut panel = div()
+        .id("xref-panel")
+        .test_support()
+        // Without this the panel has no hitbox of its own and a click lands on
+        // the listing row that happens to be under the window.
+        .block_mouse_except_scroll()
         .absolute()
         .right_2()
         .top_2()
@@ -1305,30 +1323,90 @@ fn xref_panel(xref: &XrefView, lang: Lang) -> AnyElement {
                 .border_b_1()
                 .border_color(rgb(crate::theme::border()))
                 .text_color(rgb(crate::theme::accent()))
-                .child(xref.title.clone()),
+                .child(div().flex_1().min_w_0().child(xref.title.clone()))
+                .child(
+                    div()
+                        .id(("xref-close", 0usize))
+                        .test_support()
+                        .w(px(18.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .text_size(px(13.0))
+                        .text_color(rgb(crate::theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| {
+                            style
+                                .bg(rgb(crate::theme::surface_1()))
+                                .text_color(rgb(crate::theme::text()))
+                        })
+                        .child("×")
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.xref = None;
+                            cx.notify();
+                        })),
+                ),
         );
-    if xref.rows.is_empty() {
-        panel = panel.child(
-            div()
-                .p_2()
-                .text_color(rgb(crate::theme::muted()))
-                .child(pick(lang, "没有引用", "No cross references")),
-        );
+    if visible.is_empty() {
+        panel = panel.child(div().p_2().text_color(rgb(crate::theme::muted())).child(
+            if xref.rows.is_empty() {
+                pick(lang, "没有引用", "No cross references")
+            } else {
+                pick(lang, "（过滤后没有匹配项）", "(no match for this filter)")
+            },
+        ));
     }
-    for (ix, (addr, text)) in xref.rows.iter().enumerate() {
-        let bg = if ix == xref.cursor {
-            rgb(0x264f78)
+    for (slot, &index) in visible.iter().enumerate() {
+        let (addr, text) = &xref.rows[index];
+        let addr = *addr;
+        let selected = slot == xref.cursor;
+        let bg = if selected {
+            rgb(crate::theme::selection())
         } else {
             rgb(crate::theme::surface_2())
         };
         panel = panel.child(
             div()
+                .id(("xref-row", slot))
+                .test_support()
                 .h(px(18.0))
                 .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
                 .bg(bg)
                 .whitespace_nowrap()
-                .text_color(rgb(0xd4d4d4))
-                .child(format!("{addr:016X}  {text}")),
+                .text_color(rgb(crate::theme::text()))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(crate::theme::surface_1())))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                        if event.click_count >= 2 {
+                            this.xref = None;
+                            this.pending.push(Command::Follow(Address(addr)));
+                        } else if let Some(xref) = this.xref.as_mut() {
+                            xref.cursor = slot;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(132.0))
+                        .flex_none()
+                        .text_color(rgb(listing.addr))
+                        .child(format!("{addr:016X}")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .child(text.clone()),
+                ),
         );
     }
     panel
@@ -1342,8 +1420,8 @@ fn xref_panel(xref: &XrefView, lang: Lang) -> AnyElement {
                 .text_color(rgb(crate::theme::muted()))
                 .child(pick(
                     lang,
-                    "↑↓ 选择 · Enter 跟随 · Esc 关闭",
-                    "↑↓ select · Enter follow · Esc close",
+                    "↑↓ 选择 · Enter/双击 跟随 · Esc 关闭",
+                    "↑↓ select · Enter/double-click follow · Esc close",
                 )),
         )
         .into_any_element()
@@ -1467,6 +1545,84 @@ mod tests {
         xref.filter = None;
         assert_eq!(xref.visible().len(), 4);
     }
+
+    /// Open the cross-reference window on three rows for the click tests.
+    fn open_xref(cx: &mut gpui_kit::App, view: &Entity<DisasmView>) {
+        view.update(cx, |view, _| {
+            view.show_xrefs(
+                "交叉引用 14000000".to_owned(),
+                vec![
+                    (0x1400_0004, "↑  p".to_owned()),
+                    (0x1400_0008, "↓  j".to_owned()),
+                    (0x1400_000C, "↓  d".to_owned()),
+                    (0x1400_0010, "↓  p".to_owned()),
+                ],
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn xref_click_selects_a_row_and_double_click_follows_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update(|cx| open_xref(cx, &view));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("xref-row", 1usize), cx);
+            assert_eq!(
+                view.read(cx).xref.as_ref().map(|xref| xref.cursor),
+                Some(1),
+                "a click selects the row under the pointer"
+            );
+            // The window sits over the listing: the click must stop at its own
+            // hitbox instead of selecting the disassembly row behind it.
+            assert_eq!(view.read(cx).cursor(), 0);
+            window.double_click(("xref-row", 1usize), cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::Follow(Address(0x1400_0008))]);
+        assert!(
+            !cx.update(|cx| view.read(cx).has_xrefs()),
+            "following closes the window"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn xref_filter_click_maps_onto_the_visible_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update(|cx| {
+            open_xref(cx, &view);
+            view.update(cx, |view, _| {
+                view.xref.as_mut().expect("xref window").filter = Some('p');
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // With the filter on, row 1 of the window is `0x1400_000C`.
+            window.click(("xref-row", 1usize), cx);
+        })
+        .unwrap();
+        let xref = cx.update(|cx| view.read(cx).xref.as_ref().map(|xref| xref.cursor));
+        assert_eq!(xref, Some(1));
+        let current = cx.update(|cx| view.read(cx).xref.as_ref().and_then(|xref| xref.current()));
+        assert_eq!(current, Some(3));
+    }
+
+    #[gpui_kit::test]
+    fn xref_close_button_closes_the_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update(|cx| open_xref(cx, &view));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("xref-close", 0usize), cx);
+        })
+        .unwrap();
+        assert!(!cx.update(|cx| view.read(cx).has_xrefs()));
+    }
+
     #[test]
     fn palette_filter_matches_hints_and_labels() {
         let all = Palette {
