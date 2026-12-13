@@ -2,119 +2,45 @@
 # Copyright (c) 2026 ReCraft contributors
 #
 # Builds the distributables (DESIGN §13):
-#   dist/ReCraft-<version>/                     green directory (exe + docs + license)
-#   dist/recraft-v<version>-windows-x64.zip     portable zip
-#   dist/SHA256SUMS.txt                         checksums
-#   dist/recraft-v<version>-windows-x64.msi     WiX v5 MSI installer (needs the pinned
-#                                               `wix` dotnet tool, see .config/dotnet-tools.json)
+#   dist/ReCraft-<version>/                        green directory (exe + docs + license)
+#   dist/recraft-v<version>-windows-x64.zip        portable zip
+#   dist/recraft-v<version>-windows-x64-setup.exe  Inno Setup 6 installer (needs ISCC.exe;
+#                                                  install Inno Setup 6.3+ or set
+#                                                  INNO_SETUP_HOME to its folder)
+#   dist/SHA256SUMS.txt                            checksums
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
-#     -NoBuild          reuse target\release
-#     -NoMsi            zip only (no dotnet/WiX toolchain)
-#     -RequireMsi       fail if the WiX toolchain is missing (CI)
-#     -Culture en-US    English wizard instead of the zh-CN default
+#     -NoBuild            reuse target\release
+#     -NoInstaller        zip only (no Inno Setup toolchain)
+#     -RequireInstaller   fail if Inno Setup 6.3+ is missing (CI)
 #
-# The MSI follows the installation conventions of the PhotoCraft project
-# (storytold/photocraft): the project's own wizard art drawn from assets/recraft.png, a
-# Start-menu shortcut, an Apps & Features entry, and a .rcraft project association. It is a
-# per-machine install; the portable zip is the no-elevation, per-user path.
+# The installer follows the conventions the WiX MSI used up to 0.3.0: per-machine
+# installation under %ProgramFiles%\ReCraft (one UAC prompt), Start-menu shortcuts,
+# an Apps & Features entry, a .rcraft project association, App Paths and the
+# Settings > Default apps capability registration. The portable zip remains the
+# no-elevation, per-user path.
 #
-# -Culture picks the wizard language (stock WixUI dialogs plus the strings in
-# packaging\wix\<Culture>.wxl) and the MSI Language/Codepage pair that can represent it.
+# One setup.exe carries both wizard languages (English and Simplified Chinese).
+# Setup preselects the user's UI language and always shows the Select Language
+# dialog; package.ps1 no longer needs a -Culture switch.
 
 [CmdletBinding()]
 param(
     [string]$Version = '',
     [switch]$NoBuild,
-    [switch]$NoMsi,
-    [switch]$RequireMsi,
-    [ValidateSet('zh-CN', 'en-US')]
-    [string]$Culture = 'zh-CN'
+    [Alias('NoMsi')]
+    [switch]$NoInstaller,
+    [Alias('RequireMsi')]
+    [switch]$RequireInstaller
 )
 
 $ErrorActionPreference = 'Stop'
 
-# ---- WiX helpers -------------------------------------------------------------------------------
-# WiX 6/7 require accepting the Open Source Maintenance Fee EULA, so the MSI is built with the
-# repo-local WiX 5.0.2 tool pinned in .config/dotnet-tools.json (`dotnet tool restore`).
-$script:Wix = $null
-function Get-Wix {
-    if ($script:Wix) { return $script:Wix }
-    if (Get-Command dotnet -ErrorAction SilentlyContinue) {
-        $manifest = Join-Path $repo '.config\dotnet-tools.json'
-        if (Test-Path -LiteralPath $manifest) {
-            & dotnet tool restore --ignore-failed-sources 2>&1 | Out-Null
-            $probe = (& dotnet wix --version 2>$null) -join ''
-            if ($LASTEXITCODE -eq 0 -and $probe -match '^5\.') {
-                $script:Wix = 'dotnet'
-                return $script:Wix
-            }
-        }
-    }
-    if (Get-Command wix -ErrorAction SilentlyContinue) {
-        $probe = (& wix --version 2>$null) -join ''
-        if ($LASTEXITCODE -eq 0 -and $probe -match '^5\.') { $script:Wix = 'wix' }
-    }
-    return $script:Wix
-}
-
-function Invoke-Wix {
-    param([string[]]$WixArgs)
-    if ($script:Wix -eq 'dotnet') {
-        & dotnet (@('wix') + $WixArgs)
-    } else {
-        & wix @WixArgs
-    }
-}
-
-function Ensure-WixExtensions {
-    foreach ($extension in @('WixToolset.UI.wixext/5.0.2', 'WixToolset.Util.wixext/5.0.2')) {
-        $listed = (Invoke-Wix @('extension', 'list', '-g') 2>$null) -join "`n"
-        $name = $extension.Split('/')[0]
-        if ($listed -notmatch [regex]::Escape($name)) {
-            Write-Host "[package] wix extension add $extension"
-            Invoke-Wix @('extension', 'add', '-g', $extension) | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "wix extension add $extension failed" }
-        }
-    }
-}
-
-# The setup wizard's art, drawn from the app icon so the MSI shows ReCraft rather than WiX's
-# stock bitmaps: a 493x58 banner across the top of the inner pages (the page title is drawn
-# over its left side, so that area stays white) and a 493x312 backdrop for the Welcome and
-# Finish pages (their text sits on the right; the left 164 px are ours). Both 24-bit BMPs.
-function New-InstallerArt([string]$IconPng, [string]$BannerOut, [string]$DialogOut) {
-    Add-Type -AssemblyName System.Drawing
-    $panelColor = [System.Drawing.ColorTranslator]::FromHtml('#0C3A46')
-    $accent = [System.Drawing.ColorTranslator]::FromHtml('#1EB5CD')
-    $icon = [System.Drawing.Image]::FromFile($IconPng)
-    try {
-        foreach ($spec in @(@($BannerOut, 493, 58), @($DialogOut, 493, 312))) {
-            $bmp = New-Object System.Drawing.Bitmap $spec[1], $spec[2], ([System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-            $graphics = [System.Drawing.Graphics]::FromImage($bmp)
-            try {
-                $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-                $graphics.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-                $graphics.Clear([System.Drawing.Color]::White)
-                if ($spec[2] -eq 58) {
-                    $stripe = New-Object System.Drawing.SolidBrush $accent
-                    try { $graphics.FillRectangle($stripe, 0, 52, 493, 6) } finally { $stripe.Dispose() }
-                    $graphics.DrawImage($icon, 493 - 46 - 8, 3, 46, 46)
-                } else {
-                    $panel = New-Object System.Drawing.SolidBrush $panelColor
-                    $stripe = New-Object System.Drawing.SolidBrush $accent
-                    try {
-                        $graphics.FillRectangle($panel, 0, 0, 164, 312)
-                        $graphics.FillRectangle($stripe, 160, 0, 4, 312)
-                    } finally { $panel.Dispose(); $stripe.Dispose() }
-                    $graphics.DrawImage($icon, 18, 64, 124, 124)
-                }
-            } finally { $graphics.Dispose() }
-            $bmp.Save($spec[0], [System.Drawing.Imaging.ImageFormat]::Bmp)
-            $bmp.Dispose()
-        }
-    } finally { $icon.Dispose() }
-}
+# ---- Inno Setup helpers ------------------------------------------------------------------------
+# Shared with scripts/package-gpui.ps1: ISCC detection and the wizard art live in
+# scripts/inno-tools.ps1 and scripts/installer-art.ps1.
+. (Join-Path $PSScriptRoot 'inno-tools.ps1')
+. (Join-Path $PSScriptRoot 'installer-art.ps1')
 
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
@@ -124,6 +50,10 @@ try {
         if (-not $match) { throw 'cannot determine workspace version from Cargo.toml' }
         $Version = $match.Matches[0].Groups[1].Value
     }
+    # Inno Setup's version resource takes four numeric parts; a prerelease suffix is dropped
+    # (0.3.0-rc.1 installs and upgrades as 0.3.0.0, while the wizard and Apps & Features show
+    # the full version).
+    $versionNumeric = ConvertTo-InnoVersion $Version
 
     if (-not $NoBuild) {
         Write-Host '[package] cargo build --release -p recraft-cli -p recraft-ui'
@@ -147,9 +77,9 @@ try {
     }
 
     $dist = Join-Path $repo 'dist'
-    # Drop installers from earlier runs first, so a build that skips the MSI cannot leave a
-    # stale artifact in dist that SHA256SUMS.txt does not cover. The setup.exe pattern also
-    # sweeps up NSIS installers from before the MSI replaced them.
+    # Drop installers from earlier runs first, so a build that skips the installer cannot
+    # leave a stale artifact in dist that SHA256SUMS.txt does not cover. The MSI pattern
+    # also sweeps up the WiX package from the MSI era.
     foreach ($pattern in @('recraft-*-setup.exe', 'recraft-*-windows-x64.msi')) {
         Get-ChildItem -LiteralPath $dist -Filter $pattern -File -ErrorAction SilentlyContinue |
             Remove-Item -Force -ErrorAction SilentlyContinue
@@ -171,8 +101,8 @@ try {
     }
     $docs = Join-Path $stage 'docs'
     New-Item -ItemType Directory -Force -Path $docs | Out-Null
-    # The whole docs tree (docs/*.md, docs/adr, docs/cases, ...) so the zip and the MSI ship
-    # the same documentation and verify-msi.ps1 can compare them byte for byte.
+    # The whole docs tree (docs/*.md, docs/adr, docs/cases, ...) so the zip and the installer
+    # ship the same documentation and verify-setup.ps1 can compare them byte for byte.
     Copy-Item -Path (Join-Path $repo 'docs\*') -Destination $docs -Recurse -Force
 
     $stamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -193,63 +123,48 @@ try {
     $uiHash = (Get-FileHash -LiteralPath (Join-Path $stage 'recraft.exe') -Algorithm SHA256).Hash
     $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
 
-    # ---- MSI (WiX v5) ---------------------------------------------------------------------------
-    $msi = $null
-    if (-not $NoMsi) {
-        $wix = Get-Wix
-        if ($wix) {
-            Ensure-WixExtensions
-            # MSI ProductVersion is numeric (major.minor.build); pre-release tags are dropped.
-            $msiVersion = ($Version -split '-')[0]
-            $msi = Join-Path $dist "recraft-v$Version-windows-x64.msi"
-            # Wizard language: the UI extension localizes the stock dialogs, the strings
-            # ReCraft adds come from packaging\wix\<Culture>.wxl. Chinese needs codepage 936
-            # in the MSI string table, English the traditional 1252.
-            $msiLanguage = if ($Culture -eq 'zh-CN') { 2052 } else { 1033 }
-            $msiCodepage = if ($Culture -eq 'zh-CN') { 936 } else { 1252 }
-            $locFile = Join-Path $repo "packaging\wix\$Culture.wxl"
-            if (-not (Test-Path -LiteralPath $locFile)) { throw "missing localization file: $locFile" }
+    # ---- setup.exe (Inno Setup 6) --------------------------------------------------------------
+    $setup = $null
+    if (-not $NoInstaller) {
+        $iscc = Get-Iscc
+        if ($iscc) {
+            $iss = Join-Path $repo 'packaging\inno\recraft.iss'
+            if (-not (Test-Path -LiteralPath $iss)) { throw "missing installer script: $iss" }
 
             $artDir = Join-Path $repo '.tmp\installer-art'
+            Remove-Item -LiteralPath $artDir -Recurse -Force -ErrorAction SilentlyContinue
             New-Item -ItemType Directory -Force -Path $artDir | Out-Null
-            $banner = Join-Path $artDir 'banner.bmp'
-            $dialog = Join-Path $artDir 'dialog.bmp'
-            New-InstallerArt (Join-Path $repo 'assets\recraft.png') $banner $dialog
-
-            Remove-Item -LiteralPath $msi -Force -ErrorAction SilentlyContinue
-            Write-Host "[package] wix build (MSI, $Culture)"
-            $wixArgs = @(
-                'build', (Join-Path $repo 'packaging\wix\recraft.wxs')
-                '-arch', 'x64'
-                '-ext', 'WixToolset.UI.wixext', '-ext', 'WixToolset.Util.wixext'
-                '-culture', $Culture
-                '-loc', $locFile
-                '-d', "MsiLanguage=$msiLanguage"
-                '-d', "MsiCodepage=$msiCodepage"
-                '-d', "MsiVersion=$msiVersion"
-                '-d', "DisplayVersion=$Version"
-                '-d', "BinDir=$stage"
-                '-d', "DocsDir=$(Join-Path $repo 'docs')"
-                '-d', "IconPath=$(Join-Path $repo 'assets\recraft.ico')"
-                '-d', "BannerBmp=$banner"
-                '-d', "DialogBmp=$dialog"
-                '-o', $msi
-            )
-            Invoke-Wix $wixArgs
-            if ($LASTEXITCODE -ne 0) { throw 'wix build failed' }
-            # WiX writes its debug symbols (.wixpdb) next to the MSI; keep them out of dist.
-            Remove-Item -Force -ErrorAction SilentlyContinue ([IO.Path]::ChangeExtension($msi, '.wixpdb'))
-
-            # ICE validation needs the Windows SDK's ICE tooling; it is advisory, not a gate.
-            $validation = (Invoke-Wix @('msi', 'validate', $msi, '-ice', 'ICE50') 2>&1) -join "`n"
-            if ($LASTEXITCODE -ne 0) {
-                Write-Host "[package] msi validate unavailable or reported issues:`n$validation"
+            $wizardImage = Join-Path $artDir 'wizard.png'
+            $wizardSmallImage = Join-Path $artDir 'wizard-small.png'
+            $artSource = Join-Path $repo 'assets\recraft.png'
+            $artArgs = @()
+            if (Test-Path -LiteralPath $artSource) {
+                New-InstallerArt $artSource $wizardImage $wizardSmallImage
+                $artArgs = @("/DWizardImage=$wizardImage", "/DWizardSmallImage=$wizardSmallImage")
             }
-            Write-Host ('[package] msi: {0} ({1:N1} MiB)' -f $msi, ((Get-Item -LiteralPath $msi).Length / 1MB))
-        } elseif ($RequireMsi) {
-            throw 'WiX 5 not found; run `dotnet tool restore` (wix 5.0.2 is pinned in .config/dotnet-tools.json)'
+
+            $setupName = "recraft-v$Version-windows-x64-setup"
+            $setup = Join-Path $dist "$setupName.exe"
+            Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue
+            $shownVersion = if ($script:IsccVersion) { $script:IsccVersion.ToString() } else { 'unknown' }
+            Write-Host "[package] iscc build (setup.exe, Inno Setup $shownVersion)"
+            $isccArgs = @(
+                '/Qp'
+                "/DAppVersion=$Version"
+                "/DAppVersionNumeric=$versionNumeric"
+                "/DBinDir=$stage"
+                "/DOutputDir=$dist"
+                "/DOutputBaseFilename=$setupName"
+                "/DIconPath=$icon"
+            ) + $artArgs + @($iss)
+            & $iscc @isccArgs
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compile failed (version 6.3 or newer is required)' }
+            if (-not (Test-Path -LiteralPath $setup)) { throw "Inno Setup did not produce $setup" }
+            Write-Host ('[package] setup: {0} ({1:N1} MiB)' -f $setup, ((Get-Item -LiteralPath $setup).Length / 1MB))
+        } elseif ($RequireInstaller) {
+            throw 'Inno Setup 6.3+ not found; install it from https://jrsoftware.org/isdl.php (or winget install JRSoftware.InnoSetup, or set INNO_SETUP_HOME)'
         } else {
-            Write-Host '[package] WiX 5 not found; skipped MSI (run `dotnet tool restore`)'
+            Write-Host '[package] Inno Setup 6.3+ not found; skipped setup.exe'
         }
     }
 
@@ -259,10 +174,10 @@ try {
         "$exeHash  recraft-cli.exe"
         "$uiHash  recraft.exe"
     )
-    if ($msi) {
-        $msiName = Split-Path -Leaf $msi
-        $msiHash = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash
-        $sums += "$msiHash  $msiName"
+    if ($setup) {
+        $setupName = Split-Path -Leaf $setup
+        $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+        $sums += "$setupHash  $setupName"
     }
     $sums | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
 

@@ -1,11 +1,11 @@
 name: Release
 
-# Builds the distributables (zip + MSI), verifies them, and — when asked — publishes a
-# GitHub release. The tag push path only *builds*; publishing stays a manual decision so a
-# mis-tagged commit cannot become a download by itself.
+# Builds the distributables (zip + Inno Setup installer), verifies them, and — when
+# asked — publishes a GitHub release. The tag push path only *builds*; publishing stays a
+# manual decision so a mis-tagged commit cannot become a download by itself.
 #
 # The builds are unsigned by decision (docs/SIGNING.md, 2026-11-14). If that ever changes,
-# insert a signing step between "verify MSI" and "publish" and upload the signed files
+# insert a signing step between "verify installer" and "publish" and upload the signed files
 # instead of the ones built here.
 
 on:
@@ -37,19 +37,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: release build + package (zip + MSI)
+      - name: install Inno Setup
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/package.ps1 -RequireMsi
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest -Uri 'https://jrsoftware.org/download.php/is.exe' -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -Wait -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+
+      - name: release build + package (zip + setup.exe)
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/package.ps1 -RequireInstaller
 
       - name: verify package (hashes, entries, packaged binaries)
         shell: pwsh
         run: pwsh -NoProfile -File scripts/verify-package.ps1
 
-      # The runner is elevated, so the per-machine MSI installs, runs and uninstalls
+      # The runner is elevated, so the per-machine installer installs, runs and uninstalls
       # silently; this is the last gate before anything becomes downloadable.
-      - name: verify MSI (structure + payload + install -> CLI -> uninstall)
+      - name: verify installer (structure + payload + install -> CLI -> uninstall)
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/verify-msi.ps1
+        run: pwsh -NoProfile -File scripts/verify-setup.ps1
 
       - name: demo (end-to-end CLI smoke on the packaged binaries)
         shell: pwsh
@@ -61,12 +68,12 @@ jobs:
           name: recraft-windows-x64
           path: |
             dist/*.zip
-            dist/*.msi
+            dist/*-setup.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
       # Unsigned by decision (docs/SIGNING.md). A future signing step belongs here, between
-      # "verify MSI" and "publish".
+      # "verify installer" and "publish".
 
       - name: publish GitHub release
         # Publishing is manual by decision: a tag push only builds. Keep this condition
@@ -84,4 +91,4 @@ jobs:
           gh release create $tag `
             --title "ReCraft $version" `
             --notes-file CHANGELOG.md `
-            dist/*.zip dist/*.msi dist/SHA256SUMS.txt
+            dist/*.zip dist/*-setup.exe dist/SHA256SUMS.txt

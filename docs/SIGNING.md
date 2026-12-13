@@ -8,10 +8,10 @@ OV/EV 证书。发布物保持未签名。
 
 ## 保留的依据
 
-- 完整性凭据是 `SHA256SUMS.txt`：每次发版都随 zip/MSI 一起生成并写进发布说明；
+- 完整性凭据是 `SHA256SUMS.txt`：每次发版都随 zip/setup.exe 一起生成并写进发布说明；
 - README 保留 SmartScreen 操作说明（更多信息 → 仍要运行）；
-- `.github/workflows/release.yml` 保留：它负责 tag 触发的打包、校验（含 MSI 静默安装/
-  运行/卸载）与可选发布，与签名无关。
+- `.github/workflows/release.yml` 保留：它负责 tag 触发的打包、校验（含 Inno Setup 安装包的
+  静默安装/运行/卸载）与可选发布，与签名无关。
 
 ## 当初的调研（归档）
 
@@ -25,6 +25,6 @@ OV/EV 证书。发布物保持未签名。
 
 ## 如果将来重启
 
-`signtool` 签 `recraft-cli.exe`、`recraft.exe` 与 `dist\*.msi`（MSI 可直接签名），重打
-zip/MSI 并更新校验和；打包脚本与 `release.yml` 都不需要改结构，只在 "verify MSI" 与
-"publish" 之间插入签名步骤即可。
+`signtool` 签 `recraft-cli.exe`、`recraft.exe` 与 `dist\*-setup.exe`（Inno Setup 的安装包
+可直接签名），重打 zip/setup.exe 并更新校验和；打包脚本与 `release.yml` 都不需要改结构，
+只在 "verify installer" 与 "publish" 之间插入签名步骤即可。

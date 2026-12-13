@@ -219,7 +219,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: release build + package
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/package.ps1 -NoMsi
+        run: pwsh -NoProfile -File scripts/package.ps1 -NoInstaller
       - name: verify package (hashes, entries, packaged binaries)
         shell: pwsh
         run: pwsh -NoProfile -File scripts/verify-package.ps1
@@ -232,31 +232,38 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
-  msi:
-    name: windows installer (MSI)
+  installer:
+    name: windows installer (Inno Setup)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # package.ps1 restores the WiX 5.0.2 pinned in .config/dotnet-tools.json and adds the
-      # UI/Util extensions itself; dotnet ships with the windows-latest image.
-      - name: release build + package (MSI)
+      # The image's Inno Setup may be older than 6.3 (the floor for x64compatible and the
+      # modern wizard), so install the current release explicitly.
+      - name: install Inno Setup
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/package.ps1 -RequireMsi
-      - name: verify package (zip + MSI hashes/entries/binaries)
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest -Uri 'https://jrsoftware.org/download.php/is.exe' -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -Wait -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+      - name: release build + package (setup.exe)
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/package.ps1 -RequireInstaller
+      - name: verify package (zip + setup.exe hashes/entries/binaries)
         shell: pwsh
         run: pwsh -NoProfile -File scripts/verify-package.ps1
-      # The runner is elevated, so the per-machine MSI installs, runs and uninstalls silently.
-      - name: verify MSI (structure + payload + install -> CLI -> uninstall)
+      # The runner is elevated, so the per-machine installer installs, runs and uninstalls
+      # silently; this is the last gate before the artifact is uploaded.
+      - name: verify installer (structure + payload + install -> CLI -> uninstall)
         shell: pwsh
-        run: pwsh -NoProfile -File scripts/verify-msi.ps1
-      - name: upload MSI artifact
+        run: pwsh -NoProfile -File scripts/verify-setup.ps1
+      - name: upload installer artifact
         uses: actions/upload-artifact@v7
         with:
-          name: recraft-windows-x64-msi
+          name: recraft-windows-x64-setup
           path: |
-            dist/*.msi
+            dist/*-setup.exe
             dist/SHA256SUMS.txt
           if-no-files-found: error
 

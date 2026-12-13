@@ -1,7 +1,8 @@
 # 路线图（DESIGN §14 摘要）
 
 > 状态更新于 2026-11-14：M0–M4 的功能、产物与安装器验证完成，**0.1.0（技术预览）已发布**
-> （zip + MSI + SHA256SUMS 在 GitHub Releases）。发布后的待补项：代码签名已于 2026-11-14
+> （zip + MSI + SHA256SUMS 在 GitHub Releases）。安装器已于 2026-12-09 从 WiX MSI 改为
+> Inno Setup（下一次打包起为 zip + setup.exe）。发布后的待补项：代码签名已于 2026-11-14
 > 废弃，干净 VM 复验已完成。详细设计见 [DESIGN.md](DESIGN.md)，里程碑验收记录见 [M4.md](M4.md)。
 
 | 里程碑 | 内容 | 状态 |
@@ -28,14 +29,15 @@
 - MCP：stdio + HTTP（bearer token），只读工具/资源，单测 + E2E 真实服务断言。
 - CLI：import/analyze/disasm/decompile/strings/imports/funcs/xrefs/cfg/search/callgraph/
   metrics/golden/batch/serve-mcp/ai 全部可用并带 `--json`。
-- 发布：绿色 zip（上次打包 13.9 MiB / 51 条目）+ SHA256SUMS，`verify-package.ps1` 自动校验，
-  `demo.ps1` 在 release 产物上 PASS，包内 exe 复现源码指标。
+- 发布：绿色 zip（上次打包 13.9 MiB / 51 条目）+ Inno Setup `setup.exe` + SHA256SUMS，
+  `verify-package.ps1` 自动校验，`demo.ps1` 在 release 产物上 PASS，包内 exe 复现源码指标。
 
 仍存在的外部/已知差距（不阻塞代码完成）：
 
-1. **安装器**：WiX 5 MSI 已生成，结构与载荷由 `scripts/verify-msi.ps1` 校验（`msiexec /a`
-   解包逐字节比对）；安装→CLI→卸载流程需提权提示符或 CI msi job，发布前在干净
-   Win10/Win11 各复验一次（按机器安装，需要一次管理员权限）。
+1. **安装器**：Inno Setup 6 的 `setup.exe`（`packaging/inno/recraft.iss`）已生成，结构与载荷由
+   `scripts/verify-setup.ps1` 校验（静态断言 + 三种静默安装的逐字节比对与卸载清理）；安装→CLI→
+   卸载流程需提权提示符或 CI installer job，发布前在干净 Win10/Win11 各复验一次（按机器安装，
+   需要一次管理员权限）。0.3.0 及更早发布的是 WiX MSI，升级前先卸载旧 MSI。
 2. **代码签名**：**已废弃（2026-11-14，用户决定）**——不申请 SignPath Foundation、Certum
    开源证书或 Azure Trusted Signing，也不购买 OV/EV 证书。发布物保持未签名，
    `SHA256SUMS.txt` 是完整性凭据；归档见 [SIGNING.md](SIGNING.md)。

@@ -33,7 +33,7 @@ foreach ($file in $required) {
 }
 
 # 2. SPDX headers on hand-written source files (golden snapshots are generated).
-$sourceExtensions = @('.rs', '.ps1', '.c', '.h', '.nsi')
+$sourceExtensions = @('.rs', '.ps1', '.c', '.h', '.nsi', '.iss')
 $sourceFiles = Get-ChildItem -Path 'crates', 'scripts', 'corpus', 'tests', 'packaging' -Recurse -File -ErrorAction SilentlyContinue |
     Where-Object { $sourceExtensions -contains $_.Extension.ToLowerInvariant() } |
     Where-Object { $_.FullName -notmatch '[\\/]tests[\\/]golden[\\/]' }

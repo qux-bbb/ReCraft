@@ -54,8 +54,9 @@ python assets/generate_icon.py
 - `crates/recraft-ui/build.rs`：调用 Windows SDK `rc.exe` 编译 `1 ICON "assets/recraft.ico"`
   并链接进 `recraft.exe`（GUI）；
 - `crates/recraft-ui/src/main.rs`：`ViewportBuilder::with_icon` 设置窗口/任务栏图标；
-- `packaging/wix/recraft.wxs` + `scripts/package.ps1`：MSI 安装器使用同一 ICO（向导横幅/
-  背景图由 `recraft.png` 生成，配色 `#0C3A46` 底 + `#1EB5CD` 强调）；
+- `packaging/inno/recraft.iss` + `scripts/package.ps1`：Inno Setup 安装器使用同一 ICO
+  （`SetupIconFile`；向导图由 `recraft.png` 生成 240×459 / 55×55 PNG，配色 `#0C3A46` 底 +
+  `#1EB5CD` 强调）；
 - 关于窗口（Help → About）显示 `assets/recraft-64.rgba`；
 - README / README.en 顶部显示 `assets/recraft.png`；
 - 快捷方式/资源管理器直接读取 exe 内嵌图标。

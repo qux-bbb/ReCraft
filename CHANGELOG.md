@@ -48,6 +48,26 @@
 
 ### 变更
 
+- **Windows 安装包从 WiX MSI 换成 Inno Setup。** 一个 `setup.exe` 同时带简体中文与英文向导
+  （启动时选择语言，默认跟随系统 UI 语言），安装时可改安装目录，并在“附加任务”页选择是否把
+  `recraft-cli` 加入系统 PATH、是否创建桌面快捷方式、是否添加“用 ReCraft 打开”右键菜单
+  （三项默认勾选，均可不选）。开始菜单（`ReCraft` 文件夹里的 GUI 与命令行入口）、`.rcraft`
+  工程关联、App Paths、默认应用能力登记、VC++ 运行时检查与卸载清理保持不变；静默安装改用
+  `/VERYSILENT /LANG=chinesesimplified|english /DIR=... /TASKS=...`，旧 MSI 的
+  `ADDTOPATH` / `DESKTOPSHORTCUT` / `CONTEXTMENU` 属性移除。0.3.0 及更早发布的是 MSI，装新包
+  前先卸载旧 MSI（两套卸载登记不会互相接管）。`scripts/package.ps1` 的 `-NoMsi` /
+  `-RequireMsi` 改名为 `-NoInstaller` / `-RequireInstaller`（旧名保留为别名），
+  `scripts/verify-msi.ps1` 由 `scripts/verify-setup.ps1` 取代。
+
+- **gpui 预览版也有独立安装包。** `scripts/package-gpui.ps1` 在 zip 之外生成
+  `dist/recraft-gpui-v<version>-windows-x64-setup.exe`（哈希写进
+  `dist/SHA256SUMS-gpui.txt`）：独立 AppId、`%ProgramFiles%\ReCraft GPUI` 与
+  `Software\ReCraft GPUI`，可与产品版并存、卸载互不影响。安装包同样带简体中文/English
+  语言选择、安装目录、可选的桌面快捷方式与 `.rcraft` 右键菜单；因为预览版只有 GUI、没有
+  `recraft-cli`，所以没有 PATH 选项。它只登记 OpenWithProgids 与默认应用能力，不抢产品版
+  占用的 `.rcraft` 默认关联。新增 `scripts/verify-gpui-setup.ps1`，`gpui-preview` workflow
+  构建并上传 zip + setup.exe。
+
 - **MCP 面板的工具清单跟随界面语言。** 面板里的工具描述现在按界面语言显示（新增
   `recraft_mcp::catalog_localized` / `description_zh`，26 个工具各有一份中文译文），
   `tools/list` 发给外部客户端与内置 agent 的仍是英文原文——描述是协议的线格式，不随 GUI 语言

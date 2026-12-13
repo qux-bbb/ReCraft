@@ -127,8 +127,8 @@
 
 ### 5.3 切换默认 exe 的影响面（需用户同意后才执行）
 
-- 改 `crates/recraft-ui-gpui` 的 bin 命名/打包脚本载荷（`scripts/package.ps1` 的 zip 与 MSI 内是哪
-  个 exe），或把 egui 版改名归档；
+- 改 `crates/recraft-ui-gpui` 的 bin 命名/打包脚本载荷（`scripts/package.ps1` 的 zip 与
+  `packaging/inno/recraft.iss` 的安装列表里是哪个 exe），或把 egui 版改名归档；
 - README 中英主线改为 gpui 版，预览章节改为"旧 egui 版"；
 - 用户日常运行的 `target\debug\recraft.exe` 会变成 gpui 界面（当前 77 项测试覆盖，但仍缺 egui 的
   搜索、结构体字段编辑以外的若干细节）。

@@ -65,17 +65,19 @@ PE/ELF/`.rcraft`；加 `--write` 后再提供 `rename`、`set_comment`、`set_pr
 
 已经发布了：**0.3.0（技术预览，2026-11-22）** 的 zip / MSI 在
 [GitHub Releases](https://github.com/qux-bbb/ReCraft/releases)，本版未签名（SmartScreen
-会提示），请用 `SHA256SUMS.txt` 校验。里程碑见 [docs/ROADMAP.md](ROADMAP.md)，发布检查
-清单见 [docs/M4.md](M4.md)。
+会提示），请用 `SHA256SUMS.txt` 校验。仓库里的安装器已改为 Inno Setup（一个 setup.exe 带
+简体中文/英文向导），下一次打包起发布物是 zip + setup.exe；0.3.0 及更早仍是 MSI。里程碑见
+[docs/ROADMAP.md](ROADMAP.md)，发布检查清单见 [docs/M4.md](M4.md)。
 
 ## 11. 安装后 `recraft-cli` 提示“不是内部或外部命令”？
 
-MSI 默认会把安装目录加入系统 PATH，装完直接可用。若安装时取消了勾选（或静默安装用
-`ADDTOPATH=0`），还有两条路：开始菜单里的 **ReCraft 命令行**（打开即位于安装目录）、
-`Win+R` 输入 `recraft-cli`（已注册 App Paths）。zip 免安装版不注册任何东西，直接运行
-解压目录里的 `recraft-cli.exe`。
+安装器默认会把安装目录加入系统 PATH，装完直接可用。若安装时取消了“将 recraft-cli 加入系统
+PATH”（静默安装用 `/TASKS=""` 或 `/MERGETASKS="!addtopath"`），还有两条路：开始菜单
+**ReCraft** 文件夹里的 **ReCraft 命令行**（打开即位于安装目录）、`Win+R` 输入
+`recraft-cli`（已注册 App Paths）。zip 免安装版不注册任何东西，直接运行解压目录里的
+`recraft-cli.exe`。
 
 ## 12. 卸载后为什么 `%LOCALAPPDATA%\ReCraft` 还在？
 
 那里保存的是按用户的界面状态（`layout.json` 的停靠布局/主题、`recent.txt` 的最近项目）。
-MSI 是按机器安装，卸载不会替每个用户删除个人数据；要彻底清理，卸载后手动删除该目录即可。
+安装器是按机器安装，卸载不会替每个用户删除个人数据；要彻底清理，卸载后手动删除该目录即可。

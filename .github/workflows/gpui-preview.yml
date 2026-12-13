@@ -13,10 +13,22 @@ on:
     paths:
       - 'crates/recraft-ui-gpui/**'
       - 'crates/recraft-core/**'
+      - 'packaging/inno/**'
+      - 'scripts/package-gpui.ps1'
+      - 'scripts/verify-gpui-setup.ps1'
+      - 'scripts/inno-tools.ps1'
+      - 'scripts/installer-art.ps1'
+      - 'scripts/smoke-gpui.ps1'
       - '.github/workflows/gpui-preview.yml'
   pull_request:
     paths:
       - 'crates/recraft-ui-gpui/**'
+      - 'packaging/inno/**'
+      - 'scripts/package-gpui.ps1'
+      - 'scripts/verify-gpui-setup.ps1'
+      - 'scripts/inno-tools.ps1'
+      - 'scripts/installer-art.ps1'
+      - 'scripts/smoke-gpui.ps1'
       - '.github/workflows/gpui-preview.yml'
 
 env:
@@ -41,11 +53,26 @@ jobs:
       - name: smoke test preview
         shell: pwsh
         run: ./scripts/smoke-gpui.ps1
-      - name: package preview
+      # The preview has its own Inno Setup installer (separate AppId, folder and
+      # registry root from the product installer); install the current compiler
+      # explicitly because the runner image's copy may predate 6.3.
+      - name: install Inno Setup
         shell: pwsh
-        run: ./scripts/package-gpui.ps1 -NoBuild
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest -Uri 'https://jrsoftware.org/download.php/is.exe' -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -Wait -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
+      - name: package preview (zip + setup.exe)
+        shell: pwsh
+        run: ./scripts/package-gpui.ps1 -NoBuild -RequireInstaller
+      - name: verify preview installer (structure + payload + install/uninstall)
+        shell: pwsh
+        run: ./scripts/verify-gpui-setup.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: recraft-gpui-preview
-          path: dist/recraft-gpui-v*-windows-x64.zip
+          path: |
+            dist/recraft-gpui-v*-windows-x64.zip
+            dist/recraft-gpui-v*-windows-x64-setup.exe
+            dist/SHA256SUMS-gpui.txt
           if-no-files-found: error

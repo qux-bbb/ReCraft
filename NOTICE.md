@@ -36,5 +36,38 @@ Animation/UI fonts: the build embeds a subset of **Noto Sans Mono CJK**, license
 SIL Open Font License 1.1. Malware samples, signatures and analysis outputs are never
 included in the repository or in release artifacts.
 
+Installer: the Windows `setup.exe` is built with **Inno Setup 6**, Copyright (C) 1997-2026
+Jordan Russell and Martijn Laan, distributed under the Inno Setup License
+(<https://jrsoftware.org/isinfo.php>); Inno Setup permits royalty-free distribution of the
+installers it produces. `packaging/inno/languages/ChineseSimplified.isl` is the Simplified
+Chinese translation maintained by Zhenghan Yang (Kira)
+(<https://github.com/kira-96/Inno-Setup-Chinese-Simplified-Translation>), MIT-licensed and
+bundled unmodified; it is not covered by the AGPL-3.0-only terms of the rest of the repository.
+Its license text follows:
+
+```
+MIT License
+
+Copyright (c) 2019 - 2020 kirakira
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 Dependency license/ban/source policy is enforced by `cargo-deny` (see `deny.toml`, CI
 `licenses` job) and the repository header/notice check (`scripts/check-license.ps1`).

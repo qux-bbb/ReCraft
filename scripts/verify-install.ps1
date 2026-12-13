@@ -1,20 +1,20 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 ReCraft contributors
 #
-# Clean-machine install -> GUI -> CLI -> uninstall verification for the ReCraft MSI
-# (DESIGN section 13). Unlike scripts/verify-msi.ps1, which drives silent installs and
-# table/payload assertions, this one exercises the user-visible path on a fresh machine:
-# install with the default options, check every artifact, run the installed CLI on
-# notepad.exe, open the GUI (window + screenshot + WM_CLOSE), uninstall, and assert the
-# machine is back to its pre-install state (files, shortcuts, PATH, ARP, App Paths,
+# Clean-machine install -> GUI -> CLI -> uninstall verification for the ReCraft
+# installer (DESIGN section 13). Unlike scripts/verify-setup.ps1, which drives silent
+# installs and registry/payload assertions, this one exercises the user-visible path on a
+# fresh machine: install with the default options, check every artifact, run the installed
+# CLI on notepad.exe, open the GUI (window + screenshot + WM_CLOSE), uninstall, and assert
+# the machine is back to its pre-install state (files, shortcuts, PATH, ARP, App Paths,
 # Capabilities, RegisteredApplications, the Explorer context-menu verb, Software\ReCraft).
 #
-# The MSI is per-machine, so run this from an elevated prompt. It writes its own log
+# The installer is per-machine, so run this from an elevated prompt. It writes its own log
 # because VMware VIX guest runs cannot capture stdout; on a VM, drive it with
 #   vmrun -T ws -gu <user> -gp <pass> runProgramInGuest <vmx> -interactive cmd.exe /c run.bat
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-install.ps1 `
-#       -Msi dist\recraft-v<version>-windows-x64.msi
+#       -Setup dist\recraft-v<version>-windows-x64-setup.exe
 #   ... -OutDir .tmp\verify-install    # default: <repo>\.tmp\verify-install
 #   ... -SkipGui                       # headless runs
 #
@@ -22,7 +22,9 @@
 
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)][string]$Msi,
+    [Parameter(Mandatory = $true)]
+    [Alias('Msi')]
+    [string]$Setup,
     [string]$OutDir = '',
     [string]$ExpectedVersion = '',
     [switch]$SkipGui
@@ -30,10 +32,10 @@ param(
 
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not $OutDir) { $OutDir = Join-Path $repo '.tmp\verify-install' }
-$Msi = (Resolve-Path -LiteralPath $Msi).Path
+$Setup = (Resolve-Path -LiteralPath $Setup).Path
 if (-not $ExpectedVersion) {
-    # recraft-v<version>-windows-x64.msi
-    $ExpectedVersion = ($Msi | Split-Path -Leaf) -replace '^recraft-v', '' -replace '-windows-x64\.msi$', ''
+    # recraft-v<version>-windows-x64-setup.exe
+    $ExpectedVersion = ($Setup | Split-Path -Leaf) -replace '^recraft-v', '' -replace '-windows-x64-setup\.exe$', ''
 }
 
 $ErrorActionPreference = 'Stop'
@@ -150,24 +152,25 @@ function Save-WindowShot([IntPtr]$hWnd, [string]$Path) {
 }
 
 # =============================================================================================
-Write-Log "=== ReCraft MSI clean-install verification ==="
+Write-Log "=== ReCraft installer clean-install verification ==="
 Write-Log "host      $(Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue | ForEach-Object { $_.Caption } ) $([Environment]::OSVersion.Version)"
 Write-Log "user      $([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
 Write-Log "admin     $((New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator))"
-Write-Log "msi       $Msi"
-Write-Log "msi size  $([math]::Round((Get-Item -LiteralPath $Msi).Length / 1MB, 2)) MiB"
-Write-Log "msi sha   $((Get-FileHash -LiteralPath $Msi -Algorithm SHA256).Hash)"
+Write-Log "setup     $Setup"
+Write-Log "setup size $([math]::Round((Get-Item -LiteralPath $Setup).Length / 1MB, 2)) MiB"
+Write-Log "setup sha $((Get-FileHash -LiteralPath $Setup -Algorithm SHA256).Hash)"
 
 $installDir = Join-Path $env:ProgramFiles 'ReCraft'
 $startMenu = Join-Path $env:ProgramData 'Microsoft\Windows\Start Menu\Programs'
+$startMenuGroup = Join-Path $startMenu 'ReCraft'
 $desktop = [Environment]::GetFolderPath('CommonDesktopDirectory')
 $desktopShortcut = Join-Path $desktop 'ReCraft.lnk'
-# The Explorer right-click verb the default CONTEXTMENU=1 install adds (`*` = every file).
+# The Explorer right-click verb the default context-menu task adds (`*` = every file).
 $contextMenuKey = 'HKLM:\Software\Classes\*\shell\ReCraft'
 $machinePathBefore = Get-MachinePathRaw
 $work = Join-Path $env:TEMP ('recraft-clean-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 New-Item -ItemType Directory -Force -Path $work | Out-Null
-$productCode = $null
+$installed = $false
 
 try {
     # ---- pre-flight: the machine must be clean ------------------------------------------
@@ -175,6 +178,7 @@ try {
     Check (-not (Test-Path -LiteralPath $installDir)) "no previous install at $installDir"
     Check ($null -eq (Find-ArpKey 'ReCraft')) 'no ReCraft Apps & Features entry before install'
     Check (@(Get-ChildItem -LiteralPath $startMenu -Filter 'ReCraft*.lnk' -ErrorAction SilentlyContinue).Count -eq 0) 'no ReCraft Start-menu shortcuts before install'
+    Check (-not (Test-Path -LiteralPath $startMenuGroup)) 'no ReCraft Start-menu folder before install'
     Check (-not (Test-Path -LiteralPath $desktopShortcut)) 'no desktop shortcut before install'
     Check (-not (Test-PathEntry $machinePathBefore $installDir)) 'install folder not on the machine PATH before install'
     Check (-not (Test-Path -LiteralPath $contextMenuKey)) 'no ReCraft context-menu verb before install'
@@ -186,9 +190,11 @@ try {
     # ---- install -------------------------------------------------------------------------
     Write-Log "--- install (defaults: PATH on, context menu on, desktop shortcut on) ---"
     $installLog = Join-Path $work 'install.log'
-    $p = Start-Process -FilePath 'msiexec.exe' -Wait -PassThru -ArgumentList @(
-        '/i', $Msi, '/qn', '/l*v', $installLog)
-    Check ($p.ExitCode -eq 0) "msiexec /i exit code ($($p.ExitCode))"
+    # Mark the attempt before starting, so a partial install is cleaned up in the finally block.
+    $installed = $true
+    $p = Start-Process -FilePath $Setup -Wait -PassThru -ArgumentList @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', "/LOG=`"$installLog`"")
+    Check ($p.ExitCode -eq 0) "setup exit code ($($p.ExitCode))"
     if ($p.ExitCode -ne 0) {
         Write-Log ((Get-Content -LiteralPath $installLog -Tail 30 -ErrorAction SilentlyContinue) -join "`n")
         throw 'install failed'
@@ -198,9 +204,9 @@ try {
     $missing = @(Get-ReCraftFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $installDir $_)) })
     Check ($missing.Count -eq 0) "installed payload complete ($(@(Get-ReCraftFiles).Count) files; missing: $($missing -join ', '))"
 
-    $links = @(Get-ChildItem -LiteralPath $startMenu -Filter 'ReCraft*.lnk' -ErrorAction SilentlyContinue)
-    Check ($links.Count -eq 2) "Start-menu shortcuts present ($($links.Name -join ', '))"
-    Check (Test-Path -LiteralPath $desktopShortcut) 'desktop shortcut created by default (DESKTOPSHORTCUT defaults to 1)'
+    $links = @(Get-ChildItem -LiteralPath $startMenuGroup -Filter '*.lnk' -ErrorAction SilentlyContinue)
+    Check ($links.Count -eq 2) "Start-menu shortcuts present in the ReCraft folder ($($links.Name -join ', '))"
+    Check (Test-Path -LiteralPath $desktopShortcut) 'desktop shortcut created by default'
 
     $machinePath = Get-MachinePathRaw
     Check (Test-PathEntry $machinePath $installDir) 'install folder added to the machine PATH'
@@ -209,10 +215,13 @@ try {
     Check ($null -ne $arp) 'Apps & Features entry created'
     if ($arp) {
         $props = Get-ItemProperty -LiteralPath $arp.PSPath
-        $productCode = Split-Path -Leaf $arp.PSPath
-        Write-Log "info DisplayName=$($props.DisplayName) DisplayVersion=$($props.DisplayVersion) ProductCode=$productCode"
+        Write-Log "info DisplayName=$($props.DisplayName) DisplayVersion=$($props.DisplayVersion) InstallLocation=$($props.InstallLocation)"
         Check ($props.DisplayVersion -eq $ExpectedVersion) "Apps & Features DisplayVersion is $ExpectedVersion"
+        Check ($props.Publisher -eq 'ReCraft contributors') 'Apps & Features Publisher is ReCraft contributors'
     }
+
+    $rcraft = Get-Item -LiteralPath 'HKLM:\Software\Classes\.rcraft' -ErrorAction SilentlyContinue
+    Check ($null -ne $rcraft -and $rcraft.GetValue('') -eq 'ReCraft.Project') '.rcraft points at the ReCraft.Project ProgId'
 
     $appPath = Get-Item -LiteralPath 'HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\recraft-cli.exe' -ErrorAction SilentlyContinue
     Check ($null -ne $appPath -and $appPath.GetValue('') -eq (Join-Path $installDir 'recraft-cli.exe')) 'App Paths\recraft-cli.exe points at the installed CLI'
@@ -221,7 +230,7 @@ try {
     $regApps = Get-ItemProperty -LiteralPath 'HKLM:\Software\RegisteredApplications' -ErrorAction SilentlyContinue
     Check ($regApps.ReCraft -eq 'Software\ReCraft\Capabilities') 'RegisteredApplications\ReCraft registered'
     $contextMenu = Get-ItemProperty -LiteralPath $contextMenuKey -ErrorAction SilentlyContinue
-    Check ($null -ne $contextMenu -and $contextMenu.MUIVerb) 'Explorer context-menu verb registered (CONTEXTMENU on by default)'
+    Check ($null -ne $contextMenu -and $contextMenu.MUIVerb) 'Explorer context-menu verb registered (context-menu task on by default)'
     $contextMenuCommand = Get-Item -LiteralPath "$contextMenuKey\command" -ErrorAction SilentlyContinue
     $expectedCommand = '"{0}" "%1"' -f (Join-Path $installDir 'recraft.exe')
     Check ($null -ne $contextMenuCommand -and $contextMenuCommand.GetValue('') -eq $expectedCommand) 'context-menu verb runs the installed GUI'
@@ -277,18 +286,21 @@ try {
 
     # ---- uninstall ------------------------------------------------------------------------
     Write-Log "--- uninstall ---"
-    $uninstallLog = Join-Path $work 'uninstall.log'
-    $p = Start-Process -FilePath 'msiexec.exe' -Wait -PassThru -ArgumentList @(
-        '/x', $productCode, '/qn', '/l*v', $uninstallLog)
-    Check ($p.ExitCode -eq 0) "msiexec /x exit code ($($p.ExitCode))"
+    $uninstaller = Join-Path $installDir 'unins000.exe'
+    $p = Start-Process -FilePath $uninstaller -Wait -PassThru -ArgumentList @(
+        '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+    Check ($p.ExitCode -eq 0) "uninstaller exit code ($($p.ExitCode))"
+    $installed = $false
 
     Check (Wait-For { -not (Test-Path -LiteralPath $installDir) } 60) 'install directory removed'
     $links = @(Get-ChildItem -LiteralPath $startMenu -Filter 'ReCraft*.lnk' -ErrorAction SilentlyContinue)
-    Check ($links.Count -eq 0) 'Start-menu shortcuts removed'
+    Check ($links.Count -eq 0 -and -not (Test-Path -LiteralPath $startMenuGroup)) 'Start-menu shortcuts and folder removed'
     Check (-not (Test-Path -LiteralPath $desktopShortcut)) 'desktop shortcut absent'
     $machinePath = Get-MachinePathRaw
     Check (-not (Test-PathEntry $machinePath $installDir)) 'install folder removed from the machine PATH'
     Check ($null -eq (Find-ArpKey 'ReCraft')) 'Apps & Features entry removed'
+    $rcraft = Get-Item -LiteralPath 'HKLM:\Software\Classes\.rcraft' -ErrorAction SilentlyContinue
+    Check ($null -eq $rcraft -or -not $rcraft.GetValue('')) '.rcraft association value removed'
     $appPath = Get-Item -LiteralPath 'HKLM:\Software\Microsoft\Windows\CurrentVersion\App Paths\recraft-cli.exe' -ErrorAction SilentlyContinue
     Check ($null -eq $appPath -or -not $appPath.GetValue('')) 'App Paths value removed'
     $cap = Get-ItemProperty -LiteralPath 'HKLM:\Software\ReCraft\Capabilities' -ErrorAction SilentlyContinue
@@ -298,9 +310,10 @@ try {
     $contextMenu = Get-ItemProperty -LiteralPath $contextMenuKey -ErrorAction SilentlyContinue
     Check ($null -eq $contextMenu -or -not $contextMenu.MUIVerb) 'context-menu verb removed'
     $reCraft = Get-ItemProperty -LiteralPath 'HKLM:\Software\ReCraft' -ErrorAction SilentlyContinue
-    Check ($null -eq $reCraft.InstallDir -and $null -eq $reCraft.PathEntry -and $null -eq $reCraft.DesktopShortcut) 'Software\ReCraft values removed'
-    Check ($machinePath -eq $machinePathBefore) 'machine PATH restored to its pre-install value'
-    $productCode = $null
+    Check ($null -eq $reCraft -or ($null -eq $reCraft.InstallDir -and $null -eq $reCraft.PathEntry -and $null -eq $reCraft.DesktopShortcut)) 'Software\ReCraft values removed'
+    # Inno Setup rewrites REG_EXPAND_SZ PATH data with its variables expanded, so compare
+    # the expanded forms; the entries and their order must be identical.
+    Check ([Environment]::ExpandEnvironmentVariables($machinePath) -eq [Environment]::ExpandEnvironmentVariables($machinePathBefore)) 'machine PATH restored to its pre-install value'
 }
 catch {
     $script:failures++
@@ -308,8 +321,9 @@ catch {
     Write-Log ($_.ScriptStackTrace -replace "`n", ' | ')
 }
 finally {
-    if ($productCode) {
-        Start-Process -FilePath 'msiexec.exe' -Wait -ArgumentList @('/x', $productCode, '/qn') -ErrorAction SilentlyContinue
+    if ($installed -and (Test-Path -LiteralPath (Join-Path $installDir 'unins000.exe'))) {
+        Start-Process -FilePath (Join-Path $installDir 'unins000.exe') -Wait -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -ErrorAction SilentlyContinue
     }
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     if ($script:failures -eq 0) { Write-Log 'RESULT PASS' } else { Write-Log "RESULT FAIL ($($script:failures) checks failed)" }

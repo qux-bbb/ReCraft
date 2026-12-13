@@ -55,60 +55,77 @@ IDA Pro, and does not use IDA's SDK, database format, or signature libraries.
 ## Installing (from a Release)
 
 The release page ships two packages (Windows x64, unsigned preview) plus a checksum file:
-**MSI installer** (recommended) and **portable zip**.
+**setup.exe installer** (recommended) and **portable zip**. (Releases up to 0.3.0 still ship the
+MSI; the setup.exe described here is produced by the next packaging/release. See "Packaging"
+below.)
 
 1. **Open [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)** and pick the newest
    version (currently `v0.3.0`) from the Assets list.
 2. **Download what you need** (both packages contain the GUI and `recraft-cli.exe`; there is no
    standalone exe asset):
-   - `recraft-v0.3.0-windows-x64.msi` (~15.5 MiB) — installs into `%ProgramFiles%\ReCraft` with
-     Start-menu/desktop shortcuts plus PATH and context-menu options;
-   - `recraft-v0.3.0-windows-x64.zip` (~17.5 MiB) — unzip and run; no registry writes, no admin;
+   - `recraft-v0.3.0-windows-x64-setup.exe` (~14.9 MiB) — Inno Setup installer for
+     `%ProgramFiles%\ReCraft`; one setup carries both the Simplified Chinese and English wizards and
+     lets you choose the install folder, PATH, desktop shortcut and context-menu entry;
+   - `recraft-v0.3.0-windows-x64.zip` (~17.9 MiB) — unzip and run; no registry writes, no admin;
    - `SHA256SUMS.txt` — SHA-256 for both packages; verify before running anything.
 3. **Verify the download**:
    ```powershell
-   Get-FileHash .\recraft-v0.3.0-windows-x64.msi -Algorithm SHA256
+   Get-FileHash .\recraft-v0.3.0-windows-x64-setup.exe -Algorithm SHA256
    # compare with the matching line in SHA256SUMS.txt; if it differs, do not run it
    ```
 4. **Install** (pick one):
-   - **MSI**: double-click → on the SmartScreen prompt **More info → Run anyway** → accept the one
-     UAC prompt → folder page → options page → install → the finish page can launch it.
+   - **setup.exe**: double-click → on the SmartScreen prompt **More info → Run anyway** → accept the
+     one UAC prompt → **Select Language** (preselected from the system UI language) → Welcome →
+     **Select Destination Location** (default `%ProgramFiles%\ReCraft`) → **Select Additional
+     Tasks** (PATH / desktop shortcut / context menu, all checked) → install → the finish page can
+     launch it.
    - **zip**: unzip anywhere (e.g. `D:\Tools\ReCraft`) and run `recraft.exe`; the CLI is the
      `recraft-cli.exe` next to it — add that folder to PATH yourself if you want it everywhere.
-5. **Verify the install**: after the MSI the Start menu shows **ReCraft** and **ReCraft CLI**;
-   check the version in a terminal:
+5. **Verify the install**: the Start menu shows a **ReCraft** folder with **ReCraft** and
+   **ReCraft CLI**; check the version in a terminal:
    ```powershell
    recraft-cli --version   # only on PATH if you kept that option; otherwise use the full path
    ```
    The zip build just runs `recraft.exe` from the unzipped folder. Both accept a PE/ELF sample
-   dragged onto the window (the context menu only comes with the MSI).
+   dragged onto the window (the context menu only comes with the installer).
 6. **Uninstall**: Settings → Apps → Installed apps → ReCraft → Uninstall (silent:
-   `msiexec /x <ProductCode> /qn`; for the zip, delete the folder). Uninstall removes the install
-   folder, Start-menu/desktop shortcuts, the PATH entry and the HKLM registrations, but **leaves**
-   `%LOCALAPPDATA%\ReCraft` (`layout.json` layout/theme and `recent.txt`); delete that folder by
-   hand for a clean slate.
+   `"%ProgramFiles%\ReCraft\unins000.exe" /VERYSILENT`; for the zip, delete the folder). Uninstall
+   removes the install folder, Start-menu/desktop shortcuts, the PATH entry and the HKLM
+   registrations, but **leaves** `%LOCALAPPDATA%\ReCraft` (`layout.json` layout/theme and
+   `recent.txt`); delete that folder by hand for a clean slate.
 
-The wizard offers one options page after the folder page:
+> **Upgrading from the old MSI**: releases up to 0.3.0 shipped a WiX MSI. Uninstall it from
+> Installed apps before running this setup; the two use separate uninstall registrations and setup
+> does not take over the old MSI. Uninstalling first avoids two overlapping registrations.
 
-- **Add to the system PATH** (checked by default) — makes `recraft-cli` runnable in any terminal;
-  clear it to leave the machine PATH alone (`ADDTOPATH=0` for silent installs).
-- **Desktop shortcut** (checked by default) — puts a ReCraft icon on the desktop; clear it to skip
-  it (`DESKTOPSHORTCUT=0` for silent installs). The Start-menu shortcut is always created.
-- **File context menu** (checked by default) — right-clicking any file in Explorer adds **Open with
-  ReCraft**, which opens the PE/ELF sample or `.rcraft` project straight away; clear it to skip the
-  entry (`CONTEXTMENU=0` for silent installs). On Windows 11 the classic entry is under **Show more
+The wizard's **Select Additional Tasks** page has three check boxes, all optional:
+
+- **Add recraft-cli to the system PATH** (checked by default) — makes `recraft-cli` runnable in any
+  terminal; clear it to leave the machine PATH alone. For silent installs use
+  `/TASKS="addtopath,desktopicon,contextmenu"` to select tasks, `/TASKS=""` for none, or
+  `/MERGETASKS="!addtopath"` to clear just PATH.
+- **Create a desktop shortcut** (checked by default) — puts a ReCraft icon on the desktop; clear it
+  to skip it. The Start-menu shortcuts are always created.
+- **Add "Open with ReCraft" to the file context menu** (checked by default) — right-clicking any
+  file in Explorer adds **Open with ReCraft**, which opens the PE/ELF sample or `.rcraft` project
+  straight away; clear it to skip the entry. On Windows 11 the classic entry is under **Show more
   options** (Shift+F10).
 
-Without the PATH option the CLI is still reachable: the Start menu gains a **ReCraft CLI** entry
-that opens a prompt in the install folder, and `recraft-cli.exe` is registered under App Paths like
-the GUI, so `Win+R` → `recraft-cli` works. The MSI also registers ReCraft in Settings → Default
-apps (Capabilities/RegisteredApplications); the final `.rcraft` default is still the user's choice.
+Without the PATH option the CLI is still reachable: the Start menu's **ReCraft CLI** entry opens a
+prompt in the install folder, and `recraft-cli.exe` is registered under App Paths like the GUI, so
+`Win+R` → `recraft-cli` works. The installer also registers ReCraft in Settings → Default apps
+(Capabilities/RegisteredApplications); the final `.rcraft` default is still the user's choice.
 
 Preview builds are **not code-signed** (a deliberate decision; see
 [`docs/RELEASE.md`](docs/RELEASE.md)), so SmartScreen shows "Unknown publisher" — bypass it as in
-step 4; `SHA256SUMS.txt` is the integrity reference. The installer wizard is Chinese (WixUI ships
-zh-cn; ReCraft's own strings are in `packaging/wix/zh-CN.wxl`); build an English one with
-`scripts/package.ps1 -Culture en-US`.
+step 4; `SHA256SUMS.txt` is the integrity reference.
+
+The installer is **multilingual**: it opens with a language selection (Simplified Chinese / English,
+preselected from the system UI language) and one `setup.exe` carries both; silent installs pin one
+with `/LANG=chinesesimplified` or `/LANG=english`. The wizard strings and language files live in
+`packaging/inno/` (the Chinese translation is
+`packaging/inno/languages/ChineseSimplified.isl`), and packaging no longer needs a per-language
+rebuild.
 
 ## Documents
 
@@ -209,11 +226,24 @@ hex, the AI sidebar and the MCP panel. Window size and language persist in
 `%LOCALAPPDATA%\ReCraft\gpui-state.json`. Pane titles are still Chinese and the
 dock layout is not persisted yet; both are tracked as ADR-016 S10 work.
 
-Package the preview without touching `dist/ReCraft-*` or the MSI:
+Package the preview separately from the product installer (its own AppId, install
+folder and registry root, so both can coexist):
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-gpui.ps1
+#   → dist/recraft-gpui-v0.3.0-windows-x64.zip
+#   → dist/recraft-gpui-v0.3.0-windows-x64-setup.exe
+#   → dist/SHA256SUMS-gpui.txt
 ```
+
+The preview installer is also Inno Setup: it selects Simplified Chinese/English on
+startup, lets you choose the install folder, and offers an optional desktop shortcut
+and `.rcraft` context-menu verb. The preview is GUI-only (no `recraft-cli`), so there
+is no PATH option; it registers itself as an "Open with" handler (OpenWithProgids /
+Default apps capability) without taking over the product's `.rcraft` default handler.
+Inno Setup 6.3+ is detected the same way as for the product installer;
+`-NoInstaller` produces the zip only, CI uses `-RequireInstaller`, and
+`scripts/verify-gpui-setup.ps1` checks install/uninstall.
 
 
 First import a binary from the command line (read-only commands such as `strings`,
@@ -302,22 +332,25 @@ command that would run it.
 ### Packaging
 
 ```powershell
-# release build + green zip + SHA256SUMS
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -NoMsi
+# release build + green zip + SHA256SUMS (no installer)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -NoInstaller
 #   → dist/recraft-v0.3.0-windows-x64.zip, dist/ReCraft-0.3.0/, dist/SHA256SUMS.txt
 
-# also builds the MSI when the WiX toolchain is there
+# also builds setup.exe when Inno Setup 6.3+ is found
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
-#   → dist/recraft-v0.3.0-windows-x64.msi (WiX v5, per-machine to %ProgramFiles%\ReCraft, one UAC prompt)
+#   → dist/recraft-v0.3.0-windows-x64-setup.exe
+#     (Inno Setup 6, per-machine to %ProgramFiles%\ReCraft, one UAC prompt)
 
-# MSI: structure + payload + install/uninstall (elevated)
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-msi.ps1
+# installer: static structure + payload + install/uninstall (elevated)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-setup.ps1
 ```
 
-The MSI uses the WiX 5.0.2 tool pinned in `.config/dotnet-tools.json` (`dotnet tool
-restore`); machines without dotnet/WiX pass `-NoMsi` and get the zip only. See
-[`docs/RELEASE.md`](docs/RELEASE.md) for the release checklist; CI uploads the zip
-(package job), the MSI (msi job) and checksums as artifacts.
+The installer is built with Inno Setup 6.3+; `scripts/package.ps1` finds `ISCC.exe` on PATH, through
+`INNO_SETUP_HOME`, or in the normal install folder (install it with
+`winget install JRSoftware.InnoSetup` or from https://jrsoftware.org/isdl.php). Machines without
+Inno Setup pass `-NoInstaller` and get the zip only; CI uses `-RequireInstaller`. See
+[`docs/RELEASE.md`](docs/RELEASE.md) for the release checklist; CI uploads the zip (package job),
+setup.exe (installer job) and checksums as artifacts.
 
 ### Installing
 

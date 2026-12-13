@@ -50,56 +50,71 @@ ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
 
 ## 安装（从 Release 下载）
 
-发布页提供两个包（Windows x64，未签名预览版）和一个校验文件：**MSI 安装版**（推荐）与
-**便携 zip**。
+发布页提供两个包（Windows x64，未签名预览版）和一个校验文件：**安装版 setup.exe**（推荐）与
+**便携 zip**。（0.3.0 及更早的 Release 附件仍是 MSI；本节的 setup.exe 从下一次打包/发布起
+提供，构建方式见下文“打包”。）
 
 1. **打开 [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)**，进最新一版
    （当前 `v0.3.0`）的 Assets 列表。
 2. **按用途下载**（GUI 与命令行 `recraft-cli.exe` 两个包都含，没有单独的 exe 附件）：
-   - `recraft-v0.3.0-windows-x64.msi`（约 15.5 MiB）——安装到 `%ProgramFiles%\ReCraft`，
-     自带开始菜单/桌面快捷方式、PATH 与右键菜单选项；
-   - `recraft-v0.3.0-windows-x64.zip`（约 17.5 MiB）——解压即用，不写注册表、不需要管理员；
+   - `recraft-v0.3.0-windows-x64-setup.exe`（约 14.9 MiB）——Inno Setup 安装程序，装到
+     `%ProgramFiles%\ReCraft`；一个安装包同时带简体中文与英文向导，安装时可选择目录、
+     PATH/桌面快捷方式/右键菜单；
+   - `recraft-v0.3.0-windows-x64.zip`（约 17.9 MiB）——解压即用，不写注册表、不需要管理员；
    - `SHA256SUMS.txt`——上面两个包的 SHA-256，运行前先校验。
 3. **校验下载**：
    ```powershell
-   Get-FileHash .\recraft-v0.3.0-windows-x64.msi -Algorithm SHA256
+   Get-FileHash .\recraft-v0.3.0-windows-x64-setup.exe -Algorithm SHA256
    # 与 SHA256SUMS.txt 里对应行比较；不一致就不要运行
    ```
 4. **安装**（二选一）：
-   - **MSI**：双击 → SmartScreen 提示时 **更多信息 → 仍要运行** → 同意一次 UAC → 目录页 →
-     选项页 → 安装 → 完成页可勾选立即启动。
+   - **setup.exe**：双击 → SmartScreen 提示时 **更多信息 → 仍要运行** → 同意一次 UAC →
+     **选择语言**（默认跟随系统，可切 English）→ 欢迎页 → **选择安装位置**（默认
+     `%ProgramFiles%\ReCraft`）→ **附加任务**（PATH/桌面快捷方式/右键菜单，默认全勾）→
+     安装 → 完成页可勾选立即启动。
    - **zip**：解压到任意目录（例如 `D:\Tools\ReCraft`），运行其中的 `recraft.exe`；命令行用
      同目录的 `recraft-cli.exe`，想随处调用就自己把该目录加进 PATH。
-5. **验证安装**：MSI 装完后开始菜单出现 **ReCraft** 与 **ReCraft 命令行**，终端里确认版本：
+5. **验证安装**：装完后开始菜单出现 **ReCraft** 文件夹（含 **ReCraft** 与 **ReCraft 命令行**），
+   终端里确认版本：
    ```powershell
    recraft-cli --version   # 勾了 PATH 才能在任意终端直接用，否则用完整路径
    ```
    zip 版直接运行解压目录里的 `recraft.exe`；两种装法都可以把 PE/ELF 样本拖进窗口打开
-   （右键菜单只有 MSI 版会加）。
-6. **卸载**：设置 → 应用 → 已安装的应用 → ReCraft → 卸载（静默：`msiexec /x <ProductCode> /qn`；
-   zip 版直接删目录）。卸载会删除安装目录、开始菜单/桌面快捷方式、PATH 条目和 HKLM 注册项，
-   但**不会删除** `%LOCALAPPDATA%\ReCraft`（`layout.json` 里的布局/主题和 `recent.txt` 最近
-   项目）；要彻底清理，卸载后手动删除该目录即可。
+   （右键菜单只有安装版会加）。
+6. **卸载**：设置 → 应用 → 已安装的应用 → ReCraft → 卸载（静默：
+   `"%ProgramFiles%\ReCraft\unins000.exe" /VERYSILENT`；zip 版直接删目录）。卸载会删除安装
+   目录、开始菜单/桌面快捷方式、PATH 条目和 HKLM 注册项，但**不会删除**
+   `%LOCALAPPDATA%\ReCraft`（`layout.json` 里的布局/主题和 `recent.txt` 最近项目）；要彻底
+   清理，卸载后手动删除该目录即可。
 
-向导在目录页之后有一页安装选项：
+> **从旧版 MSI 升级**：0.3.0 及更早发布的是 WiX MSI。装本安装包前先在“已安装的应用”里卸载
+> 旧 MSI，两者使用不同的卸载登记，setup 不会自动接管旧 MSI；先卸再装可避免两套登记和文件归属
+> 混在一起。
 
-- **加入系统 PATH**（默认勾选）：装完可以在任意终端直接运行 `recraft-cli`；不想改系统
-  PATH 就取消勾选（静默安装用 `ADDTOPATH=0`）。
-- **桌面快捷方式**（默认勾选）：在桌面建一个 ReCraft 图标；不想建就取消勾选（静默安装用
-  `DESKTOPSHORTCUT=0`）。开始菜单快捷方式始终会建。
-- **文件右键菜单**（默认勾选）：在资源管理器里右键任意文件多出 **用 ReCraft 打开**，直接
-  打开 PE/ELF 样本或 `.rcraft` 工程；不想加就取消勾选（静默安装用 `CONTEXTMENU=0`）。
-  Windows 11 的经典菜单项在 **显示更多选项**（Shift+F10）里。
+向导的**附加任务**页有三个复选框，都可以不选：
 
-不勾 PATH 也能用：开始菜单多了一个 **ReCraft 命令行**，打开即位于安装目录；`recraft-cli.exe`
-和 GUI 一样注册了 App Paths，`Win+R` 输入 `recraft-cli` 也能启动。安装包还会把 ReCraft
-登记到“设置 → 默认应用”的列表里（Capabilities/RegisteredApplications），`.rcraft` 的最终
-默认项仍由用户和系统选择决定。
+- **将 recraft-cli 加入系统 PATH**（默认勾选）：装完可以在任意终端直接运行 `recraft-cli`；
+  不想改系统 PATH 就取消勾选。静默安装用 `/TASKS="addtopath,desktopicon,contextmenu"` 选择
+  需要的任务，`/TASKS=""` 全不选，`/MERGETASKS="!addtopath"` 只关掉 PATH。
+- **创建桌面快捷方式**（默认勾选）：在桌面建一个 ReCraft 图标；不想建就取消勾选。开始菜单
+  快捷方式始终会建。
+- **在文件右键菜单中添加“用 ReCraft 打开”**（默认勾选）：在资源管理器里右键任意文件多出
+  **用 ReCraft 打开**，直接打开 PE/ELF 样本或 `.rcraft` 工程；不想加就取消勾选。Windows 11
+  的经典菜单项在 **显示更多选项**（Shift+F10）里。
+
+不勾 PATH 也能用：开始菜单的 **ReCraft 命令行**打开即位于安装目录；`recraft-cli.exe` 和 GUI
+一样注册了 App Paths，`Win+R` 输入 `recraft-cli` 也能启动。安装包还会把 ReCraft 登记到
+“设置 → 默认应用”的列表里（Capabilities/RegisteredApplications），`.rcraft` 的最终默认项仍由
+用户和系统选择决定。
 
 预览二进制**没有代码签名**（刻意决定：2026-11-14 起签名不在计划内，见
 [`docs/RELEASE.md`](docs/RELEASE.md)），所以 SmartScreen 会提示“未知发布者”，按第 4 步
-绕过；完整性凭据就是 `SHA256SUMS.txt`。安装向导是中文的（WixUI 自带 zh-cn，自有字符串在
-`packaging/wix/zh-CN.wxl`；需要英文向导时用 `scripts/package.ps1 -Culture en-US` 重打）。
+绕过；完整性凭据就是 `SHA256SUMS.txt`。
+
+安装包是**多语言**的：启动时先选语言（简体中文 / English），默认跟随系统 UI 语言，两种语言
+共用同一个 `setup.exe`；静默安装用 `/LANG=chinesesimplified` 或 `/LANG=english`。向导文案与
+语言文件在 `packaging/inno/`（中文翻译见 `packaging/inno/languages/ChineseSimplified.isl`），
+打包不再需要按语言重打。
 
 ## 文档
 
@@ -191,11 +206,20 @@ cargo build --manifest-path crates/recraft-ui-gpui/Cargo.toml
 窗口尺寸与语言记忆在 `%LOCALAPPDATA%\ReCraft\gpui-state.json`。面板标题仍是中文，dock 布局尚未
 持久化，这两项与默认 exe 的切换一并排在 ADR-016 的 S10。
 
-打包预览版（不触碰 `dist/ReCraft-*` 与 MSI）：
+打包预览版（与产品安装器完全分开：独立 AppId、安装目录与注册表根，可与 `ReCraft` 并存）：
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-gpui.ps1
+#   → dist/recraft-gpui-v0.3.0-windows-x64.zip
+#   → dist/recraft-gpui-v0.3.0-windows-x64-setup.exe
+#   → dist/SHA256SUMS-gpui.txt
 ```
+
+预览版安装包同样用 Inno Setup：启动时选简体中文/English，可选安装目录，可选的桌面快捷方式
+与 `.rcraft` 右键菜单。预览版只有 GUI、没有 `recraft-cli`，所以没有 PATH 选项；它只把自己
+登记为 `.rcraft` 的“打开方式”（OpenWithProgids / 默认应用能力），不抢产品版已经占用的默认
+关联。Inno Setup 6.3+ 的查找方式与产品安装包相同；`-NoInstaller` 只出 zip，CI 用
+`-RequireInstaller`，完整安装/卸载检查用 `scripts/verify-gpui-setup.ps1`。
 
 
 先在命令行导入二进制（`strings`、`funcs`、`decompile`、`search`、`callgraph` 等只读命令
@@ -279,21 +303,24 @@ lint（L1+L2）与 160 份 golden，ELF 版跑全量 lint、结构化率与覆�
 ### 打包
 
 ```powershell
-# release build + green zip + SHA256SUMS
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -NoMsi
+# release build + green zip + SHA256SUMS（不含安装包）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -NoInstaller
 #   → dist/recraft-v0.3.0-windows-x64.zip, dist/ReCraft-0.3.0/, dist/SHA256SUMS.txt
 
-# also builds the MSI when the WiX toolchain is there
+# 检测到 Inno Setup 6.3+ 时同时生成 setup.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
-#   → dist/recraft-v0.3.0-windows-x64.msi (WiX v5, per-machine to %ProgramFiles%\ReCraft, one UAC prompt)
+#   → dist/recraft-v0.3.0-windows-x64-setup.exe
+#     (Inno Setup 6, 按机器装到 %ProgramFiles%\ReCraft, 一次 UAC)
 
-# MSI: structure + payload + install/uninstall (elevated)
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-msi.ps1
+# 安装包：静态结构 + 载荷 + 安装/卸载（需提权提示符）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-setup.ps1
 ```
 
-MSI 需要 `dotnet tool restore` 还原仓库内固定的 WiX 5.0.2（见 `.config/dotnet-tools.json`）；
-没有 dotnet/WiX 的机器用 `-NoMsi` 只出 zip。发布清单见 [`docs/RELEASE.md`](docs/RELEASE.md)；
-CI 会上传 zip（package job）、MSI（msi job）和校验和作为构建产物。
+安装包用 Inno Setup 6.3+ 构建：把 `ISCC.exe` 放进 PATH、设置 `INNO_SETUP_HOME`，或正常安装
+（`winget install JRSoftware.InnoSetup` / https://jrsoftware.org/isdl.php）都能被自动找到。
+没有 Inno Setup 的机器用 `-NoInstaller` 只出 zip，CI 用 `-RequireInstaller` 强制要求。
+发布清单见 [`docs/RELEASE.md`](docs/RELEASE.md)；CI 会上传 zip（package job）、setup.exe
+（installer job）和校验和作为构建产物。
 
 安装（下载哪个包、校验、向导选项、卸载）见上面的
 [安装（从 Release 下载）](#安装从-release-下载) 一节。
