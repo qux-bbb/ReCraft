@@ -1,6 +1,7 @@
 # ADR-002: 原生 UI 框架选型（egui）
 
-- 状态：**已接受**（2026-10-22，spike 通过）
+- 状态：**已接受**（2026-10-22，spike 通过）；**选型已被 [ADR-016](ADR-016-gpui-kit-migration.md)
+  取代，egui 已按 [ADR-019](ADR-019-retire-egui.md) 退役**——下面的测量数据保留为历史基线
 - 相关：DESIGN §8、ADR-001
 - 实验代码：`spike/egui-grid`（一次性，M0 结束删除，不入库）
 

@@ -27,7 +27,7 @@ ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
 
 ## 为什么选择 ReCraft
 
-- **原生，不是 Electron**：Rust + egui 桌面应用；没有 webview，也没有 Python 运行时。
+- **原生，不是 Electron**：Rust + gpui 桌面应用；没有 webview，也没有 Python 运行时。
 - **反编译器完全公开**：LIR → SSA-lite → 结构化伪 C；每个 token 都能映射回指令地址；
   每一处改动都有黄金快照守护。
 - **AI 只读，绝不静默写入**：助手只有只读工具，给出的改名/注释只是正文建议；写库与手工
@@ -42,7 +42,7 @@ ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
 | | ReCraft | IDA Pro | Ghidra |
 |---|---|---|---|
 | 价格 / 许可 | AGPL-3.0-only | 商业 | Apache-2.0 |
-| 界面 | 原生 Rust/egui | 原生 | Java/Swing |
+| 界面 | 原生 Rust/gpui | 原生 | Java/Swing |
 | 反编译器 | 自研（可读，不保证可编译） | Hex-Rays（成熟） | 成熟 |
 | MCP / AI 辅助 | 内置 | 插件/附加组件 | 插件 |
 | 1 GiB 样本门禁 | ✅ 自动化 | ✅ | ✅ |
@@ -83,9 +83,9 @@ ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
    （右键菜单只有安装版会加）。
 6. **卸载**：设置 → 应用 → 已安装的应用 → ReCraft → 卸载（静默：
    `"%ProgramFiles%\ReCraft\unins000.exe" /VERYSILENT`；zip 版直接删目录）。卸载会删除安装
-   目录、开始菜单/桌面快捷方式、PATH 条目和 HKLM 注册项，但**不会删除**
-   `%LOCALAPPDATA%\ReCraft`（`layout.json` 里的布局/主题和 `recent.txt` 最近项目）；要彻底
-   清理，卸载后手动删除该目录即可。
+    目录、开始菜单/桌面快捷方式、PATH 条目和 HKLM 注册项，但**不会删除**
+    `%LOCALAPPDATA%\ReCraft`（`gpui-state.json` 里的窗口尺寸、布局、主题、缩放与最近项目）；
+    要彻底清理，卸载后手动删除该目录即可。
 
 > **从旧版 MSI 升级**：0.3.0 及更早发布的是 WiX MSI。装本安装包前先在“已安装的应用”里卸载
 > 旧 MSI，两者使用不同的卸载登记，setup 不会自动接管旧 MSI；先卸再装可避免两套登记和文件归属
@@ -133,8 +133,7 @@ ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
   “跟踪网络回调”。
 - **MCP 原生 AI**：一个只读的**分析助手**（GUI 侧栏与 `recraft-cli ai ask` 同一套实现），
   模型自己调 13 个查询工具取证后作答；它只读，不写库，改名/注释仍走手工或 MCP 写工具。
-- **原生 egui 界面**，紧凑的 IDA 风格布局，现代观感，默认简体中文（可切英文）
-  （Fluent `.ftl` 资源位于 `crates/recraft-ui/locales/`）。
+- **原生 gpui 界面**，紧凑的 IDA 风格布局，现代观感，默认简体中文（可切英文）。
 
 ## 架构
 
@@ -157,7 +156,7 @@ flowchart TB
     core --> q[recraft-query<br/>shared read tools]
     dc --> q
     app --> cli[recraft-cli]
-    app --> ui[recraft-ui<br/>egui/Glow]
+    app --> ui[recraft-ui<br/>gpui-kit]
     app --> mcp[recraft-mcp<br/>stdio JSON-RPC]
     app --> ai[recraft-ai<br/>explain / proposals / providers]
     q --> mcp
@@ -173,7 +172,7 @@ flowchart TB
 
 ## 构建
 
-需要 Rust **1.85+**（stable）。Windows 上不需要其他工具链。
+需要 Rust **1.90+**（stable，gpui-kit 的下限）。Windows 上不需要其他工具链。
 
 ```powershell
 cargo build --workspace
@@ -189,41 +188,20 @@ cargo run -p recraft-ui -- path\to\sample.rcraft
 构建产物是 `target\debug\recraft.exe`（图形界面）与 `target\debug\recraft-cli.exe`
 （命令行，cargo 包名仍为 `recraft-ui` / `recraft-cli`）。
 
-### gpui-kit 预览版（实验，ADR-016）
+### 界面（gpui-kit）
 
-界面正在从 egui 迁到 [gpui-kit](https://gpui-kit.com/)，两条线并存：`recraft.exe` 仍是 egui
-产品版，迁移进度见 [`docs/adr/ADR-016-gpui-kit-migration.md`](docs/adr/ADR-016-gpui-kit-migration.md)。
-预览版单独一个 workspace，不进入产品 workspace 的构建与 CI：
+图形界面只有一条线：[gpui-kit](https://gpui-kit.com/)（pin 在 `=0.11.0`）。egui 版已退役，
+迁移过程记录在 [ADR-016](docs/adr/ADR-016-gpui-kit-migration.md)、
+[ADR-017](docs/adr/ADR-017-gpui-parity-checklist.md)、
+[ADR-018](docs/adr/ADR-018-gpui-presentation-parity.md)，
+收尾决定见 [ADR-019](docs/adr/ADR-019-retire-egui.md)。
 
-```powershell
-cargo build --manifest-path crates/recraft-ui-gpui/Cargo.toml
-.\crates\recraft-ui-gpui\target\debug\recraft-gpui.exe path\to\sample.rcraft
-```
-
-预览版已具备：反汇编（虚拟化变高行、逐 token 着色、拖选/`Ctrl+C`、`Shift+滚轮`横移）、伪代码、
+界面能力：反汇编（虚拟化变高行、逐 token 着色、拖选/`Ctrl+C`、`Shift+滚轮`横移）、伪代码、
 函数/字符串/名称/段/导入/导出/输出面板、交叉引用窗口（`X` / `Ctrl+J`）、`G`/`N`/`;` 快速输入、
-`Ctrl+P` 命令面板、图形视图（分层布局、滚轮平移、`Ctrl+滚轮`缩放）、十六进制、AI 侧栏与 MCP 面板；
-还支持拖放打开工程/二进制、「选项 → 重新分析」、字符串编辑/隐藏/标为字符串、Tab 在反汇编与伪代码
-之间切换、`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 整窗缩放。窗口尺寸、缩放、语言与 dock 布局都记忆在
-`%LOCALAPPDATA%\ReCraft\gpui-state.json`。功能面对齐见
-[ADR-017](docs/adr/ADR-017-gpui-parity-checklist.md)，表现层收尾见
-[ADR-018](docs/adr/ADR-018-gpui-presentation-parity.md)；默认 exe 仍是 egui 版，切换需另行确认。
-
-打包预览版（与产品安装器完全分开：独立 AppId、安装目录与注册表根，可与 `ReCraft` 并存）：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-gpui.ps1
-#   → dist/recraft-gpui-v0.3.0-windows-x64.zip
-#   → dist/recraft-gpui-v0.3.0-windows-x64-setup.exe
-#   → dist/SHA256SUMS-gpui.txt
-```
-
-预览版安装包同样用 Inno Setup：启动时选简体中文/English，可选安装目录，可选的桌面快捷方式
-与 `.rcraft` 右键菜单。预览版只有 GUI、没有 `recraft-cli`，所以没有 PATH 选项；它只把自己
-登记为 `.rcraft` 的“打开方式”（OpenWithProgids / 默认应用能力），不抢产品版已经占用的默认
-关联。Inno Setup 6.3+ 的查找方式与产品安装包相同；`-NoInstaller` 只出 zip，CI 用
-`-RequireInstaller`，完整安装/卸载检查用 `scripts/verify-gpui-setup.ps1`。
-
+`Ctrl+P` 命令面板、图形视图（分层布局、滚轮平移、`Ctrl+滚轮`缩放）、十六进制、AI 侧栏与 MCP
+面板；支持拖放打开工程/二进制、「选项 → 重新分析」、字符串编辑/隐藏/标为字符串、Tab 在反汇编
+与伪代码之间切换、`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 整窗缩放。窗口尺寸、缩放、语言、主题与 dock 布局
+记忆在 `%LOCALAPPDATA%\ReCraft\gpui-state.json`。
 
 先在命令行导入二进制（`strings`、`funcs`、`decompile`、`search`、`callgraph` 等只读命令
 也接受 PE 路径，并自动分析到临时项目）：
@@ -338,8 +316,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/demo.ps1 -Keep
 完整的 10 分钟脚本（CLI + GUI + MCP 客户端 + 本地 LLM）见
 [`docs/DEMO.md`](docs/DEMO.md)。
 
-UI 二进制使用 OpenGL（Glow）渲染；wgpu/DX12 在 spike 阶段于 Intel UHD 驱动上崩溃，
-见 [`docs/adr/ADR-002-ui-framework.md`](docs/adr/ADR-002-ui-framework.md)。
+UI 由 gpui-kit 直接渲染（不需要 webview）；选型阶段 wgpu/DX12 在 Intel UHD 驱动上的崩溃记录与
+egui 的测量数据见 [`docs/adr/ADR-002-ui-framework.md`](docs/adr/ADR-002-ui-framework.md)，
+迁移结论见 [ADR-019](docs/adr/ADR-019-retire-egui.md)。
 
 ### MCP 服务器
 

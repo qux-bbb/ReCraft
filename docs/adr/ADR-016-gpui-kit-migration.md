@@ -1,6 +1,6 @@
 # ADR-016: 把 GUI 从 egui 迁到 gpui-kit（平行 crate，egui 冻结）
 
-- 状态：**已接受**（2026-11-29，项目所有者决定）
+- 状态：**已完成**（2026-11-29 决定；2026-12-14 按 [ADR-019](ADR-019-retire-egui.md) 退役 egui）
 - 相关：ADR-001（headless core）、ADR-002（egui 选型）、ADR-012（多窗口）
 - 实验：`spike/gpui-grid`、`spike/listing-vh`、`spike/egui-grid`
 
@@ -47,7 +47,7 @@ ADR-002（2026-10-22）用一次 headless spike 选了 egui，理由是自绘网
 | S7b | `gpui-state.json` 容错：读取时剥掉 UTF-8 BOM（PowerShell `Out-File` 会写 BOM，serde 会整份解析失败） | **已完成** |
 | S8 | MCP 面板（GUI 内启停、令牌、客户端片段）；AI 侧栏（消息列表 + 输入条，后台线程单独 `Session::open` 跑 `run_agent`，mpsc 流式回传工具轨迹与回答） | **完成**；MCP 面板是**独立窗口**（菜单 MCP → MCP 服务器…，与 egui 的 `egui::Window` 对应）并按 egui 面板对齐（传输二选一、端口/标准端口、自动启动、令牌轮换、写工具开关、条目的复制/保存、工具清单及其随界面语言的中文描述，设置存 `gpui-state.json`）；多轮历史与选中内容提问待做 |
 | S9 | 测试基座：12 项 headless 回归（点击/拖选/Shift 扩选、`Ctrl+C` 选中与回退、`X`/`Ctrl+J`/`G`/`;`/`Ctrl+P` 分发、分页追加、图排名、i18n、调色板过滤） | **部分完成**；MCP 面板回归已补（启停/端口/传输/写工具/令牌，见 ADR-017 F3），布局往返仍待做（需要一个不依赖 `.tmp` 的工程夹具） |
-| S10 | 预览发行链（打包/冒烟/workflow/README）；dock 树持久化；面板标题中英双语并**随切换即时生效**（语言放在 `Workspace` 的共享 `AtomicU8` 单元，`panel_name` 每次读它） | **部分完成**；切换默认 exe 改为以 [ADR-017](ADR-017-gpui-parity-checklist.md) 的功能对齐清单为前置条件 |
+| S10 | 预览发行链（打包/冒烟/workflow/README）；dock 树持久化；面板标题中英双语并**随切换即时生效**（语言放在 `Workspace` 的共享 `AtomicU8` 单元，`panel_name` 每次读它） | **完成**（2026-12-14）：gpui 版成为唯一 UI，crate 改名为 `recraft-ui`、exe 为 `recraft.exe`，见 [ADR-019](ADR-019-retire-egui.md) |
 
 ## 风险与保留
 
@@ -69,4 +69,5 @@ ADR-002（2026-10-22）用一次 headless spike 选了 egui，理由是自绘网
 
 - `docs/ROADMAP.md` 的 W6/后续 UI 项改由 gpui 线承接；egui 线只处理阻断缺陷。
 - ADR-002 保持“已接受”但加注：**选型已由 ADR-016 取代**，其测量数据仍作为基线引用。
-- 在 S10 完成前，`recraft.exe`（egui）仍是可发布产品。
+- S10 于 2026-12-14 完成（[ADR-019](ADR-019-retire-egui.md)）：`recraft.exe` 现在是 gpui 版，
+  egui 源码已从工作树删除。

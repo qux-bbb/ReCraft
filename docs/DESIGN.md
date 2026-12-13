@@ -15,7 +15,7 @@
 | 3 | v1 目标平台 | Windows 首发；core 跨平台；后续至少 Ubuntu |
 | 4 | v1 目标文件 | PE（x64 + Win32 x86）与 ELF（i386 + x86-64）；ARM64/固件后置 |
 | 5 | 架构 | headless core + 命令总线 + MCP + UI 客户端 |
-| 6 | UI | egui 原生（无 webview），现代观感，形态像 IDA |
+| 6 | UI | gpui-kit 原生（无 webview），现代观感，形态像 IDA |
 | 7 | 反编译 | **自研 L1**，不集成 Ghidra / RetDec |
 | 8 | 脚本 | v1 仅 CLI + MCP；插件/脚本宿主后置 |
 | 9 | 动态分析 | v1 不做 |
@@ -41,7 +41,7 @@
 ## 1. 总体架构
 
 ```
-┌──────────────────────── recraft-ui (egui) ────────────────────────┐
+┌────────────────────────── recraft-ui (gpui) ──────────────────────┐
 │ disasm · pseudocode · graph · hex · strings · imports · xrefs · AI │
 └───────────────▲───────────────────────────────────────────────────┘
                 │ Session 读 API（同进程；单测/远程时可换 JSON-RPC）
@@ -82,7 +82,7 @@ recraft-ai（LLM 客户端/提示/脱敏/预算）供 app/mcp/ui 使用
 | `recraft-app` | 编排：后台任务、分析调度、设置、会话生命周期（尚未填充，见 §1.1） | core, analysis, ir, decompile, ai, mcp |
 | `recraft-mcp` | MCP server（stdio/HTTP）、传输、写工具、资源 | core, query |
 | `recraft-cli` | headless：analyze/strings/imports/decompile/search/export/serve-mcp | core, analysis, decompile, ai, mcp |
-| `recraft-ui` | egui 应用、视图、自绘控件、i18n | core, analysis, decompile, ai |
+| `recraft-ui` | gpui 应用、视图、自绘控件、i18n | core, analysis, decompile, ai（+ gpui-kit） |
 | `recraft-ai` | provider 抽象、agent（工具循环）、提示模板、token 预算 | common, core, analysis, query |
 
 依赖方向必须单向，`core` 不得依赖 `analysis/decompile/ir`。新增 crate 需在本文档 ADR 中登记。
@@ -95,7 +95,7 @@ recraft-ai（LLM 客户端/提示/脱敏/预算）供 app/mcp/ui 使用
 
 | 线程/池 | 职责 |
 |---|---|
-| UI 线程 | egui 帧循环，只读快照 + 发命令；单帧预算 < 16 ms |
+| UI 线程 | gpui 帧循环，只读快照 + 发命令；单帧预算 < 16 ms |
 | 写线程（单） | 消费 Command 队列，串行写 DB + journal；分析结果批量写入也走这里 |
 | 分析池（rayon） | 函数级并行分析、字符串扫描、反编译；只产出"结果批次"，不直接写 DB |
 | 读连接池 | UI/CLI/MCP 查询（SQLite WAL 支持并发读） |
@@ -382,7 +382,7 @@ decode → LIR → 基本块/CFG → SSA(phi) → 优化 → 结构恢复 → �
 
 ---
 
-## 8. UI（egui）
+## 8. UI（gpui-kit）
 
 ### 8.1 布局
 
@@ -404,10 +404,10 @@ decode → LIR → 基本块/CFG → SSA(phi) → 优化 → 结构恢复 → �
 - 键盘流：`Space` 切换视图（仅反汇编；数据行/函数外留在 Text）、`N` 改名、`;` 注释、`/` 伪代码注释（显示在行尾，`;` 在伪代码视图同样可用）、`X` xref（反汇编里是光标处指令的地址；伪代码里先解析光标下的名字——函数/全局量列出该地址的引用，局部变量列出本函数里用到它的行；招来的引用跟随之后回原视图，反编译视图只对数据退回反汇编）、`G` 跳转到地址（预填光标处地址并全选）、`Esc` 返回、`Ctrl+Z/Y`
 - 性能：20 万行滚动 60 fps；单帧布局 < 4 ms
 
-**门禁**：已于 2026-10-22 执行并通过（前置 spike `spike/egui-grid`，数据见 ADR-002）。
-不达标时转 Tauri 的备选路径仍然保留。产品化时的注意事项：焦点必须使用
-`response.id`（自造 id 会被 egui 清掉，Ctrl+C 失效）、无头测试需显式发
-`Event::ModifiersChanged`。
+**门禁**：已于 2026-10-22 执行并通过（前置 spike `spike/egui-grid`，数据见 ADR-002）；
+框架选型后在 gpui-kit 上重做了同样的 20 万行门禁（`spike/gpui-grid`，599 帧 0 丢帧，
+树构建 p95 0.57 ms）。产品化时的注意事项：键盘快捷键要绑定到元素级 key context（全局
+`AppTab` 会先消费 Tab）、列表用 `uniform_list` 做行虚拟化、无头测试走 gpui `test-support`。
 
 ### 8.3 图视图
 
@@ -417,13 +417,10 @@ decode → LIR → 基本块/CFG → SSA(phi) → 优化 → 结构恢复 → �
 
 ### 8.4 i18n
 
-- 实现：**Fluent**（`fluent` + `unic-langid`，Apache-2.0/MIT）；资源
-  `crates/recraft-ui/locales/en-US.ftl`、`zh-CN.ftl` 通过 `include_str!` 编译进二进制
-- 字符串外置：UI 构造器使用 `t("message.id")` / `t_args("message.id", ...)`，禁止新增
-  `t(en, zh)` 内联对；**首次启动默认简中**（`Lang::default()` = `Zh`），zh-CN 与 en 的
-  message id 必须一致（单测校验）
-- 缺失消息回退：当前语言 → 另一语言 → key 本身；参数用 Fluent `{ $name }`
-- 语言切换：顶部菜单 / 命令面板；选择写入 `layout.json`，重启后恢复（已保存的选择优先于默认）
+- 实现：`crates/recraft-ui/src/i18n.rs` 的 `pick(lang, zh, en)` 内联对（人读即得，不引
+  Fluent 运行时）；面板标题走 `Panel::panel_name`，菜单/状态栏每次按当前语言取字
+- **首次启动默认简中**（`Lang::default()` = `Zh`），两种语言必须同时给出，不允许只补一半
+- 语言切换：顶部菜单 / 命令面板；选择写入 `gpui-state.json`，重启后恢复（已保存的选择优先于默认）
 - 文档双语（README 英文 + 中文）；字体仍用系统 CJK 回退
 
 ---
@@ -491,7 +488,7 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 | 反编译 | golden 快照 + 指标门禁（第 7.4 节） |
 | DB/undo | 属性测试：随机命令序列 → undo 全部 → 状态与初始一致 |
 | 大样本 | 合成 1 GB PE 生成器（CI 只跑较小规模，手动跑全量） |
-| UI | 快照测试（egui 渲染结果）+ 手工清单 |
+| UI | gpui `test-support` 无头交互回归（点击/键盘/选中/面板切换）+ `RECRAFT_GPUI_SHOT` 帧截图冒烟 |
 | MCP | 协议一致性测试 + 工具级集成测试 |
 
 ---
@@ -505,7 +502,7 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 - CI：`cargo-deny`（licenses/bans/sources）；`REUSE` 合规检查；`NOTICE` 汇总
 - 样本、签名、恶意代码一律不入库
 
-关键依赖（许可已核）：egui/eframe（MIT/Apache-2.0）、iced-x86（MIT）、rusqlite（MIT, bundled SQLite public domain）、goblin/pelite（MIT）、rustc-demangle（MIT/Apache-2.0）、rayon（MIT/Apache-2.0）、serde（MIT/Apache-2.0）、clap（MIT/Apache-2.0）、tracing（MIT）、fluent（Apache-2.0）、rmcp（MIT，待核）。
+关键依赖（许可已核）：gpui-kit / gpui-pre（Apache-2.0）、iced-x86（MIT）、rusqlite（MIT, bundled SQLite public domain）、goblin/pelite（MIT）、rustc-demangle（MIT/Apache-2.0）、rayon（MIT/Apache-2.0）、serde（MIT/Apache-2.0）、clap（MIT/Apache-2.0）、tracing（MIT）、rmcp（MIT，待核）。
 
 ---
 
@@ -539,7 +536,7 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 | 风险 | 缓解 |
 |---|---|
 | 反编译范围爆炸 | M2 末门禁：结构化成功率 < 40% 或表达式率 < 70% → 降级为"反汇编 + AI 伪代码"为卖点，自研反编译转 beta |
-| egui 网格不达标 | M0 spike 门禁；不达标转 Tauri（重开 ADR） |
+| UI 框架 churn | gpui-kit 钉死 `=0.11.0`；升级是一次显式动作并跑完整 UI 回归（ADR-019） |
 | 1 GB 性能 | M1 起就用合成大样本跑基准；xref 有退路方案 |
 | 单人节奏断裂 | 每里程碑可演示产出；M3 发内部 alpha 收反馈 |
 | 分析质量被加壳样本击穿 | v1 明确"未加壳/可静态"范围；文档写清限制 |
@@ -563,7 +560,7 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 | ADR | 决策 | 状态 |
 |---|---|---|
 | ADR-001 | headless core + 命令总线 + UI 客户端 | 已定 |
-| ADR-002 | egui 原生 UI（spike 通过：20 万行网格 p95 0.62 ms、500 节点图 p95 2.43 ms） | 已定 |
+| ADR-002 | egui 原生 UI（spike 通过：20 万行网格 p95 0.62 ms、500 节点图 p95 2.43 ms） | 已被 ADR-016 选型取代，ADR-019 退役 |
 | ADR-003 | 单文件 SQLite 容器 + 分块镜像 + 分页 flags；xref 表方案留退路 | 已定 |
 | ADR-004 | 用户数据（journal）与派生数据（可重建）分离 | 已定 |
 | ADR-005 | 自研 L1 反编译器（LIR→MIR→HIR），不集成外部实现 | 已定 |
@@ -577,3 +574,7 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 | ADR-013 | 纯 AGPL-3.0-only，DCO 取代 CLA，取消商业许可 | 已定 |
 | ADR-014 | MCP 写工具由 `--write` 显式开启，走 Command 总线可 undo（部分取代 ADR-008） | 已定 |
 | ADR-015 | 保留 iced 作为 x86 后端；新增中立 `DecodedInsn` 边界；ARM64 用 capstone（原 yaxpeax-arm，2026-11-14 切换） | 已定 |
+| ADR-016 | GUI 迁到 gpui-kit（平行 crate，egui 冻结） | 已完成（ADR-019 收尾） |
+| ADR-017 | gpui 与 egui 的功能对齐清单（22 项） | 已完成 |
+| ADR-018 | gpui 表现层对齐（导航条、四列、状态栏、标签） | 已完成 |
+| ADR-019 | 退役 egui：gpui 成为唯一 UI（`crates/recraft-ui`、`recraft.exe`、进 workspace） | 已定 |

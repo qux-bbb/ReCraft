@@ -29,7 +29,7 @@ IDA Pro, and does not use IDA's SDK, database format, or signature libraries.
 
 ## Why ReCraft
 
-- **Native, not Electron**: Rust + egui desktop app; no webview, no Python runtime.
+- **Native, not Electron**: Rust + gpui desktop app; no webview, no Python runtime.
 - **Decompiler in the open**: LIR → SSA-lite → structured pseudo-C; every token maps back
   to an instruction address; golden snapshots guard every change.
 - **AI that reads, never silently writes**: the agent only has read-only tools; the names and
@@ -46,7 +46,7 @@ IDA Pro, and does not use IDA's SDK, database format, or signature libraries.
 | | ReCraft | IDA Pro | Ghidra |
 |---|---|---|---|
 | Price / license | AGPL-3.0-only | commercial | Apache-2.0 |
-| UI | native Rust/egui | native | Java/Swing |
+| UI | native Rust/gpui | native | Java/Swing |
 | Decompiler | self-built (readable, not compilable) | Hex-Rays (mature) | mature |
 | MCP / AI assist | built in (provider-backed) | plugins/add-ons | plugins |
 | 1 GiB sample gate | ✅ automated | ✅ | ✅ |
@@ -91,8 +91,8 @@ below.)
 6. **Uninstall**: Settings → Apps → Installed apps → ReCraft → Uninstall (silent:
    `"%ProgramFiles%\ReCraft\unins000.exe" /VERYSILENT`; for the zip, delete the folder). Uninstall
    removes the install folder, Start-menu/desktop shortcuts, the PATH entry and the HKLM
-   registrations, but **leaves** `%LOCALAPPDATA%\ReCraft` (`layout.json` layout/theme and
-   `recent.txt`); delete that folder by hand for a clean slate.
+   registrations, but **leaves** `%LOCALAPPDATA%\ReCraft` (`gpui-state.json`: window size,
+   layout, theme, zoom and recent projects); delete that folder by hand for a clean slate.
 
 > **Upgrading from the old MSI**: releases up to 0.3.0 shipped a WiX MSI. Uninstall it from
 > Installed apps before running this setup; the two use separate uninstall registrations and setup
@@ -145,9 +145,8 @@ rebuild.
 - **MCP-native AI**: one read-only **analysis agent** (the same implementation in the GUI
   sidebar and `recraft-cli ai ask`); the model calls 13 query tools itself and answers. It never
   writes — renames/comments still go through manual edits or the MCP write tools.
-- **Native egui UI**, dense IDA-like layout, modern look, Simplified Chinese by default
-  (switchable to English)
-  (Fluent `.ftl` resources under `crates/recraft-ui/locales/`).
+- **Native gpui UI**, dense IDA-like layout, modern look, Simplified Chinese by default
+  (switchable to English).
 
 ## Architecture
 
@@ -170,7 +169,7 @@ flowchart TB
     core --> q[recraft-query<br/>shared read tools]
     dc --> q
     app --> cli[recraft-cli]
-    app --> ui[recraft-ui<br/>egui/Glow]
+    app --> ui[recraft-ui<br/>gpui-kit]
     app --> mcp[recraft-mcp<br/>stdio JSON-RPC]
     app --> ai[recraft-ai<br/>explain / proposals / providers]
     q --> mcp
@@ -186,7 +185,8 @@ the CLI and UI use `recraft-core`, `recraft-analysis` and `recraft-decompile` di
 
 ## Building
 
-Requires Rust **1.85+** (stable). No other toolchain is needed on Windows.
+Requires Rust **1.90+** (stable, the floor gpui-kit needs). No other toolchain is needed on
+Windows.
 
 ```powershell
 cargo build --workspace
@@ -203,53 +203,24 @@ The build produces `target\debug\recraft.exe` (desktop GUI) and
 `target\debug\recraft-cli.exe` (command line; the cargo package names stay
 `recraft-ui` / `recraft-cli`).
 
-### gpui-kit preview (experimental, ADR-016)
+### UI (gpui-kit)
 
-The UI is being ported from egui to [gpui-kit](https://gpui-kit.com/). Both
-builds coexist: `recraft.exe` is still the egui product, and the migration
-progress lives in
-[`docs/adr/ADR-016-gpui-kit-migration.md`](docs/adr/ADR-016-gpui-kit-migration.md).
-The preview is a separate workspace and stays out of the product workspace and
-CI:
+There is exactly one UI line: [gpui-kit](https://gpui-kit.com/), pinned at `=0.11.0`. The
+egui build is retired; the migration record lives in
+[ADR-016](docs/adr/ADR-016-gpui-kit-migration.md),
+[ADR-017](docs/adr/ADR-017-gpui-parity-checklist.md) and
+[ADR-018](docs/adr/ADR-018-gpui-presentation-parity.md), with the closing decision in
+[ADR-019](docs/adr/ADR-019-retire-egui.md).
 
-```powershell
-cargo build --manifest-path crates/recraft-ui-gpui/Cargo.toml
-.\crates\recraft-ui-gpui\target\debug\recraft-gpui.exe path\to\sample.rcraft
-```
-
-It already has: the disassembly listing (virtualized variable-height rows,
-per-token colouring, drag selection and `Ctrl+C`, `Shift+wheel` horizontal
-scroll), pseudo-C, functions/strings/names/segments/imports/exports/output
-panes, the xref window (`X` / `Ctrl+J`), `G`/`N`/`;` quick input, the `Ctrl+P`
-command palette, a graph view (layered layout, wheel pan, `Ctrl+wheel` zoom),
-hex, the AI sidebar and the MCP panel. It also accepts dropped executables and
-projects, re-analyses from the Options menu, edits/hides/marks strings, toggles
-listing and pseudocode with Tab, and zooms the whole UI with
-`Ctrl+=`/`Ctrl+-`/`Ctrl+0`. Window size, zoom, language and the dock layout all
-persist in `%LOCALAPPDATA%\ReCraft\gpui-state.json`. Feature parity is tracked in
-[ADR-017](docs/adr/ADR-017-gpui-parity-checklist.md) and presentation in
-[ADR-018](docs/adr/ADR-018-gpui-presentation-parity.md); `recraft.exe` (egui) is
-still the default and switching needs a separate decision.
-
-Package the preview separately from the product installer (its own AppId, install
-folder and registry root, so both can coexist):
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-gpui.ps1
-#   → dist/recraft-gpui-v0.3.0-windows-x64.zip
-#   → dist/recraft-gpui-v0.3.0-windows-x64-setup.exe
-#   → dist/SHA256SUMS-gpui.txt
-```
-
-The preview installer is also Inno Setup: it selects Simplified Chinese/English on
-startup, lets you choose the install folder, and offers an optional desktop shortcut
-and `.rcraft` context-menu verb. The preview is GUI-only (no `recraft-cli`), so there
-is no PATH option; it registers itself as an "Open with" handler (OpenWithProgids /
-Default apps capability) without taking over the product's `.rcraft` default handler.
-Inno Setup 6.3+ is detected the same way as for the product installer;
-`-NoInstaller` produces the zip only, CI uses `-RequireInstaller`, and
-`scripts/verify-gpui-setup.ps1` checks install/uninstall.
-
+What the UI has: the disassembly listing (virtualized variable-height rows, per-token
+colouring, drag selection and `Ctrl+C`, `Shift+wheel` horizontal scroll), pseudo-C,
+functions/strings/names/segments/imports/exports/output panes, the xref window (`X` /
+`Ctrl+J`), `G`/`N`/`;` quick input, the `Ctrl+P` command palette, a graph view (layered
+layout, wheel pan, `Ctrl+wheel` zoom), hex, the AI sidebar and the MCP panel. It also
+accepts dropped executables and projects, re-analyses from the Options menu,
+edits/hides/marks strings, toggles listing and pseudocode with Tab, and zooms the whole UI
+with `Ctrl+=`/`Ctrl+-`/`Ctrl+0`. Window size, zoom, language, theme and the dock layout
+persist in `%LOCALAPPDATA%\ReCraft\gpui-state.json`.
 
 First import a binary from the command line (read-only commands such as `strings`,
 `funcs`, `decompile`, `search` or `callgraph` also accept a PE path directly and
@@ -372,8 +343,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/demo.ps1 -Keep
 The full 10-minute script (CLI + GUI + MCP client + local LLM) is in
 [`docs/DEMO.md`](docs/DEMO.md).
 
-The UI binary renders with OpenGL (Glow); wgpu/DX12 crashed on an Intel UHD driver
-during the spike, see [`docs/adr/ADR-002-ui-framework.md`](docs/adr/ADR-002-ui-framework.md).
+The UI is rendered by gpui-kit directly (no webview); the wgpu/DX12 crash on an Intel UHD
+driver during the framework spike, and the egui measurements, are recorded in
+[`docs/adr/ADR-002-ui-framework.md`](docs/adr/ADR-002-ui-framework.md); the migration
+decision is [ADR-019](docs/adr/ADR-019-retire-egui.md).
 
 ### MCP server
 

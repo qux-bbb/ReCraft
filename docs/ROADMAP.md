@@ -41,13 +41,13 @@
 2. **代码签名**：**已废弃（2026-11-14，用户决定）**——不申请 SignPath Foundation、Certum
    开源证书或 Azure Trusted Signing，也不购买 OV/EV 证书。发布物保持未签名，
    `SHA256SUMS.txt` 是完整性凭据；归档见 [SIGNING.md](SIGNING.md)。
-3. **UI 渲染快照 / README 截图**：无头 egui 交互测试已覆盖；README/DEMO 截图已按
-   2026-11-07 界面刷新，动图尚未生成。
+3. **UI 渲染快照 / README 截图**：gpui 无头交互测试已覆盖主要操作；README/DEMO 截图仍是
+   2026-11-07 那一轮刷新（egui 版），GPUI 版实机图待补齐，动图尚未生成。
 4. **增强项（非 v1 门槛）**：真正 SSA/phi、共享外键/嵌套结构体布局、`cargo-fuzz`
    （当前用确定性畸形回归替代）。
 
-> i18n 选型偏差已关闭：UI 已迁移到 Fluent（`locales/*.ftl`），语言选择写入
-> `layout.json`；剩余动态诊断日志仍为英文。
+> i18n 选型偏差已关闭：UI 文案是 `crates/recraft-ui/src/i18n.rs` 的 `pick(lang, zh, en)`
+> 内联对，语言选择写入 `gpui-state.json`；剩余动态诊断日志仍为英文。
 
 ## 后续优先项（预览后）
 

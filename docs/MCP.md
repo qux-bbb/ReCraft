@@ -171,11 +171,11 @@ opencode mcp add recraft-http --url http://127.0.0.1:8765/mcp --header Authoriza
   语言显示（中文界面显示 `recraft_mcp::description_zh` 的译文），但 `tools/list` 发给客户端的
   仍是英文原文——描述属于协议线格式，不跟 GUI 语言走。
 
-gpui 预览版（`recraft-gpui`）把同一面板放在**独立窗口**里（菜单 **MCP → MCP 服务器…**，760×620、可缩放，
+GUI 把同一面板放在**独立窗口**里（菜单 **MCP → MCP 服务器…**，760×620、可缩放，
 关闭窗口不会停服务器，再点菜单会重新打开或提升已开的那扇）：服务器区（启停、端口、标准端口锁定、
 `随 ReCraft 启动`、令牌复制/轮换、写工具开关）、OpenCode 配置区（HTTP/stdio 二选一、条目与命令的
-复制/保存、端点提示）和工具清单都与 egui 面板一致，取值来自同一份 `Settings`；设置存在
-`%LOCALAPPDATA%\ReCraft\gpui-state.json` 的 `mcp` 键里。旧版 gpui 布局里若还留着早先的 MCP dock 标签页，
+复制/保存、端点提示）和工具清单，取值来自同一份 `Settings`；设置存在
+`%LOCALAPPDATA%\ReCraft\gpui-state.json` 的 `mcp` 键里。早先布局里若还留着 MCP dock 标签页，
 它会变成一个「打开 MCP 窗口」的入口，而不是被丢弃。
 
 面板托管的服务器和 `serve-mcp --http` 是**同一份实现**：空注册表启动、客户端用 `open_program`

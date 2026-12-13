@@ -48,6 +48,19 @@
 
 ### 变更
 
+- **界面只剩 gpui-kit 一条线，egui 版退役（ADR-019）。** `crates/recraft-ui` 现在是 gpui 应用
+  （原 `crates/recraft-ui-gpui`），产物从
+  `crates\recraft-ui-gpui\target\debug\recraft-gpui.exe` 换成 `target\debug\recraft.exe`；
+  crate 进入产品 workspace，`cargo build/test/clippy --workspace` 从此覆盖 GUI，最低 Rust 版本
+  提到 1.90，`gpui-kit` 钉在 `=0.11.0`。egui/eframe/egui_dock/fluent 依赖与 21k 行 `app.rs`
+  一并删除，CLI、MCP、分析核心与反编译输出一字未改。窗口尺寸/布局/主题/缩放/语言仍存
+  `%LOCALAPPDATA%\ReCraft\gpui-state.json`（egui 的 `layout.json` 不再读取）。打包只剩一个
+  `recraft.exe` 载荷：`scripts/package-gpui.ps1`、`scripts/verify-gpui-setup.ps1`、
+  `packaging/inno/recraft-gpui.iss` 与 `gpui-preview` workflow 删除，冒烟脚本改为
+  `scripts/smoke-ui.ps1`（启动 release 二进制、渲染一帧）。装过 `ReCraft GPUI` 预览版的机器
+  先在“已安装的应用”里卸载它，再装新的 ReCraft。egui 还能补的体验项（伪代码横向滚动、可
+  选格子的十六进制、跨面板 CopyFocus、AI 分组标题等）不随本次移植，后续直接按 IDA 行为重做。
+
 - **Windows 安装包从 WiX MSI 换成 Inno Setup。** 一个 `setup.exe` 同时带简体中文与英文向导
   （启动时选择语言，默认跟随系统 UI 语言），安装时可改安装目录，并在“附加任务”页选择是否把
   `recraft-cli` 加入系统 PATH、是否创建桌面快捷方式、是否添加“用 ReCraft 打开”右键菜单
@@ -59,7 +72,7 @@
   `-RequireMsi` 改名为 `-NoInstaller` / `-RequireInstaller`（旧名保留为别名），
   `scripts/verify-msi.ps1` 由 `scripts/verify-setup.ps1` 取代。
 
-- **gpui 预览版也有独立安装包。** `scripts/package-gpui.ps1` 在 zip 之外生成
+- **gpui 预览版也有独立安装包（ADR-019 后随预览线删除）。** `scripts/package-gpui.ps1` 在 zip 之外生成
   `dist/recraft-gpui-v<version>-windows-x64-setup.exe`（哈希写进
   `dist/SHA256SUMS-gpui.txt`）：独立 AppId、`%ProgramFiles%\ReCraft GPUI` 与
   `Software\ReCraft GPUI`，可与产品版并存、卸载互不影响。安装包同样带简体中文/English

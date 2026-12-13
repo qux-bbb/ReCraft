@@ -104,22 +104,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-install.ps1 -
   - 本机普通提示符下用 `-SkipInstall`；完整流程在 CI installer job（runner 自身提权）或提权
     提示符里跑。
 
-### GPUI 预览安装包
-
-`packaging/inno/recraft-gpui.iss` 是 gpui-kit 预览版自己的 Inno Setup 安装器，
-`scripts/package-gpui.ps1` 生成 `dist/recraft-gpui-v<version>-windows-x64-setup.exe`，哈希写进
-`dist/SHA256SUMS-gpui.txt`：
-
-- 独立 `AppId`、`%ProgramFiles%\ReCraft GPUI`、`Software\ReCraft GPUI`，可与产品版并存，
-  卸载互不影响；
-- 两种向导语言（简体中文/English）、可选安装目录、可选桌面快捷方式、可选 `.rcraft` 右键菜单；
-  **没有 PATH 选项**：预览版只有 GUI，不安装 `recraft-cli`；
-- 只登记 `OpenWithProgids` 与默认应用能力，不改产品版占用的 `.rcraft` 默认 ProgId；
-- 静默安装：`/VERYSILENT /LANG=chinesesimplified|english /DIR="..." /TASKS="desktopicon,contextmenu"`，
-  卸载：`"%ProgramFiles%\ReCraft GPUI\unins000.exe" /VERYSILENT`；
-- `scripts/verify-gpui-setup.ps1` 检查静态结构，并跑三种安装/卸载场景（两种语言、任务开关、
-  默认目录），每次断言载荷逐字节一致、PATH 未被修改、卸载后全部清理。
-
 ## CI
 
 - `package` job（windows-latest）：release 构建 → `scripts/package.ps1 -NoInstaller` →
@@ -128,9 +112,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-install.ps1 -
   `scripts/package.ps1 -RequireInstaller` → `verify-package.ps1` →
   `verify-setup.ps1`（结构/载荷 + 三种安装→CLI→卸载）→ 上传
   `recraft-windows-x64-setup`（setup.exe + SHA256SUMS）。
-- `gpui-preview` workflow（windows-latest）：构建/测试预览版 → 安装 Inno Setup →
-  `scripts/package-gpui.ps1 -NoBuild -RequireInstaller` → `verify-gpui-setup.ps1` →
-  上传 `recraft-gpui-preview`（zip + setup.exe + SHA256SUMS-gpui）。
+- `check` job 的 `cargo build/test/clippy --workspace` 现在包含 GPUI 版 UI（egui 退役后它
+  就是唯一的 GUI 代码）；`package` / `installer` job 在打包后各跑一次
+  `scripts/smoke-ui.ps1`（启动 release 二进制、渲染一帧、断言帧大小）。
 - `release` workflow（tag）复用同一套 step，`gh release create` 的附件是
   `dist/*.zip dist/*-setup.exe dist/SHA256SUMS.txt`。
 
@@ -156,26 +140,12 @@ Inno Setup 6.7.3（临时解压的便携副本，用 `INNO_SETUP_HOME` 指定）
 都不落地，卸载后目录、快捷方式、PATH 条目和注册项全部清掉。正式发布包的 per-machine
 安装→CLI→卸载由 CI installer job 与提权提示符复验；发布前建议在干净 Win10/Win11 各跑一次。
 
-gpui 预览安装包（2026-12-11）同样用 Inno Setup 6.7.3 打包：
-
-```
-[package-gpui] iscc build (setup.exe, Inno Setup 6.7.3)
-[package-gpui] setup: dist\recraft-gpui-v0.3.0-windows-x64-setup.exe (10.8 MiB)
-[gpui-setup] structure OK (18 installer checks, two languages, per-machine, no PATH)
-[gpui-setup] PASS (static structure)     # -SkipInstall
-```
-
-用同一份 `recraft-gpui.iss` 的按用户副本实测：中文 + 桌面/右键任务、英文 + 全不选、
-默认目录 + 全勾三种组合；开始菜单的 `ReCraft GPUI`、桌面快捷方式、ARP、App Paths、
-`Applications\recraft-gpui.exe`、`ReCraftGPUI.Project`、`.rcraft` 的 OpenWithProgids、
-Capabilities/RegisteredApplications、`.rcraft` 右键谓词都正确，机器 PATH 未被修改，卸载后
-全部清理。正式 per-machine 安装/卸载由 `gpui-preview` workflow 的
-`verify-gpui-setup.ps1` 复验。
-
-2026-12-13 按 HEAD `0ea6e59` **重新构建**（不带 `-NoBuild`）：产品 `recraft.exe` 00:33、
-`recraft-cli.exe` 00:32、setup 14.9 MiB；GPUI `recraft-gpui.exe` 00:42、setup 10.8 MiB。
-`verify-package.ps1` 与两个安装器的 `-SkipInstall` 结构检查均 PASS。此前 12-11 的本地包
-用 `-NoBuild` 打的是旧二进制（11-22 / 12-01），已被本次产物覆盖。
+2026-12-14 起安装包里的 `recraft.exe` 就是 GPUI 版（ADR-019）：安装器仍是
+`packaging/inno/recraft.iss`，载荷、注册项、App Paths、`.rcraft` 关联与
+`scripts/verify-setup.ps1` 全部不变。此前的 GPUI 预览安装包（独立 AppId、
+`%ProgramFiles%\ReCraft GPUI`，`recraft-gpui.iss` / `package-gpui.ps1` /
+`verify-gpui-setup.ps1`）已删除；装过预览版的机器先在“已安装的应用”里卸载
+**ReCraft GPUI**，再装新的 ReCraft。
 
 MSI 时代的完整干净机记录（2026-11-12，0.2.0 发布前）保留在 git 历史与
 [CHANGELOG](../CHANGELOG.md) 的 0.1.0/0.2.0 节：当时验证的是 MSI 的静默安装、GUI 启动、卸载

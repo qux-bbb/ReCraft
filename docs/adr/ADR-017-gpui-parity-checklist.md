@@ -1,6 +1,7 @@
 # ADR-017：gpui 预览版与 egui 产品版的功能对齐清单
 
-- 状态：进行中（2026-12-01 起）
+- 状态：**已完成**（2026-12-01 起；2026-12-14 egui 退役后清单冻结，见
+  [ADR-019](ADR-019-retire-egui.md)）
 - 背景：ADR-016 的 S1–S10 把 gpui 版做到了「能看代码」的完整骨架；本清单把它推到**与 egui
   产品版功能对齐**，作为切换默认 exe 的前置检查。
 - 规则：每一项都必须有「测试或截图证据」，并在本文件勾选；全部勾选后才提请切换。
@@ -87,7 +88,7 @@
 1. 上表 A–F 全部勾选，且每一项都有测试或截图证据（2026-12-13：A–F 全部 ✅，含 D3 缩放、D5 Tab）；
 2. `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml` 全绿（2026-12-13：92 passed / 9 ignored，
    9 项本地夹具单独跑 `-- --ignored` 全部通过）；
-3. `scripts/smoke-gpui.ps1` 通过（2026-12-13 release 帧 358,775 字节）；
+3. `scripts/smoke-ui.ps1`（当时的 `smoke-gpui.ps1`）通过（2026-12-13 release 帧 358,775 字节）；
 4. 产品侧 `cargo build -p recraft-ui -p recraft-cli` 仍通过，`cargo test -p recraft-ui --bin recraft`
    198 passed（egui 冻结未破）；
 5. 切换本身（默认 exe、打包载荷、README 主线、egui 归档）**另行取得用户同意**。

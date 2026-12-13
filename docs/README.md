@@ -10,6 +10,7 @@
 | [M4.md](M4.md) | 公开预览状态与检查清单 |
 | [QUALITY.md](QUALITY.md) | 指标定义、基线、golden 流程 |
 | [PERF.md](PERF.md) | 1 GiB 性能门禁方法与结果 |
+| [UI.md](UI.md) | UI 设计基线（表面/文字/间距令牌、缩放、交互态） |
 | [MCP.md](MCP.md) | MCP 工具/资源协议 |
 | [AI.md](AI.md) | 分析助手、只读工具、provider/prompt 安全、预算 |
 | [DEMO.md](DEMO.md) | 10 分钟演示脚本（CLI + GUI + MCP + 本地 LLM） |
@@ -21,6 +22,6 @@
 | [cases/](cases/) | 真实样本案例（crackme Win64，含 SHA-256 与重建脚本） |
 | [ICON.md](ICON.md) | 图标概念与规范 |
 | REPORT-2026-*.md | 各阶段收尾报告（历史记录） |
-| [adr/](adr/) | 架构决策记录 ADR-001…ADR-014（headless core、egui、存储、许可等） |
+| [adr/](adr/) | 架构决策记录 ADR-001…ADR-019（headless core、UI 框架、存储、许可等） |
 
 仓库根目录另有：README、CHANGELOG、CONTRIBUTING、SECURITY、TRADEMARK、LICENSE、NOTICE。
