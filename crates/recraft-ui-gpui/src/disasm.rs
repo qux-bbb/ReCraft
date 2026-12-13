@@ -482,6 +482,13 @@ pub struct DisasmView {
 // Accessors are used by the tests and by the S3 session wiring.
 #[allow(dead_code)]
 impl DisasmView {
+    /// Move keyboard focus into the listing, the way clicking a row does. The dock
+    /// selects a tab without touching focus, so a Tab toggle must hand the keyboard to
+    /// the pane it just showed (otherwise the next Tab is still aimed at the hidden one).
+    pub fn focus_view(&self, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+        window.focus(&self.focus, cx);
+    }
+
     pub fn new(
         items: Vec<Item>,
         status: String,

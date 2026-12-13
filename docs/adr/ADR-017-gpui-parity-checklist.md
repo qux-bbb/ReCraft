@@ -264,3 +264,20 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
   workspace 设置 `focus_request`，shell 在下一帧 `focus_pane`（与现有 F 键同一条路径）。
 - 验收：`tab_in_the_listing_opens_the_decompile_tab`——打开真实工程，点反汇编行 → `Tab` 选中
   「反编译」→ 点伪代码行 → `Tab` 回到「反汇编」；全套 92 passed / 9 ignored。
+
+## 2026-12-13 补充（七）：Tab 的第二下回不去
+
+- 实机现象：`Tab` 能从反汇编切到反编译，但**再按一下回不到反汇编**。原因是切面板只改了
+  dock 的选中项，**键盘焦点仍留在刚被隐藏的反汇编视图上**；伪代码视图从未拿到焦点，它的
+  `recraft-pseudo` 上下文和 `ToggleListing` 绑定自然不生效。之前的整窗测试在第二下 `Tab`
+  前先点了一行伪代码，把这个缺口掩盖了。
+- 修法：`Shell::focus_pane` 在 `select_panel` 之后调用 `PaneView::focus_content`，把焦点交给
+  新显示的内层视图（反汇编/伪代码各自的 `focus` handle），等价于用户点进这个面板。现在
+  反汇编 → `Tab` → 伪代码 → `Tab` → 反汇编，中间不需要再点一下。
+- 验收：`tab_in_the_listing_opens_the_decompile_tab` 删掉了第二下 `Tab` 前的
+  `window.click(("pseudo-row", 0))`，仍双向通过；实机用 PostMessage 连按两次 `Tab`，日志为
+  `listing-action TogglePseudo` → `focus-pane Pseudo` → `pseudo-action ToggleListing` →
+  `focus-pane View`。
+- 已知边界（gpui-kit 侧，与按键绑定无关）：程序化 `select_panel` 切换后，**标签栏高亮**仍
+  停在上一个标签（内容与焦点已经切对）；手动点标签、或再触发一次用户输入后会恢复。已记入
+  ADR-018 的后续项，不在 D5 里用“重建整个 dock 布局”的代价去绕过（那会重置用户分栏）。

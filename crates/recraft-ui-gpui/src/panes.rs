@@ -137,6 +137,21 @@ impl PaneView {
     pub fn kind(&self) -> Pane {
         self.kind
     }
+
+    /// Hand the keyboard to the view this pane shows, the way a click inside it would.
+    /// The dock changes tabs without moving focus, so without this a Tab toggle left the
+    /// keyboard on the tab that had just been hidden.
+    pub fn focus_content(&self, window: &mut Window, cx: &mut App) {
+        let (disasm, pseudo) = {
+            let workspace = self.workspace.read(cx);
+            (workspace.disasm.clone(), workspace.pseudo_view.clone())
+        };
+        match self.kind {
+            Pane::View => disasm.update(cx, |view, cx| view.focus_view(window, cx)),
+            Pane::Pseudo => pseudo.update(cx, |view, cx| view.focus_view(window, cx)),
+            _ => window.focus(&self.focus, cx),
+        }
+    }
 }
 
 impl BasePanel for PaneView {

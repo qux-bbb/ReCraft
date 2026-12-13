@@ -543,6 +543,9 @@ impl Shell {
             area.select_panel(id, window, cx);
             cx.notify();
         });
+        // Selecting a tab does not move keyboard focus; hand it to the view that is now
+        // on screen so a second Tab (or any pane shortcut) is handled by that view.
+        entity.update(cx, |pane, cx| pane.focus_content(window, cx));
         window.refresh();
         self.last_focused = Some(kind);
         cx.notify();
@@ -2357,9 +2360,9 @@ mod tests {
             Some(Pane::Pseudo),
             "Tab should select the Decompile tab"
         );
-        // Tab again from the pseudocode goes back, like IDA's toggle.
+        // Tab again from the pseudocode goes back, like IDA's toggle. No second click:
+        // selecting the tab must have moved the keyboard into the pseudocode.
         cx.update_window(handle.into(), |_, window, cx| {
-            window.click(("pseudo-row", 0usize), cx);
             window.press("tab", cx);
             window.render_frame(cx);
         })

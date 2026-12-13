@@ -96,6 +96,12 @@ pub struct PseudoView {
 }
 
 impl PseudoView {
+    /// Move keyboard focus into the pseudocode, the way clicking a row does (see
+    /// `DisasmView::focus_view`).
+    pub fn focus_view(&self, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+        window.focus(&self.focus, cx);
+    }
+
     pub fn new(
         lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
         cx: &mut Context<Self>,
