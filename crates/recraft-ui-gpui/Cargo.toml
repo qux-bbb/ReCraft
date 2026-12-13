@@ -49,3 +49,7 @@ codegen-units = 1
 [build-dependencies]
 # Embeds assets/recraft.ico into the exe (see build.rs).
 embed-resource = "3"
+
+[dev-dependencies]
+# Test-only: build gpui's `ExternalPaths` to simulate an OS file drop.
+smallvec = "1"

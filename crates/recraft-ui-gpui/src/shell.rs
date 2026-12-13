@@ -40,6 +40,8 @@ pub struct Shell {
     bench_done: bool,
     /// The About card is open (帮助 → 关于).
     about_open: bool,
+    /// A file drag from the OS is over the window: draw the drop hint.
+    drop_hover: bool,
     /// Panes the user closed; the View menu re-adds them.
     closed: Vec<Pane>,
     /// Cached recent projects (newest first).
@@ -259,6 +261,7 @@ impl Shell {
             open_menu,
             bench_done: false,
             about_open: false,
+            drop_hover: false,
             closed: Vec::new(),
             last_cursor_row: String::new(),
             recent: saved_state.recent.clone(),
@@ -474,10 +477,7 @@ impl Shell {
         (!is_project).then(|| source.with_extension("rcraft"))
     }
 
-    /// Native file picker → import a PE/ELF into a new `.rcraft` next to it (egui's
-    /// "Open": the extension decides between opening a project and importing a binary).
-    /// Native picker (rfd, so the dialog carries egui's filters) → import a PE/ELF into a
-    /// new `.rcraft` next to it. The extension decides between opening and importing.
+    /// Native file picker (rfd, carrying egui's filters) → [`Self::import_source`].
     fn import_file_dialog(&mut self, cx: &mut Context<Self>) {
         let lang = self.workspace.read(cx).lang;
         let task = cx.background_executor().spawn(async move {
@@ -493,37 +493,49 @@ impl Shell {
             let Some(source) = task.await else {
                 return;
             };
-            let Some(project) = Shell::import_project_path(&source) else {
-                let _ = weak.update_in(cx, |shell, window, cx| {
-                    shell.load_project(Some(source), window, cx);
-                });
-                return;
-            };
-            if project.exists() {
-                let _ = weak.update_in(cx, |shell, window, cx| {
-                    shell.load_project(Some(project), window, cx);
-                });
-                return;
-            }
-            // Creating a project reads and parses the whole image; keep it off the UI thread.
-            let source_for_task = source.clone();
-            let project_for_task = project.clone();
-            let create = cx.background_executor().spawn(async move {
-                let bytes = std::fs::read(&source_for_task).map_err(|error| {
-                    (
-                        format!("读取失败：{error}"),
-                        format!("Read failed: {error}"),
-                    )
-                })?;
-                recraft_core::Session::create(&project_for_task, &bytes, &mut |_, _| {}, &|| false)
-                    .map(|_| bytes.len())
-                    .map_err(|error| {
-                        (
-                            format!("导入失败：{error}"),
-                            format!("Import failed: {error}"),
-                        )
-                    })
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                shell.import_source(source, window, cx);
             });
+        })
+        .detach();
+    }
+
+    /// Open whatever the user dropped or picked: a `.rcraft` project, or a PE/ELF that is
+    /// first imported into a sibling `.rcraft` (egui's `open_path` dispatch). Importing
+    /// reads and parses the whole image, so it runs on the background executor.
+    fn import_source(
+        &mut self,
+        source: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = Shell::import_project_path(&source) else {
+            self.load_project(Some(source), window, cx);
+            return;
+        };
+        if project.exists() {
+            self.load_project(Some(project), window, cx);
+            return;
+        }
+        let source_for_task = source.clone();
+        let project_for_task = project.clone();
+        let create = cx.background_executor().spawn(async move {
+            let bytes = std::fs::read(&source_for_task).map_err(|error| {
+                (
+                    format!("读取失败：{error}"),
+                    format!("Read failed: {error}"),
+                )
+            })?;
+            recraft_core::Session::create(&project_for_task, &bytes, &mut |_, _| {}, &|| false)
+                .map(|_| bytes.len())
+                .map_err(|error| {
+                    (
+                        format!("导入失败：{error}"),
+                        format!("Import failed: {error}"),
+                    )
+                })
+        });
+        cx.spawn(async move |weak, cx| {
             let result = create.await;
             let _ = weak.update_in(cx, |shell, window, cx| match result {
                 Ok(len) => {
@@ -1183,6 +1195,33 @@ impl Render for Shell {
                     }
                 }),
             )
+            // File drag from the OS: gpui turns it into an `ExternalPaths` drag, so the
+            // drop target and the hint come from the same root element.
+            .on_drag_move::<gpui_kit::ExternalPaths>(cx.listener(
+                |this, _event: &gpui_kit::DragMoveEvent<gpui_kit::ExternalPaths>, _window, cx| {
+                    if !this.drop_hover {
+                        this.drop_hover = true;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_file_drop_exit(cx.listener(
+                |this, _event: &gpui_kit::FileDropEvent, _window, cx| {
+                    if this.drop_hover {
+                        this.drop_hover = false;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop::<gpui_kit::ExternalPaths>(cx.listener(
+                |this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                    this.drop_hover = false;
+                    match paths.paths().first().cloned() {
+                        Some(path) => this.import_source(path, window, cx),
+                        None => cx.notify(),
+                    }
+                },
+            ))
             .child(self.menu_bar(cx))
             .child(band)
             .child(
@@ -1197,6 +1236,7 @@ impl Render for Shell {
             .child(menu_dropdown)
             .child(recent_menu)
             .children(self.about_open.then(|| self.about_card(cx)))
+            .children(self.drop_hover.then(|| self.drop_overlay(lang)))
     }
 }
 impl Shell {
@@ -1292,6 +1332,37 @@ impl Shell {
                                 })),
                         ),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// Hint while a file drag from the OS hovers the window (egui's drop target overlay).
+    fn drop_overlay(&self, lang: crate::i18n::Lang) -> gpui_kit::AnyElement {
+        div()
+            .id("drop-overlay")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            // 0xRRGGBBAA: black at 35%, like egui's dimmed drop target.
+            .bg(gpui_kit::rgba(0x00000059))
+            .child(
+                div()
+                    .px_6()
+                    .py_4()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(accent()))
+                    .bg(rgb(surface_1()))
+                    .text_size(px(14.0))
+                    .text_color(rgb(text()))
+                    .child(crate::i18n::pick(
+                        lang,
+                        "松开以打开工程或二进制",
+                        "Release to open the project or binary",
+                    )),
             )
             .into_any_element()
     }
@@ -1469,6 +1540,55 @@ mod tests {
         assert_eq!(Shell::import_project_path(project), None);
         let upper = std::path::Path::new("C:/samples/HELLO.RCRAFT");
         assert_eq!(Shell::import_project_path(upper), None);
+    }
+
+    /// A `.rcraft` dropped from the OS opens, and the drag hint is drawn while it hovers.
+    #[gpui_kit::test]
+    fn dropping_a_project_opens_it_and_shows_the_hint(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project =
+            std::env::temp_dir().join(format!("recraft-drop-{}.rcraft", std::process::id()));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let position = gpui_kit::point(px(300.0), px(300.0));
+        let paths = gpui_kit::ExternalPaths(smallvec::smallvec![project.clone()]);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Entered {
+                    position,
+                    paths,
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(
+                window.try_find("drop-overlay").is_some(),
+                "the drag hint should be drawn while the file hovers"
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::FileDrop(gpui_kit::FileDropEvent::Submit { position }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        assert!(
+            cx.update(|cx| shell.read(cx).workspace.read(cx).has_session()),
+            "the dropped project should be open"
+        );
+        assert!(
+            !cx.update(|cx| shell.read(cx).drop_hover),
+            "the hint clears once the drop lands"
+        );
+        let _ = std::fs::remove_file(&project);
     }
 
     #[gpui_kit::test]

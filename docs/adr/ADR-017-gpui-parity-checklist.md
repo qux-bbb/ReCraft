@@ -53,6 +53,7 @@
 | E1 | 外部改动重载（`data_version` 轮询） | ✅ | ✅ | 每 30 帧查一次 `PRAGMA data_version`，变化就重载列表/伪代码/hex 并写日志；测试 `external_writes_are_noticed`（两个连接，第二个提交改名后被检测到） |
 | E2 | 字符串重建设置（最小长度） | ✅ | ✅ | 字符串面板底部：`最小长度 N  -  +  重建`；重建在后台线程用第二个连接跑 `extract_strings` + `persist_strings` + `set_string_min_len`，完成后刷新列表并写日志；截图 `spike/gpui-strings.png`。差别：egui 用 `DragValue` 直接输数字，这边是 ± 按钮 |
 | E3 | 打开 / 关闭工程 | ✅ | ✅ | `Shell::load_project` 换掉 Workspace 实体、重新注册面板构造器、重建 pane 与默认布局；「打开工程…」走 `App::prompt_for_paths` 的原生选择器（oneshot 在 `cx.spawn` 里 await 后调 `load_project`），「关闭工程」回示例工作区。截图 `spike/gpui-open.png` 可见三个按钮。关闭路径有整窗测试 `closing_the_project_falls_back_to_the_demo_workspace`；打开路径的文件选择器未自动化 |
+| E4 | 拖放打开工程 / 二进制 | ✅ | ✅ | gpui 根元素接 `ExternalPaths`：`on_drag_move` 画「松开以打开…」遮罩、`on_file_drop_exit` 撤掉、`on_drop` 把第一个路径交给 `Shell::import_source`（`.rcraft` 直接打开，其余先导入到同目录同名 `.rcraft`，已存在则直接打开，与选择器同一条分流）；测试 `dropping_a_project_opens_it_and_shows_the_hint` 模拟 `FileDropEvent::Entered/Submit`，断言遮罩出现、工程打开、落点后遮罩消失 |
 
 ### F. AI 与 MCP
 
@@ -65,7 +66,8 @@
 ## 二、明确不做对齐的部分（记录理由）
 
 - **窗口位置/大小记忆**：gpui 版已做（`gpui-state.json`），比 egui 的 `layout.json` 简单但够用。
-- **拖动文件打开**：两侧都没有实现，不在对齐范围。
+- **拖动文件打开**：egui 早已实现（`handle_dropped_files`），gpui 于 2026-12-13 接入（E4）；
+  此前"两侧都没有实现"的表述与代码不符，已纠正。
 - **`CopyFocus` 约定**：gpui 标签不可选中，`Ctrl+C` 只归列表，无对应语义（ADR-016 S5 已记）。
 - **字体安装（Consolas/Segoe UI 回退）**：gpui 用系统默认 + 显式 `font_family("Consolas")`，行为
   已一致；若出现缺字再处理。
@@ -165,3 +167,17 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
    - 打开工程：`ReCraft 工程 (*.rcraft)` + `所有文件 (*.*)`
 
 截图：`spike/gpui-welcome.png`（无工程启动）。
+
+## 2026-12-13 补充：拖放打开（E4）
+
+- 纠正一条旧结论：本文件 §二 曾写"拖动文件打开：两侧都没有实现"。egui 的
+  `handle_dropped_files` 一直有拖入覆盖层与扩展名分流，只是此前没进对齐清单。
+- gpui 侧用框架自带的 `ExternalPaths` 拖放：根元素挂 `on_drag_move::<ExternalPaths>`（显示提示）、
+  `on_file_drop_exit`（撤提示）、`on_drop::<ExternalPaths>`（取第一个路径）。提示是
+  `drop-overlay` 整窗遮罩，样式对齐 egui 的拖入覆盖层。
+- 打开与导入统一走 `Shell::import_source`：`.rcraft` 直接 `load_project`；PE/ELF 在后台
+  `Session::create` 到同目录同名 `.rcraft`（已存在则直接打开，不重复导入），完成后写输出面板。
+  选择器路径改为同一函数，两条入口不会再分叉。
+- 验收：`dropping_a_project_opens_it_and_shows_the_hint`（`#[gpui_kit::test]`，用真实
+  `.tmp/newline.exe` 建临时工程 → 模拟 `FileDropEvent::Entered`/`Submit` → 断言遮罩在、工程已打开、
+  遮罩消失）；`cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml` 83 passed / 6 ignored。

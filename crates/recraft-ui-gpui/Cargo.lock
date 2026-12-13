@@ -6072,6 +6072,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "smallvec",
 ]
 
 [[package]]
