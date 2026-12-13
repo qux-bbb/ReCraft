@@ -1563,7 +1563,8 @@ impl Shell {
                             crate::i18n::pick(lang, "分析中…", "Analysing…"),
                             elapsed.as_secs_f64()
                         ),
-                        None => crate::i18n::pick(lang, "就绪", "Ready").to_owned(),
+                        // egui's status bar opens with IDA's analysis state.
+                        None => crate::i18n::pick(lang, "AU: 空闲", "AU: idle").to_owned(),
                     }))
                     .child(div().child(source)),
             )

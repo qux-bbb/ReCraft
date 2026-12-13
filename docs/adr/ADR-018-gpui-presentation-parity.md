@@ -347,3 +347,24 @@ egui 的 `pseudo_view`（那边早就是行号槽 + `append_pseudo_line` 的 C �
 - `closing_the_project_falls_back_to_the_demo_workspace` 补一条断言：关闭工程后欢迎页重新出现；
 - 截图 `spike/gpui-start-no-project.png`（持久化布局停在字符串、无工程启动 → 反汇编 + 欢迎页）；
 - `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml`：**65 项通过、6 项本地夹具忽略**。
+
+### 2026-12-13 追记（十六）：第三轮密度对齐与剩余边界
+
+这一轮先补功能，再顺手对齐了几处一眼能看出的表现差异：
+
+1. **状态栏左侧**恢复 IDA 的「AU: 空闲 / AU: idle」（egui 一直如此），分析运行时仍
+   优先显示「分析中… N.Ns」；
+2. **字符串行 tooltip** 补上，内容与 egui 的 `on_hover_text` 同构：
+   `原文 · N bytes · enc K`（没有 hover 会导致长字符串被截断后无从查看）；
+3. **缩放入口**（ADR-017 D3）把尺寸/字号统一走 `metrics::px`，菜单栏 34 / 导航条 40 /
+   状态栏 24 与 egui 同值并按比例缩放；菜单栏/状态栏 `flex_none()`，不再被 dock 最小高度挤扁；
+4. **窗口打开**仍按 `gpui-state.json` 的尺寸与缩放恢复，和 egui 的 `layout.json` 各存各的。
+
+仍与 egui 不同、且**本轮不做**的边界（避免"看起来已完成"的误解）：
+
+- 反编译视图超长行仍是 `overflow_hidden` 截断，没有 egui 的横向滚动；`uniform_list` 没有
+  横向虚拟化，做需要换容器；
+- AI 面板没有 egui 的「分析助手 / 结果」两个分组标题（工具条、消息流、设置都在）；
+- 函数行前的 `ƒ` 与 AI 面板的 `⚙` / `»`：ADR-018 追记十二已记录"用户未选"，保持不做；
+- dock 分栏宽度是像素值，缩放后不按比例重算（见 ADR-017 D3 的边界说明）；
+- 行号槽宽度仍按 8 px/位估算，没有做字体度量。

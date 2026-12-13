@@ -12,6 +12,7 @@ use std::sync::Arc;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -513,6 +514,8 @@ impl PaneView {
                                 let edit_text = row.text.clone();
                                 let overridden = row.overridden;
                                 let menu_focus = edit_focus.clone();
+                                let tip =
+                                    format!("{} · {} bytes · enc {}", row.text, row.len, row.enc);
                                 out.push(
                                     div()
                                         .id(("string-row", slot))
@@ -636,7 +639,10 @@ impl PaneView {
                                                 .min_w_0()
                                                 .overflow_hidden()
                                                 .text_color(rgb(crate::theme::text()))
-                                                .child(row.text.clone()),
+                                                .child(row.text.clone())
+                                                .tooltip(move |window, cx| {
+                                                    Tooltip::new(tip.clone()).build(window, cx)
+                                                }),
                                         ),
                                 );
                             }
