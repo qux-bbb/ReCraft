@@ -262,7 +262,11 @@ pub enum Command {
     RequestPrototype(Address),
     /// Write the prototype back (`None` when the text was cleared).
     Prototype(Address, String),
+    /// IDA's Tab: flip to the Decompile view of the function under the cursor.
+    TogglePseudo,
 }
+
+gpui_kit::actions!(recraft, [TogglePseudo]);
 
 /// IDA's quick-input bar: `G` go to address, `N` rename, `;` comment.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -941,6 +945,13 @@ impl Render for DisasmView {
             .overflow_hidden()
             .bg(rgb(bg_color()))
             .track_focus(&self.focus)
+            // IDA's Tab lives only while the listing has focus: the binding is scoped by
+            // this context so text fields (filter/edit bars) keep Tab traversal (D5).
+            .key_context("recraft-listing")
+            .on_action(cx.listener(|this, _: &TogglePseudo, _window, cx| {
+                this.pending.push(Command::TogglePseudo);
+                cx.notify();
+            }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let dy = match event.delta {
                     ScrollDelta::Lines(lines) => lines.y * ROW_H * 3.0,

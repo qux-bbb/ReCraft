@@ -44,7 +44,7 @@
 | D2 | 浅色主题 | ✅ | ✅ | `theme.rs` 有 `DARK`/`LIGHT` 两套调色板（外壳 + 反汇编列表的底色/隔行/光标/选区/地址/字节/助记符/操作数/字面量/注释/标号），面板走访问器取色、切换即时生效并持久化；组件主题（dock/面板边框）也跟随 `Theme::change`；测试 `theme_toggle_switches_the_palette`；截图 `spike/gpui-light.png` |
 | D3 | UI 缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`） | ✅ | ✅ | 新增 `src/metrics.rs`：线程内 `ui_scale`（0.75–2.0，步进 0.1）与 `px()` 包装，全部尺寸/字号改走它（10 个模块只换 import，约 260 处调用点不用改）；`Shell::render` 每帧发布当前值，`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 与「视图」菜单三项都能改，写进 `gpui-state.json` 的 `zoom`；测试 `zoom_shortcuts_scale_the_shell`（菜单栏 34→37.4）、`view_menu_offers_zoom_controls`、`metrics::tests::scale_is_clamped_and_defaults_to_one`。边界：已保存的 dock 分栏宽度是像素值，不会随缩放比例重算 |
 | D4 | 重置布局 | ✅ | ✅ | 菜单栏「重置布局」重建默认 dock 树并持久化；整窗测试 `reset_layout_keeps_every_pane`（点击后 dump 里 14 个面板名一个不少），截图 `spike/gpui-reset.png` |
-| D5 | 面板聚焦快捷键（F2/F3/F6/F8/F9/F10、F5 伪代码） | ✅ | 🟡 除 Tab | Shell 根容器 `track_focus` + `on_key_down`，按键冒泡到根后调 `DockArea::select_panel(PanelId::from(entity_id))`；整窗测试 `pane_shortcuts_select_the_right_pane`（F9→Hex、F2→Functions、F5→Pseudo）。**Tab 切换未做**：gpui 把 Tab 用于焦点遍历，不会送到处理器 |
+| D5 | 面板聚焦快捷键（F2/F3/F6/F8/F9/F10、F5 伪代码、Tab） | ✅ | ✅ | Shell 根容器 `track_focus` + `on_key_down`，按键冒泡到根后调 `DockArea::select_panel(PanelId::from(entity_id))`；整窗测试 `pane_shortcuts_select_the_right_pane`（F9→Hex、F2→Functions、F5→Pseudo）。**Tab 已解决**：绑定到元素级上下文（`recraft-listing` → `TogglePseudo`、`recraft-pseudo` → `ToggleListing`），只在反汇编/伪代码里生效，文本框仍走焦点遍历；整窗测试 `tab_in_the_listing_opens_the_decompile_tab` 双向验证 |
 
 ### E. 会话与数据
 
@@ -125,8 +125,8 @@
 
 1. **D3 UI 缩放（⛔）**：`Window::set_scale_factor` 仅测试构建可用，`set_rem_size` 只影响 rem，
    而界面尺寸全部是固定 `px()`。要做需把所有尺寸改为可缩放令牌，属独立重构。
-2. **D5 的 Tab 切换（🟡）**：gpui 把 Tab 用于焦点遍历，按键到不了面板处理器；F2/F3/F5/F6/F8/F9/F10
-   已可用。
+2. **D5 的 Tab 切换（🟡，2026-12-13 已解决，见补充六）**：此前 gpui-kit 的全局 `AppTab` 先消费 Tab；
+   现已用元素级 key context 局部覆盖，F2/F3/F5/F6/F8/F9/F10 不变。
 3. **F2 多轮历史（🟡）**：常驻 worker 与 `history` 已实现，但本机无 provider 凭据，无法做
    「两问带上下文」的端到端验证。
 
@@ -245,3 +245,16 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
   不影响可读性，记为后续可选项。
 - 验收：`zoom_shortcuts_scale_the_shell`（`Ctrl+=` 后菜单栏 34→37.4 px、`Ctrl+0` 回 1.0）、
   `view_menu_offers_zoom_controls`、`metrics` 单元测试；全套 91 passed / 9 ignored。
+
+## 2026-12-13 补充（六）：Tab 切换（D5 收尾）
+
+- 之前失败的原因不是"绑定注册太晚"，而是 gpui-kit 的 `root_focus` 把 `Tab` 绑成了**全局**
+  `AppTab`（context = `None`）。这次不抢全局键位，而是给两个元素各自的 key context：
+  - 反汇编根元素 `key_context("recraft-listing")` + 绑定 `Tab → TogglePseudo`；
+  - 伪代码根元素 `key_context("recraft-pseudo")` + 绑定 `Tab → ToggleListing`。
+  两处都用 `cx.bind_keys(KeyBinding::new("tab", Action, Some(context)))` 注册；焦点在哪个上下文里，
+  哪个绑定生效，其他位置（过滤框、字符串编辑条、AI 输入框）继续走 gpui 的 Tab 焦点遍历。
+- Action 只做一件事：把 `Command::TogglePseudo` / `PseudoView::Command::FocusListing` 交给 workspace，
+  workspace 设置 `focus_request`，shell 在下一帧 `focus_pane`（与现有 F 键同一条路径）。
+- 验收：`tab_in_the_listing_opens_the_decompile_tab`——打开真实工程，点反汇编行 → `Tab` 选中
+  「反编译」→ 点伪代码行 → `Tab` 回到「反汇编」；全套 92 passed / 9 ignored。

@@ -1131,6 +1131,10 @@ impl Workspace {
                         },
                     );
                 }
+                crate::pseudo::Command::FocusListing => {
+                    self.focus_request = Some(crate::panes::Pane::View);
+                    cx.notify();
+                }
             }
         }
         let commands = self.disasm.update(cx, |disasm, _| disasm.take_commands());
@@ -1196,6 +1200,10 @@ impl Workspace {
                         format!("Marked as string {:016X}", addr.0),
                     );
                     self.mark_as_string(addr, cx);
+                }
+                Command::TogglePseudo => {
+                    self.focus_request = Some(crate::panes::Pane::Pseudo);
+                    cx.notify();
                 }
                 Command::SetKind(addr, kind) => {
                     self.push_log(

@@ -94,6 +94,19 @@ impl Shell {
         let saved_state = crate::persist::load();
         let zoom = crate::metrics::clamp(saved_state.zoom);
         crate::metrics::set_scale(zoom);
+        // IDA's Tab flips the listing to the Decompile tab. gpui's default `AppTab`
+        // binding is global (`None` context); a context-scoped binding wins in the
+        // listing only, so text fields keep Tab traversal (ADR-017 D5).
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "tab",
+            crate::disasm::TogglePseudo,
+            Some("recraft-listing"),
+        )]);
+        cx.bind_keys([gpui_kit::KeyBinding::new(
+            "tab",
+            crate::pseudo::ToggleListing,
+            Some("recraft-pseudo"),
+        )]);
         let (area, skin) = DockSkin::dock_area("recraft-workspace", None, window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
         // ADR-019: egui closes tabs with a ×; the dock hides those by default.
@@ -2277,6 +2290,48 @@ mod tests {
             cx.update(|cx| shell.read(cx).last_focused),
             Some(Pane::Pseudo)
         );
+    }
+
+    /// IDA's Tab flips the focused listing to the Decompile tab (ADR-017 D5).
+    #[gpui_kit::test]
+    fn tab_in_the_listing_opens_the_decompile_tab(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project =
+            std::env::temp_dir().join(format!("recraft-tab-{}.rcraft", std::process::id()));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let (handle, shell) = open_shell_with(cx, Some(project.clone()));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Clicking a row focuses the listing, which carries the `recraft-listing`
+            // key context the Tab binding is scoped to.
+            window.click(("disasm-row", 0usize), cx);
+            window.press("tab", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| shell.read(cx).last_focused),
+            Some(Pane::Pseudo),
+            "Tab should select the Decompile tab"
+        );
+        // Tab again from the pseudocode goes back, like IDA's toggle.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(("pseudo-row", 0usize), cx);
+            window.press("tab", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| shell.read(cx).last_focused),
+            Some(Pane::View),
+            "Tab in the pseudocode should return to the listing"
+        );
+        let _ = std::fs::remove_file(&project);
     }
     #[gpui_kit::test]
     fn startup_without_a_project_opens_on_the_listing(cx: &mut TestAppContext) {

@@ -38,7 +38,11 @@ pub enum Command {
     Trailing(Address, String),
     /// Rename the stack variable at `offset` in the function owning `Address`.
     VarName(Address, i64, String),
+    /// IDA's Tab from the pseudocode view: go back to the listing.
+    FocusListing,
 }
+
+gpui_kit::actions!(recraft_pseudo, [ToggleListing]);
 
 /// One decompiled row: the address it maps back to, its text, and the coloured
 /// slices of it. The spans are found once when the body is installed, not on
@@ -248,6 +252,13 @@ impl Render for PseudoView {
             .flex_col()
             .bg(rgb(crate::theme::surface_0()))
             .track_focus(&self.focus)
+            // Tab inside the pseudocode returns to the listing, the other half of the
+            // listing's Tab binding (ADR-017 D5).
+            .key_context("recraft-pseudo")
+            .on_action(cx.listener(|this, _: &ToggleListing, _window, cx| {
+                this.pending.push(Command::FocusListing);
+                cx.notify();
+            }))
             .on_mouse_down(gpui_kit::MouseButton::Left, {
                 let focus = self.focus.clone();
                 move |_event, window, cx| window.focus(&focus, cx)
