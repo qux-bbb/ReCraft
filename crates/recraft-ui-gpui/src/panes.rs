@@ -15,9 +15,10 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, MouseButton, Render, TestSupportExt, Window, div, px, rgb, uniform_list,
+    IntoElement, MouseButton, Render, TestSupportExt, Window, div, rgb, uniform_list,
 };
 
+use crate::metrics::px;
 use crate::workspace::{StringEditDraft, StringRow, Workspace};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

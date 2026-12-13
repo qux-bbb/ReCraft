@@ -14,7 +14,7 @@
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Render, ScrollDelta, ScrollEvent, TestSupportExt, Window, div, px, rgb,
+    Render, ScrollDelta, ScrollEvent, TestSupportExt, Window, div, rgb,
 };
 use recraft_common::Address;
 use recraft_core::DisasmLine;
@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
 
 use crate::i18n::{Lang, lang_of, pick, pick_owned};
+use crate::metrics::px;
 
 pub const ROW_H: f32 = 20.0;
 /// IDA moves anything that would overrun the comment column to the next line.

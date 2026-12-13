@@ -10,12 +10,13 @@
 //! not cross the forward flow.
 
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Entity, TestSupportExt, div, px, rgb};
+use gpui_kit::{AnyElement, Entity, TestSupportExt, div, rgb};
 
 use recraft_analysis::{Cfg, EdgeKind};
 use recraft_common::Address;
 
 use crate::i18n::{Lang, pick, pick_owned};
+use crate::metrics::px;
 use crate::workspace::Workspace;
 
 pub const NODE_W: f32 = 240.0;

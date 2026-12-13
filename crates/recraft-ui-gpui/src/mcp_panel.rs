@@ -12,9 +12,10 @@ use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, TestSupportExt, Window,
-    div, px, rgb,
+    div, rgb,
 };
 
+use crate::metrics::px;
 use crate::panes::mcp_panel_body;
 use crate::workspace::Workspace;
 

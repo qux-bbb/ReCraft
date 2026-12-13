@@ -7,10 +7,11 @@ use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelStyle};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, Bounds, Context, Entity, Font, IntoElement, Render, TestSupportExt, TextRun,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, px, rgb, size,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, rgb, size,
 };
 
 use crate::mcp_panel::McpPanel;
+use crate::metrics::px;
 use crate::panes::{Pane, PaneView};
 use crate::workspace::Workspace;
 
@@ -42,6 +43,8 @@ pub struct Shell {
     about_open: bool,
     /// A file drag from the OS is over the window: draw the drop hint.
     drop_hover: bool,
+    /// Whole-GUI scale (ADR-017 D3): `Ctrl+=` / `Ctrl+-` / `Ctrl+0`.
+    zoom: f32,
     /// Panes the user closed; the View menu re-adds them.
     closed: Vec<Pane>,
     /// Cached recent projects (newest first).
@@ -86,6 +89,11 @@ impl Shell {
         cx: &mut Context<Self>,
         initial: Option<std::path::PathBuf>,
     ) -> Self {
+        // Publish the saved scale before any `px()` runs: the default dock tree below
+        // is built from pixel sizes and must already use the restored zoom.
+        let saved_state = crate::persist::load();
+        let zoom = crate::metrics::clamp(saved_state.zoom);
+        crate::metrics::set_scale(zoom);
         let (area, skin) = DockSkin::dock_area("recraft-workspace", None, window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
         // ADR-019: egui closes tabs with a ×; the dock hides those by default.
@@ -214,7 +222,6 @@ impl Shell {
         area.update(cx, |area, cx| area.set_center(layout, window, cx));
 
         // Restore a saved dock tree over the default layout when one exists.
-        let saved_state = crate::persist::load();
         if let Some(dock) = saved_state.dock.clone() {
             match serde_json::from_value::<gpui_kit::component::dock::DockAreaState>(dock) {
                 Ok(state) => {
@@ -262,6 +269,7 @@ impl Shell {
             bench_done: false,
             about_open: false,
             drop_hover: false,
+            zoom,
             closed: Vec::new(),
             last_cursor_row: String::new(),
             recent: saved_state.recent.clone(),
@@ -344,6 +352,9 @@ impl Shell {
                 self.workspace
                     .update(cx, |workspace, cx| workspace.cancel_analysis(cx));
             }
+            MenuAction::ZoomIn => self.zoom_in(cx),
+            MenuAction::ZoomOut => self.zoom_out(cx),
+            MenuAction::ZoomReset => self.reset_zoom(cx),
             MenuAction::ToggleLang => {
                 self.workspace.update(cx, |workspace, cx| {
                     workspace.lang = workspace.lang.other();
@@ -410,6 +421,30 @@ impl Shell {
         );
         self.persist_now(cx);
         cx.notify();
+    }
+
+    /// Apply a new whole-GUI scale (egui's `Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
+    fn set_zoom(&mut self, value: f32, cx: &mut Context<Self>) {
+        let next = crate::metrics::clamp(value);
+        if (next - self.zoom).abs() < 0.001 {
+            return;
+        }
+        self.zoom = next;
+        crate::metrics::set_scale(next);
+        self.persist_now(cx);
+        cx.notify();
+    }
+
+    fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom(self.zoom + crate::metrics::STEP, cx);
+    }
+
+    fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom(self.zoom - crate::metrics::STEP, cx);
+    }
+
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.set_zoom(1.0, cx);
     }
 
     /// Close a pane (the dock refuses to close the last one in a group).
@@ -732,6 +767,7 @@ impl Shell {
             width,
             height,
             graph_zoom: workspace.graph_view.zoom,
+            zoom: self.zoom,
             last_project: workspace.last_project.clone(),
             lang: Some(workspace.lang.code().to_owned()),
             theme: Some(crate::theme::theme().code().to_owned()),
@@ -762,6 +798,9 @@ fn menu_title_width(window: &mut Window, label: &str) -> f32 {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The scale is thread-local (see `metrics`): publish this window's value for
+        // every `px()` in this frame, including the panes rendered below.
+        crate::metrics::set_scale(self.zoom);
         self.frames += 1;
 
         // IDA and egui open on the listing; with no project that tab hosts the
@@ -987,8 +1026,11 @@ impl Render for Shell {
         }
 
         let has_nav = !self.workspace.read(cx).nav.is_empty();
-        let band_h = if has_nav { 40.0 } else { 0.0 };
-        let body_h = (window.viewport_size().height.as_f32() - 34.0 - band_h - 24.0).max(80.0);
+        let scale = crate::metrics::scale();
+        let band_h = if has_nav { 40.0 * scale } else { 0.0 };
+        let body_h =
+            (window.viewport_size().height.as_f32() - 34.0 * scale - band_h - 24.0 * scale)
+                .max(80.0 * scale);
         let status = self.workspace.read(cx).status.clone();
         let lang = self.workspace.read(cx).lang;
         // ADR-018 P1: address-space navigation band + five-colour legend.
@@ -1216,6 +1258,13 @@ impl Render for Shell {
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
                     let key = event.keystroke.key.as_str();
                     if event.keystroke.modifiers.control || event.keystroke.modifiers.platform {
+                        match key {
+                            "=" | "+" => this.zoom_in(cx),
+                            "-" => this.zoom_out(cx),
+                            "0" => this.reset_zoom(cx),
+                            _ => return,
+                        }
+                        cx.stop_propagation();
                         return;
                     }
                     let target = match key {
@@ -1418,23 +1467,27 @@ impl Shell {
     /// The dropdown used to assume a 64 px pitch that the flex row never had, so it drifted
     /// right of the title it belonged to (and out of a narrow window).
     fn menu_anchor_x(&self, window: &mut Window, lang: crate::i18n::Lang, index: usize) -> f32 {
-        const BAR_PAD: f32 = 12.0; // `.px_3()`
-        const GAP: f32 = 20.0; // `.gap_5()`
-        const DROPDOWN_W: f32 = 240.0;
-        const EDGE: f32 = 8.0;
-        let mut x = BAR_PAD;
+        let scale = crate::metrics::scale();
+        let bar_pad = 12.0 * scale; // `.px_3()`
+        let gap = 20.0 * scale; // `.gap_5()`
+        let dropdown_w = 240.0 * scale;
+        let edge = 8.0 * scale;
+        let mut x = bar_pad;
         for (slot, label) in crate::i18n::menus(lang).iter().enumerate() {
             if slot == index {
                 break;
             }
-            x += menu_title_width(window, label) + GAP;
+            x += menu_title_width(window, label) + gap;
         }
-        let limit = window.viewport_size().width.as_f32() - DROPDOWN_W - EDGE;
-        x.clamp(EDGE, limit.max(EDGE))
+        let limit = window.viewport_size().width.as_f32() - dropdown_w - edge;
+        x.clamp(edge, limit.max(edge))
     }
     fn menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.workspace.read(cx).lang;
         div()
+            .id("menu-bar")
+            .test_support()
+            .flex_none()
             .h(px(34.0))
             .flex()
             .items_center()
@@ -1476,6 +1529,7 @@ impl Shell {
         analysis: Option<std::time::Duration>,
     ) -> impl IntoElement {
         div()
+            .flex_none()
             .h(px(24.0))
             .flex()
             .items_center()
@@ -1715,6 +1769,55 @@ mod tests {
         let second = cx.update(|cx| shell.read(cx).workspace.read(cx).cursor_status(cx));
         assert_ne!(first, second, "the status should follow the cursor");
     }
+
+    /// `Ctrl+=` / `Ctrl+-` / `Ctrl+0` scale the whole shell (ADR-017 D3).
+    #[gpui_kit::test]
+    fn zoom_shortcuts_scale_the_shell(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let focus = cx.update(|cx| shell.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            let baseline = window.find("menu-bar").bounds().size.height;
+            window.press("ctrl-=", cx);
+            window.render_frame(cx);
+            assert!(
+                (shell.read(cx).zoom - 1.1).abs() < 0.001,
+                "Ctrl+= steps the scale"
+            );
+            let zoomed = window.find("menu-bar").bounds().size.height;
+            assert!(
+                zoomed > baseline + gpui_kit::px(3.0),
+                "the menu bar must grow with the scale: {baseline:?} -> {zoomed:?}"
+            );
+            window.press("ctrl--", cx);
+            window.press("ctrl-0", cx);
+            window.render_frame(cx);
+            assert!(
+                (shell.read(cx).zoom - 1.0).abs() < 0.001,
+                "Ctrl+0 resets the scale"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The zoom entries live in the View menu (egui keeps them there too).
+    #[test]
+    fn view_menu_offers_zoom_controls() {
+        let items = menu_items(4, crate::i18n::Lang::Zh);
+        for action in [
+            MenuAction::ZoomIn,
+            MenuAction::ZoomOut,
+            MenuAction::ZoomReset,
+        ] {
+            assert!(
+                items.iter().any(|(_, item)| *item == action),
+                "the View menu should offer {action:?}"
+            );
+        }
+    }
+
     #[test]
     fn list_count_reports_shown_and_total() {
         assert_eq!(
@@ -1849,15 +1952,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(cx.update(|cx| shell.read(cx).open_menu), Some(4));
-        // Every dropdown has at least one item; View lists all panes plus the AI sidebar
-        // (the MCP panel is a window now, opened from the MCP menu).
+        // Every dropdown has at least one item; View lists all panes, the AI sidebar and
+        // the three zoom controls (the MCP panel is a window now, from the MCP menu).
         for index in 0..9 {
             let items = menu_items(index, crate::i18n::Lang::Zh);
             assert!(!items.is_empty(), "menu {index} has no items");
         }
         assert_eq!(
             menu_items(4, crate::i18n::Lang::Zh).len(),
-            crate::panes::Pane::all().len() + 1
+            crate::panes::Pane::all().len() + 1 + 3
         );
         // Picking an entry closes the menu and runs the action.
         cx.update_window(handle.into(), |_, window, cx| {
@@ -2295,6 +2398,9 @@ pub enum MenuAction {
     /// 选项 → 重新分析 / 取消分析 (the menu shows one of the two).
     Analyze,
     CancelAnalysis,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     Theme,
     ToggleLang,
     Bytes,
@@ -2401,10 +2507,23 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
         4 => {
             let mut panes: Vec<Pane> = Pane::all().to_vec();
             panes.push(Pane::Ai);
-            panes
+            let mut items: Vec<(String, MenuAction)> = panes
                 .into_iter()
                 .map(|kind| (kind.title(lang).to_owned(), MenuAction::Focus(kind)))
-                .collect()
+                .collect();
+            items.push((
+                pick(lang, "放大  Ctrl+=", "Zoom in  Ctrl+=").to_owned(),
+                MenuAction::ZoomIn,
+            ));
+            items.push((
+                pick(lang, "缩小  Ctrl+-", "Zoom out  Ctrl+-").to_owned(),
+                MenuAction::ZoomOut,
+            ));
+            items.push((
+                pick(lang, "重置缩放  Ctrl+0", "Reset zoom  Ctrl+0").to_owned(),
+                MenuAction::ZoomReset,
+            ));
+            items
         }
         5 => vec![
             (

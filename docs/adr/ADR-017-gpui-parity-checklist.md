@@ -42,7 +42,7 @@
 |---|---|---|---|---|
 | D1 | 显示操作码字节列 | ✅ | ✅ | 列表默认**隐藏**字节列（与 IDA 一致），命令面板「显示/隐藏字节列」切换；测试 `palette_toggles_the_opcode_bytes_column`；截图 `spike/gpui-nobytes.png`（隐藏后只剩地址/助记符/操作数） |
 | D2 | 浅色主题 | ✅ | ✅ | `theme.rs` 有 `DARK`/`LIGHT` 两套调色板（外壳 + 反汇编列表的底色/隔行/光标/选区/地址/字节/助记符/操作数/字面量/注释/标号），面板走访问器取色、切换即时生效并持久化；组件主题（dock/面板边框）也跟随 `Theme::change`；测试 `theme_toggle_switches_the_palette`；截图 `spike/gpui-light.png` |
-| D3 | UI 缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`） | ✅ | ⛔ 受架构限制 | 结论：gpui 里 `Window::set_scale_factor` 是 **test-only**（`#[cfg(any(test, feature = "test-support"))]`）、`set_rem_size` 文档说明能像浏览器缩放那样放大 UI 但**只影响 rem 单位**，而本 crate 全部尺寸用固定 `px()`，所以直接接键位不会有任何效果。要真正实现得把布局尺寸/字号改成可缩放令牌（数百处调用点），做成独立任务；在此之前不接空键位 |
+| D3 | UI 缩放（`Ctrl+=` / `Ctrl+-` / `Ctrl+0`） | ✅ | ✅ | 新增 `src/metrics.rs`：线程内 `ui_scale`（0.75–2.0，步进 0.1）与 `px()` 包装，全部尺寸/字号改走它（10 个模块只换 import，约 260 处调用点不用改）；`Shell::render` 每帧发布当前值，`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 与「视图」菜单三项都能改，写进 `gpui-state.json` 的 `zoom`；测试 `zoom_shortcuts_scale_the_shell`（菜单栏 34→37.4）、`view_menu_offers_zoom_controls`、`metrics::tests::scale_is_clamped_and_defaults_to_one`。边界：已保存的 dock 分栏宽度是像素值，不会随缩放比例重算 |
 | D4 | 重置布局 | ✅ | ✅ | 菜单栏「重置布局」重建默认 dock 树并持久化；整窗测试 `reset_layout_keeps_every_pane`（点击后 dump 里 14 个面板名一个不少），截图 `spike/gpui-reset.png` |
 | D5 | 面板聚焦快捷键（F2/F3/F6/F8/F9/F10、F5 伪代码） | ✅ | 🟡 除 Tab | Shell 根容器 `track_focus` + `on_key_down`，按键冒泡到根后调 `DockArea::select_panel(PanelId::from(entity_id))`；整窗测试 `pane_shortcuts_select_the_right_pane`（F9→Hex、F2→Functions、F5→Pseudo）。**Tab 切换未做**：gpui 把 Tab 用于焦点遍历，不会送到处理器 |
 
@@ -226,3 +226,22 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
   `marking_a_hidden_string_restores_the_row`（隐藏后再 `A`，行、原文与 `overridden=false` 都回来）、
   `marking_a_string_without_a_project_asks_to_open_one`（只写提示）。
   全套 88 passed / 9 ignored（9 项本地夹具全部通过）。
+
+## 2026-12-13 补充（五）：UI 缩放（D3）
+
+- 之前判定"受架构限制"的理由仍然成立：`Window::set_scale_factor` 是 test-only，`set_rem_size`
+  只影响 rem，而界面尺寸全是固定 `px()`。本轮改的是**尺寸入口**而不是逐个调用点：
+  `src/metrics.rs` 提供 `px(v)` 包装（`v * ui_scale`）与线程内 `ui_scale`；
+  `shell/panes/disasm/pseudo/graph/mcp_panel` 等模块只把 `use gpui_kit::px` 换成
+  `use crate::metrics::px`，约 260 处调用点保持原样。
+- `Shell::render` 每帧把 `self.zoom` 发布到线程内变量，所以一个窗口的缩放不会串到并行测试；
+  默认 dock 布局在 `Shell::new_with` 里就要用恢复后的值，因此也提前发布一次。
+- 快捷键与菜单：`Ctrl+=` / `Ctrl+-` / `Ctrl+0`（根元素在 ctrl 分支里处理，并 `stop_propagation`），
+  「视图」菜单末尾三项；范围与 egui 一致 75%–200%、步进 10%，写入 `gpui-state.json` 的 `zoom`。
+- 布局算式同步缩放：菜单栏 34 / 导航条 40 / 状态栏 24 的入账、下拉锚点的 padding/gap/宽度都乘
+  `ui_scale`；菜单栏与状态栏加 `flex_none()`，缩放时不会被 dock 的最小高度挤扁（这是调试
+  `zoom_shortcuts_scale_the_shell` 时发现的：34 px 的菜单栏一度被压到 24 px）。
+- 已知边界：dock 的已保存分栏宽度是像素值，缩放后不会按比例重算；只影响侧栏/底栏的相对宽度，
+  不影响可读性，记为后续可选项。
+- 验收：`zoom_shortcuts_scale_the_shell`（`Ctrl+=` 后菜单栏 34→37.4 px、`Ctrl+0` 回 1.0）、
+  `view_menu_offers_zoom_controls`、`metrics` 单元测试；全套 91 passed / 9 ignored。

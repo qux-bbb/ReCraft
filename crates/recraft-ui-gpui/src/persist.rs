@@ -18,6 +18,9 @@ pub struct AppState {
     pub width: f32,
     pub height: f32,
     pub graph_zoom: f32,
+    /// Whole-GUI scale (`Ctrl+=` / `Ctrl+-` / `Ctrl+0`), 0.75..=2.0.
+    #[serde(default = "default_zoom")]
+    pub zoom: f32,
     pub last_project: Option<String>,
     /// zh-CN or en-US.
     #[serde(default)]
@@ -43,6 +46,7 @@ impl Default for AppState {
             width: 1400.0,
             height: 900.0,
             graph_zoom: 1.0,
+            zoom: default_zoom(),
             last_project: None,
             lang: None,
             theme: None,
@@ -51,6 +55,10 @@ impl Default for AppState {
             mcp: None,
         }
     }
+}
+
+fn default_zoom() -> f32 {
+    1.0
 }
 
 pub fn path() -> PathBuf {

@@ -15,11 +15,12 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Context, Focusable, HighlightStyle, IntoElement, MouseButton, SharedString, StyledText,
-    TestSupportExt, TextAlign, UniformListScrollHandle, Window, div, px, rgb, uniform_list,
+    TestSupportExt, TextAlign, UniformListScrollHandle, Window, div, rgb, uniform_list,
 };
 
 use recraft_common::Address;
 
+use crate::metrics::px;
 use crate::syntax;
 
 pub const ROW_H: f32 = 19.0;

@@ -13,6 +13,7 @@ mod graph;
 mod i18n;
 mod mcp;
 mod mcp_panel;
+mod metrics;
 mod panes;
 mod persist;
 mod pseudo;
