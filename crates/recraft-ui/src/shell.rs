@@ -129,7 +129,7 @@ impl Shell {
         )]);
         let (area, skin) = DockSkin::dock_area("recraft-workspace", None, window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
-        // ADR-019: egui closes tabs with a ×; the dock hides those by default.
+        // ADR-018 P8: IDA shows a × on every tab; the dock hides those by default.
         skin.set_close_button_visible(true, cx);
 
         // S3: the workspace owns the session; the default pane is its listing.
@@ -177,11 +177,11 @@ impl Shell {
 
         // IDA-like default workspace: tool column left, documents centre with the
         // output pane underneath, decompiler and hex on the right.
-        // ADR-019: the main area mirrors the egui build's tab strip — every content
-        // pane lives there, and only Functions (left), AI (right) and Output
-        // (bottom) stay docked at the edges.
-        // The MCP panel is not a dock pane: it lives in its own window (egui opens it
-        // with `egui::Window` too), opened from the MCP menu.
+        // ADR-018 P7: the main area is one tab strip — every content pane lives
+        // there, and only Functions (left), AI (right) and Output (bottom) stay
+        // docked at the edges.
+        // The MCP panel is not a dock pane: it lives in its own window, opened
+        // from the MCP menu.
         let xrefs = make(Pane::Xrefs, workspace.clone(), cx);
         let graph_first = std::env::var("RECRAFT_GPUI_GRAPH").is_ok();
         let xrefs_tab = std::env::var("RECRAFT_GPUI_XREFS_TAB").is_ok();
@@ -427,10 +427,8 @@ impl Shell {
                 self.about_open = true;
                 self.workspace.update(cx, |workspace, cx| {
                     workspace.push_log(
-                        "ReCraft · gpui 预览（ADR-017 功能对齐完成，ADR-018 表现层进行中）"
-                            .to_owned(),
-                        "ReCraft · gpui preview (ADR-017 feature parity done, ADR-018 presentation in progress)"
-                            .to_owned(),
+                        format!("ReCraft {} · gpui-kit 界面", env!("CARGO_PKG_VERSION")),
+                        format!("ReCraft {} · gpui-kit UI", env!("CARGO_PKG_VERSION")),
                     );
                     cx.notify();
                 });
@@ -943,7 +941,7 @@ impl Render for Shell {
                 .update(cx, |workspace, _| workspace.settings_dirty = false);
         }
         // Another connection (MCP server, second GUI) may have committed.
-        if self.frames % 30 == 0 {
+        if self.frames.is_multiple_of(30) {
             self.workspace
                 .update(cx, |workspace, cx| workspace.check_external_changes(cx));
         }
@@ -1616,12 +1614,7 @@ impl Shell {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(if right.is_empty() {
-                        crate::i18n::pick(
-                            lang,
-                            "ReCraft · gpui-kit 预览",
-                            "ReCraft · gpui-kit preview",
-                        )
-                        .to_owned()
+                        concat!("ReCraft ", env!("CARGO_PKG_VERSION")).to_owned()
                     } else {
                         right
                     }),
@@ -2435,7 +2428,7 @@ mod tests {
         .unwrap();
         let after = dumped_names(&shell, cx);
         for name in names {
-            assert!(after.contains(&name), "reset dropped {name}");
+            assert!(after.contains(name), "reset dropped {name}");
         }
         assert!(!after.is_empty());
         let _ = before;
@@ -2597,7 +2590,7 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
             ),
         ],
         8 => vec![(
-            pick(lang, "关于 gpui 预览", "About the gpui preview").to_owned(),
+            pick(lang, "关于 ReCraft", "About ReCraft").to_owned(),
             MenuAction::About,
         )],
         4 => {

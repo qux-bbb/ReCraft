@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ReCraft contributors
 
-//! The MCP panel as its own window (egui opens the same panel with `egui::Window`).
+//! The MCP panel as its own window, opened from the MCP menu.
 //!
 //! The server itself belongs to the [`Workspace`] — it keeps listening across projects and
 //! can be started from the MCP menu without opening this window. The window is only the
-//! panel: its content comes from [`crate::panes::mcp_panel_body`], the same builder the egui
-//! build's `mcp_panel_ui` mirrors, so both UIs show the same values.
+//! panel: its content comes from [`crate::panes::mcp_panel_body`].
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::prelude::*;

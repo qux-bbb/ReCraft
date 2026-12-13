@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ReCraft contributors
 
-//! MCP server panel: the settings it edits and the client configuration it prints.
+//! MCP panel model: the settings the panel edits and the client configuration it prints.
 //!
-//! The widgets live in `app.rs`; everything that can be checked without a window — the
-//! transport choice, the port rules, the bearer token and the `opencode.json` entry — is
-//! here so it can be unit tested. The snippet is generated from the same values the panel
-//! shows and the server binds, so the three can never disagree.
+//! The panel hands the user a server, a set of port rules and an `opencode.json` entry;
+//! the values are the ones the hosted server binds and the client snippet prints.
+//!
+//! Everything that can be checked without a window lives here — the transport choice, the
+//! port rules, the bearer token and the `opencode.json` entry — so it can be unit tested.
+//! The snippet is generated from the same values the pane shows and the server binds, so the
+//! three can never disagree.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The port the panel calls standard: the CLI's default and the one clients expect.
+/// The port the pane calls standard: the CLI's default and the one clients expect.
 pub const STANDARD_PORT: u16 = 8765;
 /// Server name the client configuration registers.
 pub const SERVER_NAME: &str = "recraft";
@@ -35,7 +38,7 @@ fn pinned() -> bool {
     true
 }
 
-/// What the panel remembers between runs (stored with the layout, per user).
+/// What the pane remembers between runs (stored in `gpui-state.json`, per user).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -109,7 +112,7 @@ impl Settings {
     /// (`mcp.servers`).
     ///
     /// The object is written line by line instead of through a `serde_json::Map`: maps keep
-    /// their keys sorted, which buries `type`/`url` under `headers`, and the panel shows this
+    /// their keys sorted, which buries `type`/`url` under `headers`, and the pane shows this
     /// text verbatim. Leaf values still go through `serde_json` so a Windows path stays a
     /// valid JSON string.
     pub fn config_json(&self, cli: &Path) -> String {
@@ -220,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_panel_pins_the_standard_port() {
+    fn a_fresh_pane_pins_the_standard_port() {
         let settings = Settings::default();
         assert_eq!(settings.transport, Transport::Http);
         assert!(settings.standard_port);
@@ -319,5 +322,27 @@ mod tests {
         assert_ne!(first, second);
         assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()), "{first}");
         assert_eq!(first.len(), 40);
+    }
+
+    #[test]
+    fn a_saved_state_round_trips_through_serde() {
+        // The pane persists these values in `gpui-state.json`; a missing field from an older
+        // file must fall back to the same defaults a fresh pane uses.
+        let settings = Settings {
+            standard_port: false,
+            port: 9001,
+            auto_start: true,
+            write: true,
+            ..Settings::default()
+        };
+        let json = serde_json::to_string(&settings).expect("serialize");
+        let loaded: Settings = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(loaded.effective_port(), 9001);
+        assert!(loaded.auto_start && loaded.write);
+        assert_eq!(loaded.token, settings.token);
+        let empty: Settings = serde_json::from_str("{}").expect("defaults");
+        assert!(empty.standard_port);
+        assert_eq!(empty.effective_port(), STANDARD_PORT);
+        assert!(!empty.auto_start && !empty.write);
     }
 }

@@ -37,8 +37,8 @@ param(
 $ErrorActionPreference = 'Stop'
 
 # ---- Inno Setup helpers ------------------------------------------------------------------------
-# Shared with scripts/package-gpui.ps1: ISCC detection and the wizard art live in
-# scripts/inno-tools.ps1 and scripts/installer-art.ps1.
+# ISCC detection and the wizard art live in scripts/inno-tools.ps1 and
+# scripts/installer-art.ps1.
 . (Join-Path $PSScriptRoot 'inno-tools.ps1')
 . (Join-Path $PSScriptRoot 'installer-art.ps1')
 

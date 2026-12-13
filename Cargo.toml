@@ -2,15 +2,13 @@
 resolver = "3"
 members = ["crates/*"]
 # `spike/` holds throwaway prototypes and is deliberately outside the product workspace.
-# `crates/recraft-ui-gpui` is the gpui-kit migration target (ADR-016): its own workspace
-# until it reaches parity, so `cargo build/test --workspace` here never pays gpui's
-# ~850-package compile cost. Build it with --manifest-path.
-exclude = ["spike", "crates/recraft-ui-gpui"]
+exclude = ["spike"]
 
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.85"
+# gpui-kit 0.11 requires 1.90; the workspace keeps one floor for every crate.
+rust-version = "1.90"
 license = "AGPL-3.0-only"
 repository = "https://github.com/qux-bbb/ReCraft"
 homepage = "https://github.com/qux-bbb/ReCraft"
@@ -37,8 +35,8 @@ thiserror = "2"
 rayon = "1.12"
 
 # Third-party crates are added here when the first consumer lands, e.g.:
-#   iced-x86, goblin, rusqlite (bundled SQLite), egui/eframe/egui_dock,
-#   clap, rayon, serde, tracing, thiserror, rmcp, fluent.
+#   iced-x86, goblin, rusqlite (bundled SQLite), gpui-kit, clap, rayon, serde,
+#   tracing, thiserror, rmcp, fluent.
 # Every dependency must pass `deny.toml` (permissive licenses only: the whole workspace
 # stays uniformly AGPL-3.0-only, with no GPL-2.0-only code pulled in).
 
@@ -52,3 +50,17 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# gpui's own docs: build the framework optimized even in the debug profile, otherwise the
+# first frames are unusably slow. Package is `gpui-pre`.
+[profile.dev.package.gpui-pre]
+opt-level = 3
+
+[profile.dev.package.gpui-base]
+opt-level = 3
+
+[profile.dev.package.gpui-component]
+opt-level = 3
+
+[profile.dev.package.gpui-kit]
+opt-level = 3

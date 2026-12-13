@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 ReCraft contributors
 #
-# Shared Inno Setup wizard art for scripts/package.ps1 (product installer) and
-# scripts/package-gpui.ps1 (gpui preview installer). Dot-source it:
+# Shared Inno Setup wizard art for scripts/package.ps1. Dot-source it:
 #
 #   . (Join-Path $PSScriptRoot 'installer-art.ps1')
 

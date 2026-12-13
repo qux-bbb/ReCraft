@@ -23,6 +23,7 @@ allow = [
     "BSD-3-Clause",
     "ISC",
     "Zlib",
+    "0BSD",
     "MPL-2.0",
     "Unicode-3.0",
     "CC0-1.0",
@@ -31,11 +32,10 @@ allow = [
     # `licenses` job fails on the graphical stack (see NOTICE.md for the component list):
     #   BSL-1.0                arboard -> clipboard-win / error-code (desktop clipboard)
     #   CDLA-Permissive-2.0    ureq -> webpki-roots (bundled CA roots)
-    #   OFL-1.1, Ubuntu-font-1.0  epaint_default_fonts (fallback glyphs; embedded as a subset)
+    #   (The OFL-1.1 / Ubuntu-font-1.0 entries went away with epaint: gpui-kit renders with
+    #    the system fonts and ships no font binaries.)
     "BSL-1.0",
     "CDLA-Permissive-2.0",
-    "OFL-1.1",
-    "Ubuntu-font-1.0",
 ]
 
 [bans]

@@ -4,10 +4,9 @@
 //! App-level persistence (ADR-016 S7/S10).
 //!
 //! `%LOCALAPPDATA%\ReCraft\gpui-state.json` holds the window size, the graph
-//! zoom, the UI language and the dock tree (`DockArea::dump`). It is a separate
-//! file from the egui build's `layout.json`, so the two UIs never overwrite each
-//! other. Restoring the dock tree goes through `PanelRegistry`, which `shell.rs`
-//! populates before the area is created.
+//! zoom, the UI language and the dock tree (`DockArea::dump`). Restoring the
+//! dock tree goes through `PanelRegistry`, which `shell.rs` populates before the
+//! area is created.
 
 use std::path::PathBuf;
 
@@ -34,8 +33,7 @@ pub struct AppState {
     /// Dock tree (DockArea::dump) as JSON, restored through the panel registry.
     #[serde(default)]
     pub dock: Option<serde_json::Value>,
-    /// MCP panel settings (transport, port, token, auto-start, write tools). Kept here so
-    /// the gpui preview remembers what the egui build keeps in `layout.json`.
+    /// MCP panel settings (transport, port, token, auto-start, write tools).
     #[serde(default)]
     pub mcp: Option<crate::mcp::Settings>,
 }
@@ -96,7 +94,7 @@ pub fn save(state: &AppState) {
     }
 }
 
-/// Theme used when the state file has none (first run): light, like egui.
+/// Theme used when the state file has none (first run): light.
 pub const DEFAULT_THEME: &str = "light";
 
 /// How many recent projects are remembered.

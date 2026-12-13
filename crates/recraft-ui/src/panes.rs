@@ -184,6 +184,9 @@ impl PaneView {
     /// The bar captures keys through plain closures over the workspace handle, so
     /// it does not need `&mut Context<PaneView>` while the render arm still holds
     /// a read guard on the workspace.
+    // The pane kind, its element ids, the empty-state text and the snapshot are all
+    // per-list values; bundling them into a struct would only move the call sites around.
+    #[allow(clippy::too_many_arguments)]
     fn filtered_list(
         &self,
         key: &'static str,
@@ -1027,7 +1030,7 @@ fn welcome(
                 .text_color(rgb(crate::theme::muted()))
                 .child(pick("最近打开", "Recently opened")),
         )
-        .children(recent.iter().take(6).cloned().map(|path| {
+        .children(recent.iter().take(6).map(|path| {
             let label = path.display().to_string();
             div()
                 .id(gpui_kit::ElementId::Name(
@@ -1043,7 +1046,7 @@ fn welcome(
                 .hover(|style| style.bg(rgb(crate::theme::surface_2())))
                 .child(div().text_size(px(12.0)).child(label))
                 .on_click(request(crate::workspace::WelcomeRequest::OpenRecent(
-                    path.clone(),
+                    path.to_owned(),
                 )))
         }))
         .children(recent.is_empty().then(|| {
@@ -2293,257 +2296,6 @@ fn lang_of(cell: &std::sync::Arc<std::sync::atomic::AtomicU8>) -> crate::i18n::L
     crate::i18n::Lang::from_u8(cell.load(std::sync::atomic::Ordering::Relaxed))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gpui_kit::TestAppContext;
-    use gpui_kit::test::TestWindowExt;
-    use std::sync::atomic::Ordering;
-
-    #[gpui_kit::test]
-    fn pane_label_follows_the_language_cell(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
-        let pane =
-            cx.update(|cx| cx.new(|cx| PaneView::new(Pane::Functions, workspace.clone(), cx)));
-        assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "函数");
-        workspace.update(cx, |workspace, _| {
-            workspace
-                .lang_cell
-                .store(crate::i18n::Lang::En.code_u8(), Ordering::Relaxed);
-        });
-        assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "Functions");
-        workspace.update(cx, |workspace, _| {
-            workspace
-                .lang_cell
-                .store(crate::i18n::Lang::Zh.code_u8(), Ordering::Relaxed);
-        });
-        assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "函数");
-    }
-
-    #[test]
-    fn pane_names_are_unique_in_both_languages() {
-        use std::collections::HashSet;
-        let mut zh = HashSet::new();
-        let mut en = HashSet::new();
-        let mut keys = HashSet::new();
-        for pane in Pane::all().iter().copied().chain([Pane::Ai]) {
-            assert!(
-                zh.insert(pane.title(crate::i18n::Lang::Zh)),
-                "duplicate zh name"
-            );
-            assert!(
-                en.insert(pane.title(crate::i18n::Lang::En)),
-                "duplicate en name"
-            );
-            assert!(keys.insert(pane.key()), "duplicate key");
-        }
-    }
-
-    /// The reported bug: a control that only ever got a Chinese literal kept showing
-    /// Chinese after switching. Every label the panels render must exist in English,
-    /// so the English branch must not fall back to a CJK string.
-    #[test]
-    fn english_labels_contain_no_cjk() {
-        fn cjk(text: &str) -> bool {
-            text.chars()
-                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
-        }
-        for pane in Pane::all().iter().copied().chain([Pane::Ai]) {
-            assert!(!cjk(pane.title(crate::i18n::Lang::En)), "{:?}", pane);
-        }
-        for entry in crate::disasm::PALETTE.iter() {
-            let label = entry.label(crate::i18n::Lang::En);
-            let hint = entry.hint(crate::i18n::Lang::En);
-            assert!(!cjk(label), "palette label: {label}");
-            assert!(!cjk(hint), "palette hint: {hint}");
-        }
-        assert!(!cjk(&show_count(crate::i18n::Lang::En, 3, 506)));
-        assert!(!cjk(&show_count(crate::i18n::Lang::En, 506, 506)));
-    }
-
-    fn sample_strings() -> Arc<Vec<StringRow>> {
-        Arc::new(vec![
-            StringRow {
-                addr: 0x1_4000_2000,
-                segment: ".rdata".to_owned(),
-                len: 0x14,
-                enc: 0,
-                text: "hello".to_owned(),
-                overridden: false,
-            },
-            StringRow {
-                addr: 0x1_4000_2020,
-                segment: "HEADER".to_owned(),
-                len: 0x2C,
-                enc: recraft_analysis::STRING_ENC_UTF16LE,
-                text: "%s(%d)".to_owned(),
-                overridden: false,
-            },
-        ])
-    }
-
-    /// Opens a window that renders one PaneView, the way the dock hosts it.
-    fn open_pane(
-        cx: &mut TestAppContext,
-        workspace: Entity<Workspace>,
-        pane: Pane,
-    ) -> (
-        gpui_kit::WindowHandle<gpui_kit::base::Root>,
-        Entity<PaneView>,
-    ) {
-        let view = cx.update(|cx| cx.new(|cx| PaneView::new(pane, workspace, cx)));
-        let handle = cx.update(|cx| {
-            let bounds = gpui_kit::Bounds {
-                origin: Default::default(),
-                size: gpui_kit::size(px(900.0), px(600.0)),
-            };
-            let (window, _content) = gpui_kit::open_window(
-                gpui_kit::WindowOptions {
-                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
-                cx,
-                |_window, _cx| view.clone(),
-            )
-            .expect("open test window");
-            window.downcast::<gpui_kit::base::Root>().expect("Root")
-        });
-        (handle, view)
-    }
-
-    #[test]
-    fn string_rows_spell_idas_columns() {
-        let rows = sample_strings();
-        assert_eq!(rows[0].address_text(), ".rdata:0000000140002000");
-        assert_eq!(rows[0].encoding_text(), "C");
-        assert_eq!(rows[1].address_text(), "HEADER:0000000140002020");
-        assert_eq!(rows[1].encoding_text(), "C16");
-        let bare = StringRow {
-            segment: String::new(),
-            ..rows[0].clone()
-        };
-        assert_eq!(bare.address_text(), "0000000140002000");
-    }
-
-    #[gpui_kit::test]
-    fn strings_pane_aligns_columns_and_rows_are_clickable(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
-        let rows = sample_strings();
-        cx.update(|cx| {
-            workspace.update(cx, |workspace, _| {
-                workspace.strings_rows = rows.clone();
-                // This test covers columns and clicks, including the HEADER row; the
-                // default filter (`隐藏表头`) has its own test below.
-                workspace.strings_hide_header = false;
-            })
-        });
-        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            let bounds = |id: (&'static str, usize)| window.find(id).bounds();
-            let addr = bounds(("string-addr", 0));
-            let len = bounds(("string-len", 0));
-            let kind = bounds(("string-kind", 0));
-            let text = bounds(("string-text", 0));
-            assert!(
-                addr.origin.x < len.origin.x && len.origin.x < kind.origin.x,
-                "IDA's columns run address, length, type: {addr:?} {len:?} {kind:?}"
-            );
-            assert!(
-                kind.origin.x + kind.size.width <= text.origin.x,
-                "the literal follows the type column: {kind:?} {text:?}"
-            );
-            assert!(
-                text.origin.x + text.size.width <= 900.0.into(),
-                "the literal must stay inside the pane: {text:?}"
-            );
-            assert!(
-                text.size.width > px(100.0),
-                "the literal column keeps the remaining width: {text:?}"
-            );
-            // A click selects the row; a double click opens it in the listing.
-            window.click(("string-row", 1usize), cx);
-            assert_eq!(workspace.read(cx).strings_selected, Some(0x1_4000_2020));
-            window.double_click(("string-row", 0usize), cx);
-            assert_eq!(workspace.read(cx).strings_selected, Some(0x1_4000_2000));
-            assert_eq!(
-                workspace.read(cx).focus_request,
-                Some(Pane::View),
-                "double-clicking a string raises the listing tab"
-            );
-            // The filter narrows the list to the matching literal.
-            workspace.update(cx, |workspace, cx| {
-                workspace.set_filter("pane_strings", "hello".to_owned());
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert!(window.try_find(("string-row", 0usize)).is_some());
-            assert!(
-                window.try_find(("string-row", 1usize)).is_none(),
-                "the filtered-out row must not paint"
-            );
-        })
-        .unwrap();
-    }
-
-    /// `隐藏表头` is on by default; the footer toggle brings HEADER rows back.
-    #[gpui_kit::test]
-    fn strings_hide_header_toggle_filters_metadata_rows(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
-        let rows = sample_strings();
-        cx.update(|cx| {
-            workspace.update(cx, |workspace, _| {
-                workspace.strings_rows = rows.clone();
-            })
-        });
-        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find(("string-row", 0usize)).is_some());
-            assert!(
-                window.try_find(("string-row", 1usize)).is_none(),
-                "HEADER rows are hidden by default"
-            );
-            window.click("strings-hide-header", cx);
-            window.render_frame(cx);
-            assert!(
-                window.try_find(("string-row", 1usize)).is_some(),
-                "the toggle shows the HEADER row"
-            );
-        })
-        .unwrap();
-    }
-
-    /// The edit bar is pre-filled from the row; `Esc` closes it without touching the table.
-    #[gpui_kit::test]
-    fn string_edit_bar_prefills_and_escape_cancels(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
-        cx.update(|cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.strings_rows = sample_strings();
-                workspace.open_string_edit(0x1_4000_2000, "hello".to_owned(), cx);
-            })
-        });
-        let focus = cx.update(|cx| workspace.read(cx).string_edit_focus.clone());
-        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.focus(&focus, cx);
-            window.render_frame(cx);
-            assert!(window.try_find("string-edit-bar").is_some());
-            window.press("escape", cx);
-        })
-        .unwrap();
-        assert!(
-            cx.update(|cx| workspace.read(cx).string_edit.is_none()),
-            "Esc closes the bar"
-        );
-    }
-}
-
 /// The AI setup form: endpoint / model / key env / key, plus save and cancel.
 fn ai_settings_pane(
     draft: &crate::workspace::AiSettingsDraft,
@@ -2900,13 +2652,13 @@ fn struct_form(
                     .child(crate::i18n::pick(lang, "添加字段", "Add field"))
                     .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
                         add.update(cx, |workspace, cx| {
-                            if let Some(draft) = workspace.struct_draft.as_mut() {
-                                if let Err(error) = draft.push_field(lang) {
-                                    workspace.push_log(
-                                        format!("字段未添加：{error}"),
-                                        format!("Field not added: {error}"),
-                                    );
-                                }
+                            if let Some(draft) = workspace.struct_draft.as_mut()
+                                && let Err(error) = draft.push_field(lang)
+                            {
+                                workspace.push_log(
+                                    format!("字段未添加：{error}"),
+                                    format!("Field not added: {error}"),
+                                );
                             }
                             cx.notify();
                         });
@@ -2943,5 +2695,256 @@ pub(crate) fn show_count(lang: crate::i18n::Lang, shown: usize, total: usize) ->
             format!("{shown} / {total} 条"),
             format!("{shown} / {total} rows"),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestWindowExt;
+    use std::sync::atomic::Ordering;
+
+    #[gpui_kit::test]
+    fn pane_label_follows_the_language_cell(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let pane =
+            cx.update(|cx| cx.new(|cx| PaneView::new(Pane::Functions, workspace.clone(), cx)));
+        assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "函数");
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .lang_cell
+                .store(crate::i18n::Lang::En.code_u8(), Ordering::Relaxed);
+        });
+        assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "Functions");
+        workspace.update(cx, |workspace, _| {
+            workspace
+                .lang_cell
+                .store(crate::i18n::Lang::Zh.code_u8(), Ordering::Relaxed);
+        });
+        assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "函数");
+    }
+
+    #[test]
+    fn pane_names_are_unique_in_both_languages() {
+        use std::collections::HashSet;
+        let mut zh = HashSet::new();
+        let mut en = HashSet::new();
+        let mut keys = HashSet::new();
+        for pane in Pane::all().iter().copied().chain([Pane::Ai]) {
+            assert!(
+                zh.insert(pane.title(crate::i18n::Lang::Zh)),
+                "duplicate zh name"
+            );
+            assert!(
+                en.insert(pane.title(crate::i18n::Lang::En)),
+                "duplicate en name"
+            );
+            assert!(keys.insert(pane.key()), "duplicate key");
+        }
+    }
+
+    /// The reported bug: a control that only ever got a Chinese literal kept showing
+    /// Chinese after switching. Every label the panels render must exist in English,
+    /// so the English branch must not fall back to a CJK string.
+    #[test]
+    fn english_labels_contain_no_cjk() {
+        fn cjk(text: &str) -> bool {
+            text.chars()
+                .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
+        }
+        for pane in Pane::all().iter().copied().chain([Pane::Ai]) {
+            assert!(!cjk(pane.title(crate::i18n::Lang::En)), "{:?}", pane);
+        }
+        for entry in crate::disasm::PALETTE.iter() {
+            let label = entry.label(crate::i18n::Lang::En);
+            let hint = entry.hint(crate::i18n::Lang::En);
+            assert!(!cjk(label), "palette label: {label}");
+            assert!(!cjk(hint), "palette hint: {hint}");
+        }
+        assert!(!cjk(&show_count(crate::i18n::Lang::En, 3, 506)));
+        assert!(!cjk(&show_count(crate::i18n::Lang::En, 506, 506)));
+    }
+
+    fn sample_strings() -> Arc<Vec<StringRow>> {
+        Arc::new(vec![
+            StringRow {
+                addr: 0x1_4000_2000,
+                segment: ".rdata".to_owned(),
+                len: 0x14,
+                enc: 0,
+                text: "hello".to_owned(),
+                overridden: false,
+            },
+            StringRow {
+                addr: 0x1_4000_2020,
+                segment: "HEADER".to_owned(),
+                len: 0x2C,
+                enc: recraft_analysis::STRING_ENC_UTF16LE,
+                text: "%s(%d)".to_owned(),
+                overridden: false,
+            },
+        ])
+    }
+
+    /// Opens a window that renders one PaneView, the way the dock hosts it.
+    fn open_pane(
+        cx: &mut TestAppContext,
+        workspace: Entity<Workspace>,
+        pane: Pane,
+    ) -> (
+        gpui_kit::WindowHandle<gpui_kit::base::Root>,
+        Entity<PaneView>,
+    ) {
+        let view = cx.update(|cx| cx.new(|cx| PaneView::new(pane, workspace, cx)));
+        let handle = cx.update(|cx| {
+            let bounds = gpui_kit::Bounds {
+                origin: Default::default(),
+                size: gpui_kit::size(px(900.0), px(600.0)),
+            };
+            let (window, _content) = gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |_window, _cx| view.clone(),
+            )
+            .expect("open test window");
+            window.downcast::<gpui_kit::base::Root>().expect("Root")
+        });
+        (handle, view)
+    }
+
+    #[test]
+    fn string_rows_spell_idas_columns() {
+        let rows = sample_strings();
+        assert_eq!(rows[0].address_text(), ".rdata:0000000140002000");
+        assert_eq!(rows[0].encoding_text(), "C");
+        assert_eq!(rows[1].address_text(), "HEADER:0000000140002020");
+        assert_eq!(rows[1].encoding_text(), "C16");
+        let bare = StringRow {
+            segment: String::new(),
+            ..rows[0].clone()
+        };
+        assert_eq!(bare.address_text(), "0000000140002000");
+    }
+
+    #[gpui_kit::test]
+    fn strings_pane_aligns_columns_and_rows_are_clickable(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let rows = sample_strings();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.strings_rows = rows.clone();
+                // This test covers columns and clicks, including the HEADER row; the
+                // default filter (`隐藏表头`) has its own test below.
+                workspace.strings_hide_header = false;
+            })
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = |id: (&'static str, usize)| window.find(id).bounds();
+            let addr = bounds(("string-addr", 0));
+            let len = bounds(("string-len", 0));
+            let kind = bounds(("string-kind", 0));
+            let text = bounds(("string-text", 0));
+            assert!(
+                addr.origin.x < len.origin.x && len.origin.x < kind.origin.x,
+                "IDA's columns run address, length, type: {addr:?} {len:?} {kind:?}"
+            );
+            assert!(
+                kind.origin.x + kind.size.width <= text.origin.x,
+                "the literal follows the type column: {kind:?} {text:?}"
+            );
+            assert!(
+                text.origin.x + text.size.width <= 900.0.into(),
+                "the literal must stay inside the pane: {text:?}"
+            );
+            assert!(
+                text.size.width > px(100.0),
+                "the literal column keeps the remaining width: {text:?}"
+            );
+            // A click selects the row; a double click opens it in the listing.
+            window.click(("string-row", 1usize), cx);
+            assert_eq!(workspace.read(cx).strings_selected, Some(0x1_4000_2020));
+            window.double_click(("string-row", 0usize), cx);
+            assert_eq!(workspace.read(cx).strings_selected, Some(0x1_4000_2000));
+            assert_eq!(
+                workspace.read(cx).focus_request,
+                Some(Pane::View),
+                "double-clicking a string raises the listing tab"
+            );
+            // The filter narrows the list to the matching literal.
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_filter("pane_strings", "hello".to_owned());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find(("string-row", 0usize)).is_some());
+            assert!(
+                window.try_find(("string-row", 1usize)).is_none(),
+                "the filtered-out row must not paint"
+            );
+        })
+        .unwrap();
+    }
+
+    /// `隐藏表头` is on by default; the footer toggle brings HEADER rows back.
+    #[gpui_kit::test]
+    fn strings_hide_header_toggle_filters_metadata_rows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let rows = sample_strings();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.strings_rows = rows.clone();
+            })
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("string-row", 0usize)).is_some());
+            assert!(
+                window.try_find(("string-row", 1usize)).is_none(),
+                "HEADER rows are hidden by default"
+            );
+            window.click("strings-hide-header", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find(("string-row", 1usize)).is_some(),
+                "the toggle shows the HEADER row"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The edit bar is pre-filled from the row; `Esc` closes it without touching the table.
+    #[gpui_kit::test]
+    fn string_edit_bar_prefills_and_escape_cancels(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.strings_rows = sample_strings();
+                workspace.open_string_edit(0x1_4000_2000, "hello".to_owned(), cx);
+            })
+        });
+        let focus = cx.update(|cx| workspace.read(cx).string_edit_focus.clone());
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("string-edit-bar").is_some());
+            window.press("escape", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.update(|cx| workspace.read(cx).string_edit.is_none()),
+            "Esc closes the bar"
+        );
     }
 }

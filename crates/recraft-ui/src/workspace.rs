@@ -2897,9 +2897,11 @@ mod tests {
     }
     #[test]
     fn ai_settings_draft_round_trips_through_the_file() {
-        let mut settings = recraft_ai::ProviderSettings::default();
-        settings.endpoint = "https://example.invalid/v1".to_owned();
-        settings.model = "test-model".to_owned();
+        let mut settings = recraft_ai::ProviderSettings {
+            endpoint: "https://example.invalid/v1".to_owned(),
+            model: "test-model".to_owned(),
+            ..recraft_ai::ProviderSettings::default()
+        };
         let draft = AiSettingsDraft::from_settings(&settings);
         assert_eq!(draft.endpoint, "https://example.invalid/v1");
         assert_eq!(draft.model, "test-model");

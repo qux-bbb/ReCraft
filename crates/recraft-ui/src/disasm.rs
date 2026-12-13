@@ -188,7 +188,7 @@ pub fn items_from_lines(lines: &[DisasmLine]) -> Vec<Item> {
         .collect()
 }
 
-/// Demo rows for the empty state (`recraft-gpui` with no project).
+/// Demo rows for the empty state (`recraft` with no project).
 pub fn demo_items(lang: Lang) -> Vec<Item> {
     (0..5_000)
         .map(|i| {
@@ -1012,13 +1012,12 @@ impl Render for DisasmView {
                         match event.keystroke.key.as_str() {
                             "escape" => this.palette = None,
                             "enter" => {
-                                if let Some(palette) = this.palette.take() {
-                                    if let Some(ix) =
+                                if let Some(palette) = this.palette.take()
+                                    && let Some(ix) =
                                         palette.matches(this.lang()).get(palette.cursor).copied()
                                     {
                                         this.run_palette(ix, cx);
                                     }
-                                }
                             }
                             "down" => {
                                 let lang = this.lang();
@@ -1046,12 +1045,11 @@ impl Render for DisasmView {
                                     .key_char
                                     .clone()
                                     .unwrap_or_else(|| event.keystroke.key.clone());
-                                if typed.chars().count() == 1 {
-                                    if let Some(palette) = this.palette.as_mut() {
+                                if typed.chars().count() == 1
+                                    && let Some(palette) = this.palette.as_mut() {
                                         palette.filter.push_str(&typed);
                                         palette.cursor = 0;
                                     }
-                                }
                             }
                         }
                         cx.notify();
@@ -1099,11 +1097,10 @@ impl Render for DisasmView {
                                     .key_char
                                     .clone()
                                     .unwrap_or_else(|| event.keystroke.key.clone());
-                                if typed.chars().count() == 1 {
-                                    if let Some(prompt) = this.prompt.as_mut() {
+                                if typed.chars().count() == 1
+                                    && let Some(prompt) = this.prompt.as_mut() {
                                         prompt.text.push_str(&typed);
                                     }
-                                }
                             }
                         }
                         cx.notify();
@@ -1146,12 +1143,11 @@ impl Render for DisasmView {
                                 return;
                             }
                             "enter" => {
-                                if let Some(xref) = this.xref.take() {
-                                    if let Some(ix) = xref.current() {
+                                if let Some(xref) = this.xref.take()
+                                    && let Some(ix) = xref.current() {
                                         let (addr, _) = &xref.rows[ix];
                                         this.pending.push(Command::Follow(Address(*addr)));
                                     }
-                                }
                                 cx.notify();
                                 return;
                             }
@@ -1424,6 +1420,167 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                     "↑↓ select · Enter/double-click follow · Esc close",
                 )),
         )
+        .into_any_element()
+}
+
+/// The quick-input bar: a small dialog anchored above the status line.
+fn prompt_panel(prompt: &Prompt, lang: Lang) -> AnyElement {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .top(px(40.0))
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w(px(560.0))
+                .h(px(34.0))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .bg(rgb(crate::theme::surface_2()))
+                .border_1()
+                .border_color(rgb(crate::theme::accent()))
+                .rounded_md()
+                .text_size(px(12.5))
+                .font_family("Consolas")
+                .child(
+                    div()
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(prompt.title(lang)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .whitespace_nowrap()
+                        .text_color(rgb(crate::theme::text()))
+                        .child(format!("{}▌", prompt.text)),
+                )
+                .child(div().text_color(rgb(crate::theme::muted())).child(pick(
+                    lang,
+                    "Enter 确认 · Esc 取消",
+                    "Enter confirms · Esc cancels",
+                ))),
+        )
+        .into_any_element()
+}
+
+/// The command palette overlay (`Ctrl+P`).
+fn palette_panel(palette: &Palette, lang: Lang) -> AnyElement {
+    let matches = palette.matches(lang);
+    let filter = if palette.filter.is_empty() {
+        pick(lang, "输入命令…", "Type a command…").to_owned()
+    } else {
+        palette.filter.clone()
+    };
+    let mut panel = div()
+        .w(px(420.0))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(crate::theme::surface_2()))
+        .border_1()
+        .border_color(rgb(crate::theme::border_strong()))
+        .rounded_md()
+        .text_size(px(12.5))
+        .child(
+            div()
+                .h(px(28.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_2()
+                .border_b_1()
+                .border_color(rgb(crate::theme::border()))
+                .child(div().text_color(rgb(crate::theme::accent())).child(">"))
+                .child(
+                    div()
+                        .flex_1()
+                        .whitespace_nowrap()
+                        .text_color(rgb(crate::theme::text()))
+                        .child(filter),
+                ),
+        );
+    for (row, ix) in matches.iter().enumerate() {
+        let entry = PALETTE[*ix];
+        let bg = if row == palette.cursor {
+            rgb(0x264f78)
+        } else {
+            rgb(crate::theme::surface_2())
+        };
+        panel = panel.child(
+            div()
+                .h(px(22.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .justify_between()
+                .bg(bg)
+                .child(div().text_color(rgb(0xd4d4d4)).child(entry.label(lang)))
+                .child(
+                    div()
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(entry.hint(lang)),
+                ),
+        );
+    }
+    div()
+        .absolute()
+        .top(px(80.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(panel)
+        .into_any_element()
+}
+
+/// The right-click menu overlay at the cursor row.
+fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyElement {
+    let cursor = menu.cursor;
+    let mut list = div().flex().flex_col();
+    for (index, entry) in PALETTE.iter().enumerate() {
+        let selected = index == cursor;
+        list = list.child(
+            div()
+                .id(("ctx-menu", index))
+                .test_support()
+                .h(px(24.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .gap_3()
+                .bg(rgb(if selected { 0x1f6f7a } else { 0x1a1e24 }))
+                .text_color(rgb(crate::theme::text()))
+                .text_size(px(12.0))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.run_menu(index, cx);
+                }))
+                .child(div().flex_1().child(entry.label(lang)))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(entry.hint(lang)),
+                ),
+        );
+    }
+    div()
+        .absolute()
+        .left(px(menu.x))
+        .top(px(menu.y))
+        .w(px(220.0))
+        .flex()
+        .flex_col()
+        .bg(rgb(crate::theme::surface_1()))
+        .border_1()
+        .border_color(rgb(crate::theme::border_strong()))
+        .rounded_sm()
+        .shadow_lg()
+        .child(list)
         .into_any_element()
 }
 
@@ -1871,165 +2028,4 @@ mod tests {
         })
         .unwrap();
     }
-}
-
-/// The quick-input bar: a small dialog anchored above the status line.
-fn prompt_panel(prompt: &Prompt, lang: Lang) -> AnyElement {
-    div()
-        .absolute()
-        .left_0()
-        .right_0()
-        .top(px(40.0))
-        .flex()
-        .justify_center()
-        .child(
-            div()
-                .w(px(560.0))
-                .h(px(34.0))
-                .px_3()
-                .flex()
-                .items_center()
-                .gap_2()
-                .bg(rgb(crate::theme::surface_2()))
-                .border_1()
-                .border_color(rgb(crate::theme::accent()))
-                .rounded_md()
-                .text_size(px(12.5))
-                .font_family("Consolas")
-                .child(
-                    div()
-                        .text_color(rgb(crate::theme::muted()))
-                        .child(prompt.title(lang)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .whitespace_nowrap()
-                        .text_color(rgb(crate::theme::text()))
-                        .child(format!("{}▌", prompt.text)),
-                )
-                .child(div().text_color(rgb(crate::theme::muted())).child(pick(
-                    lang,
-                    "Enter 确认 · Esc 取消",
-                    "Enter confirms · Esc cancels",
-                ))),
-        )
-        .into_any_element()
-}
-
-/// The command palette overlay (`Ctrl+P`).
-fn palette_panel(palette: &Palette, lang: Lang) -> AnyElement {
-    let matches = palette.matches(lang);
-    let filter = if palette.filter.is_empty() {
-        pick(lang, "输入命令…", "Type a command…").to_owned()
-    } else {
-        palette.filter.clone()
-    };
-    let mut panel = div()
-        .w(px(420.0))
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        .bg(rgb(crate::theme::surface_2()))
-        .border_1()
-        .border_color(rgb(crate::theme::border_strong()))
-        .rounded_md()
-        .text_size(px(12.5))
-        .child(
-            div()
-                .h(px(28.0))
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_b_1()
-                .border_color(rgb(crate::theme::border()))
-                .child(div().text_color(rgb(crate::theme::accent())).child(">"))
-                .child(
-                    div()
-                        .flex_1()
-                        .whitespace_nowrap()
-                        .text_color(rgb(crate::theme::text()))
-                        .child(filter),
-                ),
-        );
-    for (row, ix) in matches.iter().enumerate() {
-        let entry = PALETTE[*ix];
-        let bg = if row == palette.cursor {
-            rgb(0x264f78)
-        } else {
-            rgb(crate::theme::surface_2())
-        };
-        panel = panel.child(
-            div()
-                .h(px(22.0))
-                .px_2()
-                .flex()
-                .items_center()
-                .justify_between()
-                .bg(bg)
-                .child(div().text_color(rgb(0xd4d4d4)).child(entry.label(lang)))
-                .child(
-                    div()
-                        .text_color(rgb(crate::theme::muted()))
-                        .child(entry.hint(lang)),
-                ),
-        );
-    }
-    div()
-        .absolute()
-        .top(px(80.0))
-        .left_0()
-        .right_0()
-        .flex()
-        .justify_center()
-        .child(panel)
-        .into_any_element()
-}
-
-/// The right-click menu overlay at the cursor row.
-fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyElement {
-    let cursor = menu.cursor;
-    let mut list = div().flex().flex_col();
-    for (index, entry) in PALETTE.iter().enumerate() {
-        let selected = index == cursor;
-        list = list.child(
-            div()
-                .id(("ctx-menu", index))
-                .test_support()
-                .h(px(24.0))
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_3()
-                .bg(rgb(if selected { 0x1f6f7a } else { 0x1a1e24 }))
-                .text_color(rgb(crate::theme::text()))
-                .text_size(px(12.0))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _event, _window, cx| {
-                    this.run_menu(index, cx);
-                }))
-                .child(div().flex_1().child(entry.label(lang)))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(crate::theme::muted()))
-                        .child(entry.hint(lang)),
-                ),
-        );
-    }
-    div()
-        .absolute()
-        .left(px(menu.x))
-        .top(px(menu.y))
-        .w(px(220.0))
-        .flex()
-        .flex_col()
-        .bg(rgb(crate::theme::surface_1()))
-        .border_1()
-        .border_color(rgb(crate::theme::border_strong()))
-        .rounded_sm()
-        .shadow_lg()
-        .child(list)
-        .into_any_element()
 }
