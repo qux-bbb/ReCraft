@@ -83,11 +83,17 @@
 
 ## 四、切换判据
 
-1. 上表 A–F 全部勾选，且每一项都有测试或截图证据；
-2. `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml` 全绿（当前 15 项）；
-3. `scripts/smoke-gpui.ps1` 通过；
-4. 产品侧 `cargo build -p recraft-ui -p recraft-cli` 仍通过（egui 冻结未破）；
+1. 上表 A–F 全部勾选，且每一项都有测试或截图证据（2026-12-13：A–F 全部 ✅，含 D3 缩放、D5 Tab）；
+2. `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml` 全绿（2026-12-13：92 passed / 9 ignored，
+   9 项本地夹具单独跑 `-- --ignored` 全部通过）；
+3. `scripts/smoke-gpui.ps1` 通过（2026-12-13 release 帧 358,775 字节）；
+4. 产品侧 `cargo build -p recraft-ui -p recraft-cli` 仍通过，`cargo test -p recraft-ui --bin recraft`
+   198 passed（egui 冻结未破）；
 5. 切换本身（默认 exe、打包载荷、README 主线、egui 归档）**另行取得用户同意**。
+
+不在切换判据内、但仍与 egui 不同的项（记录以免误读为"完全一致"）：十六进制是只读文本转储而非
+可选格子的网格、`Ctrl+C` 没有跨面板的 `CopyFocus` 约定、标签不能拖成应用内浮动窗口、反编译超长行
+无横向滚动、AI 面板无「分析助手 / 结果」分组标题。这些属于后续体验项，不影响逆向主流程。
 
 ## 五、验收报告（2026-12-01）
 
