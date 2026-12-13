@@ -800,7 +800,7 @@ fn scan_function(
         };
         local_instructions += 1;
         *instruction_total += 1;
-        if local_instructions % 1024 == 0 && options.cancelled() {
+        if local_instructions.is_multiple_of(1024) && options.cancelled() {
             return Err(recraft_common::Error::Cancelled);
         }
         let next = insn.next_addr();

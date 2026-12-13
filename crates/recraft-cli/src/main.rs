@@ -1461,14 +1461,14 @@ fn cmd_disasm(project: &Path, addr: Option<&str>, count: usize, as_json: bool) -
             text.push_str(literal);
         }
         let mut comments = Vec::new();
-        if let Some(comment) = line.comment.as_deref().map(str::trim) {
-            if !comment.is_empty() {
-                comments.push(if comment.starts_with(';') {
-                    comment.to_owned()
-                } else {
-                    format!("; {comment}")
-                });
-            }
+        if let Some(comment) = line.comment.as_deref().map(str::trim)
+            && !comment.is_empty()
+        {
+            comments.push(if comment.starts_with(';') {
+                comment.to_owned()
+            } else {
+                format!("; {comment}")
+            });
         }
         comments.extend(line.xrefs.iter().map(|xref| format!("; {xref}")));
         for (index, comment) in comments.iter().enumerate() {
@@ -2331,7 +2331,7 @@ fn parse_hex_bytes(raw: &str) -> Result<Vec<u8>> {
         .strip_prefix("0x")
         .or_else(|| compact.strip_prefix("0X"))
         .unwrap_or(&compact);
-    if digits.is_empty() || digits.len() % 2 != 0 {
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
         return Err(Error::internal(format!(
             "invalid hex pattern (need an even number of digits): {raw}"
         )));

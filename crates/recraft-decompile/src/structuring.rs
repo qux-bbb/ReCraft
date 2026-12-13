@@ -458,17 +458,17 @@ fn structure(
     // convention and (on x64) the register arguments with their declared names/types.
     let prototype_text = session.prototype_at(start)?;
     let parsed_proto = prototype_text.as_deref().and_then(parse_prototype);
-    if let Some(parsed) = parsed_proto.as_ref() {
-        if let Some(info) = info.as_mut() {
-            info.ret = parsed.ret;
-            if let Some(cc) = parsed.cc {
-                info.abi = cc;
-            }
-            if session.image().is_64 {
-                info.args = ArgNames::from_prototype(&parsed.params);
-            } else {
-                info.args.apply_prototype_x86(&parsed.params);
-            }
+    if let Some(parsed) = parsed_proto.as_ref()
+        && let Some(info) = info.as_mut()
+    {
+        info.ret = parsed.ret;
+        if let Some(cc) = parsed.cc {
+            info.abi = cc;
+        }
+        if session.image().is_64 {
+            info.args = ArgNames::from_prototype(&parsed.params);
+        } else {
+            info.args.apply_prototype_x86(&parsed.params);
         }
     }
 
@@ -718,10 +718,10 @@ fn structure(
         let name = crate::resolve_name(session, Address::new(target))?;
         if is_variadic_target(session, target_start, target_end) {
             variadic.insert(name);
-        } else if let Some(role) = infer_library_role(session, target_start, target_end, &ranges) {
-            if name.starts_with("sub_") {
-                library_names.insert(name, role.to_owned());
-            }
+        } else if let Some(role) = infer_library_role(session, target_start, target_end, &ranges)
+            && name.starts_with("sub_")
+        {
+            library_names.insert(name, role.to_owned());
         }
     }
     let mut literals: Vec<(String, Address)> = bodies
@@ -3685,7 +3685,7 @@ impl Structurer {
         }
         let words = count.div_ceil(64);
         let mut universe = vec![!0u64; words];
-        if count % 64 != 0 {
+        if !count.is_multiple_of(64) {
             universe[words - 1] = (1u64 << (count % 64)) - 1;
         }
         let terminal: Vec<bool> = self
@@ -4239,29 +4239,29 @@ impl Structurer {
                                 });
                                 return;
                             }
-                        } else if let Some(escape) = self.escape_to_return(taken) {
-                            if self.escape_to_return(not_taken).is_none() {
-                                let mut else_lines = Vec::new();
-                                self.emit_linear(&mut else_lines, not_taken, level + 1, stop);
-                                let term = self.term(current);
-                                // The escape chain is the *taken* arm here, so the branch
-                                // keeps the condition as-is; only the arm order flips.
-                                lines.push(PseudoLine {
-                                    addr: term,
-                                    text: format!("{}if ({condition}) {{", indent(level)),
-                                });
-                                self.emit_escape_chain(lines, &escape, level + 1);
-                                lines.push(PseudoLine {
-                                    addr: term,
-                                    text: format!("{}}} else {{", indent(level)),
-                                });
-                                lines.extend(else_lines);
-                                lines.push(PseudoLine {
-                                    addr: term,
-                                    text: format!("{}}}", indent(level)),
-                                });
-                                return;
-                            }
+                        } else if let Some(escape) = self.escape_to_return(taken)
+                            && self.escape_to_return(not_taken).is_none()
+                        {
+                            let mut else_lines = Vec::new();
+                            self.emit_linear(&mut else_lines, not_taken, level + 1, stop);
+                            let term = self.term(current);
+                            // The escape chain is the *taken* arm here, so the branch
+                            // keeps the condition as-is; only the arm order flips.
+                            lines.push(PseudoLine {
+                                addr: term,
+                                text: format!("{}if ({condition}) {{", indent(level)),
+                            });
+                            self.emit_escape_chain(lines, &escape, level + 1);
+                            lines.push(PseudoLine {
+                                addr: term,
+                                text: format!("{}}} else {{", indent(level)),
+                            });
+                            lines.extend(else_lines);
+                            lines.push(PseudoLine {
+                                addr: term,
+                                text: format!("{}}}", indent(level)),
+                            });
+                            return;
                         }
                     }
                     let join = self.ipdom[current].or_else(|| {
@@ -6156,14 +6156,13 @@ fn hide_security_cookies(lines: &mut Vec<PseudoLine>) {
         if let Some(call) = third
             .strip_prefix("return ")
             .and_then(|t| t.strip_suffix(';'))
+            && calls_cookie_check(call, register)
         {
-            if calls_cookie_check(call, register) {
-                drop[index] = true;
-                drop[index + 1] = true;
-                lines[index + 2].text = format!("{}return;", " ".repeat(spaces));
-                index += 3;
-                continue;
-            }
+            drop[index] = true;
+            drop[index + 1] = true;
+            lines[index + 2].text = format!("{}return;", " ".repeat(spaces));
+            index += 3;
+            continue;
         }
         if let Some(call) = third.strip_suffix(';')
             && calls_cookie_check(call, register)

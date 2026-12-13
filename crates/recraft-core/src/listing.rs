@@ -113,7 +113,7 @@ fn ascii_literal_text(bytes: &[u8]) -> Option<String> {
 /// `u"…"` literal: printable ASCII code units with a zero high byte.
 fn utf16_literal_text(bytes: &[u8]) -> Option<String> {
     let mut units = Vec::new();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let unit = u16::from_le_bytes([pair[0], pair[1]]);
         match u8::try_from(unit) {
             Ok(byte) if printable_byte(byte) => units.push(unit),
@@ -789,7 +789,7 @@ impl Session {
         let next = Address::new(addr.get() + run as u64);
         // Gaps shorter than three bytes are not the padding IDA draws (`db 0` rows there);
         // the boundary must let a 4/8/16-byte item start.
-        if run < 3 || next >= segment_end || next.get() % 4 != 0 {
+        if run < 3 || next >= segment_end || !next.get().is_multiple_of(4) {
             return None;
         }
         let item_here = listing_string_at(hints.strings, next).is_some()

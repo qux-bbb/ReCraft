@@ -52,7 +52,7 @@ impl Address {
 
     #[inline]
     pub const fn is_aligned(self, alignment: u64) -> bool {
-        alignment != 0 && self.0 % alignment == 0
+        alignment != 0 && self.0.is_multiple_of(alignment)
     }
 
     /// Align down to the previous multiple of `alignment` (must be a power of two).

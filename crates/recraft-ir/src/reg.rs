@@ -339,10 +339,11 @@ impl RegView {
 
     /// C-style name: `rax`, `eax`, `al`, `ah`, ...
     pub fn name(self) -> &'static str {
-        if self.offset == 8 && self.width == 1 {
-            if let Some(name) = self.base.high_byte_name() {
-                return name;
-            }
+        if self.offset == 8
+            && self.width == 1
+            && let Some(name) = self.base.high_byte_name()
+        {
+            return name;
         }
         self.base.name_width(self.width)
     }

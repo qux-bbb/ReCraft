@@ -91,10 +91,10 @@ fn scan_frame(
             // `lea rsp, [rsp-N]` allocates like `sub rsp, N`; `and rsp, -16` aligns without
             // adding locals, so it neither ends the scan nor grows the frame.
             Mnemonic::Lea => {
-                if is_stack_pointer(insn.op_register(0)) {
-                    if let Some(size) = lea_stack_adjust(&insn) {
-                        return (Some(pushed.saturating_add(size)), bp_frame);
-                    }
+                if is_stack_pointer(insn.op_register(0))
+                    && let Some(size) = lea_stack_adjust(&insn)
+                {
+                    return (Some(pushed.saturating_add(size)), bp_frame);
                 }
                 break;
             }

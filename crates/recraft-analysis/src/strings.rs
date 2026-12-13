@@ -248,7 +248,7 @@ impl Scanner {
         }
         while index + 1 < bytes.len() {
             let addr = base + index as u64;
-            if addr % 2 != 0 {
+            if !addr.is_multiple_of(2) {
                 index += 1;
                 if index + 1 >= bytes.len() {
                     // Odd byte at the end of a segment: drop it.
@@ -267,7 +267,7 @@ impl Scanner {
         }
         if index + 1 == bytes.len() {
             let addr = base + index as u64;
-            if addr % 2 == 0 {
+            if addr.is_multiple_of(2) {
                 self.wide_pending = Some((addr, bytes[index]));
             }
         }
@@ -390,10 +390,10 @@ fn snap_to_references(
             continue;
         };
         let prefix_len = (target - start) as usize;
-        if prefix_len >= min_len {
-            if let Some(prefix) = decode_range(session, start, prefix_len, string.enc)? {
-                out.push(prefix);
-            }
+        if prefix_len >= min_len
+            && let Some(prefix) = decode_range(session, start, prefix_len, string.enc)?
+        {
+            out.push(prefix);
         }
         let rest_len = (end - target) as usize;
         if let Some(rest) = decode_range(session, target, rest_len, string.enc)? {
@@ -417,7 +417,9 @@ fn decode_range(
     session.read_at(Address::new(start), &mut bytes)?;
     let (text, size) = if enc == STRING_ENC_UTF16LE {
         let wide: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         let text: String = wide

@@ -478,10 +478,10 @@ impl DecodeCache {
 
     /// Drop the entry at `addr` (after a patch or a code/data change).
     pub fn invalidate(&mut self, addr: Address) {
-        if self.entries.remove(&addr.get()).is_some() {
-            if let Some(position) = self.order.iter().position(|&key| key == addr.get()) {
-                self.order.remove(position);
-            }
+        if self.entries.remove(&addr.get()).is_some()
+            && let Some(position) = self.order.iter().position(|&key| key == addr.get())
+        {
+            self.order.remove(position);
         }
     }
 

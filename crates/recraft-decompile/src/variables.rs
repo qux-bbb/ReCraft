@@ -1125,11 +1125,11 @@ fn recover_linear(lines: &mut Vec<PseudoLine>, is_64: bool) -> bool {
                     }
                     None => apply_edits(text, &mut edits),
                 };
-                if let Some(call) = call {
-                    if let Some(name) = names[call.var].clone() {
-                        let at = call.span.0.min(rendered.len());
-                        rendered.insert_str(at, &format!("{name} = "));
-                    }
+                if let Some(call) = call
+                    && let Some(name) = names[call.var].clone()
+                {
+                    let at = call.span.0.min(rendered.len());
+                    rendered.insert_str(at, &format!("{name} = "));
                 }
                 rendered
             }

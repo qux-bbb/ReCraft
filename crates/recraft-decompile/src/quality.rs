@@ -1193,10 +1193,10 @@ mod tests {
                 if let Ok(value) = i64::from_str_radix(hex, 16) {
                     return Some((-value, token.to_owned()));
                 }
-            } else if let Some(hex) = token.strip_prefix("var_") {
-                if let Ok(value) = i64::from_str_radix(hex, 16) {
-                    return Some((value, token.to_owned()));
-                }
+            } else if let Some(hex) = token.strip_prefix("var_")
+                && let Ok(value) = i64::from_str_radix(hex, 16)
+            {
+                return Some((value, token.to_owned()));
             }
         }
         None

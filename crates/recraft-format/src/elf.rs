@@ -690,15 +690,13 @@ fn dynamic_string_table(
         .zip(names.iter())
         .find(|(section, name)| section.sh_type == SHT_STRTAB && *name == ".dynstr")
         .map(|(section, _)| section)
-    {
-        if let (Ok(start), Ok(size)) = (
+        && let (Ok(start), Ok(size)) = (
             usize::try_from(section.sh_offset),
             usize::try_from(section.sh_size),
-        ) {
-            if let Some(slice) = bytes.get(start..start.saturating_add(size).min(bytes.len())) {
-                return slice.to_vec();
-            }
-        }
+        )
+        && let Some(slice) = bytes.get(start..start.saturating_add(size).min(bytes.len()))
+    {
+        return slice.to_vec();
     }
     let address = dynamic
         .iter()

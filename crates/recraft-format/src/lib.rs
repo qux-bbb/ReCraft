@@ -954,7 +954,12 @@ impl ImageParser<'_> {
                 .get(ordinals_offset..ordinals_offset + name_count * 2)
                 .ok_or_else(|| Error::format("export ordinals table extends past EOF"))?;
 
-            for (name_entry, ordinal_entry) in names.chunks_exact(4).zip(ordinals.chunks_exact(2)) {
+            for (name_entry, ordinal_entry) in names
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(ordinals.as_chunks::<2>().0.iter())
+            {
                 let export_name_rva = u32::from_le_bytes([
                     name_entry[0],
                     name_entry[1],
@@ -979,7 +984,7 @@ impl ImageParser<'_> {
             .ok_or_else(|| Error::format("export function table extends past EOF"))?;
 
         let mut exports = Vec::new();
-        for (index, entry) in functions.chunks_exact(4).enumerate() {
+        for (index, entry) in functions.as_chunks::<4>().0.iter().enumerate() {
             let function_rva = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
             if function_rva == 0 {
                 continue;

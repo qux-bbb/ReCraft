@@ -789,7 +789,7 @@ pub(crate) fn parse_hex_bytes(text: &str) -> std::result::Result<Vec<u8>, String
         .chars()
         .filter(|ch| !ch.is_ascii_whitespace() && *ch != ',' && *ch != '\\')
         .collect();
-    if cleaned.len() % 2 != 0 {
+    if !cleaned.len().is_multiple_of(2) {
         return Err("hex pattern needs an even number of digits".to_owned());
     }
     let mut bytes = Vec::with_capacity(cleaned.len() / 2);
@@ -808,7 +808,9 @@ pub(crate) fn decode_string(bytes: &[u8], encoding: i64) -> String {
             end -= 2;
         }
         let units: Vec<u16> = bytes[..end]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         String::from_utf16_lossy(&units)

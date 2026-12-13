@@ -152,11 +152,11 @@ impl FlagsStore {
     }
 
     fn touch(&mut self, page_no: u64) {
-        if let Some(position) = self.order.iter().position(|&key| key == page_no) {
-            if position + 1 != self.order.len() {
-                self.order.remove(position);
-                self.order.push_back(page_no);
-            }
+        if let Some(position) = self.order.iter().position(|&key| key == page_no)
+            && position + 1 != self.order.len()
+        {
+            self.order.remove(position);
+            self.order.push_back(page_no);
         }
     }
 
@@ -244,7 +244,7 @@ impl FlagsStore {
                         let nibble =
                             flags[(write_start - start.get()) as usize + local].to_nibble();
                         let byte_index = index / 2;
-                        if index % 2 == 0 {
+                        if index.is_multiple_of(2) {
                             page[byte_index] = (page[byte_index] & 0xf0) | nibble;
                         } else {
                             page[byte_index] = (page[byte_index] & 0x0f) | (nibble << 4);
