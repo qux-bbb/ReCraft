@@ -115,6 +115,16 @@
 
 ### 修复
 
+- **gpui 预览的反编译视图也能查字符串的交叉引用了。** 光标停在含字符串字面量的行上按 `X`，以前
+  什么也不会发生：伪代码视图只认方向键、`/`、`V` 与 Tab，`X`/`Ctrl+J` 只在反汇编里有绑定。现在
+  按 IDA/egui 的规则解析当前行：字面量经反编译器的 `literals` 表换成数据地址（`"Unknown exception"`
+  → 它所在的 `.rdata`），`X` 列出对该字符串的引用，`Ctrl+J` 列出当前行自己的引用，双击直接跟到
+  字符串数据；没有字面量的行仍按该行地址查。交叉引用窗口画在反汇编上，所以从反编译页发起时会
+  同时抬起反汇编页。新增测试 `x_on_a_string_literal_raises_xrefs_to_its_data`、
+  `x_on_a_row_without_a_literal_asks_about_the_row`、`ctrl_j_raises_xrefs_from_the_row`、
+  `double_clicking_a_string_follows_its_data`，以及用 notepad 工程验证「行里的引号文本 → 数据
+  地址 → 该行的引用」整条链路的 `decompiled_string_rows_carry_the_literal_data_address`。
+
 - **gpui 预览的交叉引用窗口能用鼠标操作了。** `X` / `Ctrl+J` 打开的 `xrefs to …` / `xrefs from …`
   窗口以前只是画在反汇编上的一块浮层：行上没有任何鼠标处理，面板本身也没有 hitbox，点下去的事件
   径直落到下面的反汇编行——看上去窗口是亮的，点哪儿都是反汇编在换光标。现在窗口自己接管鼠标

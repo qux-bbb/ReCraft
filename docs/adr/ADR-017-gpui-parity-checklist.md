@@ -35,6 +35,7 @@
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
 | C7 | 数据定义（ApplyData/DataOp） | ✅ | ✅ 缺「标为字符串」 | 命令面板：标为代码 / 标为数据 / 未定义（`SetCodeData`）、定义为函数 / 取消函数（`DefineFunc` / `UndefineFunc`）；函数终点用启发式（下一个带标签的行，兜底最后一行 +0x10）。测试 `palette_marks_the_cursor_as_code_or_data`、`palette_defines_and_undefines_functions`。仍缺 egui 的「标为字符串」（依赖字符串项与端点测量） |
 | C8 | 结构体视图与新建 | ✅ | ✅ | 只读渲染 + 「新建结构体」表单（五槽位、添加字段、Enter 保存）；测试 `struct_rows_flatten_structs_and_fields`、`struct_draft_validates_and_builds_fields`；截图 `spike/gpui-structform.png` |
+| C9 | 反编译视图内查交叉引用（`X` / `Ctrl+J` / 双击字符串） | ✅ | ✅ | 光标行的字符串字面量经反编译器的 `literals` 表换成数据地址后查 `xrefs to …`；`Ctrl+J` 查该行自己的引用，双击跟到字符串数据；测试 `x_on_a_string_literal_raises_xrefs_to_its_data`、`ctrl_j_raises_xrefs_from_the_row`、`double_clicking_a_string_follows_its_data`；截图 `spike/gpui-pseudo-xref.png` |
 
 ### D. 视图选项
 
@@ -281,3 +282,22 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
 - 已知边界（gpui-kit 侧，与按键绑定无关）：程序化 `select_panel` 切换后，**标签栏高亮**仍
   停在上一个标签（内容与焦点已经切对）；手动点标签、或再触发一次用户输入后会恢复。已记入
   ADR-018 的后续项，不在 D5 里用“重建整个 dock 布局”的代价去绕过（那会重置用户分栏）。
+
+## 2026-12-13 补充（八）：反编译视图里的字符串交叉引用（C9）
+
+- 实机现象：在「反编译」页把光标放到含字符串的行上按 `X`，没有任何反应；egui 版同一操作会
+  打开 `xrefs to …`。原因是伪代码视图只绑了方向键、`/`、`V` 与 `Tab`，`X`/`Ctrl+J` 只在
+  反汇编的 `recraft-listing` 上下文里有绑定。
+- `PseudoView` 现在收下 `pseudocode_l2` 返回的 `literals`（引号文本 → 数据地址），并按 IDA/egui
+  的规则解析当前行：`X` 先找行内第一个字面量，按表换成数据地址后发 `Command::XrefsTo`；
+  找不到字面量就按该行地址查。`Ctrl+J` 发 `Command::XrefsFrom`，双击发 `Command::Follow`
+  （有字面量跟到字符串数据，否则跟到该行地址）。交叉引用窗口画在反汇编上，所以 workspace
+  打开窗口后同时把焦点请求指向「反汇编」页。
+- 解析**不**用行地址去比对 xref：伪代码行是语句地址，可以晚于真正 `lea` 字符串的指令
+  （notepad 的 `"Unknown exception"` 行是 `0x140002811`，加载它的 `lea` 在 `0x140002805`），
+  egui 里的地址比对只是兜底，这里直接用字面量文本查表更稳。
+- 验收：`x_on_a_string_literal_raises_xrefs_to_its_data`、`x_on_a_row_without_a_literal_asks_about_the_row`、
+  `ctrl_j_raises_xrefs_from_the_row`、`double_clicking_a_string_follows_its_data`、
+  `decompiled_string_rows_carry_the_literal_data_address`、`a_decompile_xref_command_fills_the_xref_window`；
+  实机 PostMessage 在 notepad 的 `sub_140002800` 字符串行按 `X`，输出面板记
+  `交叉引用 000000014002A7C0`，窗口列出 `0000000140002805 ↑ d`（截图 `spike/gpui-pseudo-xref.png`）。

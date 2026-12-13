@@ -40,6 +40,12 @@ pub enum Command {
     VarName(Address, i64, String),
     /// IDA's Tab from the pseudocode view: go back to the listing.
     FocusListing,
+    /// `X`: list the references to `addr` (a string's data or the cursor row).
+    XrefsTo(Address),
+    /// `Ctrl+J`: list the references the cursor row's instruction makes.
+    XrefsFrom(Address),
+    /// Double-click: follow `addr` in the listing.
+    Follow(Address),
 }
 
 gpui_kit::actions!(recraft_pseudo, [ToggleListing]);
@@ -82,6 +88,10 @@ impl Row {
 
 pub struct PseudoView {
     rows: std::sync::Arc<Vec<Row>>,
+    /// Quoted C literals of the current body, with the data address each one names
+    /// (`"Unknown exception"` → `.rdata`). `X` and double-click resolve a row's
+    /// literal through this table instead of guessing from the instruction address.
+    literals: Vec<(String, Address)>,
     title: String,
     pub cursor: usize,
     focus: gpui_kit::FocusHandle,
@@ -108,6 +118,7 @@ impl PseudoView {
     ) -> Self {
         Self {
             rows: std::sync::Arc::new(Vec::new()),
+            literals: Vec::new(),
             title: String::new(),
             cursor: 0,
             focus: cx.focus_handle(),
@@ -122,6 +133,7 @@ impl PseudoView {
     pub fn replace(
         &mut self,
         rows: std::sync::Arc<Vec<(u64, String)>>,
+        literals: Vec<(String, Address)>,
         title: String,
         cx: &mut Context<Self>,
     ) {
@@ -130,6 +142,7 @@ impl PseudoView {
                 .map(|(addr, text)| Row::new(*addr, text.clone()))
                 .collect(),
         );
+        self.literals = literals;
         self.title = title;
         self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
         self.scroll_to_cursor();
@@ -140,10 +153,27 @@ impl PseudoView {
         std::mem::take(&mut self.pending)
     }
 
+    /// Queue a command as if a key or double click raised it (workspace tests
+    /// cannot reach the private queue, and the real key path is covered above).
+    #[cfg(test)]
+    pub fn push_for_test(&mut self, command: Command) {
+        self.pending.push(command);
+    }
+
     pub fn cursor_row(&self) -> Option<(Address, String)> {
         self.rows
             .get(self.cursor)
             .map(|row| (Address(row.addr), row.text.to_string()))
+    }
+
+    /// Data address of the first quoted literal on `text`, if this body recorded it.
+    fn literal_address(&self, text: &str) -> Option<Address> {
+        let literal = first_string_literal(text)?;
+        let quoted = format!("\"{literal}\"");
+        self.literals
+            .iter()
+            .find(|(known, _)| *known == quoted)
+            .map(|(_, addr)| *addr)
     }
 
     /// Keep the current row inside the viewport; the list only scrolls when the
@@ -205,12 +235,23 @@ impl Render for PseudoView {
                     .font_family("Consolas")
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                         // Clicking a row puts the cursor there, the way IDA's
                         // listing does, and keeps the pane's key handlers bound.
                         window.focus(&row_focus, cx);
                         this.update(cx, |this, cx| {
                             this.move_cursor(ix);
+                            // A double click follows the item, like the listing:
+                            // a string literal opens its data, anything else the
+                            // row's own address.
+                            if event.click_count >= 2 {
+                                let target = this.rows.get(ix).map(|row| {
+                                    this.literal_address(&row.text).unwrap_or(Address(row.addr))
+                                });
+                                if let Some(target) = target {
+                                    this.pending.push(Command::Follow(target));
+                                }
+                            }
                             cx.notify();
                         });
                     });
@@ -308,6 +349,7 @@ impl Render for PseudoView {
                         return;
                     }
                     let rows = this.rows.len().saturating_sub(1);
+                    let command = event.keystroke.modifiers.control;
                     match event.keystroke.key.as_str() {
                         "down" => this.move_cursor(this.cursor + 1),
                         "up" => this.move_cursor(this.cursor.saturating_sub(1)),
@@ -317,12 +359,25 @@ impl Render for PseudoView {
                         "end" => this.move_cursor(rows),
                         "/" => this.open_prompt(PromptKind::Comment, String::new()),
                         "v" => {
-                            if let Some((_, text)) = this.cursor_row() {
-                                if let (Some(offset), Some(token)) =
+                            if let Some((_, text)) = this.cursor_row()
+                                && let (Some(offset), Some(token)) =
                                     (var_offset(&text), var_token(&text))
-                                {
-                                    this.open_prompt(PromptKind::Var(offset), token);
-                                }
+                            {
+                                this.open_prompt(PromptKind::Var(offset), token);
+                            }
+                        }
+                        // IDA's `X`: look up the string literal on this row first;
+                        // a row without one asks about its own instruction, the way
+                        // the listing's cursor does.
+                        "x" if !command => {
+                            if let Some((addr, text)) = this.cursor_row() {
+                                let target = this.literal_address(&text).unwrap_or(addr);
+                                this.pending.push(Command::XrefsTo(target));
+                            }
+                        }
+                        "j" if command => {
+                            if let Some((addr, _)) = this.cursor_row() {
+                                this.pending.push(Command::XrefsFrom(addr));
                             }
                         }
                         _ => return,
@@ -434,8 +489,15 @@ mod tests {
                         );
                         view.rows = std::sync::Arc::new(vec![
                             Row::new(0x140001000, "int main(int argc)".to_owned()),
-                            Row::new(0x140001008, "  var_30 = 0;".to_owned()),
+                            Row::new(0x140001004, "  var_30 = 0;".to_owned()),
+                            Row::new(
+                                0x140001008,
+                                "  return arg1->field_8 ? arg1->field_8 : \"Unknown exception\";"
+                                    .to_owned(),
+                            ),
                         ]);
+                        view.literals =
+                            vec![("\"Unknown exception\"".to_owned(), Address(0x140002000))];
                         view.title = "sub_140001000".to_owned();
                         view
                     })
@@ -523,7 +585,7 @@ mod tests {
         assert_eq!(
             commands,
             vec![Command::VarName(
-                Address(0x140001008),
+                Address(0x140001004),
                 0x30,
                 "count".to_owned()
             )]
@@ -590,7 +652,83 @@ mod tests {
         .unwrap();
         // Stepping past the end clamps to the last row instead of panicking.
         cx.update(|cx| view.update(cx, |view, _| view.move_cursor(999)));
-        assert_eq!(cx.update(|cx| view.read(cx).cursor), 1);
+        assert_eq!(cx.update(|cx| view.read(cx).cursor), 2);
+    }
+
+    #[gpui_kit::test]
+    fn x_on_a_string_literal_raises_xrefs_to_its_data(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.press("x", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::XrefsTo(Address(0x140002000))]);
+    }
+
+    #[gpui_kit::test]
+    fn x_on_a_row_without_a_literal_asks_about_the_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("x", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::XrefsTo(Address(0x140001000))]);
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_j_raises_xrefs_from_the_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("down", cx);
+            window.press("down", cx);
+            window.press("ctrl-j", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::XrefsFrom(Address(0x140001008))]);
+    }
+
+    #[gpui_kit::test]
+    fn double_clicking_a_string_follows_its_data(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(("pseudo-row", 2usize), cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::Follow(Address(0x140002000))]);
+    }
+
+    #[test]
+    fn first_string_literal_keeps_escaped_quotes() {
+        assert_eq!(
+            super::first_string_literal("  return \"ReCraft analysis corpus\";"),
+            Some("ReCraft analysis corpus")
+        );
+        assert_eq!(
+            super::first_string_literal("  puts(\"a\\\"b\");"),
+            Some("a\\\"b")
+        );
+        assert_eq!(super::first_string_literal("  var_30 = 0;"), None);
+        assert_eq!(super::first_string_literal("  \"open"), None);
     }
 
     #[test]
@@ -647,6 +785,31 @@ pub fn var_offset(text: &str) -> Option<i64> {
         return None;
     }
     i64::from_str_radix(&digits, 16).ok()
+}
+
+/// Inner text of the first C string literal in `text`, without its quotes.
+///
+/// Escaped quotes (`\"`) stay part of the literal, so the slice still matches the
+/// quoted text the decompiler recorded for that string.
+pub fn first_string_literal(text: &str) -> Option<&str> {
+    let mut open: Option<usize> = None;
+    let mut escaped = false;
+    for (byte, ch) in text.char_indices() {
+        let Some(start) = open else {
+            if ch == '"' {
+                open = Some(byte + 1);
+            }
+            continue;
+        };
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(&text[start..byte]);
+        }
+    }
+    None
 }
 
 /// The `var_XX` token starting at the first match, if any.

@@ -284,6 +284,18 @@ impl McpState {
     }
 }
 
+/// Pseudo-C body of one function: `(address, line)` rows, the quoted literal each
+/// string row names, and the pane title.
+type PseudoBody = (Vec<(u64, String)>, Vec<(String, Address)>, String);
+
+/// Cached per-anchor analysis: the pseudo body (rows, literal table, title) and the CFG.
+type AnalysisCacheEntry = (
+    Rows,
+    Vec<(String, Address)>,
+    String,
+    Arc<crate::graph::GraphData>,
+);
+
 pub struct Workspace {
     pub disasm: Entity<DisasmView>,
     pub functions: Rows,
@@ -311,7 +323,7 @@ pub struct Workspace {
     /// Pseudo-C of the function that owns the current listing anchor.
     /// Pseudo-C and CFG per address: jumping back to a function is common, and the
     /// decompiler is the expensive part of a jump (7–17 ms in debug).
-    analysis_cache: std::collections::HashMap<u64, (Rows, String, Arc<crate::graph::GraphData>)>,
+    analysis_cache: std::collections::HashMap<u64, AnalysisCacheEntry>,
     pub pseudo: Rows,
     pub pseudo_title: String,
     /// Pseudo-C pane (cursor + `/` trailing comment).
@@ -684,7 +696,8 @@ impl Workspace {
         workspace.next_start = next;
         workspace.anchor = start;
         workspace.hex = Arc::new(hex_rows(&session, start));
-        let (pseudo, pseudo_title) = pseudo_for(&mut session, start, workspace.lang);
+        let (pseudo, pseudo_literals, pseudo_title) =
+            pseudo_for(&mut session, start, workspace.lang);
         workspace.pseudo = Arc::new(pseudo);
         workspace.pseudo_title = pseudo_title;
         workspace.graph = graph_for(&mut session, start, workspace.lang);
@@ -703,6 +716,7 @@ impl Workspace {
         sync_pseudo(
             &workspace.pseudo_view,
             workspace.pseudo.clone(),
+            pseudo_literals,
             workspace.pseudo_title.clone(),
             cx,
         );
@@ -1135,6 +1149,31 @@ impl Workspace {
                     );
                 }
                 crate::pseudo::Command::FocusListing => {
+                    self.focus_request = Some(crate::panes::Pane::View);
+                    cx.notify();
+                }
+                crate::pseudo::Command::XrefsTo(addr) => {
+                    self.push_log(
+                        format!("交叉引用 {:016X}", addr.0),
+                        format!("Cross references {:016X}", addr.0),
+                    );
+                    self.show_xrefs(addr, true, cx);
+                    // The xref window is an overlay of the listing, so asking from
+                    // the decompile pane must raise the listing as well.
+                    self.focus_request = Some(crate::panes::Pane::View);
+                    cx.notify();
+                }
+                crate::pseudo::Command::XrefsFrom(addr) => {
+                    self.push_log(
+                        format!("引用出去 {:016X}", addr.0),
+                        format!("References out {:016X}", addr.0),
+                    );
+                    self.show_xrefs(addr, false, cx);
+                    self.focus_request = Some(crate::panes::Pane::View);
+                    cx.notify();
+                }
+                crate::pseudo::Command::Follow(addr) => {
+                    self.jump_to(addr, cx);
                     self.focus_request = Some(crate::panes::Pane::View);
                     cx.notify();
                 }
@@ -1964,12 +2003,13 @@ impl Workspace {
         };
         let (items, next) = load_page(&self.strings_hint, session, anchor);
         self.next_start = next;
-        let (pseudo, pseudo_title) = pseudo_for(session, anchor, self.lang);
+        let (pseudo, pseudo_literals, pseudo_title) = pseudo_for(session, anchor, self.lang);
         self.pseudo = Arc::new(pseudo);
         self.pseudo_title = pseudo_title;
         sync_pseudo(
             &self.pseudo_view,
             self.pseudo.clone(),
+            pseudo_literals,
             self.pseudo_title.clone(),
             cx,
         );
@@ -2084,12 +2124,12 @@ impl Workspace {
         // Decompiling and building the CFG cost 7–17 ms and 0.4–1 ms; visiting the same
         // function again (going back in the list) should not pay for them twice.
         let cached = self.analysis_cache.get(&addr.0).cloned();
-        let (pseudo, pseudo_title, graph) = match cached {
+        let (pseudo, pseudo_literals, pseudo_title, graph) = match cached {
             Some(entry) => entry,
             None => {
-                let (pseudo, pseudo_title) = pseudo_for(session, addr, self.lang);
+                let (pseudo, pseudo_literals, pseudo_title) = pseudo_for(session, addr, self.lang);
                 let graph = graph_for(session, addr, self.lang);
-                let entry = (Arc::new(pseudo), pseudo_title, graph);
+                let entry = (Arc::new(pseudo), pseudo_literals, pseudo_title, graph);
                 if self.analysis_cache.len() >= 32 {
                     self.analysis_cache.clear();
                 }
@@ -2102,6 +2142,7 @@ impl Workspace {
         sync_pseudo(
             &self.pseudo_view,
             self.pseudo.clone(),
+            pseudo_literals,
             self.pseudo_title.clone(),
             cx,
         );
@@ -2169,7 +2210,7 @@ fn step_history(history: &mut [Address], ix: &mut usize, forward: bool) -> Optio
 ///
 /// `pseudocode_l2` falls back to the raw listing when the function is not in
 /// the analysed set, so this always yields something to show.
-fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> (Vec<(u64, String)>, String) {
+fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
     let function_start = session
         .functions()
         .ok()
@@ -2186,9 +2227,11 @@ fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> (Vec<(u64, Stri
                 .iter()
                 .map(|line| (line.addr.0, line.text.clone()))
                 .collect(),
+            code.literals,
             format!("sub_{:X}", function_start.0),
         ),
         Err(error) => (
+            Vec::new(),
             Vec::new(),
             pick_owned(
                 lang,
@@ -2654,6 +2697,73 @@ mod tests {
         );
     }
 
+    /// The decompiler's literal table is what makes `X` on a string work: the row
+    /// renders the quoted text, and the table says which data address it names.
+    /// Uses the local notepad fixture, so CI (without it) simply returns.
+    #[test]
+    fn decompiled_string_rows_carry_the_literal_data_address() {
+        let path = std::path::Path::new("../../.tmp/notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        let mut session = Session::open(path).expect("open project");
+        let start = Address::new(0x140002800);
+        let (rows, literals, _title) = pseudo_for(&mut session, start, Lang::Zh);
+        let (row_addr, row_text) = rows
+            .iter()
+            .find(|(_, text)| text.contains("Unknown exception"))
+            .expect("the string row is in the body");
+        let literal = crate::pseudo::first_string_literal(row_text).expect("quoted literal");
+        let quoted = format!("\"{literal}\"");
+        let data = literals
+            .iter()
+            .find(|(known, _)| *known == quoted)
+            .map(|(_, addr)| *addr)
+            .unwrap_or_else(|| panic!("no data address for {quoted:?} in {literals:?}"));
+        // The string's reference really is inside this statement. The row address
+        // is the statement's address, which can sit after the `lea` that loads the
+        // literal (0x140002811 here vs 0x140002805), so the lookup deliberately
+        // matches the quoted text instead of asking for xrefs at the row address.
+        let xrefs = session.xrefs_to(data).expect("xrefs");
+        assert!(
+            xrefs.iter().any(|xref| xref.from.0 <= *row_addr),
+            "the literal's data should be referenced by the row's statement: {xrefs:?}"
+        );
+    }
+
+    /// `X` raised from the decompile pane must reach the workspace and open the
+    /// xref window, not just sit in the pane's command queue.
+    #[gpui_kit::test]
+    fn a_decompile_xref_command_fills_the_xref_window(cx: &mut TestAppContext) {
+        let path = std::path::Path::new("../../.tmp/notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(path, cx)));
+        let data = Address::new(0x14002a7c0);
+        let (count, title, focus) = cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.pseudo_view.update(cx, |view, _| {
+                    view.push_for_test(crate::pseudo::Command::XrefsTo(data));
+                });
+                workspace.handle_commands(cx);
+                (
+                    workspace.xrefs.len(),
+                    workspace.xrefs_title.clone(),
+                    workspace.focus_request,
+                )
+            })
+        });
+        assert_eq!(count, 1, "the string is referenced once in notepad");
+        assert!(title.contains("14002A7C0"), "title names the data: {title}");
+        assert_eq!(
+            focus,
+            Some(crate::panes::Pane::View),
+            "the xref overlay lives in the listing pane"
+        );
+    }
+
     /// End-to-end undo against a local project; ignored because CI has no fixture.
     #[test]
     #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
@@ -2895,10 +3005,11 @@ mod tests {
 fn sync_pseudo(
     view: &Entity<crate::pseudo::PseudoView>,
     rows: Arc<Vec<(u64, String)>>,
+    literals: Vec<(String, Address)>,
     title: String,
     cx: &mut Context<Workspace>,
 ) {
-    view.update(cx, |view, cx| view.replace(rows, title, cx));
+    view.update(cx, |view, cx| view.replace(rows, literals, title, cx));
 }
 
 /// The AI worker: owns its own `Session` and the running conversation history.
