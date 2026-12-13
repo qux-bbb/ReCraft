@@ -55,6 +55,7 @@
 | E3 | 打开 / 关闭工程 | ✅ | ✅ | `Shell::load_project` 换掉 Workspace 实体、重新注册面板构造器、重建 pane 与默认布局；「打开工程…」走 `App::prompt_for_paths` 的原生选择器（oneshot 在 `cx.spawn` 里 await 后调 `load_project`），「关闭工程」回示例工作区。截图 `spike/gpui-open.png` 可见三个按钮。关闭路径有整窗测试 `closing_the_project_falls_back_to_the_demo_workspace`；打开路径的文件选择器未自动化 |
 | E4 | 拖放打开工程 / 二进制 | ✅ | ✅ | gpui 根元素接 `ExternalPaths`：`on_drag_move` 画「松开以打开…」遮罩、`on_file_drop_exit` 撤掉、`on_drop` 把第一个路径交给 `Shell::import_source`（`.rcraft` 直接打开，其余先导入到同目录同名 `.rcraft`，已存在则直接打开，与选择器同一条分流）；测试 `dropping_a_project_opens_it_and_shows_the_hint` 模拟 `FileDropEvent::Entered/Submit`，断言遮罩出现、工程打开、落点后遮罩消失 |
 | E5 | 重新分析（选项菜单，带取消） | ✅ | ✅ | 「选项」菜单末尾一项在空闲时是「重新分析」、运行中变成「取消分析」；任务在后台线程用第二个连接跑 `analyze_with_options` + `persist` + `apply_builtin`，状态栏显示「分析中… N.Ns」并在完成时刷新函数/名称/字符串/结构体/导航条/图；运行期间 shell 请求动画帧，结果无需等下一次输入；测试 `reanalysis_refreshes_the_function_list`、`analysis_without_a_project_asks_to_open_one` |
+| E6 | 字符串编辑 / 隐藏 / 隐藏表头 | ✅ | ✅ | 行右键菜单「编辑 / 隐藏（文本覆盖后可恢复）」，编辑条预填原文、`Enter` 走 `Command::SetString` 写回、`Esc` 取消；页脚「☑ 隐藏表头」默认开启（HEADER 段是编译器元数据）；`read_strings` 合并 `string_override`（文本覆盖替换解码结果，隐藏行由 `Session::strings` 过滤）；测试 `editing_a_string_writes_it_back`、`hiding_a_string_removes_the_row_and_undo_brings_it_back`（均 `#[ignore]`，本地夹具）、`string_edit_bar_prefills_and_escape_cancels`、`strings_hide_header_toggle_filters_metadata_rows` |
 
 ### F. AI 与 MCP
 
@@ -196,3 +197,18 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
 - 验收：`reanalysis_refreshes_the_function_list`（真实临时工程，轮询到完成并断言函数表与日志）、
   `analysis_without_a_project_asks_to_open_one`（无工程只写提示，不启线程）；
   全套 `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml`：85 passed / 6 ignored。
+
+## 2026-12-13 补充（三）：字符串编辑与隐藏表头（E6）
+
+- 行右键菜单（gpui-component 的 `ContextMenuExt`）提供「编辑 / 隐藏」，文本覆盖存在时多一项
+  「恢复」；编辑条在字符串面板内，预填 `string_at` 的当前文本，`Enter` 执行
+  `Command::SetString`（空文本 = 清除覆盖），`Esc` 取消。隐藏沿用同一命令的 `hidden: true`：
+  `Session::strings` 会把它过滤掉，`Ctrl+Z` 可撤销恢复。
+- `read_strings` 现在合并 `string_overrides`：文本覆盖替换解码结果，`overridden` 只在确有文本覆盖时
+  为真（与 egui 的 `StringRow` 一致），所以「恢复」不会出现在只是隐藏的行上。
+- 页脚新增「隐藏表头」开关（默认开），与 egui 的 `strings_hide_header` 默认值一致；HEADER 段行不再
+  默认占列表。注意 egui 把该开关存在会话里、不持久化，这里同样不写盘。
+- 验收：`string_edit_bar_prefills_and_escape_cancels`、`strings_hide_header_toggle_filters_metadata_rows`
+  （UI）；`editing_a_string_writes_it_back`、`hiding_a_string_removes_the_row_and_undo_brings_it_back`
+  （`#[ignore]`，复制 `.tmp/w3-notepad.rcraft` 到临时目录后真写回/撤销，避免污染夹具）。
+  全套 87 passed / 8 ignored。

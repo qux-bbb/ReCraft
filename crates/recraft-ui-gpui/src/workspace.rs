@@ -39,6 +39,8 @@ pub struct StringRow {
     /// Encoding: see `recraft_analysis`'s `STRING_ENC_*`; UTF-16LE prints `C16`.
     pub enc: i64,
     pub text: String,
+    /// The user hid or replaced this string (`string_override`), so "恢复" applies.
+    pub overridden: bool,
 }
 
 impl StringRow {
@@ -59,6 +61,13 @@ impl StringRow {
             "C"
         }
     }
+}
+
+/// The Strings pane's inline edit bar: which address, and the text being typed.
+#[derive(Clone, Debug)]
+pub struct StringEditDraft {
+    pub addr: u64,
+    pub text: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -292,6 +301,12 @@ pub struct Workspace {
     /// Address of the selected Strings row, the way egui keys `list_sel`: by
     /// address, so filtering and rebuilding keep the selection on the same item.
     pub strings_selected: Option<u64>,
+    /// `Strings → 隐藏表头`: HEADER-segment literals are compiler metadata, not data.
+    pub strings_hide_header: bool,
+    /// Open "edit string" bar: address and the text being typed.
+    pub string_edit: Option<StringEditDraft>,
+    /// Focus handle for that bar (the pane tracks it while the draft is open).
+    pub string_edit_focus: gpui_kit::FocusHandle,
     pub segments: Rows,
     /// Pseudo-C of the function that owns the current listing anchor.
     /// Pseudo-C and CFG per address: jumping back to a function is common, and the
@@ -494,6 +509,9 @@ impl Workspace {
             names: Arc::new(Vec::new()),
             strings_rows: Arc::new(Vec::new()),
             strings_selected: None,
+            strings_hide_header: true,
+            string_edit: None,
+            string_edit_focus: cx.focus_handle(),
             segments: Arc::new(Vec::new()),
             analysis_cache: std::collections::HashMap::new(),
             pseudo: Arc::new(Vec::new()),
@@ -1618,6 +1636,110 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Open the Strings pane's edit bar, pre-filled with the row's decoded text.
+    pub fn open_string_edit(&mut self, addr: u64, text: String, cx: &mut Context<Self>) {
+        self.string_edit = Some(StringEditDraft { addr, text });
+        cx.notify();
+    }
+
+    /// Close the edit bar without writing.
+    pub fn cancel_string_edit(&mut self, cx: &mut Context<Self>) {
+        if self.string_edit.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Write the edit bar back through `SetString` (empty text clears the override).
+    pub fn commit_string_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.string_edit.take() else {
+            return;
+        };
+        let text = (!draft.text.is_empty()).then_some(draft.text);
+        let result = match self.session.as_mut() {
+            Some(session) => session.execute(recraft_core::Command::SetString {
+                addr: recraft_common::Address(draft.addr),
+                text,
+                hidden: false,
+            }),
+            None => return,
+        };
+        match result {
+            Ok(_) => {
+                self.push_log(
+                    format!("字符串已更新：{:016X}", draft.addr),
+                    format!("String updated: {:016X}", draft.addr),
+                );
+                self.refresh_after_string_change(cx);
+            }
+            Err(error) => {
+                self.push_log(
+                    format!("字符串更新失败：{error}"),
+                    format!("String update failed: {error}"),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// Hide a string (IDA's `Delete`) or restore the original text (`恢复`).
+    pub fn set_string_hidden(&mut self, addr: u64, hidden: bool, cx: &mut Context<Self>) {
+        let result = match self.session.as_mut() {
+            Some(session) => {
+                let text = if hidden {
+                    None
+                } else {
+                    session
+                        .string_override_at(recraft_common::Address(addr))
+                        .ok()
+                        .flatten()
+                        .and_then(|edit| edit.text)
+                };
+                session.execute(recraft_core::Command::SetString {
+                    addr: recraft_common::Address(addr),
+                    text,
+                    hidden,
+                })
+            }
+            None => return,
+        };
+        match result {
+            Ok(_) => {
+                self.push_log(
+                    if hidden {
+                        format!("已隐藏字符串：{:016X}", addr)
+                    } else {
+                        format!("已恢复字符串：{:016X}", addr)
+                    },
+                    if hidden {
+                        format!("String hidden: {:016X}", addr)
+                    } else {
+                        format!("String restored: {:016X}", addr)
+                    },
+                );
+                self.refresh_after_string_change(cx);
+            }
+            Err(error) => {
+                self.push_log(
+                    format!("字符串写回失败：{error}"),
+                    format!("String write failed: {error}"),
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    /// Re-read the string rows and everything that shows literals (listing, pseudo-C).
+    fn refresh_after_string_change(&mut self, cx: &mut Context<Self>) {
+        let rows = match self.session.as_ref() {
+            Some(session) => read_strings(session),
+            None => Vec::new(),
+        };
+        self.set_string_rows(rows);
+        self.analysis_cache.clear();
+        self.refresh_after_edit(cx);
+        cx.notify();
+    }
+
     /// Undo the last session edit (`Ctrl+Z`), then refresh everything.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         let changed = match self.session.as_mut() {
@@ -1662,6 +1784,13 @@ impl Workspace {
 
     /// Re-read the name tables, then the anchor window (after an edit).
     fn refresh_after_edit(&mut self, cx: &mut Context<Self>) {
+        // String overrides are user data too: an undo of `SetString` must repaint the
+        // Strings pane, not just the listing.
+        let rows = match self.session.as_ref() {
+            Some(session) => read_strings(session),
+            None => Vec::new(),
+        };
+        self.set_string_rows(rows);
         if let Some(session) = self.session.as_mut() {
             self.functions = Arc::new(function_rows(session));
             self.names = Arc::new(
@@ -1972,9 +2101,20 @@ fn load_page(
 /// the segment each address sits in.
 fn read_strings(session: &Session) -> Vec<StringRow> {
     let rows: Vec<StringEntry> = session.strings().unwrap_or_default();
+    // User edits live beside the derived table: a text override replaces the decoded
+    // bytes, and hidden rows are already filtered out by `Session::strings`.
+    let overrides: std::collections::HashMap<u64, recraft_core::StringOverride> = session
+        .string_overrides()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(addr, entry)| (addr.get(), entry))
+        .collect();
     rows.into_iter()
         .filter_map(|entry| {
-            let text = session.string_at(entry.addr).ok().flatten()?;
+            let edit = overrides.get(&entry.addr.0);
+            let text = edit
+                .and_then(|edit| edit.text.clone())
+                .or_else(|| session.string_at(entry.addr).ok().flatten())?;
             Some(StringRow {
                 addr: entry.addr.0,
                 segment: session
@@ -1984,6 +2124,7 @@ fn read_strings(session: &Session) -> Vec<StringRow> {
                 len: entry.len,
                 enc: entry.enc,
                 text,
+                overridden: edit.is_some_and(|edit| edit.text.is_some()),
             })
         })
         .collect()
@@ -2043,6 +2184,26 @@ fn graph_for(session: &mut Session, at: Address, lang: Lang) -> Arc<crate::graph
 mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
+
+    /// The notepad fixture is shared by many ignored tests: edit a copy so a failed
+    /// test cannot leave a probe string in it.
+    fn copy_notepad_fixture() -> Option<std::path::PathBuf> {
+        let source = std::path::Path::new("../../.tmp/w3-notepad.rcraft");
+        if !source.exists() {
+            return None;
+        }
+        let target = std::env::temp_dir().join(format!(
+            "recraft-strings-{}-{}.rcraft",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_file(&target);
+        std::fs::copy(source, &target).ok()?;
+        Some(target)
+    }
 
     /// The reported bug: part of the window kept its Chinese after switching to
     /// English. The status lines are shown, not logged, so they follow the switch.
@@ -2197,6 +2358,90 @@ mod tests {
             "completion is logged: {log:?}"
         );
         let _ = std::fs::remove_file(&project);
+    }
+
+    /// Editing a literal goes through `SetString`; undo restores it (local project only).
+    #[gpui_kit::test]
+    #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
+    fn editing_a_string_writes_it_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let Some(path) = copy_notepad_fixture() else {
+            return;
+        };
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&path, cx)));
+        let (addr, before) = cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            let row = workspace
+                .strings_rows
+                .first()
+                .expect("the project has strings");
+            (row.addr, row.text.clone())
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.open_string_edit(addr, "recraft_probe".to_owned(), cx);
+            workspace.commit_string_edit(cx);
+        });
+        let edited = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .strings_rows
+                .iter()
+                .find(|row| row.addr == addr)
+                .map(|row| row.text.clone())
+        });
+        assert_eq!(
+            edited.as_deref(),
+            Some("recraft_probe"),
+            "the row re-reads the edit"
+        );
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        let restored = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .strings_rows
+                .iter()
+                .find(|row| row.addr == addr)
+                .map(|row| row.text.clone())
+        });
+        assert_eq!(restored, Some(before), "undo restores the original text");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Hiding removes the row from the list; undo brings it back (local project only).
+    #[gpui_kit::test]
+    #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
+    fn hiding_a_string_removes_the_row_and_undo_brings_it_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let Some(path) = copy_notepad_fixture() else {
+            return;
+        };
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&path, cx)));
+        let (addr, before) = cx.update(|cx| {
+            let row = &workspace.read(cx).strings_rows[0];
+            (row.addr, row.text.clone())
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_string_hidden(addr, true, cx)
+        });
+        let hidden = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .strings_rows
+                .iter()
+                .any(|row| row.addr == addr)
+        });
+        assert!(!hidden, "a hidden string leaves the list");
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        let restored = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .strings_rows
+                .iter()
+                .find(|row| row.addr == addr)
+                .map(|row| row.text.clone())
+        });
+        assert_eq!(restored, Some(before), "undo restores the hidden row");
+        let _ = std::fs::remove_file(&path);
     }
 
     /// End-to-end undo against a local project; ignored because CI has no fixture.

@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -17,7 +18,7 @@ use gpui_kit::{
     IntoElement, MouseButton, Render, TestSupportExt, Window, div, px, rgb, uniform_list,
 };
 
-use crate::workspace::{StringRow, Workspace};
+use crate::workspace::{StringEditDraft, StringRow, Workspace};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
@@ -278,6 +279,101 @@ impl PaneView {
             .into_any_element()
     }
 
+    /// Inline editor for one string: `Enter` writes it back, `Esc` closes it.
+    fn string_edit_bar(&self, draft: &StringEditDraft, focus: FocusHandle) -> AnyElement {
+        let lang = lang_of(&self.lang_cell);
+        let ws = self.workspace.clone();
+        let text = draft.text.clone();
+        let addr = draft.addr;
+        div()
+            .id("string-edit-bar")
+            .test_support()
+            .track_focus(&focus)
+            .h(px(24.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(rgb(crate::theme::surface_1()))
+            .border_b_1()
+            .border_color(rgb(crate::theme::border_strong()))
+            .text_size(px(11.5))
+            .text_color(rgb(crate::theme::text()))
+            .cursor_text()
+            .on_mouse_down(MouseButton::Left, {
+                let focus = focus.clone();
+                move |_event, window, cx| window.focus(&focus, cx)
+            })
+            .on_key_down(
+                move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut App| {
+                    let mut text = ws
+                        .read(cx)
+                        .string_edit
+                        .as_ref()
+                        .map(|draft| draft.text.clone())
+                        .unwrap_or_default();
+                    match event.keystroke.key.as_str() {
+                        "escape" => ws.update(cx, |workspace, cx| {
+                            workspace.cancel_string_edit(cx);
+                        }),
+                        "enter" => ws.update(cx, |workspace, cx| {
+                            workspace.commit_string_edit(cx);
+                        }),
+                        "backspace" => {
+                            text.pop();
+                            ws.update(cx, |workspace, cx| {
+                                if let Some(draft) = workspace.string_edit.as_mut() {
+                                    draft.text = text;
+                                }
+                                cx.notify();
+                            });
+                        }
+                        _ => {
+                            let typed = event
+                                .keystroke
+                                .key_char
+                                .clone()
+                                .unwrap_or_else(|| event.keystroke.key.clone());
+                            if typed.chars().count() == 1 {
+                                text.push_str(&typed);
+                                ws.update(cx, |workspace, cx| {
+                                    if let Some(draft) = workspace.string_edit.as_mut() {
+                                        draft.text = text;
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        }
+                    }
+                },
+            )
+            .child(crate::i18n::pick_owned(
+                lang,
+                format!("编辑字符串 {addr:016X}"),
+                format!("Edit string {addr:016X}"),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .font_family("Consolas")
+                    .text_size(px(12.0))
+                    .child(format!("{text}|")),
+            )
+            .child(
+                div()
+                    .text_color(rgb(crate::theme::muted()))
+                    .child(crate::i18n::pick(
+                        lang,
+                        "Enter 保存 · Esc 取消",
+                        "Enter saves · Esc cancels",
+                    )),
+            )
+            .into_any_element()
+    }
+
     /// IDA's Strings window (egui's `strings_list`): filter bar, a column header,
     /// the rows, and the minimum-length controls with `行 N / 总数`.
     ///
@@ -290,17 +386,24 @@ impl PaneView {
         selected: Option<u64>,
         min_len: usize,
         filter: String,
+        hide_header: bool,
+        edit: Option<(StringEditDraft, FocusHandle)>,
     ) -> AnyElement {
         let lang = lang_of(&self.lang_cell);
+        // The draft and its focus handle travel together; keep the pane's own handle
+        // for the row menu when no edit bar is open.
+        let (edit_draft, edit_focus) = match edit {
+            Some((draft, focus)) => (Some(draft), focus),
+            None => (None, self.focus.clone()),
+        };
         let mut visible: Vec<usize> = Vec::with_capacity(rows.len());
-        if filter.is_empty() {
-            visible.extend(0..rows.len());
-        } else {
-            let needle = filter.to_lowercase();
-            for (index, row) in rows.iter().enumerate() {
-                if row.text.to_lowercase().contains(&needle) {
-                    visible.push(index);
-                }
+        let needle = filter.to_lowercase();
+        for (index, row) in rows.iter().enumerate() {
+            if hide_header && row.segment.eq_ignore_ascii_case("HEADER") {
+                continue;
+            }
+            if needle.is_empty() || row.text.to_lowercase().contains(&needle) {
+                visible.push(index);
             }
         }
         let visible = Arc::new(visible);
@@ -311,6 +414,9 @@ impl PaneView {
             rows.len(),
             &filter,
         );
+        let edit_bar = edit_draft
+            .as_ref()
+            .map(|draft| self.string_edit_bar(draft, edit_focus.clone()));
         if rows.is_empty() {
             return div()
                 .size_full()
@@ -318,6 +424,7 @@ impl PaneView {
                 .flex()
                 .flex_col()
                 .child(bar)
+                .children(edit_bar)
                 .child(
                     div()
                         .p_4()
@@ -401,6 +508,10 @@ impl PaneView {
                                 let row = &list_rows[list_visible[slot]];
                                 let addr = row.addr;
                                 let ws = ws.clone();
+                                let menu_ws = ws.clone();
+                                let edit_text = row.text.clone();
+                                let overridden = row.overridden;
+                                let menu_focus = edit_focus.clone();
                                 out.push(
                                     div()
                                         .id(("string-row", slot))
@@ -439,6 +550,55 @@ impl PaneView {
                                                 });
                                             },
                                         )
+                                        // Right-click mirrors egui's row menu: edit, hide,
+                                        // and restore when the row carries an override.
+                                        .context_menu(move |menu, _window, _cx| {
+                                            let edit = {
+                                                let ws = menu_ws.clone();
+                                                let text = edit_text.clone();
+                                                let focus = menu_focus.clone();
+                                                PopupMenuItem::new(crate::i18n::pick(
+                                                    lang, "编辑", "Edit",
+                                                ))
+                                                .on_click(move |_event, window, cx| {
+                                                    ws.update(cx, |workspace, cx| {
+                                                        workspace.open_string_edit(
+                                                            addr,
+                                                            text.clone(),
+                                                            cx,
+                                                        );
+                                                    });
+                                                    window.focus(&focus, cx);
+                                                })
+                                            };
+                                            let hide = {
+                                                let ws = menu_ws.clone();
+                                                PopupMenuItem::new(crate::i18n::pick(
+                                                    lang, "隐藏", "Hide",
+                                                ))
+                                                .on_click(move |_event, _window, cx| {
+                                                    ws.update(cx, |workspace, cx| {
+                                                        workspace.set_string_hidden(addr, true, cx);
+                                                    });
+                                                })
+                                            };
+                                            let mut menu = menu.item(edit);
+                                            if overridden {
+                                                let ws = menu_ws.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(crate::i18n::pick(
+                                                        lang, "恢复", "Restore",
+                                                    ))
+                                                    .on_click(move |_event, _window, cx| {
+                                                        ws.update(cx, |workspace, cx| {
+                                                            workspace
+                                                                .set_string_hidden(addr, false, cx);
+                                                        });
+                                                    }),
+                                                );
+                                            }
+                                            menu.item(hide)
+                                        })
                                         .child(
                                             div()
                                                 .id(("string-addr", slot))
@@ -496,6 +656,7 @@ impl PaneView {
         let up = self.workspace.clone();
         let down = self.workspace.clone();
         let rebuild = self.workspace.clone();
+        let header_toggle = self.workspace.clone();
         let footer = div()
             .h(px(24.0))
             .px_2()
@@ -556,6 +717,32 @@ impl PaneView {
                             workspace.rebuild_strings(min, cx);
                         });
                     }),
+            )
+            .child(
+                div()
+                    .id("strings-hide-header")
+                    .test_support()
+                    .cursor_pointer()
+                    .px_1()
+                    .child(crate::i18n::pick(
+                        lang,
+                        if hide_header {
+                            "☑ 隐藏表头"
+                        } else {
+                            "☐ 隐藏表头"
+                        },
+                        if hide_header {
+                            "☑ Hide header"
+                        } else {
+                            "☐ Hide header"
+                        },
+                    ))
+                    .on_click(move |_e, _w, cx: &mut App| {
+                        header_toggle.update(cx, |workspace, cx| {
+                            workspace.strings_hide_header = !workspace.strings_hide_header;
+                            cx.notify();
+                        });
+                    }),
             );
 
         div()
@@ -564,6 +751,7 @@ impl PaneView {
             .flex()
             .flex_col()
             .child(bar)
+            .children(edit_bar)
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
             .child(footer)
@@ -626,6 +814,11 @@ impl Render for PaneView {
                 workspace.strings_selected,
                 workspace.strings_min_len,
                 workspace.filter_of("pane_strings").to_owned(),
+                workspace.strings_hide_header,
+                workspace
+                    .string_edit
+                    .clone()
+                    .map(|draft| (draft, workspace.string_edit_focus.clone())),
             ),
             Pane::Structs => {
                 if let Some(draft) = workspace.struct_draft.clone() {
@@ -2155,6 +2348,7 @@ mod tests {
                 len: 0x14,
                 enc: 0,
                 text: "hello".to_owned(),
+                overridden: false,
             },
             StringRow {
                 addr: 0x1_4000_2020,
@@ -2162,6 +2356,7 @@ mod tests {
                 len: 0x2C,
                 enc: recraft_analysis::STRING_ENC_UTF16LE,
                 text: "%s(%d)".to_owned(),
+                overridden: false,
             },
         ])
     }
@@ -2217,6 +2412,9 @@ mod tests {
         cx.update(|cx| {
             workspace.update(cx, |workspace, _| {
                 workspace.strings_rows = rows.clone();
+                // This test covers columns and clicks, including the HEADER row; the
+                // default filter (`隐藏表头`) has its own test below.
+                workspace.strings_hide_header = false;
             })
         });
         let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
@@ -2266,6 +2464,61 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// `隐藏表头` is on by default; the footer toggle brings HEADER rows back.
+    #[gpui_kit::test]
+    fn strings_hide_header_toggle_filters_metadata_rows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let rows = sample_strings();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.strings_rows = rows.clone();
+            })
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find(("string-row", 0usize)).is_some());
+            assert!(
+                window.try_find(("string-row", 1usize)).is_none(),
+                "HEADER rows are hidden by default"
+            );
+            window.click("strings-hide-header", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find(("string-row", 1usize)).is_some(),
+                "the toggle shows the HEADER row"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The edit bar is pre-filled from the row; `Esc` closes it without touching the table.
+    #[gpui_kit::test]
+    fn string_edit_bar_prefills_and_escape_cancels(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.strings_rows = sample_strings();
+                workspace.open_string_edit(0x1_4000_2000, "hello".to_owned(), cx);
+            })
+        });
+        let focus = cx.update(|cx| workspace.read(cx).string_edit_focus.clone());
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            assert!(window.try_find("string-edit-bar").is_some());
+            window.press("escape", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.update(|cx| workspace.read(cx).string_edit.is_none()),
+            "Esc closes the bar"
+        );
     }
 }
 
