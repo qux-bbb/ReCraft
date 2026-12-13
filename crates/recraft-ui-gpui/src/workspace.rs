@@ -1202,6 +1202,7 @@ impl Workspace {
                     self.mark_as_string(addr, cx);
                 }
                 Command::TogglePseudo => {
+                    crate::shell::keylog("workspace-toggle-pseudo");
                     self.focus_request = Some(crate::panes::Pane::Pseudo);
                     cx.notify();
                 }

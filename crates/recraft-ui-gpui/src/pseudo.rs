@@ -256,6 +256,7 @@ impl Render for PseudoView {
             // listing's Tab binding (ADR-017 D5).
             .key_context("recraft-pseudo")
             .on_action(cx.listener(|this, _: &ToggleListing, _window, cx| {
+                crate::shell::keylog("pseudo-action ToggleListing");
                 this.pending.push(Command::FocusListing);
                 cx.notify();
             }))
@@ -265,6 +266,9 @@ impl Render for PseudoView {
             })
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "tab" {
+                        crate::shell::keylog("pseudo-keydown tab");
+                    }
                     if let Some(mut prompt) = this.prompt.take() {
                         match event.keystroke.key.as_str() {
                             "escape" => {}

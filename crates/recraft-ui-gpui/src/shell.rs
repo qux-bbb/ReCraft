@@ -76,6 +76,26 @@ pub fn note_click() {
         let _ = file.write_all(b"CLICK\n");
     }
 }
+
+/// Keyboard diagnostics (`RECRAFT_GPUI_KEYLOG=1`): append one line per interesting key
+/// event to `%TEMP%\recraft-keylog.txt` (or `RECRAFT_GPUI_KEYLOG_OUT`). Used to tell
+/// whether a key reached an element handler or only the app-level binding.
+pub fn keylog(line: &str) {
+    if std::env::var_os("RECRAFT_GPUI_KEYLOG").is_none() {
+        return;
+    }
+    let path = std::env::var("RECRAFT_GPUI_KEYLOG_OUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir().join("recraft-keylog.txt"));
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
 impl Shell {
     /// Production entry: the first CLI argument is the project to open.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -506,6 +526,7 @@ impl Shell {
         });
     }
     fn focus_pane(&mut self, kind: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        keylog(&format!("focus-pane {kind:?}"));
         if self.closed.contains(&kind) {
             self.reopen_pane(kind, window, cx);
         }
@@ -518,11 +539,15 @@ impl Shell {
             return;
         };
         let id = gpui_kit::component::dock::PanelId::from(entity.entity_id());
-        self.area
-            .update(cx, |area, cx| area.select_panel(id, window, cx));
+        self.area.update(cx, |area, cx| {
+            area.select_panel(id, window, cx);
+            cx.notify();
+        });
+        window.refresh();
         self.last_focused = Some(kind);
         cx.notify();
     }
+
     /// Where an import lands: `<source>.rcraft`. `None` when the file already is a
     /// project, which is opened directly (egui's `open_path` does the same dispatch).
     fn import_project_path(source: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -1035,7 +1060,16 @@ impl Render for Shell {
             .workspace
             .update(cx, |workspace, _cx| workspace.focus_request.take());
         if let Some(kind) = focus_request {
-            self.focus_pane(kind, window, cx);
+            keylog(&format!("focus-request {kind:?}"));
+            // The request arrives from the command bus, which is drained inside this
+            // render pass. Selecting the panel here would update the dock's tree after
+            // its tab strip was already painted, and the strip's own notify would land
+            // in the same frame (so no repaint followed — the active tab stayed on the
+            // old one). Defer to the end of the frame so the change is a normal edit.
+            let shell = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = shell.update(cx, |shell, cx| shell.focus_pane(kind, window, cx));
+            });
         }
 
         let has_nav = !self.workspace.read(cx).nav.is_empty();
@@ -1269,6 +1303,9 @@ impl Render for Shell {
             .track_focus(&focus)
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "tab" {
+                        keylog("shell-keydown tab");
+                    }
                     let key = event.keystroke.key.as_str();
                     if event.keystroke.modifiers.control || event.keystroke.modifiers.platform {
                         match key {

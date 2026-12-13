@@ -949,6 +949,7 @@ impl Render for DisasmView {
             // this context so text fields (filter/edit bars) keep Tab traversal (D5).
             .key_context("recraft-listing")
             .on_action(cx.listener(|this, _: &TogglePseudo, _window, cx| {
+                crate::shell::keylog("listing-action TogglePseudo");
                 this.pending.push(Command::TogglePseudo);
                 cx.notify();
             }))
@@ -966,6 +967,9 @@ impl Render for DisasmView {
             }))
             .on_key_down(
                 cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
+                    if event.keystroke.key == "tab" {
+                        crate::shell::keylog("listing-keydown tab");
+                    }
                     let command =
                         event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                     // The right-click menu is the innermost layer: it owns Esc and Enter.
