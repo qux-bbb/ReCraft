@@ -203,8 +203,11 @@ cargo build --manifest-path crates/recraft-ui-gpui/Cargo.toml
 预览版已具备：反汇编（虚拟化变高行、逐 token 着色、拖选/`Ctrl+C`、`Shift+滚轮`横移）、伪代码、
 函数/字符串/名称/段/导入/导出/输出面板、交叉引用窗口（`X` / `Ctrl+J`）、`G`/`N`/`;` 快速输入、
 `Ctrl+P` 命令面板、图形视图（分层布局、滚轮平移、`Ctrl+滚轮`缩放）、十六进制、AI 侧栏与 MCP 面板；
-窗口尺寸与语言记忆在 `%LOCALAPPDATA%\ReCraft\gpui-state.json`。面板标题仍是中文，dock 布局尚未
-持久化，这两项与默认 exe 的切换一并排在 ADR-016 的 S10。
+还支持拖放打开工程/二进制、「选项 → 重新分析」、字符串编辑/隐藏/标为字符串、Tab 在反汇编与伪代码
+之间切换、`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 整窗缩放。窗口尺寸、缩放、语言与 dock 布局都记忆在
+`%LOCALAPPDATA%\ReCraft\gpui-state.json`。功能面对齐见
+[ADR-017](docs/adr/ADR-017-gpui-parity-checklist.md)，表现层收尾见
+[ADR-018](docs/adr/ADR-018-gpui-presentation-parity.md)；默认 exe 仍是 egui 版，切换需另行确认。
 
 打包预览版（与产品安装器完全分开：独立 AppId、安装目录与注册表根，可与 `ReCraft` 并存）：
 

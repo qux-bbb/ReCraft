@@ -222,9 +222,14 @@ per-token colouring, drag selection and `Ctrl+C`, `Shift+wheel` horizontal
 scroll), pseudo-C, functions/strings/names/segments/imports/exports/output
 panes, the xref window (`X` / `Ctrl+J`), `G`/`N`/`;` quick input, the `Ctrl+P`
 command palette, a graph view (layered layout, wheel pan, `Ctrl+wheel` zoom),
-hex, the AI sidebar and the MCP panel. Window size and language persist in
-`%LOCALAPPDATA%\ReCraft\gpui-state.json`. Pane titles are still Chinese and the
-dock layout is not persisted yet; both are tracked as ADR-016 S10 work.
+hex, the AI sidebar and the MCP panel. It also accepts dropped executables and
+projects, re-analyses from the Options menu, edits/hides/marks strings, toggles
+listing and pseudocode with Tab, and zooms the whole UI with
+`Ctrl+=`/`Ctrl+-`/`Ctrl+0`. Window size, zoom, language and the dock layout all
+persist in `%LOCALAPPDATA%\ReCraft\gpui-state.json`. Feature parity is tracked in
+[ADR-017](docs/adr/ADR-017-gpui-parity-checklist.md) and presentation in
+[ADR-018](docs/adr/ADR-018-gpui-presentation-parity.md); `recraft.exe` (egui) is
+still the default and switching needs a separate decision.
 
 Package the preview separately from the product installer (its own AppId, install
 folder and registry root, so both can coexist):
