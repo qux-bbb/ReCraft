@@ -54,6 +54,7 @@
 | E2 | 字符串重建设置（最小长度） | ✅ | ✅ | 字符串面板底部：`最小长度 N  -  +  重建`；重建在后台线程用第二个连接跑 `extract_strings` + `persist_strings` + `set_string_min_len`，完成后刷新列表并写日志；截图 `spike/gpui-strings.png`。差别：egui 用 `DragValue` 直接输数字，这边是 ± 按钮 |
 | E3 | 打开 / 关闭工程 | ✅ | ✅ | `Shell::load_project` 换掉 Workspace 实体、重新注册面板构造器、重建 pane 与默认布局；「打开工程…」走 `App::prompt_for_paths` 的原生选择器（oneshot 在 `cx.spawn` 里 await 后调 `load_project`），「关闭工程」回示例工作区。截图 `spike/gpui-open.png` 可见三个按钮。关闭路径有整窗测试 `closing_the_project_falls_back_to_the_demo_workspace`；打开路径的文件选择器未自动化 |
 | E4 | 拖放打开工程 / 二进制 | ✅ | ✅ | gpui 根元素接 `ExternalPaths`：`on_drag_move` 画「松开以打开…」遮罩、`on_file_drop_exit` 撤掉、`on_drop` 把第一个路径交给 `Shell::import_source`（`.rcraft` 直接打开，其余先导入到同目录同名 `.rcraft`，已存在则直接打开，与选择器同一条分流）；测试 `dropping_a_project_opens_it_and_shows_the_hint` 模拟 `FileDropEvent::Entered/Submit`，断言遮罩出现、工程打开、落点后遮罩消失 |
+| E5 | 重新分析（选项菜单，带取消） | ✅ | ✅ | 「选项」菜单末尾一项在空闲时是「重新分析」、运行中变成「取消分析」；任务在后台线程用第二个连接跑 `analyze_with_options` + `persist` + `apply_builtin`，状态栏显示「分析中… N.Ns」并在完成时刷新函数/名称/字符串/结构体/导航条/图；运行期间 shell 请求动画帧，结果无需等下一次输入；测试 `reanalysis_refreshes_the_function_list`、`analysis_without_a_project_asks_to_open_one` |
 
 ### F. AI 与 MCP
 
@@ -181,3 +182,17 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
 - 验收：`dropping_a_project_opens_it_and_shows_the_hint`（`#[gpui_kit::test]`，用真实
   `.tmp/newline.exe` 建临时工程 → 模拟 `FileDropEvent::Entered`/`Submit` → 断言遮罩在、工程已打开、
   遮罩消失）；`cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml` 83 passed / 6 ignored。
+
+## 2026-12-13 补充（二）：重新分析（E5）
+
+- egui 的「选项 → 重新分析」带进度与取消；gpui 侧之前只在导入时自动分析，没有入口。
+- 新增 `Workspace::start_analysis/cancel_analysis/poll_analysis`：后台线程用第二个连接跑
+  `recraft_analysis::analyze_with_options`（`cancel: Some(AtomicBool)`）→ `persist` →
+  `extract_strings` + `persist_strings` → `apply_builtin`，与 egui 的 `run_analysis_job` 同一套步骤。
+- 结果落回 UI 线程后：清分析缓存、重读字符串行、重建函数/名称/结构体快照、重算导航条与 CFG，
+  再 `reload` 当前窗口；若交叉引用面板开着则重跑查询。完成/取消/失败都写输出面板并带耗时。
+- 「选项」菜单的同一槽位随状态切换「重新分析 / 取消分析」；状态栏左侧显示「分析中… N.Ns」，
+  运行期间请求动画帧，所以结果不需要等下一次输入才出现。
+- 验收：`reanalysis_refreshes_the_function_list`（真实临时工程，轮询到完成并断言函数表与日志）、
+  `analysis_without_a_project_asks_to_open_one`（无工程只写提示，不启线程）；
+  全套 `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml`：85 passed / 6 ignored。

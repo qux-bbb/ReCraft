@@ -336,6 +336,14 @@ impl Shell {
                 .workspace
                 .update(cx, |workspace, cx| workspace.mcp_stop(cx)),
             MenuAction::Theme => self.toggle_theme(cx),
+            MenuAction::Analyze => {
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.start_analysis(cx));
+            }
+            MenuAction::CancelAnalysis => {
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.cancel_analysis(cx));
+            }
             MenuAction::ToggleLang => {
                 self.workspace.update(cx, |workspace, cx| {
                     workspace.lang = workspace.lang.other();
@@ -837,6 +845,13 @@ impl Render for Shell {
             .update(cx, |workspace, cx| workspace.poll_ai(cx));
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_strings_job(cx));
+        self.workspace
+            .update(cx, |workspace, cx| workspace.poll_analysis(cx));
+        // Analysis runs on a worker thread: keep frames coming so the result lands without
+        // waiting for the next input event, and the status clock ticks while it runs.
+        if self.workspace.read(cx).analysis_running() {
+            window.request_animation_frame();
+        }
         // A hosted MCP server that died must stop claiming to listen.
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_mcp_server(cx));
@@ -1089,8 +1104,34 @@ impl Render for Shell {
                     .rounded_sm()
                     .text_size(px(11.5))
                     .text_color(rgb(text()));
-                for (item_index, (label, action)) in menu_items(index, lang).into_iter().enumerate()
-                {
+                let mut items = menu_items(index, lang);
+                if index == 5 {
+                    // 选项: one slot that starts the re-analysis, then asks to cancel it
+                    // (egui shows the same item as a progress + Cancel row).
+                    let running = self.workspace.read(cx).analysis_running();
+                    items.push((
+                        crate::i18n::pick(
+                            lang,
+                            if running {
+                                "取消分析"
+                            } else {
+                                "重新分析"
+                            },
+                            if running {
+                                "Cancel analysis"
+                            } else {
+                                "Re-analyse"
+                            },
+                        )
+                        .to_owned(),
+                        if running {
+                            MenuAction::CancelAnalysis
+                        } else {
+                            MenuAction::Analyze
+                        },
+                    ));
+                }
+                for (item_index, (label, action)) in items.into_iter().enumerate() {
                     list = list.child(
                         div()
                             .id(("menu-item", item_index))
@@ -1232,7 +1273,12 @@ impl Render for Shell {
                     .overflow_hidden()
                     .child(self.area.clone()),
             )
-            .child(self.status_bar(status, lang, self.workspace.read(cx).cursor_status(cx)))
+            .child(self.status_bar(
+                status,
+                lang,
+                self.workspace.read(cx).cursor_status(cx),
+                self.workspace.read(cx).analysis_elapsed(),
+            ))
             .child(menu_dropdown)
             .child(recent_menu)
             .children(self.about_open.then(|| self.about_card(cx)))
@@ -1427,6 +1473,7 @@ impl Shell {
         source: String,
         lang: crate::i18n::Lang,
         right: String,
+        analysis: Option<std::time::Duration>,
     ) -> impl IntoElement {
         div()
             .h(px(24.0))
@@ -1443,11 +1490,14 @@ impl Shell {
                 div()
                     .flex()
                     .gap_3()
-                    .child(
-                        div()
-                            .text_color(rgb(accent()))
-                            .child(crate::i18n::pick(lang, "就绪", "Ready")),
-                    )
+                    .child(div().text_color(rgb(accent())).child(match analysis {
+                        Some(elapsed) => format!(
+                            "{} {:.1}s",
+                            crate::i18n::pick(lang, "分析中…", "Analysing…"),
+                            elapsed.as_secs_f64()
+                        ),
+                        None => crate::i18n::pick(lang, "就绪", "Ready").to_owned(),
+                    }))
                     .child(div().child(source)),
             )
             .child(
@@ -2242,6 +2292,9 @@ pub enum MenuAction {
     McpWindow,
     McpStart,
     McpStop,
+    /// 选项 → 重新分析 / 取消分析 (the menu shows one of the two).
+    Analyze,
+    CancelAnalysis,
     Theme,
     ToggleLang,
     Bytes,

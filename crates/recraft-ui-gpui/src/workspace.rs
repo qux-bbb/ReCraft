@@ -232,6 +232,25 @@ pub struct McpState {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+/// A full re-analysis running on its own thread with a second connection. The UI
+/// keeps its session open; the worker commits through SQLite and the panes reload
+/// when the result lands (egui's `AnalysisJob`).
+struct AnalysisJob {
+    rx: std::sync::mpsc::Receiver<AnalysisOutcome>,
+    started: std::time::Instant,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+enum AnalysisOutcome {
+    Done {
+        functions: usize,
+        strings: usize,
+        elapsed_ms: f64,
+    },
+    Cancelled,
+    Failed(String),
+}
+
 impl McpState {
     /// Apply the persisted settings (or the defaults on a fresh profile) and take the focus
     /// handle the port field needs. `cx` is the workspace context the state is built in.
@@ -300,6 +319,8 @@ pub struct Workspace {
     pub strings_min_len: usize,
     /// Running strings rebuild (a second connection does the work).
     strings_job: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
+    /// Running full re-analysis (`选项 → 重新分析`).
+    analysis_job: Option<AnalysisJob>,
     /// User-defined struct layouts (Structs pane).
     pub structs: Arc<Vec<recraft_core::StructDef>>,
     /// Open struct-creation form (Structs pane).
@@ -492,6 +513,7 @@ impl Workspace {
             struct_draft: None,
             strings_min_len: recraft_analysis::MIN_STRING_LEN_FLOOR,
             strings_job: None,
+            analysis_job: None,
             data_version: 0,
             lang,
             lang_cell,
@@ -1446,6 +1468,156 @@ impl Workspace {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
         }
     }
+
+    /// `选项 → 重新分析`: re-run analysis on a second connection (the UI keeps its own
+    /// session open), then refresh every snapshot analysis can change.
+    pub fn start_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.analysis_job.is_some() {
+            return;
+        }
+        let Some(project) = self.last_project.clone().map(std::path::PathBuf::from) else {
+            self.push_log(
+                "先打开一个工程".to_owned(),
+                "Open a project first".to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        self.push_log("重新分析…".to_owned(), "Re-analysing…".to_owned());
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let outcome = (|| -> recraft_common::Result<(usize, usize)> {
+                let mut session = Session::open(&project)?;
+                let options = recraft_analysis::AnalysisOptions {
+                    cancel: Some(worker_cancel),
+                    seed_range: None,
+                };
+                let result = recraft_analysis::analyze_with_options(&mut session, &options)?;
+                recraft_analysis::persist(&mut session, &result)?;
+                let min_len = recraft_analysis::string_min_len(&session);
+                let strings = recraft_analysis::extract_strings(&mut session, min_len, 200_000)?;
+                recraft_analysis::persist_strings(&mut session, &strings)?;
+                // Names learned elsewhere reach a project without an extra command, the
+                // same post-pass egui runs after analysing.
+                recraft_decompile::signature::apply_builtin(&mut session, false)?;
+                Ok((result.functions.len(), strings.len()))
+            })();
+            let message = match outcome {
+                Ok((functions, strings)) => AnalysisOutcome::Done {
+                    functions,
+                    strings,
+                    elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                },
+                Err(recraft_common::Error::Cancelled) => AnalysisOutcome::Cancelled,
+                Err(error) => AnalysisOutcome::Failed(error.to_string()),
+            };
+            let _ = tx.send(message);
+        });
+        self.analysis_job = Some(AnalysisJob {
+            rx,
+            started: std::time::Instant::now(),
+            cancel,
+        });
+        cx.notify();
+    }
+
+    /// Ask the worker to stop at its next cancellation checkpoint.
+    pub fn cancel_analysis(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.analysis_job.as_ref() else {
+            return;
+        };
+        job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.push_log(
+            "正在取消分析…".to_owned(),
+            "Cancelling analysis…".to_owned(),
+        );
+        cx.notify();
+    }
+
+    /// Is a re-analysis running? (Menu label, status bar.)
+    pub fn analysis_running(&self) -> bool {
+        self.analysis_job.is_some()
+    }
+
+    /// How long the running analysis has been going (status bar).
+    pub fn analysis_elapsed(&self) -> Option<std::time::Duration> {
+        self.analysis_job.as_ref().map(|job| job.started.elapsed())
+    }
+
+    /// Drain the analysis worker (called every frame by the shell).
+    pub fn poll_analysis(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.analysis_job.as_ref() else {
+            return;
+        };
+        let message = match job.rx.try_recv() {
+            Ok(message) => message,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                AnalysisOutcome::Failed("分析线程意外退出".to_owned())
+            }
+        };
+        self.analysis_job = None;
+        match message {
+            AnalysisOutcome::Done {
+                functions,
+                strings,
+                elapsed_ms,
+            } => {
+                self.analysis_cache.clear();
+                if let Some(session) = self.session.take() {
+                    // The worker committed function starts and names on its own connection:
+                    // the listing's symbol table and every list snapshot must be rebuilt.
+                    session.invalidate_listing_symbols();
+                    let rows = read_strings(&session);
+                    let functions = Arc::new(function_rows(&session));
+                    let names = Arc::new(
+                        session
+                            .names()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|(addr, name)| (addr.0, name))
+                            .collect(),
+                    );
+                    let structs = Arc::new(session.structs().unwrap_or_default());
+                    self.session = Some(session);
+                    self.set_string_rows(rows);
+                    self.functions = functions;
+                    self.names = names;
+                    self.structs = structs;
+                }
+                if let Some(session) = self.session.as_mut() {
+                    self.nav = nav_model(session, &self.functions, &self.imports);
+                    self.graph = graph_for(session, self.anchor, self.lang);
+                }
+                self.reload(cx);
+                if let Some((addr, incoming)) = self.xrefs_query {
+                    self.show_xrefs(addr, incoming, cx);
+                }
+                self.push_log(
+                    format!(
+                        "分析完成：{functions} 个函数 / {strings} 条字符串（{elapsed_ms:.0} ms）"
+                    ),
+                    format!(
+                        "Analysis done: {functions} functions / {strings} strings ({elapsed_ms:.0} ms)"
+                    ),
+                );
+            }
+            AnalysisOutcome::Cancelled => {
+                self.push_log("分析已取消".to_owned(), "Analysis cancelled".to_owned());
+            }
+            AnalysisOutcome::Failed(error) => {
+                self.push_log(
+                    format!("分析失败：{error}"),
+                    format!("Analysis failed: {error}"),
+                );
+            }
+        }
+        cx.notify();
+    }
+
     /// Undo the last session edit (`Ctrl+Z`), then refresh everything.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         let changed = match self.session.as_mut() {
@@ -1968,6 +2140,65 @@ mod tests {
             "data_version should change after another commit"
         );
     }
+
+    /// With no project open "重新分析" must explain itself instead of starting a job.
+    #[gpui_kit::test]
+    fn analysis_without_a_project_asks_to_open_one(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        workspace.update(cx, |workspace, cx| workspace.start_analysis(cx));
+        assert!(
+            !cx.update(|cx| workspace.read(cx).analysis_running()),
+            "no worker may start without a project"
+        );
+        let log = cx.update(|cx| workspace.read(cx).log_rows(Lang::Zh));
+        assert!(
+            log.iter().any(|(_, line)| line.contains("先打开一个工程")),
+            "the log should point at the welcome page: {log:?}"
+        );
+    }
+
+    /// A real re-analysis runs on its own connection and refreshes the list snapshots.
+    #[gpui_kit::test]
+    fn reanalysis_refreshes_the_function_list(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project =
+            std::env::temp_dir().join(format!("recraft-analysis-{}.rcraft", std::process::id()));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| workspace.start_analysis(cx));
+        assert!(
+            cx.update(|cx| workspace.read(cx).analysis_running()),
+            "the job should be running"
+        );
+        for _ in 0..500 {
+            if !cx.update(|cx| workspace.read(cx).analysis_running()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.poll_analysis(cx)));
+        }
+        assert!(
+            !cx.update(|cx| workspace.read(cx).analysis_running()),
+            "the analysis should finish within the loop"
+        );
+        assert!(
+            cx.update(|cx| workspace.read(cx).functions.len()) > 0,
+            "the function list is rebuilt after analysis"
+        );
+        let log = cx.update(|cx| workspace.read(cx).log_rows(Lang::Zh));
+        assert!(
+            log.iter().any(|(_, line)| line.contains("分析完成")),
+            "completion is logged: {log:?}"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
     /// End-to-end undo against a local project; ignored because CI has no fixture.
     #[test]
     #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
