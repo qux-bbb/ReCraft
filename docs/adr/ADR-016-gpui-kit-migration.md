@@ -63,6 +63,10 @@ ADR-002（2026-10-22）用一次 headless spike 选了 egui，理由是自绘网
 - egui 侧**冻结**：不加功能、不重构；只有阻断性缺陷经明确同意才修。
 - 已报未修的两个缺陷（反汇编视图双击字符串地址不跳转、crackme 的 `hint` 字符串重复）**不在
   egui 修**：随 S2/S3 在 gpui 版按正确行为实现，并各补一条回归测试。
+  > **2026-12-14**：第一条落地——反汇编列表的**双击与 `Enter`** 都发
+  > `Command::FollowOperand`，工作区用 `operand_target`（与 `X` 同一套 IDA 语义）解析后跳转；
+  > 测试 `double_click_asks_to_follow_the_row_operand`、`enter_asks_to_follow_the_cursor_operand`、
+  > `following_a_lea_operand_opens_the_string_data`（本地夹具）。`hint` 字符串重复不在本次范围。
 - 两个 exe 并存期，状态栏标「gpui-kit 预览」以示区分，缺陷按 exe 归属。
 
 ## 后果

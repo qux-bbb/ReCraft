@@ -302,3 +302,20 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
   `decompiled_string_rows_carry_the_literal_data_address`、`a_decompile_xref_command_fills_the_xref_window`；
   实机 PostMessage 在 notepad 的 `sub_140002800` 字符串行按 `X`，输出面板记
   `交叉引用 000000014002A7C0`，窗口列出 `0000000140002805 ↑ d`（截图 `spike/gpui-pseudo-xref.png`）。
+## 2026-12-14 补充（九）：反汇编列表双击 / `Enter` 跟随操作数
+
+- 实机现象：在反汇编里双击 `lea rcx, asc_1400183c0` 没有任何反应。原因是列表行只绑了左键
+  `on_mouse_down` → `select(row)`，**整个视图没有双击分支**，键盘也没有 `Enter`；全仓库的
+  `click_count >= 2` 只出现在交叉引用窗口行、伪代码行与 Strings 行。egui 版有这条
+  （`follow_target`：解析操作数里第一个可映射的地址或符号），ADR-016 把它记成「已报未修」，
+  但 S2/S3 一直没有落地。
+- 修法：行的 `click_count >= 2` 与列表的 `Enter` 都发新命令 `Command::FollowOperand(cur)`。
+  `DisasmView` 没有 session，由 `Workspace::follow_operand` 用 `operand_target`（`X` 用的同一套
+  IDA 语义：直接/RIP 相对内存操作数已解析的绝对地址、`call`/`jmp` 的目标）解析后 `jump_to`。
+  解析不到目标（寄存器移动、`ret`、数据行）时只在状态栏与日志写「无可跟随目标」，不往导航
+  历史里塞空条目。列表页脚提示补成「双击/Enter 跟随」。
+- 验收：`double_click_asks_to_follow_the_row_operand`、`enter_asks_to_follow_the_cursor_operand`
+  （视图层发命令）、`following_a_lea_operand_opens_the_string_data`（本地 notepad 夹具：取第一条
+  内存操作数指向存储字符串的指令，跟随后 `anchor` 落在该串地址、首行渲染为 `db '…'`；
+  `#[ignore]`，CI 无夹具）。实测 `cargo test -p recraft-ui --bin recraft` 110 passed / 10 ignored，
+  `-- --ignored` 10 passed。

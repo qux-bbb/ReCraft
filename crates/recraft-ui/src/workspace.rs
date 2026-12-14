@@ -1299,6 +1299,7 @@ impl Workspace {
                 }
                 Command::Back => self.back(cx),
                 Command::Forward => self.forward(cx),
+                Command::FollowOperand(addr) => self.follow_operand(addr, cx),
                 Command::RequestPrototype(addr) => {
                     let text = self
                         .session
@@ -2068,13 +2069,17 @@ impl Workspace {
         self.reload(cx);
     }
 
-    /// Follow a language switch for the one status that is still a plain string — the
-    /// listing's, which is a project path or the sample-data label. The AI and MCP status
-    /// lines are values ([`AiStatus`], [`McpStatus`]) and re-render themselves.
+    /// Follow a language switch for the statuses that are still plain strings — the
+    /// listing's, which is a project path, the sample-data label, or a failed operand
+    /// follow. The AI and MCP status lines are values ([`AiStatus`], [`McpStatus`]) and
+    /// re-render themselves.
     fn retranslate_status(&mut self) {
         let lang = self.lang;
         if self.status == "示例数据" || self.status == "Sample data" {
             self.status = pick_owned(lang, "示例数据", "Sample data");
+        } else if self.status == "无可跟随目标" || self.status == "No followable target" {
+            // Double-clicking a line that names nothing (see [`Self::follow_operand`]).
+            self.status = pick_owned(lang, "无可跟随目标", "No followable target");
         }
     }
 
@@ -2344,6 +2349,47 @@ impl Workspace {
             cx.notify();
         });
         record_history(&mut self.history, &mut self.history_ix, addr);
+    }
+
+    /// IDA's double click / `Enter` on a listing row: go where the line's operand points.
+    ///
+    /// `operand_target` is the same resolution `X` uses — the string or global a `lea` /
+    /// `mov` loads, or the callee of a `call` / the label of a `jmp` — so a double click
+    /// on `lea rcx, asc_1400183c0` opens the string's data rows (`db '…',0`) instead of
+    /// sitting still. A row that names nothing (a register move, `ret`, a data row) has no
+    /// target: IDA reports it and stays put, so the status line says so rather than the
+    /// history collecting a do-nothing entry.
+    pub fn follow_operand(&mut self, addr: Address, cx: &mut Context<Self>) {
+        // No project open: the demo listing carries no session, so there is nothing to
+        // resolve and nothing worth saying about it.
+        let Some(target) = self
+            .session
+            .as_ref()
+            .map(|session| operand_target(session, addr))
+        else {
+            return;
+        };
+        match target {
+            target if target != addr => {
+                self.push_log(
+                    format!("跟随操作数 {:016X} → {:016X}", addr.0, target.0),
+                    format!("Followed operand {:016X} → {:016X}", addr.0, target.0),
+                );
+                self.jump_to(target, cx);
+            }
+            _ => {
+                self.push_log(
+                    format!("无可跟随目标 {:016X}", addr.0),
+                    format!("No followable target {:016X}", addr.0),
+                );
+                self.status = pick_owned(
+                    self.lang,
+                    "无可跟随目标".to_owned(),
+                    "No followable target".to_owned(),
+                );
+                cx.notify();
+            }
+        }
     }
 
     /// IDA's `Esc`: step back in the navigation history.
@@ -2680,6 +2726,67 @@ mod tests {
             before, after,
             "data_version should change after another commit"
         );
+    }
+
+    /// First instruction whose memory operand names a stored string, with that string's
+    /// address: the shape the report showed (`lea rcx, asc_1400183c0 ; "===…"`).
+    fn first_instruction_naming_a_string(session: &Session) -> Option<(Address, Address)> {
+        let mut budget = 20_000usize;
+        for function in session.functions().ok()? {
+            let mut at = function.start;
+            while at < function.end && budget > 0 {
+                let Ok(Some(insn)) = session.insn_at(at) else {
+                    break;
+                };
+                if insn.memory_is_direct() {
+                    let target = Address(insn.memory_displacement64());
+                    if session.string_at(target).is_ok_and(|text| text.is_some()) {
+                        return Some((at, target));
+                    }
+                }
+                budget -= 1;
+                let next = insn.next_addr();
+                if next.0 <= at.0 {
+                    break;
+                }
+                at = next;
+            }
+        }
+        None
+    }
+
+    /// The reported defect: double-clicking `lea rcx, asc_1400183c0` in the listing did
+    /// nothing. Following the row must open the string's data rows (`db '…',0`), the way
+    /// the pseudo-C view's double click does (ADR-016 recorded this as reported-but-unfixed;
+    /// ignored in CI, it needs the local fixture).
+    #[gpui_kit::test]
+    #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
+    fn following_a_lea_operand_opens_the_string_data(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let path = std::path::Path::new("../../.tmp/w3-notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        let (site, target) = {
+            let session = Session::open(path).expect("open project");
+            first_instruction_naming_a_string(&session).expect("a string operand")
+        };
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(path, cx)));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| workspace.follow_operand(site, cx));
+        });
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(
+                workspace.anchor, target,
+                "the jump lands on the string the operand names"
+            );
+            let row = workspace.disasm.read(cx).cursor_row_text();
+            assert!(
+                row.contains("db "),
+                "the string renders as data rows, got {row:?}"
+            );
+        });
     }
 
     /// With no project open "重新分析" must explain itself instead of starting a job.

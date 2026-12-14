@@ -239,6 +239,10 @@ pub enum Command {
     XrefsTo(Address),
     XrefsFrom(Address),
     Follow(Address),
+    /// IDA's double click / `Enter` on a listing row: follow what the line's operand
+    /// names. The view has no session, so the workspace resolves the target
+    /// (`operand_target`) and jumps there.
+    FollowOperand(Address),
     Goto(Address),
     Rename(Address, String),
     Comment(Address, String),
@@ -863,6 +867,7 @@ impl Render for DisasmView {
             }
             let item = &self.items[i];
             let h = item.height();
+            let row_addr = item.addr;
             let in_sel = selected.is_some_and(|(a, b)| i >= a && i <= b);
             let bg = if i == self.cursor {
                 cursor_bg_color()
@@ -894,6 +899,11 @@ impl Render for DisasmView {
                         window.focus(&this.focus, cx);
                         let extend = event.modifiers.shift;
                         this.select(i, extend);
+                        // IDA: the second click of a double click follows the line's
+                        // operand target — the string, global or callee it names.
+                        if event.click_count >= 2 {
+                            this.pending.push(Command::FollowOperand(row_addr));
+                        }
                         cx.notify();
                     }),
                 )
@@ -1232,6 +1242,13 @@ impl Render for DisasmView {
                         // IDA's `Esc`: back in the navigation history (the overlays
                         // above already took their own Esc).
                         "escape" => this.pending.push(Command::Back),
+                        // IDA's `Enter`: follow the operand target of the cursor row (the
+                        // same thing a double click follows).
+                        "enter" => {
+                            if let Some(addr) = this.cursor_addr() {
+                                this.pending.push(Command::FollowOperand(addr));
+                            }
+                        }
                         "y" if !command => {
                             if let Some(addr) = this.cursor_addr() {
                                 this.pending.push(Command::RequestPrototype(addr));
@@ -1284,8 +1301,8 @@ impl Render for DisasmView {
                         } else {
                             pick(
                                 lang,
-                                "X 引用 · Ctrl+J 引用出去 · Ctrl+C 复制 · 拖动选择 · Shift+滚轮横移",
-                                "X xrefs · Ctrl+J xrefs from · Ctrl+C copy · drag to select · Shift+wheel pans",
+                                "X 引用 · Ctrl+J 引用出去 · 双击/Enter 跟随 · Ctrl+C 复制 · 拖动选择 · Shift+滚轮横移",
+                                "X xrefs · Ctrl+J xrefs from · double-click/Enter follows · Ctrl+C copy · drag to select · Shift+wheel pans",
                             )
                         }
                     )),
@@ -1761,6 +1778,38 @@ mod tests {
             assert!(a <= 2 && b >= 6, "drag selected {a}..={b}");
         })
         .unwrap();
+    }
+
+    /// The reported defect: double-clicking `lea rcx, asc_1400183c0` did nothing, because
+    /// the listing had no double-click handler at all. The view has no session, so it
+    /// raises the row and lets the workspace resolve the operand.
+    #[gpui_kit::test]
+    fn double_click_asks_to_follow_the_row_operand(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(("disasm-row", 2usize), cx);
+            assert_eq!(view.read(cx).cursor(), 2, "the row is still selected");
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::FollowOperand(Address(0x1400_0008))]);
+    }
+
+    /// IDA's `Enter` follows the cursor row like a double click does.
+    #[gpui_kit::test]
+    fn enter_asks_to_follow_the_cursor_operand(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 3usize), cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::FollowOperand(Address(0x1400_000C))]);
     }
 
     #[gpui_kit::test]
