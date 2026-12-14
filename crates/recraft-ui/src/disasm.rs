@@ -28,6 +28,8 @@ use crate::metrics::px;
 pub const ROW_H: f32 = 20.0;
 /// IDA moves anything that would overrun the comment column to the next line.
 const COMMENT_WRAP: usize = 96;
+/// Ask for the previous page once a wheel-up reaches this many rows from the start.
+const EARLIER_MARGIN_ROWS: f32 = 3.0;
 
 // Listing colours come from the active theme, so a switch repaints on the next frame.
 fn bg_color() -> u32 {
@@ -491,6 +493,9 @@ pub struct DisasmView {
     last_viewport_h: f32,
     /// Set when the last row on screen is near the end of the loaded window.
     want_more: bool,
+    /// Set when a wheel-up reaches the start of the loaded window; the shell then
+    /// prepends the page before it and shifts `scroll` so the visible rows stay put.
+    want_earlier: bool,
     /// Commands waiting for the shell (they need the session).
     pending: Vec<Command>,
     /// Open cross-reference window, if any.
@@ -537,6 +542,7 @@ impl DisasmView {
             status,
             last_viewport_h: 0.0,
             want_more: false,
+            want_earlier: false,
             pending: Vec::new(),
             xref: None,
             prompt: None,
@@ -577,6 +583,7 @@ impl DisasmView {
         self.anchor = None;
         self.head = None;
         self.want_more = false;
+        self.want_earlier = false;
     }
 
     /// Append the next page without moving the viewport (paging).
@@ -586,6 +593,30 @@ impl DisasmView {
         }
         self.items.extend(items);
         self.prefix = Self::prefix_of(&self.items);
+        self.want_more = false;
+    }
+
+    /// Prepend an earlier page without moving the visible rows (paging up).
+    ///
+    /// Indices address `items`, so the cursor and drag selection move along with the
+    /// rows they named. `scroll` gains the added height: an item that was at screen
+    /// offset `prefix[i] - scroll` keeps the same offset after both sides grow by it.
+    pub fn prepend(&mut self, items: Vec<Item>) {
+        if items.is_empty() {
+            return;
+        }
+        let added = Self::prefix_of(&items).pop().unwrap_or(0.0);
+        let count = items.len();
+        self.items.splice(0..0, items);
+        self.prefix = Self::prefix_of(&self.items);
+        self.scroll += added;
+        self.cursor += count;
+        if let Some(anchor) = self.anchor.as_mut() {
+            *anchor += count;
+        }
+        if let Some(head) = self.head.as_mut() {
+            *head += count;
+        }
         self.want_more = false;
     }
 
@@ -718,6 +749,16 @@ impl DisasmView {
     /// True when the bottom of the loaded window is on screen.
     pub fn want_more(&self) -> bool {
         self.want_more
+    }
+
+    /// Take the wheel-up request raised at the start of the loaded window.
+    pub fn take_want_earlier(&mut self) -> bool {
+        std::mem::take(&mut self.want_earlier)
+    }
+
+    /// First row of the loaded window; paging up starts just before it.
+    pub fn first_addr(&self) -> Option<Address> {
+        self.items.first().map(|item| item.addr)
     }
 
     /// Drain the actions that need the session (the shell calls this each frame).
@@ -860,6 +901,9 @@ impl DisasmView {
             self.hscroll = (self.hscroll - dx).max(0.0);
         } else {
             self.scroll_by(-dy);
+            if dy > 0.0 && self.scroll <= EARLIER_MARGIN_ROWS * ROW_H {
+                self.want_earlier = true;
+            }
         }
     }
 
@@ -1776,6 +1820,40 @@ mod tests {
         assert!(!want_more);
     }
 
+    /// Paging up prepends the earlier rows, so every existing index shifts. The
+    /// cursor and the selected row must follow their addresses, and adding the
+    /// page height to the scroll offset must leave them at the same screen position.
+    #[gpui_kit::test]
+    fn prepend_keeps_the_visible_rows_anchored(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.last_viewport_h = 400.0;
+                let mut all = demo_items(Lang::Zh);
+                let earlier = all.drain(..100).collect::<Vec<_>>();
+                let added = DisasmView::prefix_of(&earlier).pop().unwrap_or(0.0);
+                view.replace(all, "test".to_owned());
+                view.scroll_by(200.0);
+                view.select(5, false);
+                let address = view.cursor_addr();
+                let before_scroll = view.scroll;
+                let before_top = view.prefix[5] - view.scroll;
+
+                view.prepend(earlier);
+
+                assert_eq!(view.cursor, 105);
+                assert_eq!(view.cursor_addr(), address);
+                assert_eq!(view.selected(), Some((105, 105)));
+                assert_eq!(view.scroll, before_scroll + added);
+                assert_eq!(view.prefix[105] - view.scroll, before_top);
+                assert_eq!(view.items.len(), 5_000);
+                assert_eq!(view.prefix.len(), view.items.len() + 1);
+                assert!(!view.take_want_earlier());
+            });
+        });
+    }
+
     #[gpui_kit::test]
     fn click_selects_one_row_and_drag_extends_the_selection(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -1893,6 +1971,35 @@ mod tests {
         .unwrap();
     }
 
+    /// At the first loaded row a wheel-up cannot move the offset any further, so it
+    /// asks the workspace for the previous page. A wheel-down there must not.
+    #[gpui_kit::test]
+    fn wheel_up_near_the_top_requests_the_earlier_page(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let row = ("disasm-row", 4usize);
+
+            window.scroll(row, ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)), cx);
+            assert!(
+                !view.update(cx, |view, _| view.take_want_earlier()),
+                "wheel-down at the top scrolls into the loaded rows"
+            );
+
+            window.scroll(row, ScrollDelta::Lines(gpui_kit::point(0.0, 3.0)), cx);
+            assert!(
+                view.update(cx, |view, _| view.take_want_earlier()),
+                "wheel-up back at the top asks for the page above"
+            );
+            assert!(
+                !view.update(cx, |view, _| view.take_want_earlier()),
+                "one wheel-up raises one paging request"
+            );
+        })
+        .unwrap();
+    }
+
     /// `Shift+wheel` reaches the pane on the horizontal axis, so the columns have to
     /// read `dx`; reading the row delta left `hscroll` untouched and the gesture dead.
     #[gpui_kit::test]
@@ -1910,6 +2017,7 @@ mod tests {
 
                 view.apply_wheel(ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)), false);
                 assert_eq!(view.hscroll, 0.0, "a plain wheel leaves the columns alone");
+                assert!(!view.take_want_earlier());
             });
         });
     }

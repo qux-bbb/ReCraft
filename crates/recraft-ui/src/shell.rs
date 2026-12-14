@@ -950,8 +950,17 @@ impl Render for Shell {
         self.workspace
             .update(cx, |workspace, cx| workspace.handle_commands(cx));
 
-        // Paging: the listing asks for the next page by setting `want_more`; only the
-        // workspace can fetch it.
+        // Paging: the listing raises `want_earlier` at its top and `want_more` near its
+        // bottom; only the workspace can fetch the pages around the loaded window.
+        let want_earlier = self.workspace.update(cx, |workspace, cx| {
+            workspace
+                .disasm
+                .update(cx, |disasm, _| disasm.take_want_earlier())
+        });
+        if want_earlier {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.extend_up(cx));
+        }
         let want_more = self.workspace.read(cx).disasm.read(cx).want_more();
         if want_more {
             self.workspace

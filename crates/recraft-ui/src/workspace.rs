@@ -23,6 +23,9 @@ use crate::i18n::{Lang, pick_owned};
 /// Rows loaded per page. egui loads 400 (`DISASM_ROWS`); 4000 made every jump take
 /// ~150 ms in debug builds, so keep the same budget.
 pub const WINDOW_ROWS: usize = 400;
+/// Rows fetched when a wheel-up reaches the top of the loaded listing. The old
+/// egui view kept the same page size, small enough to prepend without a hitch.
+const EARLIER_ROWS: usize = 50;
 
 type Rows = Arc<Vec<(u64, String)>>;
 
@@ -818,6 +821,47 @@ impl Workspace {
         }
         self.disasm.update(cx, |disasm, cx| {
             disasm.append(items);
+            cx.notify();
+        });
+    }
+
+    /// Prepend the page before the first loaded row when the listing scrolls up.
+    ///
+    /// A jump loads a page with the target as its first row, so scrolling up at
+    /// that point has nowhere to go unless the earlier rows are loaded too.
+    pub fn extend_up(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let Some(first) = self.disasm.read(cx).first_addr() else {
+            return;
+        };
+        let hints = ListingHints {
+            strings: &self.strings_hint,
+            literals: &[],
+        };
+        let Some(target) = session
+            .step_listing(first, -(EARLIER_ROWS as i32), hints)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        if target >= first {
+            return;
+        }
+        let items: Vec<Item> = session
+            .listing_rows(target, EARLIER_ROWS, hints)
+            .map(|lines| disasm::items_from_lines(&lines))
+            .unwrap_or_default()
+            .into_iter()
+            .take_while(|item| item.addr < first)
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        self.disasm.update(cx, |disasm, cx| {
+            disasm.prepend(items);
             cx.notify();
         });
     }
@@ -2785,6 +2829,74 @@ mod tests {
             assert!(
                 row.contains("db "),
                 "the string renders as data rows, got {row:?}"
+            );
+        });
+    }
+
+    /// The reported defect: clicking `main` in the Functions pane jumps to it as
+    /// the first loaded row, so wheel-up had nothing above it. The view must fetch
+    /// the previous page and keep the cursor on `main`, not replace it.
+    #[gpui_kit::test]
+    #[ignore = "needs .tmp/crackme.rcraft next to the crate"]
+    fn scrolling_up_from_main_reaches_earlier_rows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let path = std::path::Path::new("../../.tmp/crackme.rcraft");
+        if !path.exists() {
+            return;
+        }
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(path, cx)));
+        let main = cx
+            .update(|cx| {
+                workspace
+                    .read(cx)
+                    .functions
+                    .iter()
+                    .find_map(|(addr, text)| {
+                        (text.split_whitespace().next() == Some("main")).then_some(Address(*addr))
+                    })
+            })
+            .expect("the crackme fixture defines main");
+        let other = cx
+            .update(|cx| {
+                workspace
+                    .read(cx)
+                    .functions
+                    .iter()
+                    .map(|(addr, _)| Address(*addr))
+                    .find(|addr| *addr != main)
+            })
+            .expect("a second function");
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| workspace.jump_to(other, cx));
+            workspace.update(cx, |workspace, cx| workspace.jump_to(main, cx));
+        });
+        let (before_len, before_first) = cx.update(|cx| {
+            let disasm = workspace.read(cx).disasm.read(cx);
+            (disasm.len(), disasm.first_addr())
+        });
+        assert_eq!(
+            before_first,
+            Some(main),
+            "the click loads main as the first row"
+        );
+
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| workspace.extend_up(cx));
+        });
+        cx.update(|cx| {
+            let disasm = workspace.read(cx).disasm.read(cx);
+            let first = disasm.first_addr().expect("the listing still has rows");
+            assert!(
+                first < main,
+                "paging up must prepend earlier rows: {:016X} vs {:016X}",
+                first.0,
+                main.0
+            );
+            assert!(disasm.len() > before_len, "an earlier page was prepended");
+            assert_eq!(
+                disasm.cursor_addr(),
+                Some(main),
+                "the cursor stays on the main row it was naming"
             );
         });
     }
