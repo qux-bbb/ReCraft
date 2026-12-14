@@ -319,3 +319,17 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
   内存操作数指向存储字符串的指令，跟随后 `anchor` 落在该串地址、首行渲染为 `db '…'`；
   `#[ignore]`，CI 无夹具）。实测 `cargo test -p recraft-ui --bin recraft` 110 passed / 10 ignored，
   `-- --ignored` 10 passed。
+
+## 2026-12-15 补充（十）：重新分析入口收尾
+
+- 位置不变：仍在「选项」菜单末尾（IDA 的 `Reanalyze program` 在 Options → General… → Analysis，
+  不在 File）；运行中同一槽位是「取消分析」。
+- 没有打开工程时「选项 → 重新分析」灰显且不挂点击处理，不再点了以后只在输出面板提示
+  「先打开一个工程」（对齐 IDA 未加载数据库时该命令不可用）。
+- 状态栏左下角的分析指示器（`AU: 空闲` / `分析中…`）加了右键菜单：空闲时「重新分析」、运行中
+  「取消分析」；没有工程时同样灰显。位置对齐 IDA 右键分析指示器重新分析程序。
+- 验收：`reanalysis_is_only_enabled_once_a_project_is_open`、
+  `options_menu_reanalysis_is_inert_without_a_project`、
+  `status_bar_indicator_menu_is_disabled_without_a_project`、
+  `status_bar_indicator_starts_reanalysis`；`cargo test -p recraft-ui` 118 passed / 11 ignored，
+  `cargo build -p recraft-ui -p recraft-cli`、`cargo clippy -p recraft-ui --all-targets -- -D warnings` 通过。

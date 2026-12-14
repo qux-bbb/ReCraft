@@ -4,6 +4,7 @@
 //! Application shell: menu bar, dock workspace, status bar (ADR-016).
 
 use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelStyle};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, Bounds, Context, Entity, Font, IntoElement, Render, TestSupportExt, TextRun,
@@ -1204,6 +1205,7 @@ impl Render for Shell {
                     .text_size(px(11.5))
                     .text_color(rgb(text()));
                 let mut items = menu_items(index, lang);
+                let has_project = self.workspace.read(cx).has_session();
                 if index == 5 {
                     // 选项: one slot that starts the re-analysis, then asks to cancel it
                     // (egui shows the same item as a progress + Cancel row).
@@ -1231,6 +1233,7 @@ impl Render for Shell {
                     ));
                 }
                 for (item_index, (label, action)) in items.into_iter().enumerate() {
+                    let enabled = menu_action_enabled(action, has_project);
                     list = list.child(
                         div()
                             .id(("menu-item", item_index))
@@ -1239,11 +1242,17 @@ impl Render for Shell {
                             .px_2()
                             .flex()
                             .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.open_menu = None;
-                                this.run_menu_action(action, window, cx);
-                            }))
+                            // IDA leaves `Reanalyze program` unavailable until a database
+                            // is loaded; a disabled entry stays visible but muted and inert.
+                            .when(enabled, |item| {
+                                item.cursor_pointer().on_click(cx.listener(
+                                    move |this, _event, window, cx| {
+                                        this.open_menu = None;
+                                        this.run_menu_action(action, window, cx);
+                                    },
+                                ))
+                            })
+                            .when(!enabled, |item| item.text_color(rgb(muted())))
                             .child(label),
                     );
                 }
@@ -1387,6 +1396,7 @@ impl Render for Shell {
                 lang,
                 self.workspace.read(cx).cursor_status(cx),
                 self.workspace.read(cx).analysis_elapsed(),
+                self.workspace.read(cx).has_session(),
             ))
             .child(menu_dropdown)
             .child(recent_menu)
@@ -1587,7 +1597,15 @@ impl Shell {
         lang: crate::i18n::Lang,
         right: String,
         analysis: Option<std::time::Duration>,
+        has_project: bool,
     ) -> impl IntoElement {
+        let running = analysis.is_some();
+        let analysis_label = if running {
+            crate::i18n::pick(lang, "取消分析", "Cancel analysis")
+        } else {
+            crate::i18n::pick(lang, "重新分析", "Re-analyse")
+        };
+        let workspace = self.workspace.clone();
         div()
             .flex_none()
             .h(px(24.0))
@@ -1604,15 +1622,38 @@ impl Shell {
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().text_color(rgb(accent())).child(match analysis {
-                        Some(elapsed) => format!(
-                            "{} {:.1}s",
-                            crate::i18n::pick(lang, "分析中…", "Analysing…"),
-                            elapsed.as_secs_f64()
-                        ),
-                        // egui's status bar opens with IDA's analysis state.
-                        None => crate::i18n::pick(lang, "AU: 空闲", "AU: idle").to_owned(),
-                    }))
+                    .child(
+                        div()
+                            .id("analysis-indicator")
+                            .test_support()
+                            .text_color(rgb(accent()))
+                            .child(match analysis {
+                                Some(elapsed) => format!(
+                                    "{} {:.1}s",
+                                    crate::i18n::pick(lang, "分析中…", "Analysing…"),
+                                    elapsed.as_secs_f64()
+                                ),
+                                // egui's status bar opens with IDA's analysis state.
+                                None => crate::i18n::pick(lang, "AU: 空闲", "AU: idle").to_owned(),
+                            })
+                            // IDA's analysis indicator has a right-click menu with
+                            // `Reanalyze program`; the same slot cancels a running job.
+                            .context_menu(move |menu, _window, _cx| {
+                                let workspace = workspace.clone();
+                                let item = PopupMenuItem::new(analysis_label)
+                                    .disabled(!running && !has_project)
+                                    .on_click(move |_event, _window, cx| {
+                                        workspace.update(cx, |workspace, cx| {
+                                            if running {
+                                                workspace.cancel_analysis(cx);
+                                            } else {
+                                                workspace.start_analysis(cx);
+                                            }
+                                        });
+                                    });
+                                menu.item(item)
+                            }),
+                    )
                     .child(div().child(source)),
             )
             .child(
@@ -1665,7 +1706,7 @@ fn layout_from_panes(panes: &[(Pane, Entity<PaneView>)]) -> DockLayout {
 mod tests {
     use super::*;
     use gpui_kit::base::Root;
-    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt};
     use gpui_kit::{Bounds, TestAppContext, WindowBounds, WindowHandle, WindowOptions, size};
 
     fn open_shell_with(
@@ -2482,6 +2523,154 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[test]
+    fn reanalysis_is_only_enabled_once_a_project_is_open() {
+        assert!(!menu_action_enabled(MenuAction::Analyze, false));
+        assert!(menu_action_enabled(MenuAction::Analyze, true));
+        assert!(menu_action_enabled(MenuAction::CancelAnalysis, true));
+        assert!(menu_action_enabled(MenuAction::OpenProject, false));
+    }
+
+    /// IDA greys out `Reanalyze program` with no database loaded; the 选项 slot must
+    /// stay visible but do nothing at all (no menu close, no log, no worker).
+    #[gpui_kit::test]
+    fn options_menu_reanalysis_is_inert_without_a_project(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let slot = menu_items(5, crate::i18n::Lang::Zh).len();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("menu", 5usize), cx);
+            window.render_frame(cx);
+            window.click(("menu-item", slot), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (open, running, log) = cx.update(|cx| {
+            let shell = shell.read(cx);
+            let workspace = shell.workspace.read(cx);
+            (
+                shell.open_menu,
+                workspace.analysis_running(),
+                workspace.log_rows(crate::i18n::Lang::Zh),
+            )
+        });
+        assert_eq!(
+            open,
+            Some(5),
+            "a disabled entry must not close the menu or run"
+        );
+        assert!(!running, "no analysis job may start without a project");
+        assert!(
+            !log.iter().any(|(_, line)| line.contains("先打开一个工程")),
+            "the disabled entry must be inert, not call start_analysis: {log:?}"
+        );
+    }
+
+    /// IDA's analysis indicator offers `Reanalyze program` on right-click. ReCraft's
+    /// indicator mirrors it; with no project open the entry is visible but disabled.
+    #[gpui_kit::test]
+    fn status_bar_indicator_menu_is_disabled_without_a_project(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click("analysis-indicator", cx);
+        })
+        .unwrap();
+        // The context menu entity is built in a deferred callback, then drawn
+        // on the next frame.
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("重新分析");
+            let id = item.path().last().cloned().expect("popup item path");
+            // Popup items use bare integer ids, which collide with tab ids elsewhere;
+            // scope the lookup to the indicator that owns the context menu.
+            window.within("analysis-indicator").click(id, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (running, log) = cx.update(|cx| {
+            let workspace = shell.read(cx).workspace.read(cx);
+            (
+                workspace.analysis_running(),
+                workspace.log_rows(crate::i18n::Lang::Zh),
+            )
+        });
+        assert!(!running, "no analysis job may start without a project");
+        assert!(
+            !log.iter().any(|(_, line)| line.contains("先打开一个工程")),
+            "the disabled indicator entry must be inert: {log:?}"
+        );
+    }
+
+    /// Right-clicking the status-bar analysis indicator starts a real re-analysis
+    /// once a project is open (the IDA shortcut next to 选项 → 重新分析).
+    #[gpui_kit::test]
+    fn status_bar_indicator_starts_reanalysis(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-shell-analysis-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let (handle, shell) = open_shell_with(cx, Some(project.clone()));
+        cx.update(|cx| cx.background_executor().run_until_parked());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click("analysis-indicator", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("重新分析");
+            let id = item.path().last().cloned().expect("popup item path");
+            window.within("analysis-indicator").click(id, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        assert!(
+            cx.update(|cx| shell.read(cx).workspace.read(cx).analysis_running()),
+            "the indicator's menu should start the job"
+        );
+        for _ in 0..500 {
+            if !cx.update(|cx| shell.read(cx).workspace.read(cx).analysis_running()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.update(|cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.workspace.update(cx, |workspace, cx| {
+                        workspace.poll_analysis(cx);
+                    });
+                });
+            });
+        }
+        assert!(
+            !cx.update(|cx| shell.read(cx).workspace.read(cx).analysis_running()),
+            "the analysis should finish within the loop"
+        );
+        let log = cx.update(|cx| {
+            shell
+                .read(cx)
+                .workspace
+                .read(cx)
+                .log_rows(crate::i18n::Lang::Zh)
+        });
+        assert!(
+            log.iter().any(|(_, line)| line.contains("分析完成")),
+            "completion is logged: {log:?}"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
 }
 
 /// One item in a menu-bar dropdown.
@@ -2517,6 +2706,18 @@ pub enum MenuAction {
     ClosePane,
     Focus(Pane),
     About,
+}
+
+/// Whether a menu-bar action is available in the current state.
+///
+/// IDA leaves `Reanalyze program` unavailable while no database is loaded, so
+/// 「重新分析」 stays visible but disabled until a project is open. Cancelling a
+/// running analysis is always available from the same slot.
+pub fn menu_action_enabled(action: MenuAction, has_project: bool) -> bool {
+    match action {
+        MenuAction::Analyze => has_project,
+        _ => true,
+    }
 }
 
 /// Items of the `index`-th menu-bar dropdown (0 文件 … 8 帮助, see [`crate::i18n::menus`]).
