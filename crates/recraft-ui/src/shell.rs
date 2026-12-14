@@ -2251,7 +2251,18 @@ mod tests {
             shell.update(cx, |shell, cx| {
                 let workspace = shell.workspace.clone();
                 workspace.update(cx, |workspace, cx| {
-                    workspace.show_xrefs(recraft_common::Address(0x1400_01008), true, cx);
+                    workspace.show_xrefs(
+                        crate::workspace::XrefRequest {
+                            addr: recraft_common::Address(0x1400_01008),
+                            incoming: true,
+                            origin: crate::workspace::XrefOrigin::Listing,
+                            anchor: Some(crate::workspace::XrefAnchor::Instruction(
+                                recraft_common::Address(0x1400_01008),
+                            )),
+                            name: None,
+                        },
+                        cx,
+                    );
                 });
                 let workspace = shell.workspace.read(cx);
                 (

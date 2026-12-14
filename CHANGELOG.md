@@ -61,6 +61,21 @@
   先在“已安装的应用”里卸载它，再装新的 ReCraft。egui 还能补的体验项（伪代码横向滚动、可
   选格子的十六进制、跨面板 CopyFocus、AI 分组标题等）不随本次移植，后续直接按 IDA 行为重做。
 
+- **gpui 的交叉引用窗口（`X` / `Ctrl+J`）按 IDA 重做。** `X` 现在对**光标下的项**发问——
+  指令直接寻址的字符串/全局量，或 `call`/`jmp` 的目标（IDA 的 *Jump to xref to operand*），
+  没有可解析项才退回行地址；窗口标题改用符号名（`交叉引用 main`），列改成 IDA 的四列
+  **方向 / 类型 / 地址 / 文本**：方向以发问处为基准写 `向上/向下`，类型字母 `p/j/o/r/w`
+  （与反汇编行尾的 `; DATA XREF: …o` 共用 core 的 `xref_letter`；`.pdata`/`lea` 记 `o`，
+  写内存记 `w`，其余数据引用记 `r`），地址用 `main+107` / `.pdata:0000000140002500` 拼写，
+  文本是另一端那条指令，`.pdata` 行显示 `RUNTIME_FUNCTION <rva …>`，字符串目标在行尾附
+  `; '…'`。打开时行光标落在光标处那条引用上并标 `▶`，`Ctrl+C` 按列复制选中行；`1/2/3`
+  类型过滤是自造交互，删掉。反编译视图的 `X` 仍先解析字符串字面量，其次按行内名字
+  （函数/全局/导入/`sub_…` 自动名/`0x…` 地址）解析，方向以语句地址范围为基准。
+  测试：`xref_window_draws_four_columns`、`ctrl_c_in_the_xref_window_copies_the_selected_row`、
+  `listing_x_resolves_a_string_operand`、`xref_rows_carry_a_label_text_and_type_letter`、
+  `pseudo_identifiers_keep_names_and_printed_addresses`。仍未移植：停靠/多开窗口、Search 框、
+  反编译视图里跟随后留在反编译。
+
 - **Windows 安装包从 WiX MSI 换成 Inno Setup。** 一个 `setup.exe` 同时带简体中文与英文向导
   （启动时选择语言，默认跟随系统 UI 语言），安装时可改安装目录，并在“附加任务”页选择是否把
   `recraft-cli` 加入系统 PATH、是否创建桌面快捷方式、是否添加“用 ReCraft 打开”右键菜单

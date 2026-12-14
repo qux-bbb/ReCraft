@@ -15,7 +15,7 @@
 | A1 | 列表过滤框（字符串/名称/导入/导出/函数，substring） | ✅ | ✅ | 测试 `list_filter_narrows_rows_and_clears`；截图 `spike/gpui-filter.png`（字符串面板过滤 `dll` 只剩 DLL 相关项） |
 | A2 | 菜单里的面板导航 | ✅ | ✅ | 菜单栏「视图」现在可点，下拉列出 14 个条目（13 个面板 + AI 侧栏；MCP 是独立窗口，改为在 MCP 菜单打开），点一条即聚焦并关闭菜单（复用 D5 的 `focus_pane`）；测试 `view_menu_lists_the_panes_and_focuses_one` |
 | A3 | 反汇编跳转（`G`） | ✅ | ✅ | 已有测试 `g_prefills_...` |
-| A4 | 交叉引用窗口的类型过滤与双向切换 | ✅ | ✅ | 双向已有（`X`/`Ctrl+J`）；窗口内按 `1`/`2`/`3` 只看调用/跳转/数据，`0` 恢复全部，Enter 跟随过滤后的当前行；测试 `xref_kind_filter_narrows_the_rows` |
+| A4 | 交叉引用窗口（`X` / `Ctrl+J`）的 IDA 形态 | ✅ | ✅ | 双向（`X` 到 / `Ctrl+J` 出）；`X` 对光标下操作数发问（字符串/全局量/`call`/`jmp` 目标）；四列 方向/类型/地址/文本，类型 `p/j/o/r/w`，标题用符号名，当前引用标 `▶`，`Ctrl+C` 按列复制；`1/2/3` 过滤是自造交互已删。测试 `xref_window_draws_four_columns`、`ctrl_c_in_the_xref_window_copies_the_selected_row`、`listing_x_resolves_a_string_operand`、`xref_rows_carry_a_label_text_and_type_letter`、`pseudo_identifiers_keep_names_and_printed_addresses` |
 
 ### B. 导航历史
 

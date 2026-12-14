@@ -40,8 +40,10 @@ pub enum Command {
     VarName(Address, i64, String),
     /// IDA's Tab from the pseudocode view: go back to the listing.
     FocusListing,
-    /// `X`: list the references to `addr` (a string's data or the cursor row).
-    XrefsTo(Address),
+    /// `X`: list the references to `target` (a string's data or a name the row
+    /// resolves). `anchor` is the row's statement address, so the window measures
+    /// Up/Down from the statement the user was reading.
+    XrefsTo { target: Address, anchor: Address },
     /// `Ctrl+J`: list the references the cursor row's instruction makes.
     XrefsFrom(Address),
     /// Double-click: follow `addr` in the listing.
@@ -372,7 +374,10 @@ impl Render for PseudoView {
                         "x" if !command => {
                             if let Some((addr, text)) = this.cursor_row() {
                                 let target = this.literal_address(&text).unwrap_or(addr);
-                                this.pending.push(Command::XrefsTo(target));
+                                this.pending.push(Command::XrefsTo {
+                                    target,
+                                    anchor: addr,
+                                });
                             }
                         }
                         "j" if command => {
@@ -669,7 +674,13 @@ mod tests {
         })
         .unwrap();
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
-        assert_eq!(commands, vec![Command::XrefsTo(Address(0x140002000))]);
+        assert_eq!(
+            commands,
+            vec![Command::XrefsTo {
+                target: Address(0x140002000),
+                anchor: Address(0x140001008),
+            }]
+        );
     }
 
     #[gpui_kit::test]
@@ -684,7 +695,13 @@ mod tests {
         })
         .unwrap();
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
-        assert_eq!(commands, vec![Command::XrefsTo(Address(0x140001000))]);
+        assert_eq!(
+            commands,
+            vec![Command::XrefsTo {
+                target: Address(0x140001000),
+                anchor: Address(0x140001000),
+            }]
+        );
     }
 
     #[gpui_kit::test]

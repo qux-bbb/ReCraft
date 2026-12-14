@@ -30,7 +30,7 @@ pub use flags::{CodeData, Flags, FlagsStore, PAGE_BYTES};
 pub use listing::{
     ListingHints, ListingString, align_operand, c_literal_bytes, data_name_for_literal,
     data_offset_target, db_byte_operand, format_db_bytes, hex_value, short_literal_len, site_label,
-    string_terminator_len, typed_item_kind,
+    string_terminator_len, typed_item_kind, xref_letter,
 };
 // Loaders live in `recraft-format`; front ends and the decompiler read them through
 // the session, so the vocabulary is re-exported here.

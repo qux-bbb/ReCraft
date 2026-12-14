@@ -26,6 +26,62 @@ pub const WINDOW_ROWS: usize = 400;
 
 type Rows = Arc<Vec<(u64, String)>>;
 
+/// Where a cross-reference question was asked from.
+///
+/// IDA's `X` over the listing lists the references of the item *under the cursor*
+/// (the operand's target, not the instruction that names it); the decompile view
+/// first resolves the name the cursor is on. Following a row goes back to the view
+/// the question came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XrefOrigin {
+    Listing,
+    Decompile,
+}
+
+/// Where the cursor stood when the window opened.
+///
+/// A listing cursor names one instruction; a decompile caret names a *statement*, and
+/// the instruction that makes a reference can sit anywhere inside it, so the statement
+/// is kept as an address range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum XrefAnchor {
+    Instruction(Address),
+    Statement {
+        start: Address,
+        end: Option<Address>,
+    },
+}
+
+impl XrefAnchor {
+    /// The address IDA measures a row's Up/Down against.
+    fn address(self) -> Address {
+        match self {
+            Self::Instruction(addr) => addr,
+            Self::Statement { start, .. } => start,
+        }
+    }
+
+    /// Whether a reference made at `site` is the one the cursor was on.
+    fn matches(self, site: Address) -> bool {
+        match self {
+            Self::Instruction(addr) => site == addr,
+            Self::Statement { start, end } => site >= start && end.is_none_or(|end| site < end),
+        }
+    }
+}
+
+/// One `X` / `Ctrl+J`: what to look up, from which view, and where the cursor was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XrefRequest {
+    pub addr: Address,
+    /// `true` for `xrefs to …`, `false` for `xrefs from …`.
+    pub incoming: bool,
+    pub origin: XrefOrigin,
+    pub anchor: Option<XrefAnchor>,
+    /// Symbol the decompile view resolved (`puts`, `sub_140001170`); titles the window.
+    pub name: Option<String>,
+}
+
 /// One row of the Strings pane: IDA's Strings window columns plus the decoded
 /// text. Kept here (not reformatted into one string) so the pane can align the
 /// address / length / type / text columns the way egui does.
@@ -303,9 +359,9 @@ pub struct Workspace {
     /// Last xref list, mirrored into the Xrefs pane (IDA keeps it as a tab).
     pub xrefs: Rows,
     pub xrefs_title: String,
-    /// The last `X` / `Ctrl+J` query: re-run after a language switch, because the
-    /// window title is rendered text ("交叉引用 140001008（3 处）").
-    xrefs_query: Option<(Address, bool)>,
+    /// The last `X` / `Ctrl+J` query: re-run after a language switch or an analysis,
+    /// because the window title is rendered text ("交叉引用 main").
+    xrefs_query: Option<XrefRequest>,
     /// Address-space navigation band (ADR-018 P1).
     pub nav: NavModel,
     /// Strings pane rows (IDA's Strings window: address, length, type, text).
@@ -722,7 +778,16 @@ impl Workspace {
         );
         // Screenshot hook: show the cross-reference window for the first row.
         if std::env::var("RECRAFT_GPUI_XREF").is_ok() {
-            workspace.show_xrefs(start, true, cx);
+            workspace.show_xrefs(
+                XrefRequest {
+                    addr: start,
+                    incoming: true,
+                    origin: XrefOrigin::Listing,
+                    anchor: Some(XrefAnchor::Instruction(start)),
+                    name: None,
+                },
+                cx,
+            );
             // The window is an overlay of the listing, so a restored layout that
             // opens on the decompile tab would hide it: raise the listing too.
             workspace.focus_request = Some(crate::panes::Pane::View);
@@ -1152,12 +1217,21 @@ impl Workspace {
                     self.focus_request = Some(crate::panes::Pane::View);
                     cx.notify();
                 }
-                crate::pseudo::Command::XrefsTo(addr) => {
+                crate::pseudo::Command::XrefsTo { target, anchor } => {
                     self.push_log(
-                        format!("交叉引用 {:016X}", addr.0),
-                        format!("Cross references {:016X}", addr.0),
+                        format!("交叉引用 {:016X}", target.0),
+                        format!("Cross references {:016X}", target.0),
                     );
-                    self.show_xrefs(addr, true, cx);
+                    self.show_xrefs(
+                        XrefRequest {
+                            addr: target,
+                            incoming: true,
+                            origin: XrefOrigin::Decompile,
+                            anchor: self.statement_anchor(anchor),
+                            name: None,
+                        },
+                        cx,
+                    );
                     // The xref window is an overlay of the listing, so asking from
                     // the decompile pane must raise the listing as well.
                     self.focus_request = Some(crate::panes::Pane::View);
@@ -1168,7 +1242,16 @@ impl Workspace {
                         format!("引用出去 {:016X}", addr.0),
                         format!("References out {:016X}", addr.0),
                     );
-                    self.show_xrefs(addr, false, cx);
+                    self.show_xrefs(
+                        XrefRequest {
+                            addr,
+                            incoming: false,
+                            origin: XrefOrigin::Decompile,
+                            anchor: self.statement_anchor(addr),
+                            name: None,
+                        },
+                        cx,
+                    );
                     self.focus_request = Some(crate::panes::Pane::View);
                     cx.notify();
                 }
@@ -1187,14 +1270,32 @@ impl Workspace {
                         format!("交叉引用 {:016X}", addr.0),
                         format!("Cross references {:016X}", addr.0),
                     );
-                    self.show_xrefs(addr, true, cx);
+                    self.show_xrefs(
+                        XrefRequest {
+                            addr,
+                            incoming: true,
+                            origin: XrefOrigin::Listing,
+                            anchor: Some(XrefAnchor::Instruction(addr)),
+                            name: None,
+                        },
+                        cx,
+                    );
                 }
                 Command::XrefsFrom(addr) => {
                     self.push_log(
                         format!("引用出去 {:016X}", addr.0),
                         format!("References out {:016X}", addr.0),
                     );
-                    self.show_xrefs(addr, false, cx);
+                    self.show_xrefs(
+                        XrefRequest {
+                            addr,
+                            incoming: false,
+                            origin: XrefOrigin::Listing,
+                            anchor: Some(XrefAnchor::Instruction(addr)),
+                            name: None,
+                        },
+                        cx,
+                    );
                 }
                 Command::Back => self.back(cx),
                 Command::Forward => self.forward(cx),
@@ -1669,8 +1770,8 @@ impl Workspace {
                     self.graph = graph_for(session, self.anchor, self.lang);
                 }
                 self.reload(cx);
-                if let Some((addr, incoming)) = self.xrefs_query {
-                    self.show_xrefs(addr, incoming, cx);
+                if let Some(request) = self.xrefs_query.clone() {
+                    self.show_xrefs(request, cx);
                 }
                 self.push_log(
                     format!(
@@ -1989,8 +2090,8 @@ impl Workspace {
             self.graph = graph_for(session, anchor, self.lang);
         }
         // The xref window's title is rendered text; re-running the query re-renders it.
-        if let Some((addr, incoming)) = self.xrefs_query {
-            self.show_xrefs(addr, incoming, cx);
+        if let Some(request) = self.xrefs_query.clone() {
+            self.show_xrefs(request, cx);
         }
         cx.notify();
     }
@@ -2053,58 +2154,148 @@ impl Workspace {
         );
     }
 
-    /// `X` / `Ctrl+J`: list the xrefs of `addr` in IDA's window shape.
-    pub fn show_xrefs(&mut self, addr: Address, incoming: bool, cx: &mut Context<Self>) {
-        let Some(session) = self.session.as_mut() else {
+    /// The decompile statement at `start`: the next larger row address (structured
+    /// rows are not in address order, so the *next row* is not the next statement),
+    /// else the end of the containing function.
+    fn statement_anchor(&self, start: Address) -> Option<XrefAnchor> {
+        let next = self
+            .pseudo
+            .iter()
+            .map(|(addr, _)| *addr)
+            .filter(|addr| *addr > start.0)
+            .min();
+        let end = next.map(Address::new).or_else(|| {
+            let session = self.session.as_ref()?;
+            let functions = session.functions().ok()?;
+            let index = functions
+                .partition_point(|function| function.start <= start)
+                .checked_sub(1)?;
+            (start < functions[index].end).then_some(functions[index].end)
+        });
+        Some(XrefAnchor::Statement { start, end })
+    }
+
+    /// `X` / `Ctrl+J`: list the xrefs in IDA's window shape.
+    ///
+    /// The listing's `X` asks about the *item under the cursor* (IDA's "xref to
+    /// operand"): a string or global loaded by the instruction, or the callee of a
+    /// call, not the instruction's own address. The decompile view passes the name it
+    /// resolved; a row without one is looked up as the row's first known symbol.
+    pub fn show_xrefs(&mut self, request: XrefRequest, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
             return;
         };
-        let entries = if incoming {
-            session.xrefs_to(addr).unwrap_or_default()
+        let mut target = request.addr;
+        let mut name = request.name.clone();
+        if request.incoming {
+            match request.origin {
+                XrefOrigin::Listing => target = operand_target(session, target),
+                XrefOrigin::Decompile if name.is_none() => {
+                    if let Some((resolved, symbol)) =
+                        pseudo_symbol_at(&self.pseudo, session, target)
+                    {
+                        target = resolved;
+                        name = Some(symbol);
+                    }
+                }
+                XrefOrigin::Decompile => {}
+            }
+        }
+        let functions = session.functions().unwrap_or_default();
+        let label = xref_title_name(session, &functions, target, name.as_deref());
+        let title = if request.incoming {
+            pick_owned(
+                self.lang,
+                format!("交叉引用 {label}"),
+                format!("Cross references {label}"),
+            )
         } else {
-            session.xrefs_from(addr).unwrap_or_default()
+            pick_owned(
+                self.lang,
+                format!("引用出去 {label}"),
+                format!("References out {label}"),
+            )
         };
-        let rows: Vec<(u64, String)> = entries
-            .iter()
-            .map(|entry| {
-                let other = if incoming { entry.from } else { entry.to };
-                let arrow = if other.0 < addr.0 { '↑' } else { '↓' };
-                let kind = match entry.kind {
-                    recraft_analysis::XREF_CALL => 'p',
-                    recraft_analysis::XREF_JUMP => 'j',
-                    recraft_analysis::XREF_DATA => 'd',
-                    _ => '?',
-                };
-                (other.0, format!("{arrow}  {kind}"))
-            })
-            .collect();
-        let title = format!(
-            "{} {:016X}",
-            if incoming {
-                pick_owned(
-                    self.lang,
-                    "交叉引用".to_owned(),
-                    "Cross references".to_owned(),
-                )
+        let entries = if request.incoming {
+            session.xrefs_to(target).unwrap_or_default()
+        } else {
+            session.xrefs_from(target).unwrap_or_default()
+        };
+        let cursor_addr = request.anchor.map(XrefAnchor::address).unwrap_or(target);
+        let literal = if request.incoming {
+            session.string_at(target).ok().flatten()
+        } else {
+            None
+        };
+        let session = self.session.as_mut().expect("checked above");
+        let mut rows: Vec<crate::disasm::XrefRow> = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let site = if request.incoming {
+                entry.from
             } else {
-                pick_owned(
-                    self.lang,
-                    "引用出去".to_owned(),
-                    "References out".to_owned(),
-                )
-            },
-            addr.0
+                entry.to
+            };
+            let (kind, kind_name, mut text) = match session
+                .image()
+                .pdata_entries
+                .iter()
+                .find(|pdata| pdata.entry == site)
+                .copied()
+            {
+                Some(pdata) => ('o', "offset", runtime_function_text(session, pdata)),
+                None => {
+                    let letter = recraft_core::xref_letter(session, *entry).unwrap_or('?');
+                    let kind_name = match letter {
+                        'p' => "call",
+                        'j' => "jump",
+                        'o' => "offset",
+                        'w' => "write",
+                        'r' => "read",
+                        _ => "other",
+                    };
+                    (letter, kind_name, xref_site_text(session, site))
+                }
+            };
+            if let Some(literal) = &literal {
+                text.push_str("  ; ");
+                text.push_str(&quote_literal(literal, 64));
+            }
+            rows.push(crate::disasm::XrefRow {
+                addr: site.0,
+                up: site < cursor_addr,
+                kind,
+                kind_name,
+                label: recraft_core::site_label(session, &functions, site)
+                    .unwrap_or_else(|_| format!("{:016X}", site.0)),
+                text,
+                current: request.incoming
+                    && request
+                        .anchor
+                        .is_some_and(|anchor| anchor.matches(entry.from)),
+            });
+        }
+        let pane: Rows = Arc::new(
+            rows.iter()
+                .map(|row| {
+                    let arrow = if row.current {
+                        '▶'
+                    } else if row.up {
+                        '↑'
+                    } else {
+                        '↓'
+                    };
+                    (
+                        row.addr,
+                        format!("{arrow} {} {}  {}", row.kind, row.label, row.text),
+                    )
+                })
+                .collect(),
         );
-        self.xrefs = std::sync::Arc::new(rows.clone());
+        self.xrefs = pane;
         self.xrefs_title = title.clone();
-        self.xrefs_query = Some((addr, incoming));
-        let count = rows.len();
-        let window_title = pick_owned(
-            self.lang,
-            format!("{title}（{count} 处）"),
-            format!("{title} ({count} refs)"),
-        );
+        self.xrefs_query = Some(request);
         self.disasm.update(cx, |disasm, cx| {
-            disasm.show_xrefs(window_title, rows);
+            disasm.show_xrefs(title, rows);
             cx.notify();
         });
     }
@@ -2745,7 +2936,10 @@ mod tests {
         let (count, title, focus) = cx.update(|cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.pseudo_view.update(cx, |view, _| {
-                    view.push_for_test(crate::pseudo::Command::XrefsTo(data));
+                    view.push_for_test(crate::pseudo::Command::XrefsTo {
+                        target: data,
+                        anchor: data,
+                    });
                 });
                 workspace.handle_commands(cx);
                 (
@@ -3000,6 +3194,110 @@ mod tests {
             });
         });
     }
+
+    #[test]
+    fn pseudo_identifiers_keep_names_and_printed_addresses() {
+        let tokens = pseudo_identifiers("return sub_140001170(0x140036648, v1);");
+        assert_eq!(tokens, vec!["return", "sub_140001170", "0x140036648", "v1"]);
+    }
+
+    #[test]
+    fn auto_names_parse_back_to_addresses() {
+        assert_eq!(auto_name_address("sub_140001170"), Some(0x140001170));
+        assert_eq!(auto_name_address("locret_10"), Some(0x10));
+        assert_eq!(auto_name_address("main"), None);
+        assert_eq!(auto_name_address("sub_zz"), None);
+    }
+
+    #[test]
+    fn a_statement_anchor_marks_every_instruction_inside_it() {
+        let anchor = XrefAnchor::Statement {
+            start: Address(0x1000),
+            end: Some(Address(0x1008)),
+        };
+        assert_eq!(anchor.address(), Address(0x1000));
+        assert!(anchor.matches(Address(0x1000)));
+        assert!(anchor.matches(Address(0x1004)));
+        assert!(!anchor.matches(Address(0x1008)));
+        // An instruction anchor matches exactly one site.
+        let instruction = XrefAnchor::Instruction(Address(0x2000));
+        assert!(instruction.matches(Address(0x2000)));
+        assert!(!instruction.matches(Address(0x2004)));
+    }
+
+    /// The listing's `X` asks about the string an instruction loads, not about the
+    /// instruction itself: that is IDA's "xref to operand".
+    #[test]
+    fn listing_x_resolves_a_string_operand() {
+        let path = std::path::Path::new("../../.tmp/notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        let session = Session::open(path).expect("open project");
+        let entries = session
+            .all_xrefs(Some(recraft_analysis::XREF_DATA))
+            .expect("xrefs");
+        let found = entries.iter().find_map(|entry| {
+            session
+                .string_at(entry.to)
+                .ok()
+                .flatten()
+                .map(|_| (entry.from, entry.to))
+        });
+        let (from, to) = found.expect("notepad has a data xref to a string");
+        assert_eq!(
+            operand_target(&session, from),
+            to,
+            "X on {:016X} must ask about the string at {:016X}",
+            from.0,
+            to.0
+        );
+    }
+
+    /// A row of the window carries IDA's columns: direction arrow, one of the five
+    /// type letters, the symbolised address and the text at the other end.
+    #[gpui_kit::test]
+    fn xref_rows_carry_a_label_text_and_type_letter(cx: &mut TestAppContext) {
+        let path = std::path::Path::new("../../.tmp/notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(path, cx)));
+        let data = Address::new(0x14002a7c0);
+        let (rows, title) = cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.show_xrefs(
+                    XrefRequest {
+                        addr: data,
+                        incoming: true,
+                        origin: XrefOrigin::Decompile,
+                        anchor: None,
+                        name: None,
+                    },
+                    cx,
+                );
+                (workspace.xrefs.clone(), workspace.xrefs_title.clone())
+            })
+        });
+        assert_eq!(rows.len(), 1, "the string has one reference in notepad");
+        let line = rows[0].1.as_str();
+        assert!(
+            line.starts_with(['▶', '↑', '↓']),
+            "row starts with a direction arrow: {line:?}"
+        );
+        let letter = line.chars().nth(2).expect("type letter");
+        assert!("pjorw".contains(letter), "IDA's type letters, got {line:?}");
+        assert!(
+            line.contains("  "),
+            "address and text are separate: {line:?}"
+        );
+        assert!(
+            line.contains("lea"),
+            "the text column shows the instruction, not its bytes: {line:?}"
+        );
+        assert!(title.contains("14002A7C0"), "title: {title:?}");
+    }
 }
 
 /// Push pseudo-C rows into the pane view (kept free so callers can hold the
@@ -3243,6 +3541,202 @@ fn function_rows(session: &Session) -> Vec<(u64, String)> {
             )
         })
         .collect()
+}
+
+// ---------------------------------------------------------------- xref helpers --
+
+/// The address IDA's `X` asks about: the item under the cursor.
+///
+/// IDA's action is "jump to xref to operand": the string or global an instruction
+/// loads, or the callee of a call. Only when the line names nothing (a plain register
+/// move, a `ret`) does the instruction's own address stand in.
+fn operand_target(session: &Session, addr: Address) -> Address {
+    let Ok(Some(insn)) = session.insn_at(addr) else {
+        return addr;
+    };
+    if insn.memory_is_direct() {
+        let target = Address::new(insn.memory_displacement64());
+        if target.get() != 0 && session.segment_containing(target).is_some() {
+            return target;
+        }
+    }
+    if let Some(target) = insn.branch_target()
+        && session.segment_containing(target).is_some()
+    {
+        return target;
+    }
+    addr
+}
+
+/// The window title's name for `target`: the symbol the decompile view resolved, the
+/// project's name, IDA's code spelling (`main`, `sub_140001170`), or the raw address
+/// for unnamed data.
+fn xref_title_name(
+    session: &Session,
+    functions: &[recraft_core::FunctionInfo],
+    target: Address,
+    resolved: Option<&str>,
+) -> String {
+    if let Some(name) = resolved {
+        return name.to_owned();
+    }
+    if let Ok(Some(name)) = session.name_at(target) {
+        return name;
+    }
+    if let Ok(label) = recraft_core::site_label(session, functions, target)
+        && !label.contains(':')
+    {
+        return label;
+    }
+    format!("{:016X}", target.0)
+}
+
+/// Symbol the decompile row at `addr` names, in reading order.
+///
+/// The GPUI pseudocode has a row cursor, not a character caret, so "the name under
+/// the cursor" becomes "the first name on the row the project knows": a function, a
+/// global, an import, a printed `0x…` address or an IDA-style auto name (`sub_…`,
+/// `loc_…`). A string literal never reaches this path: the pane resolves it first.
+fn pseudo_symbol_at(
+    pseudo: &[(u64, String)],
+    session: &Session,
+    addr: Address,
+) -> Option<(Address, String)> {
+    let text = pseudo
+        .iter()
+        .find(|(row, _)| *row == addr.0)
+        .map(|(_, text)| text.as_str())?;
+    for token in pseudo_identifiers(text) {
+        if let Ok(Some(found)) = session.addr_of_name(token)
+            && found != addr
+        {
+            return Some((found, token.to_owned()));
+        }
+        if let Some(found) = auto_name_address(token) {
+            let found = Address(found);
+            if found != addr && session.segment_containing(found).is_some() {
+                return Some((found, token.to_owned()));
+            }
+        }
+        if let Some(hex) = token.strip_prefix("0x")
+            && let Ok(value) = u64::from_str_radix(hex, 16)
+        {
+            let found = Address(value);
+            if found != addr && session.segment_containing(found).is_some() {
+                return Some((found, token.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// Identifiers of a C row, in order (`sub_140001170`, `v1`, `0x140036648`).
+fn pseudo_identifiers(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        let identifier = ch.is_ascii_alphanumeric() || ch == '_';
+        match (identifier, start) {
+            (true, None) => start = Some(index),
+            (false, Some(begin)) => {
+                tokens.push(&text[begin..index]);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(begin) = start {
+        tokens.push(&text[begin..]);
+    }
+    tokens
+}
+
+/// Address an IDA-style auto name spells (`sub_140001170` → `0x140001170`).
+fn auto_name_address(name: &str) -> Option<u64> {
+    const PREFIXES: [&str; 13] = [
+        "sub_", "loc_", "locret_", "unk_", "byte_", "word_", "dword_", "qword_", "xmmword_",
+        "off_", "asc_", "stru_", "def_",
+    ];
+    for prefix in PREFIXES {
+        if let Some(hex) = name.strip_prefix(prefix)
+            && let Ok(value) = u64::from_str_radix(hex, 16)
+        {
+            return Some(value);
+        }
+    }
+    None
+}
+
+/// IDA renders a `.pdata` entry as `RUNTIME_FUNCTION <rva begin, rva end, rva unwind>`.
+fn runtime_function_text(session: &Session, entry: recraft_core::PdataEntry) -> String {
+    let label = |addr: Address| {
+        session
+            .name_at(addr)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| format!("loc_{:x}", addr.get()))
+    };
+    format!(
+        "RUNTIME_FUNCTION <rva {}, rva {}, rva {}>",
+        label(entry.begin),
+        label(entry.end),
+        label(entry.unwind)
+    )
+}
+
+/// Text of the other end of a reference: the instruction, the stored string, or a
+/// short data preview.
+fn xref_site_text(session: &mut Session, addr: Address) -> String {
+    // The site of a code reference is an instruction; a data address is not
+    // disassembled, because decoding its bytes would invent an instruction that is
+    // not there. The segment's permission is the test the listing uses too.
+    if session
+        .segment_containing(addr)
+        .is_some_and(|segment| segment.perm.is_executable())
+        && let Ok(lines) = session.disasm(addr, 1)
+        && let Some(line) = lines.first()
+    {
+        return format!("{} {}", line.mnemonic, line.operands)
+            .trim_end()
+            .to_owned();
+    }
+    if let Ok(Some(text)) = session.string_at(addr) {
+        return format!("db {}", quote_literal(&text, 64));
+    }
+    let mut bytes = [0u8; 8];
+    let Ok(read) = session.read_at(addr, &mut bytes) else {
+        return String::new();
+    };
+    if read == 0 {
+        return String::new();
+    }
+    format!(
+        "db {}",
+        bytes[..read]
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+/// `'text'`, escaped and elided the way the listing prints a literal.
+fn quote_literal(text: &str, max_chars: usize) -> String {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace(['\r', '\n'], " ");
+    format!("'{}'", elide_chars(&escaped, max_chars))
+}
+
+/// Shorten `text` to `max_chars` characters, ending in `…` when it was cut.
+fn elide_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 /// Compose the question actually sent: the attached selection goes first, as in egui.

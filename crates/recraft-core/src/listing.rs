@@ -468,7 +468,10 @@ pub fn site_label(session: &Session, functions: &[FunctionInfo], from: Address) 
 
 /// Single-letter reference type: IDA's `p` near call, `j` jump, `o` address taken, `r`
 /// read, `w` write.
-fn xref_letter(session: &Session, xref: XrefEntry) -> Result<char> {
+///
+/// The xref window shows the same letters as the listing's `; CODE XREF:` / `; DATA XREF:`
+/// comments, so both views spell a reference the way IDA does.
+pub fn xref_letter(session: &Session, xref: XrefEntry) -> Result<char> {
     if xref.kind != XREF_DATA {
         return Ok(match xref.kind {
             XREF_CALL => 'p',

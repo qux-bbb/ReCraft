@@ -11,6 +11,7 @@
 //! S2 scope: rendering, cursor, drag selection, Ctrl+C, wheel, `G`. Session
 //! paging, `X`/`N`/`;` and the context menu land in S3–S5.
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, ClipboardItem, Context, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -423,34 +424,52 @@ impl Palette {
             .collect()
     }
 }
+/// One row of the cross-reference window: IDA's Direction / Type / Address / Text
+/// columns, plus the marker for the reference the cursor was on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XrefRow {
+    /// The other end of the reference; following the row navigates here.
+    pub addr: u64,
+    /// Address order, measured from where the question was asked: `true` = `Up`.
+    pub up: bool,
+    /// IDA's type letter: `p` call, `j` jump, `o` address taken, `r` read, `w` write.
+    pub kind: char,
+    /// Spelled-out type (`call`, `jump`, `offset`, `read`, `write`) for the tooltip.
+    pub kind_name: &'static str,
+    /// `main+14` / `.pdata:0000000140002500` spelling, the one the listing comments use.
+    pub label: String,
+    /// Instruction or data text at the other end.
+    pub text: String,
+    /// This row is the reference the cursor was on when the window opened.
+    pub current: bool,
+}
+
 /// The cross-reference window IDA opens with `X` / `Ctrl+J`.
 pub struct XrefView {
     pub title: String,
-    pub rows: Vec<(u64, String)>,
+    pub rows: Vec<XrefRow>,
+    /// Cursor into `rows`, moved with the arrow keys or a click.
     pub cursor: usize,
-    /// Kind filter: `None` = all, `Some('p'|'j'|'d')`.
-    pub filter: Option<char>,
 }
 
 impl XrefView {
-    /// Indices of the rows that pass the kind filter (row text ends in the kind letter).
-    pub fn visible(&self) -> Vec<usize> {
-        self.rows
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, text))| match self.filter {
-                None => true,
-                Some(kind) => text.trim_end().ends_with(kind),
-            })
-            .map(|(index, _)| index)
-            .collect()
+    /// The row the cursor is on.
+    pub fn current(&self) -> Option<&XrefRow> {
+        self.rows.get(self.cursor)
     }
+}
 
-    /// The row (`rows` index) the cursor is on. `cursor` counts rows among the
-    /// visible ones, the way egui's dialog numbers them; `visible()` maps it back.
-    pub fn current(&self) -> Option<usize> {
-        self.visible().get(self.cursor).copied()
-    }
+/// One row as `Ctrl+C` copies it: direction, type, address and text, tab separated
+/// like IDA's dialog columns.
+pub fn xref_row_text(row: &XrefRow, lang: Lang) -> String {
+    let direction = if row.current {
+        pick(lang, "当前", "current")
+    } else if row.up {
+        pick(lang, "向上", "Up")
+    } else {
+        pick(lang, "向下", "Down")
+    };
+    format!("{direction}\t{}\t{}\t{}", row.kind, row.label, row.text)
 }
 
 pub struct DisasmView {
@@ -703,12 +722,16 @@ impl DisasmView {
     }
 
     /// Show the cross-reference window IDA opens with `X` / `Ctrl+J`.
-    pub fn show_xrefs(&mut self, title: String, rows: Vec<(u64, String)>) {
+    ///
+    /// The cursor starts on the reference the question came from (IDA opens the list
+    /// on that row), so `Enter` follows the call the user was reading instead of the
+    /// first row of the list.
+    pub fn show_xrefs(&mut self, title: String, rows: Vec<XrefRow>) {
+        let cursor = rows.iter().position(|row| row.current).unwrap_or_default();
         self.xref = Some(XrefView {
             title,
             rows,
-            cursor: 0,
-            filter: None,
+            cursor,
         });
     }
 
@@ -979,7 +1002,7 @@ impl Render for DisasmView {
                 cx.notify();
             }))
             .on_key_down(
-                cx.listener(|this, event: &gpui_kit::KeyDownEvent, _window, cx| {
+                cx.listener(move |this, event: &gpui_kit::KeyDownEvent, _window, cx| {
                     if event.keystroke.key == "tab" {
                         crate::shell::keylog("listing-keydown tab");
                     }
@@ -1108,46 +1131,46 @@ impl Render for DisasmView {
                     }
                     // The cross-reference window owns the keys while it is open.
                     if this.xref.is_some() {
-                        match event.keystroke.key.as_str() {
-                            "0" | "1" | "2" | "3" => {
-                                if let Some(xref) = this.xref.as_mut() {
-                                    xref.filter = match event.keystroke.key.as_str() {
-                                        "1" => Some('p'),
-                                        "2" => Some('j'),
-                                        "3" => Some('d'),
-                                        _ => None,
-                                    };
-                                    xref.cursor = 0;
-                                }
-                                cx.notify();
-                                return;
-                            }
+                        let key = event.keystroke.key.as_str();
+                        match key {
                             "escape" => {
                                 this.xref = None;
                                 cx.notify();
                                 return;
                             }
-                            "down" => {
+                            "down" | "up" | "home" | "end" => {
                                 if let Some(xref) = this.xref.as_mut() {
-                                    let count = xref.visible().len();
-                                    xref.cursor = (xref.cursor + 1).min(count.saturating_sub(1));
-                                }
-                                cx.notify();
-                                return;
-                            }
-                            "up" => {
-                                if let Some(xref) = this.xref.as_mut() {
-                                    xref.cursor = xref.cursor.saturating_sub(1);
+                                    let last = xref.rows.len().saturating_sub(1);
+                                    xref.cursor = match key {
+                                        "down" => (xref.cursor + 1).min(last),
+                                        "up" => xref.cursor.saturating_sub(1),
+                                        "home" => 0,
+                                        _ => last,
+                                    };
                                 }
                                 cx.notify();
                                 return;
                             }
                             "enter" => {
-                                if let Some(xref) = this.xref.take()
-                                    && let Some(ix) = xref.current() {
-                                        let (addr, _) = &xref.rows[ix];
-                                        this.pending.push(Command::Follow(Address(*addr)));
-                                    }
+                                let follow = this.xref.as_ref().and_then(|xref| xref.current());
+                                if let Some(row) = follow {
+                                    let addr = row.addr;
+                                    this.xref = None;
+                                    this.pending.push(Command::Follow(Address(addr)));
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            // IDA copies the selected row with `Ctrl+C`.
+                            "c" if command => {
+                                let text = this
+                                    .xref
+                                    .as_ref()
+                                    .and_then(|xref| xref.current())
+                                    .map(|row| xref_row_text(row, lang));
+                                if let Some(text) = text {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
                                 cx.notify();
                                 return;
                             }
@@ -1288,8 +1311,13 @@ impl Render for DisasmView {
 /// work that way), and `block_mouse_except_scroll` keeps a click on the box's
 /// own background from reaching the listing row underneath.
 fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyElement {
-    let visible = xref.visible();
     let listing = crate::theme::listing();
+    // Column widths follow IDA's window: a narrow gutter for the current-reference
+    // arrow, then Direction, Type, Address and the text at the other end.
+    let gutter_w = 14.0;
+    let dir_w = 46.0;
+    let type_w = 28.0;
+    let addr_w = 180.0;
     let mut panel = div()
         .id("xref-panel")
         .test_support()
@@ -1299,8 +1327,8 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
         .absolute()
         .right_2()
         .top_2()
-        .w(px(560.0))
-        .max_h(px(420.0))
+        .w(px(640.0))
+        .max_h(px(460.0))
         .flex()
         .flex_col()
         .overflow_hidden()
@@ -1344,19 +1372,58 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                             cx.notify();
                         })),
                 ),
+        )
+        .child(
+            div()
+                .h(px(18.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .bg(rgb(crate::theme::surface_1()))
+                .border_b_1()
+                .border_color(rgb(crate::theme::border()))
+                .text_size(px(10.5))
+                .text_color(rgb(crate::theme::muted()))
+                .child(div().w(px(gutter_w)))
+                .child(div().w(px(dir_w)).child(pick(lang, "方向", "Direction")))
+                .child(
+                    div()
+                        .w(px(type_w))
+                        .pl(px(4.0))
+                        .child(pick(lang, "类型", "Type")),
+                )
+                .child(
+                    div()
+                        .w(px(addr_w))
+                        .pl(px(6.0))
+                        .child(pick(lang, "地址", "Address")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pl(px(6.0))
+                        .child(pick(lang, "文本", "Text")),
+                ),
         );
-    if visible.is_empty() {
-        panel = panel.child(div().p_2().text_color(rgb(crate::theme::muted())).child(
-            if xref.rows.is_empty() {
-                pick(lang, "没有引用", "No cross references")
-            } else {
-                pick(lang, "（过滤后没有匹配项）", "(no match for this filter)")
-            },
-        ));
+    if xref.rows.is_empty() {
+        panel = panel.child(
+            div()
+                .p_2()
+                .text_color(rgb(crate::theme::muted()))
+                .child(pick(lang, "没有引用", "No cross references")),
+        );
     }
-    for (slot, &index) in visible.iter().enumerate() {
-        let (addr, text) = &xref.rows[index];
-        let addr = *addr;
+    for (slot, row) in xref.rows.iter().enumerate() {
+        let addr = row.addr;
+        let kind_name = row.kind_name;
+        let direction = if row.current {
+            pick(lang, "当前", "current")
+        } else if row.up {
+            pick(lang, "向上", "Up")
+        } else {
+            pick(lang, "向下", "Down")
+        };
         let selected = slot == xref.cursor;
         let bg = if selected {
             rgb(crate::theme::selection())
@@ -1371,7 +1438,6 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                 .px_2()
                 .flex()
                 .items_center()
-                .gap_2()
                 .bg(bg)
                 .whitespace_nowrap()
                 .text_color(rgb(crate::theme::text()))
@@ -1391,20 +1457,59 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                 )
                 .child(
                     div()
-                        .w(px(132.0))
+                        .w(px(gutter_w))
                         .flex_none()
-                        .text_color(rgb(listing.addr))
-                        .child(format!("{addr:016X}")),
+                        .text_color(rgb(crate::theme::accent()))
+                        .child(if row.current { "▶" } else { "" }),
                 )
                 .child(
                     div()
+                        .id(("xref-dir", slot))
+                        .test_support()
+                        .w(px(dir_w))
+                        .flex_none()
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(direction),
+                )
+                .child(
+                    div()
+                        .id(("xref-kind", slot))
+                        .test_support()
+                        .w(px(type_w))
+                        .pl(px(4.0))
+                        .flex_none()
+                        .text_color(rgb(crate::theme::text()))
+                        .tooltip(move |window, cx| Tooltip::new(kind_name).build(window, cx))
+                        .child(row.kind.to_string()),
+                )
+                .child(
+                    div()
+                        .id(("xref-addr", slot))
+                        .test_support()
+                        .w(px(addr_w))
+                        .pl(px(6.0))
+                        .flex_none()
+                        .overflow_hidden()
+                        .text_color(rgb(listing.addr))
+                        .child(row.label.clone()),
+                )
+                .child(
+                    div()
+                        .id(("xref-text", slot))
+                        .test_support()
                         .flex_1()
                         .min_w_0()
+                        .pl(px(6.0))
                         .overflow_hidden()
-                        .child(text.clone()),
+                        .child(row.text.clone()),
                 ),
         );
     }
+    let position = if xref.rows.is_empty() {
+        0
+    } else {
+        xref.cursor + 1
+    };
     panel
         .child(
             div()
@@ -1414,10 +1519,16 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                 .border_color(rgb(crate::theme::border()))
                 .text_size(px(11.0))
                 .text_color(rgb(crate::theme::muted()))
-                .child(pick(
+                .child(pick_owned(
                     lang,
-                    "↑↓ 选择 · Enter/双击 跟随 · Esc 关闭",
-                    "↑↓ select · Enter/double-click follow · Esc close",
+                    format!(
+                        "行 {position} / {} · ↑↓ 选择 · Enter/双击 跟随 · Ctrl+C 复制 · Esc 关闭",
+                        xref.rows.len()
+                    ),
+                    format!(
+                        "Line {position} of {} · ↑↓ select · Enter/double-click follow · Ctrl+C copy · Esc close",
+                        xref.rows.len()
+                    ),
                 )),
         )
         .into_any_element()
@@ -1681,41 +1792,53 @@ mod tests {
         assert_eq!(commands, vec![Command::Goto(Address(0x1400_000C))]);
     }
 
-    #[test]
-    fn xref_kind_filter_narrows_the_rows() {
-        let mut xref = XrefView {
-            title: "xref".to_owned(),
-            rows: vec![
-                (0x1000, "↑  p".to_owned()),
-                (0x2000, "↓  j".to_owned()),
-                (0x3000, "↑  d".to_owned()),
-                (0x4000, "↓  p".to_owned()),
-            ],
-            cursor: 0,
-            filter: None,
-        };
-        assert_eq!(xref.visible(), vec![0, 1, 2, 3]);
-        xref.filter = Some('p');
-        assert_eq!(xref.visible(), vec![0, 3]);
-        xref.filter = Some('d');
-        assert_eq!(xref.visible(), vec![2]);
-        xref.filter = None;
-        assert_eq!(xref.visible().len(), 4);
+    fn xref_row(addr: u64, up: bool, kind: char, current: bool) -> XrefRow {
+        XrefRow {
+            addr,
+            up,
+            kind,
+            kind_name: "call",
+            label: format!("{addr:016X}"),
+            text: "call main".to_owned(),
+            current,
+        }
     }
 
-    /// Open the cross-reference window on three rows for the click tests.
+    /// Four rows for the click tests: two calls, a jump and a data read.
+    fn xref_rows() -> Vec<XrefRow> {
+        vec![
+            xref_row(0x1400_0004, true, 'p', false),
+            xref_row(0x1400_0008, false, 'j', false),
+            xref_row(0x1400_000C, false, 'r', false),
+            xref_row(0x1400_0010, false, 'p', false),
+        ]
+    }
+
+    /// Open the cross-reference window on those rows for the click tests.
     fn open_xref(cx: &mut gpui_kit::App, view: &Entity<DisasmView>) {
         view.update(cx, |view, _| {
-            view.show_xrefs(
-                "交叉引用 14000000".to_owned(),
-                vec![
-                    (0x1400_0004, "↑  p".to_owned()),
-                    (0x1400_0008, "↓  j".to_owned()),
-                    (0x1400_000C, "↓  d".to_owned()),
-                    (0x1400_0010, "↓  p".to_owned()),
-                ],
-            );
+            view.show_xrefs("交叉引用 main".to_owned(), xref_rows());
         });
+    }
+
+    /// The window opens on the reference the cursor was on, not on the first row:
+    /// `Enter` follows the call the user was reading.
+    #[gpui_kit::test]
+    fn xref_window_opens_on_the_current_reference(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                let mut rows = xref_rows();
+                rows[2].current = true;
+                view.show_xrefs("交叉引用 main".to_owned(), rows);
+            });
+        });
+        let _ = handle;
+        assert_eq!(
+            cx.update(|cx| view.read(cx).xref.as_ref().map(|xref| xref.cursor)),
+            Some(2)
+        );
     }
 
     #[gpui_kit::test]
@@ -1743,28 +1866,6 @@ mod tests {
             !cx.update(|cx| view.read(cx).has_xrefs()),
             "following closes the window"
         );
-    }
-
-    #[gpui_kit::test]
-    fn xref_filter_click_maps_onto_the_visible_row(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (handle, view) = open(cx);
-        cx.update(|cx| {
-            open_xref(cx, &view);
-            view.update(cx, |view, _| {
-                view.xref.as_mut().expect("xref window").filter = Some('p');
-            });
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            // With the filter on, row 1 of the window is `0x1400_000C`.
-            window.click(("xref-row", 1usize), cx);
-        })
-        .unwrap();
-        let xref = cx.update(|cx| view.read(cx).xref.as_ref().map(|xref| xref.cursor));
-        assert_eq!(xref, Some(1));
-        let current = cx.update(|cx| view.read(cx).xref.as_ref().and_then(|xref| xref.current()));
-        assert_eq!(current, Some(3));
     }
 
     #[gpui_kit::test]
@@ -2027,5 +2128,60 @@ mod tests {
             assert!(copied.contains("14000018"), "clipboard was {copied:?}");
         })
         .unwrap();
+    }
+
+    /// The window is IDA's four-column list: Direction, Type, Address, Text, with a
+    /// gutter for the current-reference arrow.
+    #[gpui_kit::test]
+    fn xref_window_draws_four_columns(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update(|cx| open_xref(cx, &view));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let dir = window.find(("xref-dir", 0usize)).bounds();
+            let kind = window.find(("xref-kind", 0usize)).bounds();
+            let addr = window.find(("xref-addr", 0usize)).bounds();
+            let text = window.find(("xref-text", 0usize)).bounds();
+            assert!(dir.origin.x < kind.origin.x, "{dir:?} vs {kind:?}");
+            assert!(
+                kind.origin.x + kind.size.width <= addr.origin.x,
+                "{kind:?} vs {addr:?}"
+            );
+            assert!(
+                addr.origin.x + addr.size.width <= text.origin.x,
+                "{addr:?} vs {text:?}"
+            );
+            assert_eq!(addr.size.width, px(180.0));
+            // All four cells sit on the same row.
+            assert_eq!(dir.origin.y, text.origin.y);
+        })
+        .unwrap();
+    }
+
+    /// `Ctrl+C` in the xref window copies the selected row as tab-separated columns,
+    /// not the listing underneath it.
+    #[gpui_kit::test]
+    fn ctrl_c_in_the_xref_window_copies_the_selected_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // The listing owns the keyboard: focus it before the window covers row 0.
+            window.click(("disasm-row", 0usize), cx);
+            open_xref(cx, &view);
+            window.render_frame(cx);
+            window.press("down", cx);
+            window.press("ctrl-c", cx);
+        })
+        .unwrap();
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(
+            copied.starts_with("向下\tj\t0000000014000008\t"),
+            "clipboard was {copied:?}"
+        );
     }
 }
