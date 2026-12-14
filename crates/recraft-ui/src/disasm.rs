@@ -840,6 +840,29 @@ impl DisasmView {
         self.scroll = (self.scroll + dy).clamp(0.0, max);
     }
 
+    /// One wheel event: rows move unless `Shift` is held, then the columns do.
+    ///
+    /// gpui keeps the platform convention (`WM_MOUSEWHEEL`): a wheel pushed away from
+    /// the user arrives as a positive delta, already multiplied by the OS "lines per
+    /// notch" setting, and a positive delta moves content down or right — `list` and
+    /// `uniform_list` implement that with a subtraction. The listing stores the offset
+    /// of its first visible row instead, so the vertical value is subtracted here.
+    ///
+    /// `Shift+wheel` arrives on the horizontal axis: gpui moves the distance into `x`
+    /// and zeroes `y`, so the columns must read `dx` (reading `dy` made the gesture a
+    /// no-op, which is why the status bar promised a pan that never happened).
+    fn apply_wheel(&mut self, delta: ScrollDelta, shift: bool) {
+        let (dx, dy) = match delta {
+            ScrollDelta::Lines(lines) => (lines.x * ROW_H, lines.y * ROW_H),
+            ScrollDelta::Pixels(pixels) => (pixels.x.as_f32(), pixels.y.as_f32()),
+        };
+        if shift {
+            self.hscroll = (self.hscroll - dx).max(0.0);
+        } else {
+            self.scroll_by(-dy);
+        }
+    }
+
     fn line_count(&self) -> usize {
         self.items.iter().map(Item::lines).sum()
     }
@@ -1000,15 +1023,7 @@ impl Render for DisasmView {
                 cx.notify();
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
-                let dy = match event.delta {
-                    ScrollDelta::Lines(lines) => lines.y * ROW_H * 3.0,
-                    ScrollDelta::Pixels(pixels) => pixels.y.as_f32(),
-                };
-                if event.modifiers.shift {
-                    this.hscroll = (this.hscroll - dy).max(0.0);
-                } else {
-                    this.scroll_by(dy);
-                }
+                this.apply_wheel(event.delta, event.modifiers.shift);
                 cx.notify();
             }))
             .on_key_down(
@@ -1839,6 +1854,64 @@ mod tests {
         .unwrap();
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
         assert_eq!(commands, vec![Command::Goto(Address(0x1400_000C))]);
+    }
+
+    /// The reported defect: the listing's wheel was inverted against every other list
+    /// (and against IDA), so a wheel pushed away from the user scrolled the code *down*.
+    /// One notch is the OS "lines per notch" count already (3 by default), so it moves
+    /// three rows — the old `* 3.0` turned that into nine.
+    #[gpui_kit::test]
+    fn wheel_up_scrolls_towards_the_start_of_the_listing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let row = ("disasm-row", 4usize);
+
+            window.scroll(row, ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)), cx);
+            assert_eq!(
+                view.read(cx).scroll,
+                3.0 * ROW_H,
+                "wheel-down reveals the rows below"
+            );
+
+            // Precise deltas (trackpads) are already pixels: one row of them, not three.
+            window.scroll(
+                row,
+                ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(-25.0))),
+                cx,
+            );
+            assert_eq!(view.read(cx).scroll, 3.0 * ROW_H + 25.0);
+
+            window.scroll(row, ScrollDelta::Lines(gpui_kit::point(0.0, 3.0)), cx);
+            assert_eq!(
+                view.read(cx).scroll,
+                25.0,
+                "wheel-up reveals the rows above"
+            );
+        })
+        .unwrap();
+    }
+
+    /// `Shift+wheel` reaches the pane on the horizontal axis, so the columns have to
+    /// read `dx`; reading the row delta left `hscroll` untouched and the gesture dead.
+    #[gpui_kit::test]
+    fn shift_wheel_pans_the_columns_instead_of_the_rows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.apply_wheel(ScrollDelta::Lines(gpui_kit::point(-3.0, 0.0)), true);
+                assert_eq!(view.hscroll, 3.0 * ROW_H);
+                assert_eq!(view.scroll, 0.0, "the rows stay put");
+
+                view.apply_wheel(ScrollDelta::Lines(gpui_kit::point(3.0, 0.0)), true);
+                assert_eq!(view.hscroll, 0.0, "the columns clamp at their start");
+
+                view.apply_wheel(ScrollDelta::Lines(gpui_kit::point(0.0, -3.0)), false);
+                assert_eq!(view.hscroll, 0.0, "a plain wheel leaves the columns alone");
+            });
+        });
     }
 
     fn xref_row(addr: u64, up: bool, kind: char, current: bool) -> XrefRow {
