@@ -1657,6 +1657,7 @@ fn prompt_panel(prompt: &Prompt, lang: Lang) -> AnyElement {
 /// The command palette overlay (`Ctrl+P`).
 fn palette_panel(palette: &Palette, lang: Lang) -> AnyElement {
     let matches = palette.matches(lang);
+    let colors = crate::theme::palette();
     let filter = if palette.filter.is_empty() {
         pick(lang, "输入命令…", "Type a command…").to_owned()
     } else {
@@ -1692,11 +1693,7 @@ fn palette_panel(palette: &Palette, lang: Lang) -> AnyElement {
         );
     for (row, ix) in matches.iter().enumerate() {
         let entry = PALETTE[*ix];
-        let bg = if row == palette.cursor {
-            rgb(0x264f78)
-        } else {
-            rgb(crate::theme::surface_2())
-        };
+        let row_colors = menu_row_colors(colors, row == palette.cursor);
         panel = panel.child(
             div()
                 .h(px(22.0))
@@ -1704,8 +1701,12 @@ fn palette_panel(palette: &Palette, lang: Lang) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_between()
-                .bg(bg)
-                .child(div().text_color(rgb(0xd4d4d4)).child(entry.label(lang)))
+                .bg(rgb(row_colors.bg))
+                .child(
+                    div()
+                        .text_color(rgb(row_colors.fg))
+                        .child(entry.label(lang)),
+                )
                 .child(
                     div()
                         .text_color(rgb(crate::theme::muted()))
@@ -1724,12 +1725,34 @@ fn palette_panel(palette: &Palette, lang: Lang) -> AnyElement {
         .into_any_element()
 }
 
+/// Colours shared by the listing's floating command lists. Both the normal
+/// surface and the selection wash come from the active palette; keeping the
+/// foreground here as well prevents a light-theme selection from inheriting
+/// the dark-theme row colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MenuRowColors {
+    bg: u32,
+    fg: u32,
+}
+
+fn menu_row_colors(palette: crate::theme::Palette, selected: bool) -> MenuRowColors {
+    MenuRowColors {
+        bg: if selected {
+            palette.selection
+        } else {
+            palette.surface_2
+        },
+        fg: palette.text,
+    }
+}
+
 /// The right-click menu overlay at the cursor row.
 fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyElement {
     let cursor = menu.cursor;
+    let colors = crate::theme::palette();
     let mut list = div().flex().flex_col();
     for (index, entry) in PALETTE.iter().enumerate() {
-        let selected = index == cursor;
+        let row_colors = menu_row_colors(colors, index == cursor);
         list = list.child(
             div()
                 .id(("ctx-menu", index))
@@ -1739,8 +1762,8 @@ fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                 .flex()
                 .items_center()
                 .gap_3()
-                .bg(rgb(if selected { 0x1f6f7a } else { 0x1a1e24 }))
-                .text_color(rgb(crate::theme::text()))
+                .bg(rgb(row_colors.bg))
+                .text_color(rgb(row_colors.fg))
                 .text_size(px(12.0))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -1762,9 +1785,9 @@ fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
         .w(px(220.0))
         .flex()
         .flex_col()
-        .bg(rgb(crate::theme::surface_1()))
+        .bg(rgb(colors.surface_2))
         .border_1()
-        .border_color(rgb(crate::theme::border_strong()))
+        .border_color(rgb(colors.border_strong))
         .rounded_sm()
         .shadow_lg()
         .child(list)
@@ -2133,6 +2156,19 @@ mod tests {
             cursor: 0,
         };
         assert!(none.matches(Lang::Zh).is_empty());
+    }
+    #[test]
+    fn menu_row_colors_follow_the_active_palette() {
+        for palette in [crate::theme::LIGHT, crate::theme::DARK] {
+            let normal = menu_row_colors(palette, false);
+            let selected = menu_row_colors(palette, true);
+
+            assert_eq!(normal.bg, palette.surface_2);
+            assert_eq!(normal.fg, palette.text);
+            assert_eq!(selected.bg, palette.selection);
+            assert_eq!(selected.fg, palette.text);
+            assert_ne!(normal.bg, selected.bg);
+        }
     }
     #[gpui_kit::test]
     fn ctrl_p_runs_the_filtered_command(cx: &mut TestAppContext) {
