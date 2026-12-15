@@ -684,7 +684,7 @@ impl Shell {
                 && !workspace.analysis_running()
         };
         if should_analyze {
-            workspace.update(cx, |workspace, cx| workspace.start_analysis(cx));
+            workspace.update(cx, |workspace, cx| workspace.start_import_analysis(cx));
         }
     }
 
@@ -2011,6 +2011,14 @@ mod tests {
         assert!(
             log.iter().any(|(_, line)| line.contains("分析完成")),
             "the auto-analysis completion is logged: {log:?}"
+        );
+        assert!(
+            log.iter().any(|(_, line)| line.contains("自动分析…")),
+            "the import's first pass is logged as automatic: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|(_, line)| line.contains("重新分析…")),
+            "a fresh import must not be logged as a manual re-run: {log:?}"
         );
         let (label, notice) = cx
             .update_window(handle.into(), |_, window, cx| {

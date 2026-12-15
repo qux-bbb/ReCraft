@@ -333,6 +333,14 @@ pub enum AnalysisNotice {
     Failed(String),
 }
 
+/// What started an analysis pass. The worker is the same; only the Output log
+/// line differs, so an automatic first pass does not masquerade as a manual re-run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnalysisTrigger {
+    Import,
+    Reanalysis,
+}
+
 impl McpState {
     /// Apply the persisted settings (or the defaults on a fresh profile) and take the focus
     /// handle the port field needs. `cx` is the workspace context the state is built in.
@@ -1719,6 +1727,16 @@ impl Workspace {
     /// `选项 → 重新分析`: re-run analysis on a second connection (the UI keeps its own
     /// session open), then refresh every snapshot analysis can change.
     pub fn start_analysis(&mut self, cx: &mut Context<Self>) {
+        self.start_analysis_with(AnalysisTrigger::Reanalysis, cx);
+    }
+
+    /// The automatic first pass after importing a binary (or re-picking a binary
+    /// whose sibling project still has no analysis data).
+    pub fn start_import_analysis(&mut self, cx: &mut Context<Self>) {
+        self.start_analysis_with(AnalysisTrigger::Import, cx);
+    }
+
+    fn start_analysis_with(&mut self, trigger: AnalysisTrigger, cx: &mut Context<Self>) {
         if self.analysis_job.is_some() {
             return;
         }
@@ -1732,7 +1750,11 @@ impl Workspace {
         };
         // The running timer replaces any notice from the previous pass.
         self.analysis_notice = None;
-        self.push_log("重新分析…".to_owned(), "Re-analysing…".to_owned());
+        let (zh, en) = match trigger {
+            AnalysisTrigger::Import => ("自动分析…", "Auto-analysing…"),
+            AnalysisTrigger::Reanalysis => ("重新分析…", "Re-analysing…"),
+        };
+        self.push_log(zh.to_owned(), en.to_owned());
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3033,6 +3055,14 @@ mod tests {
         assert!(
             log.iter().any(|(_, line)| line.contains("分析完成")),
             "completion is logged: {log:?}"
+        );
+        assert!(
+            log.iter().any(|(_, line)| line.contains("重新分析…")),
+            "the manual command is still logged as a re-run: {log:?}"
+        );
+        assert!(
+            !log.iter().any(|(_, line)| line.contains("自动分析…")),
+            "a manual re-run must not be logged as an automatic import pass: {log:?}"
         );
         let _ = std::fs::remove_file(&project);
     }
