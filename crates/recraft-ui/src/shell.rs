@@ -14,7 +14,7 @@ use gpui_kit::{
 use crate::mcp_panel::McpPanel;
 use crate::metrics::px;
 use crate::panes::{Pane, PaneView};
-use crate::workspace::Workspace;
+use crate::workspace::{AnalysisNotice, Workspace};
 
 use crate::theme::{accent, border, muted, surface_0, surface_1, text};
 
@@ -38,6 +38,9 @@ pub struct Shell {
     pub open_menu: Option<usize>,
     /// Last status-bar cursor line; the observer only repaints when it changes.
     last_cursor_row: String,
+    /// Analysis state last mirrored from the workspace for status-bar repaints.
+    last_analysis_running: bool,
+    last_analysis_notice: Option<AnalysisNotice>,
     /// Benchmark hook ran once (it waits for a loaded project).
     bench_done: bool,
     /// The About card is open (帮助 → 关于).
@@ -57,6 +60,8 @@ pub struct Shell {
     mcp_panel: Option<WeakEntity<McpPanel>>,
     /// Keeps the layout subscription alive for the shell's lifetime.
     _dock_subscription: gpui_kit::Subscription,
+    /// Follows the workspace currently shown; replaced when `load_project` swaps it.
+    _workspace_subscription: gpui_kit::Subscription,
 }
 
 /// Diagnostics (`RECRAFT_GPUI_FRAME_LOG=1`): append a marker so the frame log shows how
@@ -142,16 +147,9 @@ impl Shell {
         // the window exists (egui's `maybe_auto_start_mcp` does the same at launch).
         workspace.update(cx, |workspace, cx| workspace.maybe_auto_start_mcp(cx));
 
-        // The status bar mirrors the listing cursor: repaint only when the row
-        // changes, otherwise the observer would request a frame from inside render.
-        cx.observe(&workspace, |this, workspace, cx| {
-            let row = workspace.read(cx).cursor_status(cx);
-            if row != this.last_cursor_row {
-                this.last_cursor_row = row;
-                cx.notify();
-            }
-        })
-        .detach();
+        // The status bar mirrors the listing cursor and analysis state: repaint only
+        // when one of them changes, not on every workspace notification.
+        let workspace_subscription = Self::subscribe_workspace(&workspace, cx);
 
         let mut panes = Vec::new();
         let mut make = |pane: Pane, workspace: Entity<Workspace>, cx: &mut Context<Self>| {
@@ -306,12 +304,39 @@ impl Shell {
             zoom,
             closed: Vec::new(),
             last_cursor_row: String::new(),
+            last_analysis_running: false,
+            last_analysis_notice: None,
             recent: saved_state.recent.clone(),
             persisted: (0.0, 0.0),
             mcp_window: None,
             mcp_panel: None,
             _dock_subscription: dock_subscription,
+            _workspace_subscription: workspace_subscription,
         }
+    }
+
+    /// Watch the open workspace for the two things Shell's chrome mirrors: the
+    /// listing cursor and the analysis status. `load_project` swaps the workspace,
+    /// so it replaces this subscription with a fresh one for the new entity.
+    fn subscribe_workspace(
+        workspace: &Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Subscription {
+        cx.observe(workspace, |this, workspace, cx| {
+            let workspace = workspace.read(cx);
+            let row = workspace.cursor_status(cx);
+            let running = workspace.analysis_running();
+            let notice = workspace.analysis_notice().cloned();
+            if row != this.last_cursor_row
+                || running != this.last_analysis_running
+                || notice != this.last_analysis_notice
+            {
+                this.last_cursor_row = row;
+                this.last_analysis_running = running;
+                this.last_analysis_notice = notice;
+                cx.notify();
+            }
+        })
     }
 
     /// IDA's pane shortcuts: F2 functions, F3 names, F6 imports, F8 segments,
@@ -735,11 +760,16 @@ impl Shell {
                 cx.new(|cx| PaneView::new(pane, workspace.clone(), cx)),
             ));
         }
+        let workspace_subscription = Self::subscribe_workspace(&workspace, cx);
         let layout = layout_from_panes(&panes);
         self.area
             .update(cx, |area, cx| area.set_center(layout, window, cx));
         self.workspace = workspace;
         self.panes = panes;
+        self._workspace_subscription = workspace_subscription;
+        self.last_cursor_row.clear();
+        self.last_analysis_running = false;
+        self.last_analysis_notice = None;
         match &path {
             Some(path) => {
                 let text = path.display().to_string();
@@ -1417,6 +1447,7 @@ impl Render for Shell {
                 lang,
                 self.workspace.read(cx).cursor_status(cx),
                 self.workspace.read(cx).analysis_elapsed(),
+                self.workspace.read(cx).analysis_notice().cloned(),
                 self.workspace.read(cx).has_session(),
             ))
             .child(menu_dropdown)
@@ -1618,6 +1649,7 @@ impl Shell {
         lang: crate::i18n::Lang,
         right: String,
         analysis: Option<std::time::Duration>,
+        notice: Option<AnalysisNotice>,
         has_project: bool,
     ) -> impl IntoElement {
         let running = analysis.is_some();
@@ -1631,6 +1663,7 @@ impl Shell {
         } else {
             right
         };
+        let analysis_text = analysis_status_text(lang, analysis, notice.as_ref());
         let workspace = self.workspace.clone();
         div()
             .flex_none()
@@ -1652,16 +1685,9 @@ impl Shell {
                         div()
                             .id("analysis-indicator")
                             .test_support()
+                            .aria_label(analysis_text.clone())
                             .text_color(rgb(accent()))
-                            .child(match analysis {
-                                Some(elapsed) => format!(
-                                    "{} {:.1}s",
-                                    crate::i18n::pick(lang, "分析中…", "Analysing…"),
-                                    elapsed.as_secs_f64()
-                                ),
-                                // egui's status bar opens with IDA's analysis state.
-                                None => crate::i18n::pick(lang, "AU: 空闲", "AU: idle").to_owned(),
-                            })
+                            .child(analysis_text)
                             // IDA's analysis indicator has a right-click menu with
                             // `Reanalyze program`; the same slot cancels a running job.
                             .context_menu(move |menu, _window, _cx| {
@@ -1700,6 +1726,46 @@ impl Shell {
                     .whitespace_nowrap()
                     .child(right_text),
             )
+    }
+}
+
+/// Status-bar text for the analysis slot. A live job shows its elapsed time;
+/// after it finishes the last notice stays visible, so even a fast import that
+/// ends before its first frame still leaves a visible result instead of `AU: idle`.
+fn analysis_status_text(
+    lang: crate::i18n::Lang,
+    elapsed: Option<std::time::Duration>,
+    notice: Option<&AnalysisNotice>,
+) -> String {
+    if let Some(elapsed) = elapsed {
+        return format!(
+            "{} {:.1}s",
+            crate::i18n::pick(lang, "分析中…", "Analysing…"),
+            elapsed.as_secs_f64()
+        );
+    }
+    match notice {
+        Some(AnalysisNotice::Done {
+            functions,
+            strings,
+            elapsed_ms,
+        }) => crate::i18n::pick_owned(
+            lang,
+            format!("分析完成：{functions} 个函数 / {strings} 条字符串（{elapsed_ms:.0} ms）"),
+            format!(
+                "Analysis done: {functions} functions / {strings} strings ({elapsed_ms:.0} ms)"
+            ),
+        ),
+        Some(AnalysisNotice::Cancelled) => {
+            crate::i18n::pick(lang, "分析已取消", "Analysis cancelled").to_owned()
+        }
+        Some(AnalysisNotice::Failed(error)) => crate::i18n::pick_owned(
+            lang,
+            format!("分析失败：{error}"),
+            format!("Analysis failed: {error}"),
+        ),
+        // egui's status bar opens with IDA's analysis state.
+        None => crate::i18n::pick(lang, "AU: 空闲", "AU: idle").to_owned(),
     }
 }
 
@@ -1860,6 +1926,16 @@ mod tests {
             cx.update(|cx| shell.read(cx).workspace.read(cx).analysis_running()),
             "importing a binary must start analysis without a menu click"
         );
+        wait_for_analysis(cx, handle, shell);
+    }
+
+    /// Render frames while the worker runs so `poll_analysis` can land and rebuild
+    /// the function list; finishes with one frame drawn from the refreshed state.
+    fn wait_for_analysis(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        shell: &Entity<Shell>,
+    ) {
         for _ in 0..500 {
             cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
                 .expect("render the shell while analysis runs");
@@ -1871,7 +1947,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        panic!("the import analysis should finish within 10 seconds");
+        panic!("the analysis should finish within 10 seconds");
     }
 
     /// IDA's auto-analysis: importing a binary fills the Functions pane on its own.
@@ -1909,8 +1985,90 @@ mod tests {
             log.iter().any(|(_, line)| line.contains("分析完成")),
             "the auto-analysis completion is logged: {log:?}"
         );
+        let (label, notice) = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("functions-analysing").is_none(),
+                    "the analysing placeholder is replaced by the function list"
+                );
+                (
+                    window
+                        .find("analysis-indicator")
+                        .label()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    shell.read(cx).workspace.read(cx).analysis_notice().cloned(),
+                )
+            })
+            .unwrap();
+        assert!(
+            label.starts_with("分析完成：") && label.contains("个函数"),
+            "the status bar keeps the completion notice: {label:?}"
+        );
+        assert!(
+            matches!(
+                &notice,
+                Some(AnalysisNotice::Done { functions: done, .. }) if *done == functions
+            ),
+            "the workspace keeps the finished pass's summary: {notice:?}"
+        );
+        // The Shell must follow the workspace `load_project` swapped in, not only
+        // the one it was built with: a second pass must reach the status-bar state.
+        cx.update(|cx| {
+            shell.update(cx, |shell, cx| {
+                shell
+                    .workspace
+                    .update(cx, |workspace, cx| workspace.start_analysis(cx));
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| {
+                let shell = shell.read(cx);
+                shell.last_analysis_running && shell.last_analysis_notice.is_none()
+            }),
+            "Shell must observe the workspace that load_project installed"
+        );
+        wait_for_analysis(cx, handle, &shell);
         let _ = std::fs::remove_file(&source);
         let _ = std::fs::remove_file(&project);
+    }
+
+    #[test]
+    fn analysis_status_keeps_progress_and_completion_feedback() {
+        use crate::i18n::Lang;
+        use std::time::Duration;
+        assert_eq!(
+            analysis_status_text(Lang::Zh, Some(Duration::from_millis(120)), None),
+            "分析中… 0.1s"
+        );
+        let done = AnalysisNotice::Done {
+            functions: 495,
+            strings: 624,
+            elapsed_ms: 59.6,
+        };
+        assert_eq!(
+            analysis_status_text(Lang::Zh, None, Some(&done)),
+            "分析完成：495 个函数 / 624 条字符串（60 ms）"
+        );
+        assert_eq!(
+            analysis_status_text(Lang::En, None, Some(&done)),
+            "Analysis done: 495 functions / 624 strings (60 ms)"
+        );
+        assert_eq!(analysis_status_text(Lang::Zh, None, None), "AU: 空闲");
+        assert_eq!(
+            analysis_status_text(Lang::Zh, None, Some(&AnalysisNotice::Cancelled)),
+            "分析已取消"
+        );
+        assert_eq!(
+            analysis_status_text(
+                Lang::Zh,
+                None,
+                Some(&AnalysisNotice::Failed("disk full".to_owned()))
+            ),
+            "分析失败：disk full"
+        );
     }
 
     /// A sibling project left behind by an import from before auto-analysis has no

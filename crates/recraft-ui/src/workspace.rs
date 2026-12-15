@@ -319,6 +319,20 @@ enum AnalysisOutcome {
     Failed(String),
 }
 
+/// The last analysis pass's outcome, kept for the status bar after the running job
+/// slot has been drained. A fresh import's analysis can finish before its first frame,
+/// so the live job alone cannot guarantee that the user sees any feedback.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnalysisNotice {
+    Done {
+        functions: usize,
+        strings: usize,
+        elapsed_ms: f64,
+    },
+    Cancelled,
+    Failed(String),
+}
+
 impl McpState {
     /// Apply the persisted settings (or the defaults on a fresh profile) and take the focus
     /// handle the port field needs. `cx` is the workspace context the state is built in.
@@ -409,6 +423,8 @@ pub struct Workspace {
     strings_job: Option<std::sync::mpsc::Receiver<Result<usize, String>>>,
     /// Running full re-analysis (`选项 → 重新分析`).
     analysis_job: Option<AnalysisJob>,
+    /// Status-bar feedback from the most recent pass; cleared when a new one starts.
+    analysis_notice: Option<AnalysisNotice>,
     /// User-defined struct layouts (Structs pane).
     pub structs: Arc<Vec<recraft_core::StructDef>>,
     /// Open struct-creation form (Structs pane).
@@ -595,6 +611,7 @@ impl Workspace {
             strings_min_len: recraft_analysis::MIN_STRING_LEN_FLOOR,
             strings_job: None,
             analysis_job: None,
+            analysis_notice: None,
             data_version: 0,
             lang,
             lang_cell,
@@ -1713,6 +1730,8 @@ impl Workspace {
             cx.notify();
             return;
         };
+        // The running timer replaces any notice from the previous pass.
+        self.analysis_notice = None;
         self.push_log("重新分析…".to_owned(), "Re-analysing…".to_owned());
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -1777,6 +1796,11 @@ impl Workspace {
         self.analysis_job.as_ref().map(|job| job.started.elapsed())
     }
 
+    /// Outcome of the last finished pass for the status bar (if any).
+    pub fn analysis_notice(&self) -> Option<&AnalysisNotice> {
+        self.analysis_notice.as_ref()
+    }
+
     /// Drain the analysis worker (called every frame by the shell).
     pub fn poll_analysis(&mut self, cx: &mut Context<Self>) {
         let Some(job) = self.analysis_job.as_ref() else {
@@ -1790,6 +1814,19 @@ impl Workspace {
             }
         };
         self.analysis_job = None;
+        self.analysis_notice = Some(match &message {
+            AnalysisOutcome::Done {
+                functions,
+                strings,
+                elapsed_ms,
+            } => AnalysisNotice::Done {
+                functions: *functions,
+                strings: *strings,
+                elapsed_ms: *elapsed_ms,
+            },
+            AnalysisOutcome::Cancelled => AnalysisNotice::Cancelled,
+            AnalysisOutcome::Failed(error) => AnalysisNotice::Failed(error.clone()),
+        });
         match message {
             AnalysisOutcome::Done {
                 functions,
@@ -2958,6 +2995,10 @@ mod tests {
             cx.update(|cx| workspace.read(cx).analysis_running()),
             "the job should be running"
         );
+        assert!(
+            cx.update(|cx| workspace.read(cx).analysis_notice().is_none()),
+            "starting a new pass replaces the previous completion notice"
+        );
         for _ in 0..500 {
             if !cx.update(|cx| workspace.read(cx).analysis_running()) {
                 break;
@@ -2972,6 +3013,16 @@ mod tests {
         assert!(
             cx.update(|cx| workspace.read(cx).functions.len()) > 0,
             "the function list is rebuilt after analysis"
+        );
+        let function_count = cx.update(|cx| workspace.read(cx).functions.len());
+        let notice = cx.update(|cx| workspace.read(cx).analysis_notice().cloned());
+        assert!(
+            matches!(
+                &notice,
+                Some(AnalysisNotice::Done { functions: done, .. })
+                    if *done == function_count
+            ),
+            "the finished pass leaves its summary for the status bar: {notice:?}"
         );
         let log = cx.update(|cx| workspace.read(cx).log_rows(Lang::Zh));
         assert!(

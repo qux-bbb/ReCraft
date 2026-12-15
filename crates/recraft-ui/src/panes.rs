@@ -804,6 +804,26 @@ impl Render for PaneView {
                     "No functions yet — importing an executable analyses it automatically.",
                 ))
                 .into_any_element(),
+            Pane::Functions if workspace.functions.is_empty() && workspace.analysis_running() => {
+                let text = crate::i18n::pick(
+                    workspace.lang,
+                    "正在分析… 请稍候。",
+                    "Analysing… please wait.",
+                );
+                div()
+                    .size_full()
+                    .p_4()
+                    .text_size(px(12.5))
+                    .text_color(rgb(crate::theme::muted()))
+                    .child(
+                        div()
+                            .id("functions-analysing")
+                            .test_support()
+                            .aria_label(text)
+                            .child(text),
+                    )
+                    .into_any_element()
+            }
             Pane::Functions => self.filtered_list(
                 "pane_functions",
                 "list-functions",
@@ -2815,6 +2835,57 @@ mod tests {
             window.downcast::<gpui_kit::base::Root>().expect("Root")
         });
         (handle, view)
+    }
+
+    /// While auto-analysis runs on a fresh import there are no functions yet;
+    /// the pane must say so instead of looking like a finished, empty project.
+    #[gpui_kit::test]
+    fn functions_pane_shows_analysis_progress_without_rows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-pane-analysing-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        assert!(
+            cx.update(|cx| workspace.read(cx).functions.is_empty()),
+            "the fixture starts without function rows"
+        );
+        workspace.update(cx, |workspace, cx| workspace.start_analysis(cx));
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Functions);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let placeholder = window
+                .try_find("functions-analysing")
+                .expect("the Functions pane shows the analysing placeholder");
+            assert_eq!(placeholder.label(), Some("正在分析… 请稍候。"));
+            assert!(
+                window.try_find("list-functions-rows").is_none(),
+                "no rows exist yet; the placeholder stands in for the list"
+            );
+        })
+        .unwrap();
+        // Drain the worker so the temporary project is not deleted under it.
+        for _ in 0..500 {
+            if !cx.update(|cx| workspace.read(cx).analysis_running()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.update(|cx| {
+                workspace.update(cx, |workspace, cx| workspace.poll_analysis(cx));
+            });
+        }
+        assert!(
+            !cx.update(|cx| workspace.read(cx).analysis_running()),
+            "the analysis should finish within the loop"
+        );
+        let _ = std::fs::remove_file(&project);
     }
 
     #[test]
