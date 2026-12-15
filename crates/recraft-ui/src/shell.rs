@@ -975,11 +975,18 @@ impl Render for Shell {
             .update(cx, |workspace, cx| workspace.poll_ai(cx));
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_strings_job(cx));
-        self.workspace
+        let analysis_finished = self
+            .workspace
             .update(cx, |workspace, cx| workspace.poll_analysis(cx));
         // Analysis runs on a worker thread: keep frames coming so the result lands without
         // waiting for the next input event, and the status clock ticks while it runs.
-        if self.workspace.read(cx).analysis_running() {
+        if analysis_finished {
+            // The result landed during this draw, so notifications sent to the panes
+            // and their child views are too late for this frame. A plain animation
+            // frame only notifies the root view and would reuse those cached views;
+            // the follow-up frame must force a full refresh.
+            window.on_next_frame(|window, _cx| window.refresh());
+        } else if self.workspace.read(cx).analysis_running() {
             window.request_animation_frame();
         }
         // A hosted MCP server that died must stop claiming to listen.
@@ -1929,20 +1936,40 @@ mod tests {
         wait_for_analysis(cx, handle, shell);
     }
 
-    /// Render frames while the worker runs so `poll_analysis` can land and rebuild
-    /// the function list; finishes with one frame drawn from the refreshed state.
+    /// Drive the window like the platform does: each render's animation-frame request
+    /// is delivered before the next render. This catches a missing follow-up frame
+    /// after completion, which a second manual `render_frame` would hide.
     fn wait_for_analysis(
         cx: &mut TestAppContext,
         handle: WindowHandle<Root>,
         shell: &Entity<Shell>,
     ) {
         for _ in 0..500 {
-            cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            let (running, follow_up) = cx
+                .update_window(handle.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    let running = shell.read(cx).workspace.read(cx).analysis_running();
+                    // GPUI tests have no platform frame loop; deliver what this
+                    // render requested the same way the real window does.
+                    let follow_up = window.simulate_next_frame(cx);
+                    (running, follow_up)
+                })
                 .expect("render the shell while analysis runs");
-            if !cx.update(|cx| shell.read(cx).workspace.read(cx).analysis_running()) {
-                // One more frame draws the freshly rebuilt Functions pane.
-                cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
-                    .expect("render the rebuilt function list");
+            assert!(
+                follow_up > 0,
+                "an analysis frame must request the next frame (running={running})"
+            );
+            if !running {
+                // The completion frame updated the workspace; the follow-up frame
+                // it requested is what repaints the Functions pane from that state.
+                cx.update_window(handle.into(), |_, window, cx| {
+                    window.render_frame(cx);
+                    assert!(
+                        window.try_find("functions-analysing").is_none(),
+                        "the follow-up frame after completion must repaint the Functions pane"
+                    );
+                })
+                .expect("render the rebuilt function list");
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));

@@ -1802,13 +1802,17 @@ impl Workspace {
     }
 
     /// Drain the analysis worker (called every frame by the shell).
-    pub fn poll_analysis(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// Returns `true` when this call consumed the worker's result. The caller
+    /// must then paint one more frame: Shell's status bar sees the new workspace
+    /// state in this frame, while the pane entities repaint on the next one.
+    pub fn poll_analysis(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(job) = self.analysis_job.as_ref() else {
-            return;
+            return false;
         };
         let message = match job.rx.try_recv() {
             Ok(message) => message,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 AnalysisOutcome::Failed("分析线程意外退出".to_owned())
             }
@@ -1883,6 +1887,7 @@ impl Workspace {
             }
         }
         cx.notify();
+        true
     }
 
     /// Open the Strings pane's edit bar, pre-filled with the row's decoded text.
