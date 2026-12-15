@@ -191,49 +191,6 @@ pub fn items_from_lines(lines: &[DisasmLine]) -> Vec<Item> {
         .collect()
 }
 
-/// Demo rows for the empty state (`recraft` with no project).
-pub fn demo_items(lang: Lang) -> Vec<Item> {
-    (0..5_000)
-        .map(|i| {
-            let addr = Address(0x1400_0000 + i * 4);
-            Item {
-                addr,
-                label: if i % 250 == 0 {
-                    Some(format!("sub_{:X}:", addr.0))
-                } else {
-                    None
-                },
-                code: vec![
-                    (Tok::Addr, addr_hex(addr)),
-                    (Tok::Bytes, "48 8B 05 12 34 56 78".to_owned()),
-                    (Tok::Mnemonic, "mov".to_owned()),
-                    (
-                        Tok::Operand,
-                        format!("rax, qword ptr [rip+0x{:X}]", i % 4096),
-                    ),
-                ],
-                extra: if i % 7 == 0 {
-                    vec![
-                        pick(
-                            lang,
-                            "; 网络回调初始化，保持原寄存器状态",
-                            "; network callback init, registers preserved",
-                        )
-                        .to_owned(),
-                        pick_owned(
-                            lang,
-                            format!("; 第 {i} 行的注释"),
-                            format!("; comment at line {i}"),
-                        ),
-                    ]
-                } else {
-                    Vec::new()
-                },
-            }
-        })
-        .collect()
-}
-
 /// Actions the view cannot perform itself because they need the session.
 /// The shell drains these after rendering (`Workspace::handle_commands`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1803,6 +1760,41 @@ mod tests {
         AppContext, Bounds, Entity, TestAppContext, WindowBounds, WindowHandle, WindowOptions, size,
     };
 
+    /// Listing fixture for the interaction tests: enough rows to scroll and page
+    /// without a project or a session.
+    fn sample_items() -> Vec<Item> {
+        (0..5_000)
+            .map(|i| {
+                let addr = Address(0x1400_0000 + i * 4);
+                Item {
+                    addr,
+                    label: if i % 250 == 0 {
+                        Some(format!("sub_{:X}:", addr.0))
+                    } else {
+                        None
+                    },
+                    code: vec![
+                        (Tok::Addr, addr_hex(addr)),
+                        (Tok::Bytes, "48 8B 05 12 34 56 78".to_owned()),
+                        (Tok::Mnemonic, "mov".to_owned()),
+                        (
+                            Tok::Operand,
+                            format!("rax, qword ptr [rip+0x{:X}]", i % 4096),
+                        ),
+                    ],
+                    extra: if i % 7 == 0 {
+                        vec![
+                            "; 网络回调初始化，保持原寄存器状态".to_owned(),
+                            format!("; 第 {i} 行的注释"),
+                        ]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            })
+            .collect()
+    }
+
     fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<DisasmView>) {
         cx.update(|cx| {
             let bounds = Bounds {
@@ -1818,7 +1810,7 @@ mod tests {
                 |_window, cx| {
                     cx.new(|cx| {
                         DisasmView::new(
-                            demo_items(Lang::Zh),
+                            sample_items(),
                             "demo".to_owned(),
                             Arc::new(AtomicU8::new(Lang::Zh.code_u8())),
                             cx,
@@ -1836,7 +1828,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (_handle, view) = open(cx);
         let before = cx.update(|cx| view.read(cx).len());
-        cx.update(|cx| view.update(cx, |view, _| view.append(demo_items(Lang::Zh))));
+        cx.update(|cx| view.update(cx, |view, _| view.append(sample_items())));
         let after = cx.update(|cx| view.read(cx).len());
         assert_eq!(after, before * 2);
         let want_more = cx.update(|cx| view.read(cx).want_more());
@@ -1853,7 +1845,7 @@ mod tests {
         cx.update(|cx| {
             view.update(cx, |view, _| {
                 view.last_viewport_h = 400.0;
-                let mut all = demo_items(Lang::Zh);
+                let mut all = sample_items();
                 let earlier = all.drain(..100).collect::<Vec<_>>();
                 let added = DisasmView::prefix_of(&earlier).pop().unwrap_or(0.0);
                 view.replace(all, "test".to_owned());

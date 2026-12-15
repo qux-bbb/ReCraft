@@ -2708,7 +2708,7 @@ mod tests {
     #[gpui_kit::test]
     fn pane_label_follows_the_language_cell(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         let pane =
             cx.update(|cx| cx.new(|cx| PaneView::new(Pane::Functions, workspace.clone(), cx)));
         assert_eq!(pane.read_with(cx, |view, _| view.panel_name()), "函数");
@@ -2834,7 +2834,7 @@ mod tests {
     #[gpui_kit::test]
     fn strings_pane_aligns_columns_and_rows_are_clickable(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         let rows = sample_strings();
         cx.update(|cx| {
             workspace.update(cx, |workspace, _| {
@@ -2897,7 +2897,7 @@ mod tests {
     #[gpui_kit::test]
     fn strings_hide_header_toggle_filters_metadata_rows(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         let rows = sample_strings();
         cx.update(|cx| {
             workspace.update(cx, |workspace, _| {
@@ -2926,7 +2926,7 @@ mod tests {
     #[gpui_kit::test]
     fn string_edit_bar_prefills_and_escape_cancels(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         cx.update(|cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.strings_rows = sample_strings();

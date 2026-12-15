@@ -397,6 +397,8 @@ pub struct Workspace {
     pub exports: Rows,
     /// Rolling action log (the Output pane), bilingual so a switch re-renders it.
     pub log: Arc<Vec<(u64, LogLine)>>,
+    /// Status-bar source: the project path or a message (failed follow, open error).
+    /// Empty on the no-project workspace; the shell renders that label itself.
     pub status: String,
     /// SQLite `data_version` last seen: a different value means another connection
     /// (MCP server, second GUI, background analysis) committed to the project.
@@ -547,8 +549,9 @@ impl Workspace {
         )
     }
 
-    /// Empty workspace (no project): demo rows so the UI is explorable.
-    pub fn demo(cx: &mut Context<Self>) -> Self {
+    /// Empty workspace (no project): the shell shows the welcome page. No rows are
+    /// fabricated here — their cursor would leak into the status bar as a fake address.
+    pub fn empty(cx: &mut Context<Self>) -> Self {
         // One read: the MCP settings and the language come from the same state file.
         let saved = crate::persist::load();
         let lang = Lang::from_code(saved.lang.as_deref().unwrap_or_default());
@@ -557,18 +560,7 @@ impl Workspace {
         let lang_cell = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(lang.code_u8()));
         let disasm = {
             let cell = lang_cell.clone();
-            cx.new(|cx| {
-                DisasmView::new(
-                    disasm::demo_items(lang),
-                    pick_owned(
-                        lang,
-                        "示例数据（传 <项目.rcraft> 打开真实工程）",
-                        "Sample data (pass a <project.rcraft> to open a real project)",
-                    ),
-                    cell,
-                    cx,
-                )
-            })
+            cx.new(|cx| DisasmView::new(Vec::new(), String::new(), cell, cx))
         };
         Self {
             disasm,
@@ -597,7 +589,7 @@ impl Workspace {
             imports: Arc::new(Vec::new()),
             exports: Arc::new(Vec::new()),
             log: Arc::new(Vec::new()),
-            status: pick_owned(lang, "示例数据", "Sample data"),
+            status: String::new(),
             structs: Arc::new(Vec::new()),
             struct_draft: None,
             strings_min_len: recraft_analysis::MIN_STRING_LEN_FLOOR,
@@ -637,7 +629,7 @@ impl Workspace {
     }
 
     pub fn open(path: &Path, cx: &mut Context<Self>) -> Self {
-        let mut workspace = Self::demo(cx);
+        let mut workspace = Self::empty(cx);
         let mut session = match Session::open(path) {
             Ok(session) => session,
             Err(error) => {
@@ -1525,8 +1517,24 @@ impl Workspace {
         self.ai_ask(cx);
     }
 
+    /// Left status-bar text: the project path / last message, or the no-project label.
+    /// Computed at render time so it follows a language switch; a failed open keeps
+    /// its error message even though no session was mounted.
+    pub fn status_text(&self, lang: Lang) -> String {
+        if self.session.is_none() && self.status.is_empty() {
+            pick_owned(lang, "未打开工程", "No project open")
+        } else {
+            self.status.clone()
+        }
+    }
+
     /// Status-bar right side: the cursor row plus the hex-view sync hint (IDA parity).
+    /// With no project there is no listing cursor to report; the demo rows used to
+    /// leak a fabricated address into this slot.
     pub fn cursor_status(&self, cx: &gpui_kit::App) -> String {
+        if self.session.is_none() {
+            return String::new();
+        }
         let row = self.disasm.read(cx).cursor_row_text();
         let mut parts = row.splitn(2, char::is_whitespace);
         let Some(address) = parts.next() else {
@@ -2114,14 +2122,12 @@ impl Workspace {
     }
 
     /// Follow a language switch for the statuses that are still plain strings — the
-    /// listing's, which is a project path, the sample-data label, or a failed operand
-    /// follow. The AI and MCP status lines are values ([`AiStatus`], [`McpStatus`]) and
-    /// re-render themselves.
+    /// listing's (a project path or message) and a failed operand follow. The AI and
+    /// MCP status lines are values ([`AiStatus`], [`McpStatus`]); the no-project label
+    /// is computed when the status bar renders.
     fn retranslate_status(&mut self) {
         let lang = self.lang;
-        if self.status == "示例数据" || self.status == "Sample data" {
-            self.status = pick_owned(lang, "示例数据", "Sample data");
-        } else if self.status == "无可跟随目标" || self.status == "No followable target" {
+        if self.status == "无可跟随目标" || self.status == "No followable target" {
             // Double-clicking a line that names nothing (see [`Self::follow_operand`]).
             self.status = pick_owned(lang, "无可跟随目标", "No followable target");
         }
@@ -2404,8 +2410,8 @@ impl Workspace {
     /// target: IDA reports it and stays put, so the status line says so rather than the
     /// history collecting a do-nothing entry.
     pub fn follow_operand(&mut self, addr: Address, cx: &mut Context<Self>) {
-        // No project open: the demo listing carries no session, so there is nothing to
-        // resolve and nothing worth saying about it.
+        // No project open: there is no session, so there is nothing to resolve and
+        // nothing worth saying about it.
         let Some(target) = self
             .session
             .as_ref()
@@ -2680,18 +2686,17 @@ mod tests {
     #[gpui_kit::test]
     fn switching_language_retranslates_the_visible_status_lines(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         workspace.update(cx, |workspace, cx| {
             workspace.lang = Lang::Zh;
             workspace
                 .lang_cell
                 .store(Lang::Zh.code_u8(), std::sync::atomic::Ordering::Relaxed);
-            workspace.status = "示例数据".to_owned();
             workspace.mcp.status = McpStatus::NotStarted;
             workspace.ai.status = AiStatus::Ready;
             workspace.push_log("打开 /tmp/x.rcraft", "Opened /tmp/x.rcraft");
             workspace.clear_analysis_cache(cx);
-            assert_eq!(workspace.status, "示例数据");
+            assert_eq!(workspace.status_text(Lang::Zh), "未打开工程");
             assert_eq!(workspace.mcp.status.text(Lang::Zh), "未启动");
             assert_eq!(workspace.ai.status.text(Lang::Zh), "就绪");
             assert_eq!(workspace.log_rows(Lang::Zh)[0].1, "打开 /tmp/x.rcraft");
@@ -2701,11 +2706,28 @@ mod tests {
                 .lang_cell
                 .store(Lang::En.code_u8(), std::sync::atomic::Ordering::Relaxed);
             workspace.clear_analysis_cache(cx);
-            assert_eq!(workspace.status, "Sample data");
+            assert_eq!(workspace.status_text(Lang::En), "No project open");
             assert_eq!(workspace.mcp.status.text(Lang::En), "Not started");
             assert_eq!(workspace.ai.status.text(Lang::En), "Ready");
             // The log is stored per language: no line is left in the old one.
             assert_eq!(workspace.log_rows(Lang::En)[0].1, "Opened /tmp/x.rcraft");
+        });
+    }
+
+    /// A fresh workspace has no project and no fabricated listing: the status slot
+    /// that used to show a demo address stays empty until a session is opened.
+    #[gpui_kit::test]
+    fn empty_workspace_has_no_listing_and_no_cursor_status(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert!(!workspace.has_session());
+            assert_eq!(workspace.status, "");
+            assert_eq!(workspace.status_text(Lang::Zh), "未打开工程");
+            assert_eq!(workspace.status_text(Lang::En), "No project open");
+            assert_eq!(workspace.disasm.read(cx).len(), 0, "no demo rows");
+            assert_eq!(workspace.cursor_status(cx), "", "no fake cursor row");
         });
     }
 
@@ -2905,7 +2927,7 @@ mod tests {
     #[gpui_kit::test]
     fn analysis_without_a_project_asks_to_open_one(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         workspace.update(cx, |workspace, cx| workspace.start_analysis(cx));
         assert!(
             !cx.update(|cx| workspace.read(cx).analysis_running()),
@@ -3096,7 +3118,7 @@ mod tests {
     #[gpui_kit::test]
     fn marking_a_string_without_a_project_asks_to_open_one(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         workspace.update(cx, |workspace, cx| {
             workspace.mark_as_string(Address::new(0x1000), cx)
         });
@@ -3218,7 +3240,7 @@ mod tests {
     #[gpui_kit::test]
     fn struct_rows_flatten_structs_and_fields(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         cx.update(|cx| {
             workspace.update(cx, |workspace, _| {
                 workspace.structs = std::sync::Arc::new(vec![recraft_core::StructDef {
@@ -3368,7 +3390,7 @@ mod tests {
     #[gpui_kit::test]
     fn switching_projects_carries_the_mcp_panel_state(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let old = cx.update(|cx| cx.new(Workspace::demo));
+        let old = cx.update(|cx| cx.new(Workspace::empty));
         old.update(cx, |workspace, _| {
             workspace.mcp.settings.write = true;
             workspace.mcp.settings.standard_port = false;
@@ -3376,7 +3398,7 @@ mod tests {
             workspace.mcp.port_text = "9002".to_owned();
         });
         let carried = old.update(cx, |workspace, cx| workspace.take_mcp(cx));
-        let new = cx.update(|cx| cx.new(Workspace::demo));
+        let new = cx.update(|cx| cx.new(Workspace::empty));
         new.update(cx, |workspace, cx| workspace.adopt_mcp(carried, cx));
         cx.update(|cx| {
             let state = new.read(cx);
@@ -3391,7 +3413,7 @@ mod tests {
     #[gpui_kit::test]
     fn list_filter_narrows_rows_and_clears(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         cx.update(|cx| {
             workspace.update(cx, |workspace, _| {
                 workspace.names = Arc::new(vec![

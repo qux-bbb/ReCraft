@@ -136,7 +136,7 @@ impl Shell {
         // S3: the workspace owns the session; the default pane is its listing.
         let workspace = match initial {
             Some(path) => cx.new(|cx| Workspace::open(&path, cx)),
-            None => cx.new(Workspace::demo),
+            None => cx.new(Workspace::empty),
         };
         // `随 ReCraft 启动`: the panel's auto-start switch starts the hosted MCP server once
         // the window exists (egui's `maybe_auto_start_mcp` does the same at launch).
@@ -666,7 +666,7 @@ impl Shell {
         .detach();
     }
 
-    /// Swap the whole workspace (open a project, or go back to the demo screen).
+    /// Swap the whole workspace (open a project, or go back to the empty workspace).
     fn load_project(
         &mut self,
         path: Option<std::path::PathBuf>,
@@ -675,7 +675,7 @@ impl Shell {
     ) {
         let workspace = match &path {
             Some(path) => cx.new(|cx| Workspace::open(path, cx)),
-            None => cx.new(Workspace::demo),
+            None => cx.new(Workspace::empty),
         };
         // The MCP panel is installation-wide (egui's panel is the same window's server): carry
         // its state — and a server that is already listening — to the new workspace instead of
@@ -1089,8 +1089,8 @@ impl Render for Shell {
         let body_h =
             (window.viewport_size().height.as_f32() - 34.0 * scale - band_h - 24.0 * scale)
                 .max(80.0 * scale);
-        let status = self.workspace.read(cx).status.clone();
         let lang = self.workspace.read(cx).lang;
+        let status = self.workspace.read(cx).status_text(lang);
         // ADR-018 P1: address-space navigation band + five-colour legend.
         let nav = self.workspace.read(cx).nav.clone();
         let band = if nav.is_empty() {
@@ -1605,6 +1605,11 @@ impl Shell {
         } else {
             crate::i18n::pick(lang, "重新分析", "Re-analyse")
         };
+        let right_text = if right.is_empty() {
+            format!("ReCraft {}", env!("CARGO_PKG_VERSION"))
+        } else {
+            right
+        };
         let workspace = self.workspace.clone();
         div()
             .flex_none()
@@ -1654,20 +1659,25 @@ impl Shell {
                                 menu.item(item)
                             }),
                     )
-                    .child(div().child(source)),
+                    .child(
+                        div()
+                            .id("status-source")
+                            .test_support()
+                            .aria_label(source.clone())
+                            .child(source),
+                    ),
             )
             .child(
                 div()
+                    .id("status-right")
+                    .test_support()
+                    .aria_label(right_text.clone())
                     .w(px(420.0))
                     .flex_none()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .child(if right.is_empty() {
-                        concat!("ReCraft ", env!("CARGO_PKG_VERSION")).to_owned()
-                    } else {
-                        right
-                    }),
+                    .child(right_text),
             )
     }
 }
@@ -1839,7 +1849,15 @@ mod tests {
     #[gpui_kit::test]
     fn status_bar_mirrors_the_listing_cursor(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let (handle, shell) = open_shell(cx);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project =
+            std::env::temp_dir().join(format!("recraft-status-{}.rcraft", std::process::id()));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let (handle, shell) = open_shell_with(cx, Some(project.clone()));
         cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
             .unwrap();
         let first = cx.update(|cx| shell.read(cx).workspace.read(cx).cursor_status(cx));
@@ -1856,7 +1874,8 @@ mod tests {
             shell.update(cx, |shell, cx| {
                 let disasm = shell.workspace.read(cx).disasm.clone();
                 disasm.update(cx, |view, cx| {
-                    view.select(3, false);
+                    assert!(view.len() > 2, "the fixture listing needs a few rows");
+                    view.select(2, false);
                     cx.notify();
                 });
             })
@@ -1865,6 +1884,49 @@ mod tests {
             .unwrap();
         let second = cx.update(|cx| shell.read(cx).workspace.read(cx).cursor_status(cx));
         assert_ne!(first, second, "the status should follow the cursor");
+        let _ = std::fs::remove_file(&project);
+    }
+
+    /// With no project the status bar says so: no leftover "示例数据" label and no
+    /// made-up cursor row, just the no-project label and the app version.
+    #[gpui_kit::test]
+    fn status_bar_says_no_project_without_a_fake_cursor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let version = format!("ReCraft {}", env!("CARGO_PKG_VERSION"));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("status-source").label(), Some("未打开工程"));
+            assert_eq!(
+                window.find("status-right").label(),
+                Some(version.as_str()),
+                "the right status slot falls back to the version"
+            );
+
+            // The no-project label is computed while rendering, so a language switch
+            // needs no stored-status rewrite.
+            shell.update(cx, |shell, cx| {
+                shell.workspace.update(cx, |workspace, cx| {
+                    workspace.lang = crate::i18n::Lang::En;
+                    workspace.lang_cell.store(
+                        crate::i18n::Lang::En.code_u8(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    cx.notify();
+                });
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("status-source").label(),
+                Some("No project open")
+            );
+            assert_eq!(
+                window.find("status-right").label(),
+                Some(version.as_str()),
+                "the right slot stays on the version, not a fake cursor row"
+            );
+        })
+        .unwrap();
     }
 
     /// `Ctrl+=` / `Ctrl+-` / `Ctrl+0` scale the whole shell (ADR-017 D3).
@@ -2433,7 +2495,7 @@ mod tests {
         cx.update(gpui_kit::init);
         // A restored dock layout can be left on any tab; with no project the window
         // must still open on the listing, which hosts the welcome page.
-        let (handle, shell) = open_shell(cx); // demo workspace: no project open
+        let (handle, shell) = open_shell(cx); // empty workspace: no project open
         assert_eq!(
             cx.update(|cx| shell.read(cx).last_focused),
             Some(Pane::View),
@@ -2496,7 +2558,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn closing_the_project_falls_back_to_the_demo_workspace(cx: &mut TestAppContext) {
+    fn closing_the_project_falls_back_to_the_empty_workspace(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, shell) = open_shell(cx);
         cx.update_window(handle.into(), |_, window, cx| {

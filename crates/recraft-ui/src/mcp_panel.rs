@@ -191,7 +191,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_mcp_window_offers_the_server_entry_and_edits_its_settings(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let workspace = cx.update(|cx| cx.new(Workspace::demo));
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
         let (handle, _panel) = open_panel(cx, workspace.clone());
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
