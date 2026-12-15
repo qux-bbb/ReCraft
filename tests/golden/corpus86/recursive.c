@@ -3,7 +3,7 @@ void recursive_l1(void) {
     var_4 = esi;
     esi = var_c;
     if (esi > 1 /* signed */) {
-        eax = (esi + 0xADDR);
+        eax = (esi - 1);
         var_0 = eax;
         recursive();
         eax *= esi;

@@ -528,7 +528,7 @@ fn structure(
     // that do not reload rbp otherwise name the same slot differently (or leave it raw).
     // The first pass has no stack displacement yet, so probe the entry block with the
     // displacement it always starts at.
-    let frame_pointer = match cfg.blocks.first() {
+    let mut frame_pointer = match cfg.blocks.first() {
         Some(block) => {
             let probe = lift_block(
                 session,
@@ -560,6 +560,16 @@ fn structure(
         }
         None => None,
     };
+    // Delphi's inline main block starts after the startup call, so its prologue lives in
+    // the caller (`start`). Its blocks still address locals through the already-established
+    // EBP. When no block writes EBP, treat it as the inherited frame base instead of letting
+    // variable recovery turn `[ebp-0x14]` into `dword_ffffffe8[ebp]`.
+    if frame_pointer.is_none()
+        && !session.image().is_64
+        && bodies.iter().all(|body| !body.written.contains(&Reg::Rbp))
+    {
+        frame_pointer = Some((Reg::Rbp, 0));
+    }
     mark("frame probe");
     // Argument copies survive a block split only where every path agrees, so the alias map
     // is a must-analysis over the CFG: a block starts with the intersection of its
@@ -688,6 +698,25 @@ fn structure(
         )?);
     }
     bodies = seeded;
+    // A stack-resolved indirect jump (`push continuation; ...; pop eax; jmp eax`) is now
+    // an ordinary single-successor CFG edge. The instruction lifter still renders the
+    // branch as `__asm("jmp eax")` because it does not know the resolved target; the CFG
+    // does, so drop the redundant opaque statement and let the structure follow the edge.
+    for (index, block) in cfg.blocks.iter().enumerate() {
+        let stack_resolved = matches!(
+            block.edges.as_slice(),
+            [(_, recraft_analysis::EdgeKind::Unconditional)]
+        );
+        if stack_resolved
+            && bodies[index].flow == Flow::Fallthrough
+            && bodies[index]
+                .statements
+                .last()
+                .is_some_and(|line| line.text.starts_with("__asm(\"jmp "))
+        {
+            bodies[index].statements.pop();
+        }
+    }
 
     mark("seeded lift");
     // Stack slots the body names, with the widths and uses the printer recorded while
@@ -1029,6 +1058,7 @@ fn structure(
     mark("post passes");
     name_handle_slots(&mut lines);
     tidy_labels(&mut lines);
+    hide_seh_frames(&mut lines);
     hide_frame_pointer_setups(&mut lines);
     // Runs after every pass that can move a call: the arguments are final here, and the
     // trimmed call keeps the extra registers out of the L2 value flow (they would widen the
@@ -1112,6 +1142,103 @@ fn structure(
         lines,
         literals,
     })
+}
+
+/// Collapse the five compiler-generated statements of an x86 SEH frame installation:
+///
+/// ```text
+/// eax = 0;                              // scratch zero register
+/// [esp-4] = ebp;                        // saved frame pointer (var_64)
+/// [esp-8] = handler;                    // exception handler address (var_60)
+/// [esp-c] = __readfsdword(eax);         // previous SEH chain (var_5c)
+/// __writefsdword(eax, esp);             // install the new frame
+/// ```
+///
+/// `__seh_push(handler)` keeps the only program-relevant fact (which handler is
+/// registered) and hides three stack slots that are never read as program data. A frame is
+/// only collapsed when none of its slots is mentioned anywhere else in the function: if the
+/// compiler reuses a slot for a real local after leaving the `try` scope, the original
+/// statements stay visible.
+fn hide_seh_frames(lines: &mut Vec<PseudoLine>) {
+    let mut index = 0usize;
+    while index + 4 < lines.len() {
+        let raw: Vec<&str> = lines[index..index + 5]
+            .iter()
+            .map(|line| line.text.trim())
+            .collect();
+        let Some((handler, slots)) = seh_frame_sequence(&raw) else {
+            index += 1;
+            continue;
+        };
+        let outside_mentions = lines
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other < index || *other >= index + 5)
+            .any(|(_, line)| slots.iter().any(|slot| mentions_token(&line.text, slot)));
+        if outside_mentions {
+            index += 1;
+            continue;
+        }
+        let indent = lines[index]
+            .text
+            .chars()
+            .take_while(|ch| ch.is_whitespace())
+            .collect::<String>();
+        let addr = lines[index].addr;
+        let call = format!("{indent}__seh_push({handler});");
+        lines.splice(index..index + 5, [PseudoLine { addr, text: call }]);
+        index += 1;
+    }
+}
+
+/// Match `reg=0; var=ebp; var=0x…; var=__readfsdword(reg); __writefsdword(reg, esp);`.
+fn seh_frame_sequence(lines: &[&str]) -> Option<(String, [String; 3])> {
+    let zero = lines[0].strip_suffix(" = 0;")?;
+    if !is_x86_gpr(zero) {
+        return None;
+    }
+    let (saved_frame, frame_base) = lines[1].strip_suffix(';')?.split_once(" = ")?;
+    if frame_base != "ebp" || !is_stack_slot(saved_frame) {
+        return None;
+    }
+    let (handler_slot, handler) = lines[2].strip_suffix(';')?.split_once(" = ")?;
+    if !is_stack_slot(handler_slot)
+        || !handler.starts_with("0x")
+        || handler.len() <= 2
+        || !handler[2..].chars().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let (chain_slot, chain_read) = lines[3]
+        .strip_suffix(';')?
+        .split_once(" = __readfsdword(")?;
+    if !is_stack_slot(chain_slot) || chain_read.strip_suffix(')')? != zero {
+        return None;
+    }
+    let write = lines[4]
+        .strip_prefix("__writefsdword(")?
+        .strip_suffix(");")?;
+    let (write_register, value) = write.split_once(", ")?;
+    if write_register != zero || value != "esp" {
+        return None;
+    }
+    Some((
+        handler.to_owned(),
+        [
+            saved_frame.to_owned(),
+            handler_slot.to_owned(),
+            chain_slot.to_owned(),
+        ],
+    ))
+}
+
+fn is_x86_gpr(name: &str) -> bool {
+    matches!(name, "eax" | "ebx" | "ecx" | "edx" | "esi" | "edi")
+}
+
+fn is_stack_slot(name: &str) -> bool {
+    name.strip_prefix("var_")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|ch| ch.is_ascii_hexdigit()))
 }
 
 /// Rendered argument-register values that hold on entry to each block.
@@ -10385,6 +10512,35 @@ mod tests {
             .map(|line| line.text.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn seh_frame_bookkeeping_is_collapsed_only_when_its_slots_are_private() {
+        let mut lines = snippet(&[
+            "    eax = 0;",
+            "    var_64 = ebp;",
+            "    var_60 = 0x4b26c6;",
+            "    var_5c = __readfsdword(eax);",
+            "    __writefsdword(eax, esp);",
+            "    foo();",
+        ]);
+        hide_seh_frames(&mut lines);
+        assert_eq!(joined(&lines), "    __seh_push(0x4b26c6);\n    foo();");
+
+        // Reusing any of the three stack slots for a real local keeps the original five
+        // statements; collapsing them would erase the local's declaration.
+        let mut reused = snippet(&[
+            "    edx = 0;",
+            "    var_54 = ebp;",
+            "    var_50 = 0x4b2680;",
+            "    var_48 = __readfsdword(edx);",
+            "    __writefsdword(edx, esp);",
+            "    var_54 = 0;",
+            "    bar(var_50);",
+        ]);
+        let before = joined(&reused);
+        hide_seh_frames(&mut reused);
+        assert_eq!(joined(&reused), before);
     }
 
     #[test]

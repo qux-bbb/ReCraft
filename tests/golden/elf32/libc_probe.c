@@ -8,10 +8,11 @@ void libc_probe_l1(void) {
         eax = -1;
     } else {
         *(u32*)(-1) = 0xADDR;
+        esi = -1;
         var_0 = -1;
         puts(eax);
         var_0 = -1;
-        free(eax);
+        free(esi);
         eax = 3;
     }
     return;

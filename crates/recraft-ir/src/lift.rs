@@ -142,6 +142,9 @@ pub struct Lifter {
     /// Recent `push` values (oldest first); the newest pushes are the call arguments
     /// on x86 (and arguments 5+ on x64).
     stack_args: Vec<ExprId>,
+    /// The previous instruction was a call, so EFLAGS reflect the callee's side effects
+    /// rather than a comparison this lifter can name.
+    flags_from_call: bool,
     /// Calling convention used to recover call arguments.
     abi: CallAbi,
 }
@@ -164,6 +167,7 @@ impl Lifter {
             last_cmp: None,
             reg_env: BTreeMap::new(),
             stack_args: Vec::new(),
+            flags_from_call: false,
             abi,
         }
     }
@@ -200,15 +204,15 @@ impl Lifter {
         let mut stmts = Vec::new();
         let addr = insn.addr();
         let flow = match insn.mnemonic() {
-            // `mov r64, gs:[disp]` reads the TEB and `mov r64, fs:[disp]` the SysV TLS
-            // block (the stack canary sits at `fs:0x28`); `rdtsc` reads the timestamp counter.
-            M::Mov if insn.instruction().segment_prefix() == iced_x86::Register::GS => {
-                self.lift_segment_load(insn, &mut stmts, Builtin::ReadGsqword)
-            }
-            M::Mov if insn.instruction().segment_prefix() == iced_x86::Register::FS => {
-                self.lift_segment_load(insn, &mut stmts, Builtin::ReadFsqword)
-            }
+            // Segment-relative memory operands (TEB/TLS/SEH) are handled by the normal
+            // MOV path via `read_operand`/`write_operand`, which wrap them in the
+            // segment-aware MSVC intrinsics for both loads and stores.
             M::Rdtsc => self.lift_rdtsc(insn, &mut stmts),
+            // `rep movs*`: string copy. This arm must precede the SSE `movsd`/`movss`
+            // handlers below; the REP prefix is what distinguishes the string form.
+            M::Movsb | M::Movsw | M::Movsd | M::Movsq if insn.instruction().has_rep_prefix() => {
+                self.lift_movs(insn, &mut stmts)
+            }
             M::Mov | M::Movd | M::Movq | M::Movdqa | M::Movdqu | M::Movaps | M::Movups => {
                 self.lift_mov(insn, &mut stmts)
             }
@@ -355,6 +359,11 @@ impl Lifter {
                             args.push(*value);
                         }
                         stmts.push(Stmt::Call { target, args });
+                        // The pending pushes/stack slots were consumed as this call's
+                        // arguments. They must not leak into the next call's argument list
+                        // when the callee cleans the stack (stdcall) or the caller never
+                        // emits an explicit `add esp` after the call.
+                        self.stack_args.clear();
                         // Caller-saved registers are clobbered by the call.
                         for reg in self.abi.caller_saved() {
                             self.reg_env.remove(reg);
@@ -436,6 +445,10 @@ impl Lifter {
                 }
             }
         };
+        self.flags_from_call = matches!(
+            insn.flow(),
+            recraft_decode::FlowKind::Call | recraft_decode::FlowKind::IndirectCall
+        );
         LiftedInsn { addr, stmts, flow }
     }
 
@@ -454,18 +467,19 @@ impl Lifter {
             OpKind::Memory => {
                 // `fs:[disp]` / `gs:[disp]` is TLS, not an ordinary load: the base is not a
                 // register the code can name. The stack canary lives at `fs:0x28` (SysV) or
-                // `gs:0x28` (PE), and reading it through the segment keeps the subtraction and
-                // the comparison around it in the value flow instead of an opaque `__asm`.
+                // `gs:0x28` (PE), and on Windows x86 `fs:[0]` is the SEH chain. Reading it
+                // through the documented MSVC intrinsic keeps the value flow instead of an
+                // opaque `__asm` (which also stops the frame/epilogue recognizers).
                 let segment = insn.instruction().segment_prefix();
-                if matches!(segment, iced_x86::Register::FS | iced_x86::Register::GS)
-                    && memory_size_bytes(insn)? == 8
-                {
-                    let kind = if segment == iced_x86::Register::FS {
-                        Builtin::ReadFsqword
-                    } else {
-                        Builtin::ReadGsqword
+                if matches!(segment, iced_x86::Register::FS | iced_x86::Register::GS) {
+                    let kind = match (segment, memory_size_bytes(insn)?) {
+                        (iced_x86::Register::GS, 8) => Builtin::ReadGsqword,
+                        (iced_x86::Register::FS, 8) => Builtin::ReadFsqword,
+                        (iced_x86::Register::GS, 4) => Builtin::ReadGsdword,
+                        (iced_x86::Register::FS, 4) => Builtin::ReadFsdword,
+                        _ => return None,
                     };
-                    let arg = self.constant(insn.instruction().memory_displacement64());
+                    let arg = self.memory_address(insn)?;
                     return Some(self.push(Expr::Builtin {
                         kind,
                         arg: Some(arg),
@@ -510,13 +524,71 @@ impl Lifter {
                 let Some(size) = memory_size_bytes(insn) else {
                     return false;
                 };
+                let segment = insn.memory_segment();
+                if matches!(segment, iced_x86::Register::FS | iced_x86::Register::GS) {
+                    let Some(addr) = self.memory_address(insn) else {
+                        return false;
+                    };
+                    let prefix = if segment == iced_x86::Register::FS {
+                        "fs"
+                    } else {
+                        "gs"
+                    };
+                    let width = match size {
+                        1 => "byte",
+                        2 => "word",
+                        4 => "dword",
+                        8 => "qword",
+                        _ => return false,
+                    };
+                    stmts.push(Stmt::PseudoCall {
+                        name: format!("__write{prefix}{width}"),
+                        args: vec![addr, value],
+                    });
+                    // Installing/restoring an SEH/TLS link commonly happens after pushes
+                    // that are frame bookkeeping, not call arguments. End the pending-arg
+                    // run here so those values do not leak into the next call.
+                    self.stack_args.clear();
+                    return true;
+                }
                 let Some(addr) = self.memory_address(insn) else {
                     return false;
                 };
+                // Optimized 32-bit code often reuses the outgoing argument area with a
+                // direct store (`mov [esp+4], value`) instead of pushing again. Remember
+                // that slot as the pending argument so the following call keeps its
+                // argument after the previous call cleared the pending-argument list.
+                if !insn.mode().is_64() && size == 4 {
+                    self.note_x86_stack_store(insn, value);
+                }
                 stmts.push(Stmt::Store { addr, value, size });
                 true
             }
             _ => false,
+        }
+    }
+
+    fn note_x86_stack_store(&mut self, insn: &Insn, value: ExprId) {
+        use iced_x86::Register;
+        if insn.memory_base() != Register::ESP
+            || insn.memory_index() != Register::None
+            || matches!(insn.memory_segment(), Register::FS | Register::GS)
+        {
+            return;
+        }
+        // iced reports the i386 displacement zero-extended; recover the signed offset.
+        let offset = i64::from(insn.memory_displacement64() as u32 as i32);
+        if offset < 0 || offset % 4 != 0 {
+            return;
+        }
+        let index = (offset / 4) as usize;
+        if index > self.stack_args.len() || index >= 8 {
+            return;
+        }
+        if index == self.stack_args.len() {
+            self.stack_args.push(value);
+        } else {
+            self.stack_args[index] = value;
         }
     }
 
@@ -537,8 +609,9 @@ impl Lifter {
     fn memory_address(&mut self, insn: &Insn) -> Option<ExprId> {
         use iced_x86::Register as R;
         let segment = insn.memory_segment();
-        if !matches!(segment, R::None | R::DS | R::SS) {
-            // fs/gs-relative (TEB/PEB, ...) is not modelled in M0.
+        if !matches!(segment, R::None | R::DS | R::SS | R::FS | R::GS) {
+            // FS/GS addresses are modelled as their offset; callers wrap the load/store
+            // in the segment-aware intrinsic. Other segments are still opaque.
             return None;
         }
         let displacement_raw = insn.memory_displacement64();
@@ -546,8 +619,14 @@ impl Lifter {
             return Some(self.constant(displacement_raw));
         }
         // Base/index are unsigned, but the displacement is signed: `[rbp-0x10]`
-        // must print as a subtraction, not as `rbp + 0xfffffffffffffff0`.
-        let displacement = displacement_raw as i64;
+        // must print as a subtraction, not as `rbp + 0xfffffffffffffff0`. iced reports
+        // the 32-bit form zero-extended, so sign-extend it in 32-bit mode before using
+        // it as a signed offset.
+        let displacement = if insn.mode().is_64() {
+            displacement_raw as i64
+        } else {
+            i64::from(displacement_raw as u32 as i32)
+        };
         let base = insn.memory_base();
         let index = insn.memory_index();
         let scale = insn.memory_index_scale();
@@ -952,7 +1031,18 @@ impl Lifter {
             return self.intrinsic(insn, stmts);
         };
         let Some(condition) = self.condition_expr(kind, true) else {
-            // Flags not modelled: keep the branch, but say so.
+            if !insn.mode().is_64() && self.flags_from_call {
+                // 32-bit Delphi exception frames put `je` directly after helper calls. Keep
+                // a real conditional edge with a named unknown predicate so the structurer
+                // can build an if/else instead of treating the branch as fallen through.
+                // x64 keeps the previous opaque form until cross-block argument propagation
+                // can prove it does not move a later `mov ecx, constant` above the branch.
+                let condition = self.push(Expr::UnknownCond(kind));
+                return Flow::CondGoto {
+                    cond: condition,
+                    target,
+                };
+            }
             stmts.push(Stmt::Intrinsic {
                 text: format!("if ({} /* unmodelled flags */) goto {target}", insn.asm()),
             });
@@ -1396,6 +1486,65 @@ impl Lifter {
         Flow::Fallthrough
     }
 
+    /// `rep movsb/movsw/movsd/movsq`: copy `count` elements from `[esi]` to `[edi]`.
+    /// The block is printed as `memcpy(dst, src, count * size)` and the pointer/counter
+    /// updates are applied so later code sees the post-copy registers. 32-bit images use
+    /// ESI/EDI/ECX, 64-bit images RSI/RDI/RCX.
+    fn lift_movs(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+        use iced_x86::Mnemonic as M;
+        use iced_x86::Register;
+        let (source, destination, counter) = if insn.mode().is_64() {
+            (Register::RSI, Register::RDI, Register::RCX)
+        } else {
+            (Register::ESI, Register::EDI, Register::ECX)
+        };
+        let (Some(src), Some(dst), Some(count)) = (
+            from_iced(source).map(|view| self.reg(view)),
+            from_iced(destination).map(|view| self.reg(view)),
+            from_iced(counter).map(|view| self.reg(view)),
+        ) else {
+            return self.intrinsic(insn, stmts);
+        };
+        let element_size = match insn.mnemonic() {
+            M::Movsb => 1u64,
+            M::Movsw => 2,
+            M::Movsd => 4,
+            M::Movsq => 8,
+            _ => return self.intrinsic(insn, stmts),
+        };
+        let size = self.constant(element_size);
+        let bytes = self.push(Expr::Bin {
+            op: BinOp::Mul,
+            lhs: count,
+            rhs: size,
+        });
+        stmts.push(Stmt::PseudoCall {
+            name: "memcpy".to_owned(),
+            args: vec![dst, src, bytes],
+        });
+        let zero = self.constant(0);
+        let dst_advance = self.push(Expr::Bin {
+            op: BinOp::Add,
+            lhs: dst,
+            rhs: bytes,
+        });
+        let src_advance = self.push(Expr::Bin {
+            op: BinOp::Add,
+            lhs: src,
+            rhs: bytes,
+        });
+        if let Some(view) = from_iced(destination) {
+            self.write_view(view, dst_advance, stmts);
+        }
+        if let Some(view) = from_iced(source) {
+            self.write_view(view, src_advance, stmts);
+        }
+        if let Some(view) = from_iced(counter) {
+            self.write_view(view, zero, stmts);
+        }
+        Flow::Fallthrough
+    }
+
     /// `rdtsc`: the timestamp counter into `edx:eax`.
     fn lift_rdtsc(&mut self, _insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::Register;
@@ -1420,26 +1569,6 @@ impl Lifter {
         if let Some(view) = from_iced(Register::RDX) {
             self.write_view(view, high, stmts);
         }
-        Flow::Fallthrough
-    }
-
-    /// `mov r64, gs:[disp]`: a read of the thread environment block at `disp`.
-    fn lift_segment_load(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>, kind: Builtin) -> Flow {
-        use iced_x86::Register;
-        let Some(view) = from_iced(insn.op_register(0)) else {
-            return self.intrinsic(insn, stmts);
-        };
-        if view.width != 8 {
-            return self.intrinsic(insn, stmts);
-        }
-        let error = insn.instruction().memory_displacement64();
-        let arg = self.constant(error);
-        let value = self.push(Expr::Builtin {
-            kind,
-            arg: Some(arg),
-        });
-        self.write_view(view, value, stmts);
-        let _ = (Register::GS, Register::FS);
         Flow::Fallthrough
     }
 
@@ -1675,6 +1804,7 @@ fn expr_reads_reg(exprs: &[Expr], expr: ExprId, reg: Reg) -> bool {
                 || expr_reads_reg(exprs, *otherwise, reg)
         }
         Expr::Builtin { arg, .. } => arg.is_some_and(|arg| expr_reads_reg(exprs, arg, reg)),
+        Expr::UnknownCond(_) => false,
         Expr::Const(_) | Expr::Temp(_) => false,
     }
 }
@@ -1795,6 +1925,20 @@ fn lift_one(bytes: &[u8], ip: u64) -> (Lifter, LiftedInsn) {
         bytes,
         recraft_common::Address::new(ip),
         recraft_decode::Mode::X64,
+    )
+    .expect("decoded");
+    let mut lifter = Lifter::new();
+    let item = lifter.lift(&insn);
+    (lifter, item)
+}
+
+/// Convenience: lift one instruction decoded from `bytes` at `ip` in 32-bit mode.
+#[cfg(test)]
+fn lift_x86_one(bytes: &[u8], ip: u64) -> (Lifter, LiftedInsn) {
+    let insn = recraft_decode::decode(
+        bytes,
+        recraft_common::Address::new(ip),
+        recraft_decode::Mode::X86,
     )
     .expect("decoded");
     let mut lifter = Lifter::new();
@@ -2178,6 +2322,173 @@ mod tests {
         }
         let (_, ret) = lift_one(&[0xc3], 0x1000);
         assert_eq!(ret.flow, Flow::Return);
+    }
+
+    #[test]
+    fn x86_fs_accesses_use_segment_intrinsics() {
+        // mov eax, fs:[eax] -> the value is the documented 32-bit segment read, not __asm.
+        let (lifter, load) = lift_x86_one(&[0x64, 0x8b, 0x00], 0x1000);
+        match &load.stmts[0] {
+            Stmt::WriteReg { value, .. } => {
+                assert!(matches!(
+                    lifter.expr(*value),
+                    Expr::Builtin {
+                        kind: Builtin::ReadFsdword,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("unexpected load statement {other:?}"),
+        }
+        assert!(
+            !load
+                .stmts
+                .iter()
+                .any(|stmt| matches!(stmt, Stmt::Intrinsic { .. }))
+        );
+
+        // mov fs:[eax], esp -> __writefsdword(eax, esp), and the pending SEH frame pushes
+        // must not remain queued as arguments for the next call.
+        let (_, store) = lift_x86_one(&[0x64, 0x89, 0x20], 0x1000);
+        assert!(matches!(
+            store.stmts.as_slice(),
+            [Stmt::PseudoCall { name, args }]
+                if name == "__writefsdword" && args.len() == 2
+        ));
+    }
+
+    #[test]
+    fn rep_movsd_becomes_memcpy_and_updates_registers() {
+        // rep movsd: copy ECX dwords from ESI to EDI.
+        let (lifter, item) = lift_x86_one(&[0xf3, 0xa5], 0x1000);
+        assert!(matches!(
+            &item.stmts[0],
+            Stmt::PseudoCall { name, args }
+                if name == "memcpy" && args.len() == 3
+        ));
+        let Stmt::PseudoCall { args, .. } = &item.stmts[0] else {
+            unreachable!();
+        };
+        assert!(matches!(
+            lifter.expr(args[0]),
+            Expr::Reg(view) if view.base == Reg::Rdi
+        ));
+        assert!(matches!(
+            lifter.expr(args[1]),
+            Expr::Reg(view) if view.base == Reg::Rsi
+        ));
+        assert!(matches!(
+            lifter.expr(args[2]),
+            Expr::Bin { op: BinOp::Mul, .. }
+        ));
+        assert!(
+            item.stmts
+                .iter()
+                .filter(|stmt| matches!(stmt, Stmt::WriteReg { reg, .. } if reg.width == 4))
+                .count()
+                >= 3
+        );
+        assert!(
+            !item
+                .stmts
+                .iter()
+                .any(|stmt| matches!(stmt, Stmt::Intrinsic { .. }))
+        );
+    }
+
+    #[test]
+    fn x86_negative_memory_displacement_is_sign_extended() {
+        // mov dword ptr [ebp-0x14], eax
+        let (lifter, item) = lift_x86_one(&[0x89, 0x45, 0xec], 0x1000);
+        match &item.stmts[0] {
+            Stmt::Store { addr, .. } => match lifter.expr(*addr) {
+                Expr::Bin {
+                    op: BinOp::Sub,
+                    lhs,
+                    rhs,
+                } => {
+                    assert!(matches!(lifter.expr(*lhs), Expr::Reg(_)));
+                    assert!(matches!(lifter.expr(*rhs), Expr::Const(0x14)));
+                }
+                other => panic!("expected [ebp-0x14], got {other:?}"),
+            },
+            other => panic!("unexpected statement {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unmodelled_flags_still_produce_a_conditional_flow() {
+        // call +0 ; je +5: the branch consumes the callee's (unknown) flags.
+        let mut lifter = Lifter::new();
+        let mode = recraft_decode::Mode::X86;
+        lifter.lift(
+            &recraft_decode::decode(&[0xe8, 0, 0, 0, 0], Address::new(0x1000), mode).unwrap(),
+        );
+        let item = lifter
+            .lift(&recraft_decode::decode(&[0x74, 0x05], Address::new(0x1005), mode).unwrap());
+        assert!(
+            item.stmts
+                .iter()
+                .all(|stmt| !matches!(stmt, Stmt::Intrinsic { .. }))
+        );
+        match item.flow {
+            Flow::CondGoto { cond, target } => {
+                assert_eq!(target, Address::new(0x100c));
+                assert!(matches!(lifter.expr(cond), Expr::UnknownCond(CondKind::Eq)));
+            }
+            other => panic!("expected a conditional branch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_call_consumes_pending_push_arguments() {
+        // push 1; call +0; push 2; call +0
+        let mut lifter = Lifter::new();
+        let mode = recraft_decode::Mode::X86;
+        let insns = [
+            recraft_decode::decode(&[0x6a, 0x01], Address::new(0x1000), mode).unwrap(),
+            recraft_decode::decode(&[0xe8, 0, 0, 0, 0], Address::new(0x1002), mode).unwrap(),
+            recraft_decode::decode(&[0x6a, 0x02], Address::new(0x1007), mode).unwrap(),
+            recraft_decode::decode(&[0xe8, 0, 0, 0, 0], Address::new(0x1009), mode).unwrap(),
+        ];
+        let mut calls = Vec::new();
+        for insn in insns {
+            let item = lifter.lift(&insn);
+            for stmt in item.stmts {
+                if let Stmt::Call { args, .. } = stmt {
+                    calls.push(args);
+                }
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1].len(),
+            1,
+            "the first call's argument leaked: {:?}",
+            calls[1]
+        );
+        assert!(matches!(lifter.expr(calls[1][0]), Expr::Const(2)));
+
+        // A direct store into the outgoing argument area is the next argument too:
+        // mov [esp], esi ; call +0
+        let mode = recraft_decode::Mode::X86;
+        let own = recraft_decode::decode(&[0x89, 0x34, 0x24], Address::new(0x2000), mode).unwrap();
+        lifter.lift(&own);
+        let call = recraft_decode::decode(&[0xe8, 0, 0, 0, 0], Address::new(0x2003), mode).unwrap();
+        let item = lifter.lift(&call);
+        let args = item
+            .stmts
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::Call { args, .. } => Some(args),
+                _ => None,
+            })
+            .expect("call missing");
+        assert_eq!(args.len(), 1);
+        assert!(matches!(
+            lifter.expr(args[0]),
+            Expr::Reg(view) if view.base == Reg::Rsi && view.width == 4
+        ));
     }
 
     #[test]

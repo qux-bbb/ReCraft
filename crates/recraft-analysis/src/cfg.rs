@@ -201,6 +201,7 @@ pub fn build_cfg(session: &dyn SessionView, start: Address, end: Address) -> Res
         .enumerate()
         .map(|(index, insn)| (insn.addr.get(), index))
         .collect();
+    let decoded: Vec<Insn> = raw.iter().map(|insn| insn.insn).collect();
     let mut external: Vec<(Address, Address)> = Vec::new();
 
     let mut new_blocks: Vec<BasicBlock> = Vec::with_capacity(blocks.len());
@@ -269,6 +270,15 @@ pub fn build_cfg(session: &dyn SessionView, start: Address, end: Address) -> Res
                             } else {
                                 external.push((last.addr, *target));
                             }
+                        }
+                    } else if let Some(&index) = instruction_index.get(&last.addr.get())
+                        && let Some(target) =
+                            stack_jump_target(&decoded, index, start.get(), end.get())
+                    {
+                        if let Some(&target_index) = by_start.get(&target) {
+                            edges.push((target_index, EdgeKind::Unconditional));
+                        } else {
+                            external.push((last.addr, Address::new(target)));
                         }
                     }
                 }
@@ -343,6 +353,70 @@ pub fn build_cfg(session: &dyn SessionView, start: Address, end: Address) -> Res
             .map(|(dispatch, table)| (Address::new(dispatch), table))
             .collect(),
     })
+}
+
+/// Resolve the return-through-stack pattern used by Delphi exception epilogues:
+/// `push continuation; ...; pop reg; jmp reg`.
+///
+/// The value is pushed before the epilogue's optional cleanup test (and before a call to a
+/// stdcall API that balances its own argument), so at the final `pop` it is the return
+/// address selected by the exception frame. Without this edge the whole `try` body after
+/// the epilogue is unreachable and disappears from decompilation.
+pub(crate) fn stack_jump_target(
+    insns: &[Insn],
+    jmp_index: usize,
+    start: u64,
+    end: u64,
+) -> Option<u64> {
+    use recraft_decode::iced_x86::{Mnemonic, OpKind};
+
+    let jmp = insns.get(jmp_index)?;
+    if jmp.flow() != FlowKind::IndirectBranch
+        || jmp.op_count() == 0
+        || jmp.op_kind(0) != OpKind::Register
+    {
+        return None;
+    }
+    let register = jmp.op_register(0);
+    let pop_index = jmp_index.checked_sub(1)?;
+    let pop = &insns[pop_index];
+    if pop.mnemonic() != Mnemonic::Pop
+        || pop.op_count() == 0
+        || pop.op_register(0) != register
+        || pop.next_addr() != jmp.addr()
+    {
+        return None;
+    }
+
+    // Only a short epilogue window is meaningful. A `ret`/unconditional `jmp` in the
+    // window means the linear instructions are not one fall-through path; stop there.
+    let mut argument_pushes = 0usize;
+    for candidate in insns[..pop_index].iter().rev().take(24) {
+        if matches!(
+            candidate.flow(),
+            FlowKind::Return | FlowKind::UnconditionalBranch
+        ) {
+            break;
+        }
+        if candidate.mnemonic() != Mnemonic::Push {
+            continue;
+        }
+        argument_pushes += 1;
+        if argument_pushes > 4 {
+            break;
+        }
+        let target = match candidate.op_kind(0) {
+            OpKind::Immediate8to32 => u64::from(candidate.immediate8to32() as u32),
+            OpKind::Immediate32 => u64::from(candidate.immediate32()),
+            OpKind::Immediate32to64 => candidate.immediate32to64() as u64,
+            OpKind::Immediate64 => candidate.immediate64(),
+            _ => continue,
+        };
+        if target >= start && target < end {
+            return Some(target);
+        }
+    }
+    None
 }
 
 /// Trace the table-index register back through simple `mov dst, src` moves so the

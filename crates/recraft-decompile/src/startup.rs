@@ -47,7 +47,10 @@ pub fn find_entry(session: &mut Session) -> Option<(Address, EntryKind)> {
         };
         start = next;
     }
-    candidate_in(session, start)
+    candidate_in(session, start).or_else(|| {
+        recraft_analysis::find_delphi_main(session, session.entry_point())
+            .map(|main| (main, EntryKind::Main))
+    })
 }
 
 /// The target of a function's last instruction, when that instruction is a `jmp` (tail call).
@@ -209,4 +212,79 @@ fn saves_return(insn: &recraft_decode::Insn) -> bool {
         return false;
     }
     recraft_ir::reg::from_iced(insn.op_register(0)).is_some_and(|view| view.width == 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use recraft_core::Session;
+
+    fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    /// Minimal PE32 whose entry stub calls InitExe and falls into the Delphi inline main
+    /// block (`xor eax,eax; push ebp; push handler; push fs:[eax]; mov fs:[eax],esp`).
+    fn delphi_pe32() -> Vec<u8> {
+        const TEXT_RAW: usize = 0x400;
+        let mut text = vec![0xccu8; 0x40];
+        text[..0x1c].copy_from_slice(&[
+            0x55, 0x8b, 0xec, 0xb8, 0x80, 0x10, 0x40, 0x00, 0xe8, 0x23, 0x00, 0x00, 0x00, 0x33,
+            0xc0, 0x55, 0x68, 0x30, 0x10, 0x40, 0x00, 0x64, 0xff, 0x30, 0x64, 0x89, 0x20, 0xc3,
+        ]);
+        text[0x30] = 0xc3;
+        let mut bytes = vec![0u8; TEXT_RAW + text.len()];
+        bytes[..2].copy_from_slice(b"MZ");
+        put_u32(&mut bytes, 0x3c, 0x80);
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        put_u16(&mut bytes, 0x84, 0x014c);
+        put_u16(&mut bytes, 0x86, 1);
+        put_u16(&mut bytes, 0x94, 224);
+        put_u16(&mut bytes, 0x96, 0x0102);
+        let optional = 0x98;
+        put_u16(&mut bytes, optional, 0x10b);
+        put_u32(&mut bytes, optional + 16, 0x1000);
+        put_u32(&mut bytes, optional + 28, 0x0040_0000);
+        put_u32(&mut bytes, optional + 32, 0x1000);
+        put_u32(&mut bytes, optional + 36, 0x200);
+        put_u32(&mut bytes, optional + 56, 0x2000);
+        put_u32(&mut bytes, optional + 60, TEXT_RAW as u32);
+        put_u16(&mut bytes, optional + 68, 3);
+        put_u32(&mut bytes, optional + 92, 16);
+        let section = optional + 224;
+        bytes[section..section + 5].copy_from_slice(b".text");
+        put_u32(&mut bytes, section + 8, text.len() as u32);
+        put_u32(&mut bytes, section + 12, 0x1000);
+        put_u32(&mut bytes, section + 16, text.len() as u32);
+        put_u32(&mut bytes, section + 20, TEXT_RAW as u32);
+        put_u32(&mut bytes, section + 36, 0x6000_0020);
+        bytes[TEXT_RAW..].copy_from_slice(&text);
+        bytes
+    }
+
+    #[test]
+    fn delphi_inline_main_is_found_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("delphi.rcraft");
+        let bytes = delphi_pe32();
+        let mut session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false).unwrap();
+        let result = recraft_analysis::analyze(&mut session).unwrap();
+        recraft_analysis::persist(&mut session, &result).unwrap();
+        let main = Address::new(0x40100d);
+        assert_eq!(find_entry(&mut session), Some((main, EntryKind::Main)));
+        let report = crate::signature::apply_builtin(&mut session, false).unwrap();
+        assert!(
+            report
+                .renamed
+                .iter()
+                .any(|(addr, name)| *addr == main && name == "main"),
+            "renamed: {:?}",
+            report.renamed
+        );
+        assert_eq!(session.addr_of_name("main").unwrap(), Some(main));
+    }
 }

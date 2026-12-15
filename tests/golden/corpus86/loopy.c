@@ -5,7 +5,7 @@ void loopy_l1(void) {
     edx = 0;
     eax = 0;
     if (edi >= 2 /* signed */) {
-        esi = (edi + 0xADDR);
+        esi = (edi - 1);
         do {
             edx += 1;
             ecx += eax;

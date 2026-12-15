@@ -169,6 +169,11 @@ pub enum Expr {
         kind: Builtin,
         arg: Option<ExprId>,
     },
+    /// A conditional branch whose flag producer is not modelled (for example `je` right
+    /// after a call whose return value/flags are unknown, or an x87 `fcomi` comparison).
+    /// Keeping it as an expression lets the structurer emit a real `if` instead of an
+    /// opaque `__asm("if (...) goto ...")` that silently loses the branch semantics.
+    UnknownCond(CondKind),
 }
 
 /// Builtin pseudo-function names (kept `Copy` so [`Expr`] stays `Copy`).
@@ -180,6 +185,10 @@ pub enum Builtin {
     ReadGsqword,
     /// `mov r64, fs:[disp]`: the SysV equivalent (the stack canary lives at `fs:0x28`).
     ReadFsqword,
+    /// `mov r32, gs:[addr]`: a 32-bit TEB read (`gs:[0]` is the SEH chain on Windows x86).
+    ReadGsdword,
+    /// `mov r32, fs:[addr]`: a 32-bit TEB/TLS read.
+    ReadFsdword,
 }
 
 impl Builtin {
@@ -188,6 +197,8 @@ impl Builtin {
             Builtin::Rdtsc => "__rdtsc",
             Builtin::ReadGsqword => "__readgsqword",
             Builtin::ReadFsqword => "__readfsqword",
+            Builtin::ReadGsdword => "__readgsdword",
+            Builtin::ReadFsdword => "__readfsdword",
         }
     }
 }

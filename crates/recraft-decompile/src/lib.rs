@@ -836,6 +836,7 @@ fn expr_reads_reg(exprs: &[Expr], expr: ExprId, reg: Reg) -> bool {
         }
         Expr::Un { arg, .. } | Expr::Cast { arg, .. } => expr_reads_reg(exprs, *arg, reg),
         Expr::Builtin { arg, .. } => arg.is_some_and(|arg| expr_reads_reg(exprs, arg, reg)),
+        Expr::UnknownCond(_) => false,
         Expr::Select {
             cond,
             then,
@@ -896,6 +897,7 @@ fn expr_live_regs(exprs: &[Expr], expr: ExprId, out: &mut BTreeSet<Reg>) {
                 expr_live_regs(exprs, *arg, out);
             }
         }
+        Expr::UnknownCond(_) => {}
         Expr::Select {
             cond,
             then,
@@ -1093,6 +1095,7 @@ fn expr_has_load(exprs: &[Expr], expr: ExprId) -> bool {
         }
         Expr::Un { arg, .. } | Expr::Cast { arg, .. } => expr_has_load(exprs, *arg),
         Expr::Builtin { arg, .. } => arg.is_some_and(|arg| expr_has_load(exprs, arg)),
+        Expr::UnknownCond(_) => false,
         Expr::Select {
             cond,
             then,
@@ -1166,6 +1169,7 @@ fn is_stack_address(exprs: &[Expr], address: ExprId) -> bool {
         }
         Expr::Un { arg, .. } | Expr::Cast { arg, .. } => is_stack_address(exprs, *arg),
         Expr::Builtin { arg, .. } => arg.is_some_and(|arg| is_stack_address(exprs, arg)),
+        Expr::UnknownCond(_) => false,
         Expr::Select {
             cond,
             then,
@@ -2980,6 +2984,7 @@ impl Printer<'_> {
                 Some(arg) => format!("{}({})", kind.name(), self.expr(*arg)),
                 None => format!("{}()", kind.name()),
             },
+            Expr::UnknownCond(kind) => format!("__unknown_cc({})", cond_name(*kind)),
             Expr::Cmp { kind, lhs, rhs } => match kind.comparison_symbol() {
                 Some(symbol) => {
                     let lhs = self.expr(*lhs);

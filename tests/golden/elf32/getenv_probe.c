@@ -2,7 +2,7 @@
 void getenv_probe_l1(void) {
     __x86.get_pc_thunk.bx();
     ebx += 0xADDR;
-    eax = (ebx + 0xADDR);
+    eax = (ebx - 0xADDR);
     var_0 = eax;
     getenv(eax);
     edx = 0;

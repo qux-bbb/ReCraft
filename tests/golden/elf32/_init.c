@@ -2,7 +2,7 @@
 void _init_l1(void) {
     __x86.get_pc_thunk.bx();
     ebx += 0xADDR;
-    eax = dword_ADDR[ebx];
+    eax = *(u32*)((ebx - 8));
     if (eax != 0) {
         (*eax)();
     }

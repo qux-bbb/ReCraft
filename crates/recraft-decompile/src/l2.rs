@@ -887,6 +887,7 @@ fn walk_float_sizes(exprs: &[Expr], id: ExprId, visit: &mut impl FnMut(u8)) {
                 walk_float_sizes(exprs, *arg, visit);
             }
         }
+        Expr::UnknownCond(_) => {}
     }
 }
 
@@ -931,6 +932,7 @@ fn walk_live_reads(exprs: &[Expr], id: ExprId, visit: &mut impl FnMut(&RegView))
                 walk_live_reads(exprs, *arg, visit);
             }
         }
+        Expr::UnknownCond(_) => {}
     }
 }
 
@@ -1182,6 +1184,7 @@ fn visit_loads(exprs: &[Expr], id: ExprId, visit: &mut impl FnMut(ExprId, u8)) {
                 visit_loads(exprs, *arg, visit);
             }
         }
+        Expr::UnknownCond(_) => {}
         Expr::Reg(_) | Expr::Const(_) | Expr::Temp(_) => {}
     }
 }
@@ -1356,6 +1359,7 @@ fn record_through(
                 record_through(exprs, *arg, registers, widths);
             }
         }
+        Expr::UnknownCond(_) => {}
         Expr::Un { arg, .. } | Expr::Cast { arg, .. } => {
             record_through(exprs, *arg, registers, widths);
         }
@@ -1468,6 +1472,7 @@ fn walk_expr_loads(exprs: &[Expr], id: ExprId, visit: &mut impl FnMut(ExprId)) {
                 walk_expr_loads(exprs, *arg, visit);
             }
         }
+        Expr::UnknownCond(_) => {}
         Expr::Reg(_) | Expr::Const(_) | Expr::Temp(_) => {}
     }
 }

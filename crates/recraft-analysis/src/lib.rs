@@ -21,6 +21,7 @@
 mod api;
 mod boundaries;
 mod cfg;
+mod delphi;
 mod golang;
 mod prologue;
 mod shape;
@@ -35,6 +36,7 @@ use recraft_decode::FlowKind;
 pub use api::{categorize, categorize_path};
 pub use boundaries::merge_pdata_functions;
 pub use cfg::{BasicBlock, Cfg, CfgInsn, EdgeKind, build_cfg, layers};
+pub use delphi::find_delphi_main;
 pub use golang::{GoFunction, parse_pclntab};
 pub use shape::{FunctionShape, function_shape};
 pub use strings::{
@@ -120,6 +122,10 @@ struct ScanOutput {
     /// `ret`-family instructions reached while walking the body. The prologue
     /// fallback uses this to reject candidates that never form a complete function.
     returns: usize,
+    /// Invalid decodes reached by the trial walk.
+    invalid_instructions: usize,
+    /// Instructions whose mnemonic is a strong data-decode marker (I/O, BCD, segment setup).
+    data_like_instructions: usize,
 }
 
 const MAX_INSTRUCTIONS_PER_FUNCTION: usize = 20_000;
@@ -346,6 +352,25 @@ pub fn analyze_with_options(
         &mut known,
         &mut queue,
     );
+    // Delphi emits the project's main block inline right after the startup call. Split it
+    // out as its own function so the loader stub stays `start` and the project body is a
+    // normal `main` function (it would otherwise be unreachable from the stub's entry
+    // block and clamped into a fake function or disappear from the list).
+    if let Some(main) = delphi::find_delphi_main(session, entry)
+        && is_code(&segments, main)
+    {
+        if let Some(record) = known.get_mut(&entry.get()) {
+            record.end = Some(main);
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = known.entry(main.get()) {
+            slot.insert(Known {
+                end: None,
+                source: FunctionSource::Entry,
+                scanned: false,
+            });
+            queue.push_back(main);
+        }
+    }
     // 3. TLS callbacks.
     for callback in &image.tls_callbacks {
         seed(
@@ -381,10 +406,18 @@ pub fn analyze_with_options(
     // 5. Function-pointer tables: aligned pointers in readable data segments. This
     // catches dispatch tables and callbacks that are never called directly.
     let pointer_size = if session.mode().is_64() { 8usize } else { 4 };
+    let is_pe = session.format() == recraft_core::Format::Pe;
     let mut data_candidates: BTreeSet<u64> = BTreeSet::new();
     let mut chunk = vec![0u8; 64 * 1024];
     for segment in &segments {
         if !segment.perm.is_readable() || segment.perm.is_executable() || segment.file_size == 0 {
+            continue;
+        }
+        // A PE resource section is an arbitrary byte stream (icons, manifests, compressed
+        // installer payloads), not a pointer table. A four-byte window that happens to
+        // equal an address in .text is not a function pointer; seeding it creates phantom
+        // functions and clamps the real containing function at the coincidence.
+        if is_pe && (segment.name == ".rsrc" || segment.name.starts_with(".rsrc$")) {
             continue;
         }
         let size = segment.file_size.min(segment.len());
@@ -414,6 +447,30 @@ pub fn analyze_with_options(
         }
     }
     for candidate in data_candidates {
+        // Delphi PE32 keeps constant strings, RTTI and pointer tables inside `.text`, the
+        // execute/read section. Every pointer to one of those constants would otherwise be
+        // seeded as a function. A real x86 function pointer targets a body that opens with
+        // a prologue (a callee-saved push, a stack reservation, a hotpatch `mov edi,edi`)
+        // or a direct jump thunk. Requiring that shape removes hundreds of "functions" made
+        // of ASCII and table bytes while keeping every genuine pointer-table target.
+        if is_pe && !session.mode().is_64() {
+            let target = Address::new(candidate);
+            let Ok(Some(insn)) = session.insn_at(target) else {
+                continue;
+            };
+            if insn.is_invalid() {
+                continue;
+            }
+            let thunk = insn.mnemonic() == recraft_decode::iced_x86::Mnemonic::Jmp
+                && (insn.branch_target().is_some() || insn.flow() == FlowKind::IndirectBranch);
+            if !prologue::looks_like_prologue(&insn)
+                && !thunk
+                && !prologue::looks_like_leaf(session, target)
+                && !prologue::looks_like_pointer_function(session, &segments, target)
+            {
+                continue;
+            }
+        }
         seed(
             &segments,
             Address::new(candidate),
@@ -777,8 +834,11 @@ fn scan_function(
     let mut data_refs = Vec::new();
     let mut api_refs = Vec::new();
     let mut leaving: BTreeSet<u64> = BTreeSet::new();
+    let mut scanned_insns: Vec<recraft_decode::Insn> = Vec::new();
     let mut local_instructions = 0usize;
     let mut returns = 0usize;
+    let mut invalid_instructions = 0usize;
+    let mut data_like_instructions = 0usize;
 
     while let Some(addr) = stack.pop() {
         if !visited.insert(addr.get()) {
@@ -798,6 +858,13 @@ fn scan_function(
         let Some(insn) = session.insn_at(addr)? else {
             continue;
         };
+        scanned_insns.push(insn);
+        if insn.is_invalid() {
+            invalid_instructions += 1;
+        }
+        if crate::prologue::is_data_decode_marker(insn.mnemonic()) {
+            data_like_instructions += 1;
+        }
         local_instructions += 1;
         *instruction_total += 1;
         if local_instructions.is_multiple_of(1024) && options.cancelled() {
@@ -864,8 +931,32 @@ fn scan_function(
                 stack.push(next);
             }
             FlowKind::Return => returns += 1,
-            FlowKind::IndirectBranch | FlowKind::Interrupt | FlowKind::Trap | FlowKind::Invalid => {
+            FlowKind::IndirectBranch => {
+                // Delphi's exception epilogue restores the continuation with
+                // `push continuation; ...; pop reg; jmp reg`. Resolve that well-known
+                // stack shape so the rest of the `try` body stays in the function and is
+                // walked by analysis (the CFG builder adds the matching block edge).
+                scanned_insns.sort_unstable_by_key(|insn| insn.addr().get());
+                if let Ok(index) =
+                    scanned_insns.binary_search_by_key(&addr.get(), |insn| insn.addr().get())
+                    && let Some(target) = crate::cfg::stack_jump_target(
+                        &scanned_insns,
+                        index,
+                        start.get(),
+                        limit.map_or(u64::MAX, |end| end.get()),
+                    )
+                {
+                    jumps.push((addr, Address::new(target)));
+                    if is_code(segments, Address::new(target))
+                        && limit.is_none_or(|end| target < end.get())
+                    {
+                        stack.push(Address::new(target));
+                    } else {
+                        leaving.insert(target);
+                    }
+                }
             }
+            FlowKind::Interrupt | FlowKind::Trap | FlowKind::Invalid => {}
         }
     }
 
@@ -878,6 +969,8 @@ fn scan_function(
         leaving: leaving.into_iter().map(Address::new).collect(),
         instructions: local_instructions,
         returns,
+        invalid_instructions,
+        data_like_instructions,
     })
 }
 
@@ -1528,6 +1621,76 @@ mod tests {
         bytes
     }
 
+    fn align_up(value: usize, align: usize) -> usize {
+        (value + align - 1) & !(align - 1)
+    }
+
+    /// PE32 with `.text` at RVA 0x1000 plus caller-supplied sections at RVA 0x2000+.
+    /// `extra` entries are `(name, bytes, section characteristics)`.
+    fn pe32_with_sections(text: &[u8], extra: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        const DOS_STUB: usize = 0x80;
+        const OPTIONAL_SIZE: usize = 224;
+        const TEXT_RAW: usize = 0x400;
+        const TEXT_RVA: u32 = 0x1000;
+        let count = 1 + extra.len();
+        let text_raw_size = align_up(text.len(), 0x200);
+        let mut file_offset = TEXT_RAW + text_raw_size;
+        let mut placements = Vec::with_capacity(extra.len());
+        let mut size_of_image = TEXT_RVA + align_up(text.len(), 0x1000) as u32;
+        for (index, (_, data, _)) in extra.iter().enumerate() {
+            let rva = 0x2000 + (index as u32) * 0x1000;
+            let raw_size = align_up(data.len(), 0x200);
+            placements.push((rva, raw_size, file_offset));
+            size_of_image = size_of_image.max(rva + align_up(data.len(), 0x1000) as u32);
+            file_offset += raw_size;
+        }
+
+        let mut bytes = vec![0u8; file_offset];
+        bytes[..2].copy_from_slice(b"MZ");
+        put_u32(&mut bytes, 0x3c, DOS_STUB as u32);
+        bytes[DOS_STUB..DOS_STUB + 4].copy_from_slice(b"PE\0\0");
+        let coff = DOS_STUB + 4;
+        put_u16(&mut bytes, coff, 0x014c); // i386
+        put_u16(&mut bytes, coff + 2, count as u16);
+        put_u16(&mut bytes, coff + 16, OPTIONAL_SIZE as u16);
+        put_u16(&mut bytes, coff + 18, 0x0102);
+        let optional = coff + 20;
+        put_u16(&mut bytes, optional, 0x10b); // PE32
+        put_u32(&mut bytes, optional + 16, TEXT_RVA); // entry at the first byte of .text
+        put_u32(&mut bytes, optional + 20, TEXT_RVA);
+        put_u32(&mut bytes, optional + 24, TEXT_RVA);
+        put_u32(&mut bytes, optional + 28, 0x0040_0000);
+        put_u32(&mut bytes, optional + 32, 0x1000);
+        put_u32(&mut bytes, optional + 36, 0x200);
+        put_u32(&mut bytes, optional + 56, size_of_image);
+        put_u32(&mut bytes, optional + 60, TEXT_RAW as u32);
+        put_u16(&mut bytes, optional + 68, 3);
+        put_u32(&mut bytes, optional + 92, 16);
+
+        let text_header = optional + OPTIONAL_SIZE;
+        bytes[text_header..text_header + 5].copy_from_slice(b".text");
+        put_u32(&mut bytes, text_header + 8, text.len() as u32);
+        put_u32(&mut bytes, text_header + 12, TEXT_RVA);
+        put_u32(&mut bytes, text_header + 16, text_raw_size as u32);
+        put_u32(&mut bytes, text_header + 20, TEXT_RAW as u32);
+        put_u32(&mut bytes, text_header + 36, 0x6000_0020);
+        bytes[TEXT_RAW..TEXT_RAW + text.len()].copy_from_slice(text);
+
+        for (index, (name, data, characteristics)) in extra.iter().enumerate() {
+            let header = text_header + (index + 1) * 40;
+            let name_bytes = name.as_bytes();
+            bytes[header..header + name_bytes.len()].copy_from_slice(name_bytes);
+            let (rva, raw_size, raw_offset) = placements[index];
+            put_u32(&mut bytes, header + 8, data.len() as u32);
+            put_u32(&mut bytes, header + 12, rva);
+            put_u32(&mut bytes, header + 16, raw_size as u32);
+            put_u32(&mut bytes, header + 20, raw_offset as u32);
+            put_u32(&mut bytes, header + 36, *characteristics);
+            bytes[raw_offset..raw_offset + data.len()].copy_from_slice(data);
+        }
+        bytes
+    }
+
     fn decode_one(bytes: &[u8]) -> recraft_decode::Insn {
         recraft_decode::decode(bytes, Address::new(0x1000), recraft_decode::Mode::X86)
             .expect("fixture bytes decode")
@@ -1602,5 +1765,142 @@ mod tests {
             .find(|function| function.start == Address::new(0x401010))
             .expect("the prologue-only function was not recovered");
         assert_eq!(recovered.source, FunctionSource::Prologue);
+    }
+
+    /// A PE resource section is an arbitrary byte stream. A word in it that happens to
+    /// equal a `.text` address is not a function-pointer table: seeding it creates a
+    /// phantom function and clamps the real function containing the address.
+    #[test]
+    fn resource_section_words_are_not_function_pointer_tables() {
+        let mut text = vec![0xCCu8; 0x80];
+        // entry: push ebp; mov ebp, esp; xor eax, eax; pop ebp; ret
+        text[..7].copy_from_slice(&[0x55, 0x8b, 0xec, 0x33, 0xc0, 0x5d, 0xc3]);
+        // Both targets are valid little functions but have no prologue, so only the
+        // data-pointer pass could discover them. The `.rsrc` target must be rejected; the
+        // `.data` target is given a real prologue so the pointer pass accepts it.
+        text[0x20..0x26].copy_from_slice(&[0xb8, 0x2a, 0, 0, 0, 0xc3]);
+        text[0x30..0x3a].copy_from_slice(&[0x55, 0x8b, 0xec, 0xb8, 0x37, 0, 0, 0, 0x5d, 0xc3]);
+        text[0x40..0x4c].copy_from_slice(b"unexpected s");
+        // A straight-line leaf and a non-prologue body with a small CFG: both are real
+        // function-pointer targets, so the validator must keep them.
+        text[0x50..0x56].copy_from_slice(&[0x8b, 0x44, 0x24, 0x04, 0x40, 0xc3]);
+        text[0x70..0x80].copy_from_slice(&[
+            0x8b, 0x4c, 0x24, 0x04, 0x85, 0xc9, 0x74, 0x05, 0x8d, 0x41, 0x01, 0xc3, 0x90, 0x31,
+            0xc0, 0xc3,
+        ]);
+        let mut resource = vec![0u8; 0x200];
+        resource[..4].copy_from_slice(&0x401020u32.to_le_bytes());
+        let mut data = vec![0u8; 0x200];
+        data[..4].copy_from_slice(&0x401030u32.to_le_bytes());
+        data[4..8].copy_from_slice(&0x401050u32.to_le_bytes());
+        data[8..12].copy_from_slice(&0x401070u32.to_le_bytes());
+        let mut rdata = vec![0u8; 0x200];
+        rdata[..4].copy_from_slice(&0x401040u32.to_le_bytes());
+        let bytes = pe32_with_sections(
+            &text,
+            &[
+                (".rsrc", &resource, 0x4000_0040),
+                (".data", &data, 0xc000_0040),
+                (".rdata", &rdata, 0x4000_0040),
+            ],
+        );
+        let (result, _session, _dir) = analyze_bytes(&bytes);
+        let starts: BTreeSet<u64> = result
+            .functions
+            .iter()
+            .map(|function| function.start.get())
+            .collect();
+        assert!(
+            !starts.contains(&0x401020),
+            "a word in .rsrc was treated as a function pointer: {starts:x?}"
+        );
+        assert!(
+            !starts.contains(&0x401040),
+            "a pointer to string bytes in .text was treated as a function pointer: {starts:x?}"
+        );
+        let real = result
+            .functions
+            .iter()
+            .find(|function| function.start == Address::new(0x401030))
+            .expect(".data function pointer was not followed");
+        assert_eq!(real.source, FunctionSource::DataPointer);
+        for address in [0x401050u64, 0x401070] {
+            let target = result
+                .functions
+                .iter()
+                .find(|function| function.start == Address::new(address))
+                .unwrap_or_else(|| panic!("real data-pointer target {address:#x} was dropped"));
+            assert_eq!(target.source, FunctionSource::DataPointer);
+        }
+    }
+
+    /// Delphi emits the project main block after `call @InitExe`; the entry stub must stop
+    /// there and the continuation must become a real function starting at the SEH frame.
+    #[test]
+    fn delphi_inline_main_is_split_out_of_the_entry_stub() {
+        let mut text = vec![0xCCu8; 0x40];
+        let mut code = vec![
+            0x55, 0x8b, 0xec, // push ebp; mov ebp, esp
+            0xb8, 0x80, 0x10, 0x40, 0x00, // mov eax, 0x401080 (init table)
+            0xe8, 0x23, 0x00, 0x00, 0x00, // call 0x401030 (back to 0x401030)
+        ];
+        assert_eq!(code.len(), 0x0d);
+        // main: xor eax,eax; push ebp; push handler; push fs:[eax]; mov fs:[eax],esp; ret
+        code.extend_from_slice(&[
+            0x33, 0xc0, 0x55, 0x68, 0x30, 0x10, 0x40, 0x00, 0x64, 0xff, 0x30, 0x64, 0x89, 0x20,
+            0xc3,
+        ]);
+        text[..code.len()].copy_from_slice(&code);
+        text[0x30] = 0xc3;
+        let bytes = pe32_text(&text, 0x1000);
+        let (result, mut session, _dir) = analyze_bytes(&bytes);
+        let start = result
+            .functions
+            .iter()
+            .find(|function| function.start == Address::new(0x401000))
+            .expect("entry stub missing");
+        let main = result
+            .functions
+            .iter()
+            .find(|function| function.start == Address::new(0x40100d))
+            .expect("inline Delphi main was not split out");
+        assert_eq!(start.end, Address::new(0x40100d));
+        assert_eq!(main.source, FunctionSource::Entry);
+        assert!(main.end >= Address::new(0x40101c));
+        assert_eq!(
+            find_delphi_main(&mut session, Address::new(0x401000)),
+            Some(Address::new(0x40100d))
+        );
+    }
+
+    #[test]
+    fn stack_continuation_jump_keeps_the_cfg_connected() {
+        let mut text = vec![0xCCu8; 0x30];
+        // push 0x401020; pop eax; jmp eax
+        text[..8].copy_from_slice(&[0x68, 0x20, 0x10, 0x40, 0x00, 0x58, 0xff, 0xe0]);
+        // target: xor eax, eax; pop ebp; ret
+        text[0x20..0x23].copy_from_slice(&[0x33, 0xc0, 0xc3]);
+        let bytes = pe32_text(&text, 0x1000);
+        let (_result, session, _dir) = analyze_bytes(&bytes);
+        let cfg =
+            crate::build_cfg(&session, Address::new(0x401000), Address::new(0x401023)).unwrap();
+        let entry = cfg
+            .blocks
+            .iter()
+            .position(|block| block.start == Address::new(0x401000))
+            .expect("entry block missing");
+        let target = cfg
+            .blocks
+            .iter()
+            .position(|block| block.start == Address::new(0x401020))
+            .expect("continuation block missing from CFG");
+        assert!(
+            cfg.blocks[entry]
+                .edges
+                .iter()
+                .any(|&(next, kind)| next == target && kind == crate::EdgeKind::Unconditional),
+            "jmp eax did not get a resolved edge: {:?}",
+            cfg.blocks[entry].edges
+        );
     }
 }

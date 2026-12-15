@@ -48,7 +48,7 @@ void bytes_op_l1(void) {
         ecx = (uint32)(*(u8*)((eax + ebp)));
         edi += ecx;
     } else {
-        ecx = (ebx + 0xADDR);
+        ecx = (ebx - 1);
         var_18 = ecx;
         do {
             ecx = (uint32)(*(u8*)((eax + ebp)));

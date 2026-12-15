@@ -4,7 +4,7 @@ void count_bits_l1(void) {
     ecx = 0;
     if (eax != 0) {
         do {
-            edx = (eax + 0xADDR);
+            edx = (eax - 1);
             ecx += 1;
             eax &= edx;
         } while (eax != 0);

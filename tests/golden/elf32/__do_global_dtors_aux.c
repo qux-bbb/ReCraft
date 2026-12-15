@@ -5,13 +5,13 @@ void __do_global_dtors_aux_l1(void) {
     __x86.get_pc_thunk.bx();
     ebx += 0xADDR;
     if (*(u8*)((ebx + 0xADDR)) == 0) {
-        if (dword_ADDR[ebx] != 0) {
+        if (*(u32*)((ebx - 0xADDR)) != 0) {
             var_0 = *(u32*)((ebx + 0xADDR));
             __cxa_finalize(*(u32*)((ebx + 0xADDR)));
         }
         deregister_tm_clones();
         *(u8*)((ebx + 0xADDR)) = 1;
     }
-    ebx = var_100000014;
+    ebx = var_14;
     return;
 }

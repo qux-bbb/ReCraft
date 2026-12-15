@@ -41,6 +41,9 @@ const MIN_TRIAL_INSTRUCTIONS: usize = 4;
 /// jumps or calls that never return still leaves plenty of instructions behind.
 const MIN_NORETURN_INSTRUCTIONS: usize = 8;
 
+/// Longest straight-line leaf body accepted for a data-pointer-only function start.
+const MAX_LEAF_INSTRUCTIONS: usize = 16;
+
 /// Max prologue-recovered functions per image. A pathological binary (a huge
 /// `.text` full of padding-like data) must not turn analysis into a delay.
 const MAX_PROLOGUE_FUNCTIONS: usize = 4096;
@@ -266,6 +269,133 @@ fn is_callee_saved_push(insn: &Insn) -> bool {
                 | Register::R14
                 | Register::R15
         )
+}
+
+/// A tiny leaf function (`mov eax, [esp+4]; inc eax; ret`) has no prologue, but a
+/// data-pointer table can still point at it. Accept only a short straight-line body that
+/// decodes cleanly to a `ret`; string bytes and pointer tables either branch, hit an
+/// I/O/BCD/segment opcode, or simply never reach a return within the window.
+pub(super) fn looks_like_leaf(session: &mut Session, start: Address) -> bool {
+    let mut address = start;
+    for _ in 0..MAX_LEAF_INSTRUCTIONS {
+        let Some(insn) = session.insn_at(address).ok().flatten() else {
+            return false;
+        };
+        if insn.is_invalid() || is_data_decode_marker(insn.mnemonic()) {
+            return false;
+        }
+        match insn.flow() {
+            FlowKind::Return => return true,
+            FlowKind::Next => {}
+            _ => return false,
+        }
+        let next = insn.next_addr();
+        if next <= address {
+            return false;
+        }
+        address = next;
+    }
+    false
+}
+
+/// Bounded CFG trial for a pointer-only target with a non-standard prologue. Real Delphi
+/// helper bodies (for example one that starts `mov ecx,[eax-4]; test cl,7; push ebx`)
+/// reach a `ret` through valid instructions; string/table bytes either hit an invalid or
+/// data-marker instruction or fail to return in the small budget.
+pub(super) fn looks_like_pointer_function(
+    session: &mut Session,
+    segments: &[recraft_core::Segment],
+    start: Address,
+) -> bool {
+    // A delayed-import/wrapper thunk (`push eax; push edx; push ecx; push offset …; jmp
+    // helper`) carries its arguments in pushes and then leaves before a `ret`. Its first
+    // control-flow instruction is enough; everything else goes through the bounded walk.
+    let mut address = start;
+    let mut saw_push = false;
+    for _ in 0..8 {
+        let Some(insn) = session.insn_at(address).ok().flatten() else {
+            return false;
+        };
+        if insn.is_invalid() || is_data_decode_marker(insn.mnemonic()) {
+            return false;
+        }
+        if insn.mnemonic() == Mnemonic::Push {
+            saw_push = true;
+        }
+        match insn.flow() {
+            FlowKind::Next => {}
+            // A push wrapper ends by jumping to the shared helper (delayed imports).
+            FlowKind::UnconditionalBranch | FlowKind::Return => return saw_push,
+            // A short push wrapper can also call a shared helper and return its value
+            // (`push ecx; mov [esp], dl; mov eax, esp; …; call helper; pop edx; ret`).
+            FlowKind::Call | FlowKind::IndirectCall if saw_push => return true,
+            _ => break,
+        }
+        let next = insn.next_addr();
+        if next <= address {
+            return false;
+        }
+        address = next;
+    }
+
+    let iat: HashMap<u64, (String, String)> = HashMap::new();
+    let plt: HashMap<u64, (String, String)> = HashMap::new();
+    let tags = ImportTags {
+        iat: &iat,
+        plt: &plt,
+    };
+    let mut instructions = 0u64;
+    let Ok(output) = scan_function(
+        session,
+        start,
+        Some(Address::new(start.get().saturating_add(0x1000))),
+        segments,
+        &tags,
+        &mut instructions,
+        &AnalysisOptions::default(),
+        256,
+    ) else {
+        return false;
+    };
+    output.instructions >= 2
+        && output.instructions <= 512
+        && output.returns > 0
+        && output.invalid_instructions == 0
+        && output.data_like_instructions == 0
+        && output.max_end > start
+}
+
+/// Opcodes that practically never start ordinary compiler-emitted leaf code, but appear
+/// immediately when ASCII, pointer tables or resource bytes are decoded as instructions.
+pub(super) fn is_data_decode_marker(mnemonic: Mnemonic) -> bool {
+    matches!(
+        mnemonic,
+        Mnemonic::In
+            | Mnemonic::Out
+            | Mnemonic::Insb
+            | Mnemonic::Insw
+            | Mnemonic::Insd
+            | Mnemonic::Outsb
+            | Mnemonic::Outsw
+            | Mnemonic::Outsd
+            | Mnemonic::Daa
+            | Mnemonic::Das
+            | Mnemonic::Aaa
+            | Mnemonic::Aas
+            | Mnemonic::Aam
+            | Mnemonic::Aad
+            | Mnemonic::Bound
+            | Mnemonic::Arpl
+            | Mnemonic::Popad
+            | Mnemonic::Pushad
+            | Mnemonic::Hlt
+            | Mnemonic::Int
+            | Mnemonic::Into
+            | Mnemonic::Iretd
+            | Mnemonic::Retf
+            | Mnemonic::Cli
+            | Mnemonic::Sti
+    )
 }
 
 fn is_stack_pointer(register: Register) -> bool {
