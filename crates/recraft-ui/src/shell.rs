@@ -598,6 +598,7 @@ impl Shell {
         };
         if project.exists() {
             self.load_project(Some(project), window, cx);
+            self.analyze_imported_project_if_empty(cx);
             return;
         }
         let source_for_task = source.clone();
@@ -630,6 +631,9 @@ impl Shell {
                         );
                         cx.notify();
                     });
+                    // IDA auto-analyses a binary as soon as it is loaded: the Functions
+                    // pane stays empty until that pass has written its derived data.
+                    shell.analyze_imported_project_if_empty(cx);
                 }
                 Err((zh, en)) => {
                     shell.workspace.update(cx, |workspace, cx| {
@@ -640,6 +644,23 @@ impl Shell {
             });
         })
         .detach();
+    }
+
+    /// After an import the workspace must hold analysis data. A fresh project has
+    /// none, and a sibling `.rcraft` left by an older build that imported without
+    /// analysing is empty too, so start the pass for both. An analysed project
+    /// keeps its functions and is left alone.
+    fn analyze_imported_project_if_empty(&mut self, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let should_analyze = {
+            let workspace = workspace.read(cx);
+            workspace.last_project.is_some()
+                && workspace.functions.is_empty()
+                && !workspace.analysis_running()
+        };
+        if should_analyze {
+            workspace.update(cx, |workspace, cx| workspace.start_analysis(cx));
+        }
     }
 
     /// Native file picker → `load_project` (E3).
@@ -1821,6 +1842,118 @@ mod tests {
         );
         let _ = std::fs::remove_file(&target);
     }
+
+    /// Pump the import's async task and the analysis worker until the function list
+    /// has been rebuilt. The import creates the project on the background executor and
+    /// only then hands it to the foreground task that opens it and starts analysis.
+    fn finish_import_and_analysis(
+        cx: &mut TestAppContext,
+        handle: WindowHandle<Root>,
+        shell: &Entity<Shell>,
+    ) {
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| shell.read(cx).workspace.read(cx).has_session()),
+            "the imported project should open"
+        );
+        assert!(
+            cx.update(|cx| shell.read(cx).workspace.read(cx).analysis_running()),
+            "importing a binary must start analysis without a menu click"
+        );
+        for _ in 0..500 {
+            cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+                .expect("render the shell while analysis runs");
+            if !cx.update(|cx| shell.read(cx).workspace.read(cx).analysis_running()) {
+                // One more frame draws the freshly rebuilt Functions pane.
+                cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+                    .expect("render the rebuilt function list");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the import analysis should finish within 10 seconds");
+    }
+
+    /// IDA's auto-analysis: importing a binary fills the Functions pane on its own.
+    #[gpui_kit::test]
+    fn importing_a_binary_starts_analysis(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let source =
+            std::env::temp_dir().join(format!("recraft-import-auto-{}.exe", std::process::id()));
+        let project = source.with_extension("rcraft");
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&project);
+        std::fs::copy(&fixture, &source).expect("copy fixture binary");
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.import_source(source.clone(), window, cx);
+            });
+        })
+        .unwrap();
+        finish_import_and_analysis(cx, handle, &shell);
+        let (functions, log) = cx.update(|cx| {
+            let workspace = shell.read(cx).workspace.read(cx);
+            (
+                workspace.functions.len(),
+                workspace.log_rows(crate::i18n::Lang::Zh),
+            )
+        });
+        assert!(
+            functions > 0,
+            "the Functions pane should have rows after the import's analysis"
+        );
+        assert!(
+            log.iter().any(|(_, line)| line.contains("分析完成")),
+            "the auto-analysis completion is logged: {log:?}"
+        );
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&project);
+    }
+
+    /// A sibling project left behind by an import from before auto-analysis has no
+    /// functions. Picking its binary again must fill it instead of reopening the stale
+    /// empty project forever.
+    #[gpui_kit::test]
+    fn reopening_a_binary_fills_its_unanalysed_sibling_project(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let source =
+            std::env::temp_dir().join(format!("recraft-import-stale-{}.exe", std::process::id()));
+        let project = source.with_extension("rcraft");
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&project);
+        std::fs::write(&source, &bytes).expect("write fixture binary");
+        // What the old GUI import produced: an image in a project, but no analysis.
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let stale = recraft_core::Session::open(&project).expect("open stale project");
+        assert!(
+            stale.functions().expect("read functions").is_empty(),
+            "the stale project starts without function data"
+        );
+        drop(stale);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.import_source(source.clone(), window, cx);
+            });
+        })
+        .unwrap();
+        finish_import_and_analysis(cx, handle, &shell);
+        let functions = cx.update(|cx| shell.read(cx).workspace.read(cx).functions.len());
+        assert!(
+            functions > 0,
+            "re-picking the binary should analyse its empty sibling project"
+        );
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&project);
+    }
+
     fn open_shell(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shell>) {
         cx.update(|cx| {
             let bounds = Bounds {
