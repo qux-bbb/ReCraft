@@ -10,8 +10,9 @@
 //! Known coupling: `BasePanel::panel_name` doubles as the persisted panel name,
 //! so switching language renames saved layouts (ADR-016 risk 4).
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Lang {
+    #[default]
     Zh,
     En,
 }
@@ -41,13 +42,6 @@ impl Lang {
         match self {
             Lang::Zh => "zh-CN",
             Lang::En => "en-US",
-        }
-    }
-
-    pub fn other(self) -> Self {
-        match self {
-            Lang::Zh => Lang::En,
-            Lang::En => Lang::Zh,
         }
     }
 }
@@ -92,11 +86,11 @@ mod tests {
 
     #[test]
     fn language_round_trips_and_falls_back_to_zh() {
+        assert_eq!(Lang::default(), Lang::Zh, "first run defaults to Chinese");
         assert_eq!(Lang::from_code("en-US"), Lang::En);
         assert_eq!(Lang::from_code("en"), Lang::En);
         assert_eq!(Lang::from_code("zh-CN"), Lang::Zh);
         assert_eq!(Lang::from_code(""), Lang::Zh);
-        assert_eq!(Lang::En.other(), Lang::Zh);
         assert_eq!(pick(Lang::Zh, "反汇编", "Listing"), "反汇编");
         assert_eq!(pick(Lang::En, "反汇编", "Listing"), "Listing");
     }

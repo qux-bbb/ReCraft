@@ -36,6 +36,8 @@ pub struct Shell {
     /// Panel-navigation menu open (View menu).
     /// Index of the open menu-bar dropdown (`None` = closed).
     pub open_menu: Option<usize>,
+    /// Options → Language submenu is open.
+    pub language_submenu_open: bool,
     /// Last status-bar cursor line; the observer only repaints when it changes.
     last_cursor_row: String,
     /// Analysis state last mirrored from the workspace for status-bar repaints.
@@ -298,6 +300,7 @@ impl Shell {
             last_focused: None,
             recent_open: false,
             open_menu,
+            language_submenu_open: false,
             bench_done: false,
             about_open: false,
             drop_hover: false,
@@ -337,6 +340,32 @@ impl Shell {
                 cx.notify();
             }
         })
+    }
+
+    /// Apply a language choice to every view and persist it for the next launch.
+    fn set_language(&mut self, lang: crate::i18n::Lang, cx: &mut Context<Self>) {
+        self.workspace.update(cx, |workspace, cx| {
+            workspace.lang = lang;
+            workspace
+                .lang_cell
+                .store(lang.code_u8(), std::sync::atomic::Ordering::Relaxed);
+            // The listing caches per-language text (graph node titles, the
+            // pseudo title), and panes read the cell on their next frame.
+            workspace.clear_analysis_cache(cx);
+            cx.notify();
+        });
+        // The listing is its own entity: the workspace notify does not reach it.
+        let disasm = self.workspace.read(cx).disasm.clone();
+        disasm.update(cx, |view, cx| {
+            view.relocalize(cx);
+        });
+        let pseudo = self.workspace.read(cx).pseudo_view.clone();
+        pseudo.update(cx, |_view, cx| cx.notify());
+        // Tab labels are the panels' `panel_name`s: repaint the dock so they
+        // are read again in the new language.
+        self.area.update(cx, |_area, cx| cx.notify());
+        self.persist_now(cx);
+        cx.notify();
     }
 
     /// IDA's pane shortcuts: F2 functions, F3 names, F6 imports, F8 segments,
@@ -414,31 +443,10 @@ impl Shell {
             MenuAction::ZoomIn => self.zoom_in(cx),
             MenuAction::ZoomOut => self.zoom_out(cx),
             MenuAction::ZoomReset => self.reset_zoom(cx),
-            MenuAction::ToggleLang => {
-                self.workspace.update(cx, |workspace, cx| {
-                    workspace.lang = workspace.lang.other();
-                    workspace.lang_cell.store(
-                        workspace.lang.code_u8(),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    // The listing caches per-language text (graph node titles, the
-                    // pseudo title), and panes read the cell on their next frame.
-                    workspace.clear_analysis_cache(cx);
-                    cx.notify();
-                });
-                // The listing is its own entity: the workspace notify does not reach it.
-                let disasm = self.workspace.read(cx).disasm.clone();
-                disasm.update(cx, |view, cx| {
-                    view.relocalize(cx);
-                });
-                let pseudo = self.workspace.read(cx).pseudo_view.clone();
-                pseudo.update(cx, |_view, cx| cx.notify());
-                // Tab labels are the panels' `panel_name`s: repaint the dock so they
-                // are read again in the new language.
-                self.area.update(cx, |_area, cx| cx.notify());
-                self.persist_now(cx);
-                cx.notify();
-            }
+            MenuAction::SetLang(lang) => self.set_language(lang, cx),
+            // The dropdown handles this entry by opening the Language submenu;
+            // it never runs as a regular leaf action.
+            MenuAction::LanguageSubmenu => {}
             MenuAction::Bytes => {
                 let disasm = self.workspace.read(cx).disasm.clone();
                 disasm.update(cx, |view, cx| view.run_palette(10, cx));
@@ -1290,29 +1298,102 @@ impl Render for Shell {
                         },
                     ));
                 }
+                let language_row = items
+                    .iter()
+                    .position(|(_, action)| matches!(action, MenuAction::LanguageSubmenu));
                 for (item_index, (label, action)) in items.into_iter().enumerate() {
                     let enabled = menu_action_enabled(action, has_project);
-                    list = list.child(
-                        div()
-                            .id(("menu-item", item_index))
-                            .test_support()
-                            .h(px(22.0))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            // IDA leaves `Reanalyze program` unavailable until a database
-                            // is loaded; a disabled entry stays visible but muted and inert.
-                            .when(enabled, |item| {
+                    let is_language = matches!(action, MenuAction::LanguageSubmenu);
+                    let mut row = div()
+                        .id(("menu-item", item_index))
+                        .test_support()
+                        .h(px(22.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        // A hovered sibling closes the submenu; leaving the parent
+                        // row towards the submenu itself does not.
+                        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+                            if *hovered && this.language_submenu_open != is_language {
+                                this.language_submenu_open = is_language;
+                                cx.notify();
+                            }
+                        }))
+                        // IDA leaves `Reanalyze program` unavailable until a database
+                        // is loaded; a disabled entry stays visible but muted and inert.
+                        .when(enabled, |item| {
+                            if is_language {
+                                item.cursor_pointer()
+                                    .justify_between()
+                                    .on_click(cx.listener(|this, _event, _window, cx| {
+                                        this.language_submenu_open = true;
+                                        cx.notify();
+                                    }))
+                            } else {
                                 item.cursor_pointer().on_click(cx.listener(
                                     move |this, _event, window, cx| {
                                         this.open_menu = None;
+                                        this.language_submenu_open = false;
                                         this.run_menu_action(action, window, cx);
                                     },
                                 ))
-                            })
-                            .when(!enabled, |item| item.text_color(rgb(muted())))
-                            .child(label),
-                    );
+                            }
+                        })
+                        .when(!enabled, |item| item.text_color(rgb(muted())))
+                        .aria_label(label.clone());
+                    row = if is_language {
+                        row.child(label)
+                            .child(div().text_color(rgb(muted())).child("›"))
+                    } else {
+                        row.child(label)
+                    };
+                    list = list.child(row);
+                }
+                if let Some(row_index) = language_row.filter(|_| self.language_submenu_open) {
+                    let current = self.workspace.read(cx).lang;
+                    let mut submenu = div()
+                        .id("language-submenu")
+                        .test_support()
+                        .absolute()
+                        .top(px(22.0 * row_index as f32))
+                        .left(px(238.0))
+                        .w(px(140.0))
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(surface_1()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .rounded_sm()
+                        .text_size(px(11.5))
+                        .text_color(rgb(text()));
+                    for (language_index, (label, action)) in
+                        language_menu_items().into_iter().enumerate()
+                    {
+                        let selected = action == MenuAction::SetLang(current);
+                        let aria_label = label.clone();
+                        submenu = submenu.child(
+                            div()
+                                .id(("language-item", language_index))
+                                .test_support()
+                                .aria_label(aria_label)
+                                .h(px(22.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .when(selected, |item| {
+                                    item.text_color(rgb(accent()))
+                                        .font_weight(gpui_kit::FontWeight::BOLD)
+                                })
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    this.open_menu = None;
+                                    this.language_submenu_open = false;
+                                    this.run_menu_action(action, window, cx);
+                                }))
+                                .child(label),
+                        );
+                    }
+                    list = list.child(submenu);
                 }
                 list
             }
@@ -1644,6 +1725,7 @@ impl Shell {
                                     Some(index)
                                 };
                                 this.recent_open = false;
+                                this.language_submenu_open = false;
                                 cx.notify();
                             }))
                     }),
@@ -2533,12 +2615,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_language_toggle_reaches_every_view(cx: &mut TestAppContext) {
+    fn choosing_a_language_reaches_every_view(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, shell) = open_shell(cx);
         let handle: gpui_kit::AnyWindowHandle = handle.into();
         let zh = crate::i18n::Lang::Zh;
-        // A saved Chinese start, the way the toggle would find it.
+        let en = crate::i18n::Lang::En;
+        // A saved Chinese start, the way the submenu would find it.
         cx.update(|cx| {
             shell.update(cx, |shell, cx| {
                 shell.workspace.update(cx, |workspace, cx| {
@@ -2552,17 +2635,19 @@ mod tests {
         });
         cx.update_window(handle, |_, window, cx| {
             shell.update(cx, |shell, cx| {
-                shell.run_menu_action(MenuAction::ToggleLang, window, cx)
+                shell.run_menu_action(MenuAction::SetLang(en), window, cx)
             });
             window.render_frame(cx);
         })
         .unwrap();
-        let en = crate::i18n::Lang::En;
         use gpui_kit::component::dock::BasePanel as _;
         cx.update(|cx| {
             let shell = shell.read(cx);
             let workspace = shell.workspace.read(cx);
-            assert_eq!(workspace.lang, en, "the toggle must reach the workspace");
+            assert_eq!(
+                workspace.lang, en,
+                "the language choice must reach the workspace"
+            );
             assert_eq!(
                 workspace
                     .lang_cell
@@ -2585,6 +2670,107 @@ mod tests {
                 .1
                 .read(cx);
             assert_eq!(functions.panel_name(), "Functions");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn options_language_submenu_lists_chinese_and_english_and_switches(cx: &mut TestAppContext) {
+        use crate::i18n::Lang;
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let handle: gpui_kit::AnyWindowHandle = handle.into();
+        let options = menu_items(5, Lang::Zh);
+        let language_row = options
+            .iter()
+            .position(|(_, action)| *action == MenuAction::LanguageSubmenu)
+            .expect("Options has a Language submenu entry");
+        assert_eq!(options[language_row].0, "语言");
+        let english_options = menu_items(5, Lang::En);
+        let english_language_row = english_options
+            .iter()
+            .position(|(_, action)| *action == MenuAction::LanguageSubmenu)
+            .expect("Options has a Language submenu entry");
+        assert_eq!(english_language_row, language_row);
+        assert_eq!(english_options[english_language_row].0, "Language");
+        assert!(
+            !options
+                .iter()
+                .any(|(_, action)| matches!(action, MenuAction::SetLang(_))),
+            "the language choices live only in the submenu"
+        );
+        let choices = language_menu_items();
+        assert_eq!(
+            choices
+                .iter()
+                .map(|(label, _)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["中文", "English"]
+        );
+        assert_eq!(choices[0].1, MenuAction::SetLang(Lang::Zh));
+        assert_eq!(choices[1].1, MenuAction::SetLang(Lang::En));
+
+        // Clicking Options → Language opens the next level without dismissing
+        // the Options dropdown or switching the language yet.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("menu", 5usize), cx);
+            window.render_frame(cx);
+            window.hover(("menu-item", language_row), cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find(("language-item", 0usize)).is_some(),
+                "hovering Language opens the next level"
+            );
+            window.click(("menu-item", language_row), cx);
+            window.render_frame(cx);
+            assert_eq!(window.find(("language-item", 0usize)).label(), Some("中文"));
+            assert_eq!(
+                window.find(("language-item", 1usize)).label(),
+                Some("English")
+            );
+            window.click(("language-item", 1usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            let workspace = shell.workspace.read(cx);
+            assert_eq!(workspace.lang, Lang::En, "English was selected explicitly");
+            assert_eq!(
+                workspace
+                    .lang_cell
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                Lang::En.code_u8(),
+                "the shared cell reaches the panes and listing"
+            );
+            assert_eq!(shell.open_menu, None, "a language pick closes the menu");
+            assert!(!shell.language_submenu_open);
+        });
+
+        // Reopen the menu in English and pick the default language back.
+        cx.update_window(handle, |_, window, cx| {
+            window.click(("menu", 5usize), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("menu-item", language_row)).label(),
+                Some("Language"),
+                "the submenu title follows the active interface language"
+            );
+            window.click(("menu-item", language_row), cx);
+            window.render_frame(cx);
+            window.click(("language-item", 0usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let workspace = shell.read(cx).workspace.read(cx);
+            assert_eq!(workspace.lang, Lang::Zh, "中文 can be picked again");
+            assert_eq!(
+                workspace
+                    .lang_cell
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                Lang::Zh.code_u8()
+            );
         });
     }
 
@@ -3088,7 +3274,10 @@ pub enum MenuAction {
     ZoomOut,
     ZoomReset,
     Theme,
-    ToggleLang,
+    /// Options → Language submenu entry.
+    LanguageSubmenu,
+    /// Pick one of the languages in the Options → Language submenu.
+    SetLang(crate::i18n::Lang),
     Bytes,
     ResetLayout,
     ClosePane,
@@ -3229,8 +3418,8 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
                 MenuAction::Theme,
             ),
             (
-                pick(lang, "切换语言 中/EN", "Switch language 中/EN").to_owned(),
-                MenuAction::ToggleLang,
+                pick(lang, "语言", "Language").to_owned(),
+                MenuAction::LanguageSubmenu,
             ),
             (
                 pick(lang, "显示 / 隐藏字节列", "Show / hide bytes").to_owned(),
@@ -3249,6 +3438,21 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
         ],
         _ => Vec::new(),
     }
+}
+
+/// The second-level entries of Options → Language. The names are shown in
+/// their own language so a user can always find their preferred one.
+pub fn language_menu_items() -> Vec<(String, MenuAction)> {
+    vec![
+        (
+            "中文".to_owned(),
+            MenuAction::SetLang(crate::i18n::Lang::Zh),
+        ),
+        (
+            "English".to_owned(),
+            MenuAction::SetLang(crate::i18n::Lang::En),
+        ),
+    ]
 }
 
 /// One legend entry: a coloured square and its label.

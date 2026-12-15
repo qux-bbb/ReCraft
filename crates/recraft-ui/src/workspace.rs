@@ -578,7 +578,11 @@ impl Workspace {
     pub fn empty(cx: &mut Context<Self>) -> Self {
         // One read: the MCP settings and the language come from the same state file.
         let saved = crate::persist::load();
-        let lang = Lang::from_code(saved.lang.as_deref().unwrap_or_default());
+        let lang = saved
+            .lang
+            .as_deref()
+            .map(Lang::from_code)
+            .unwrap_or_default();
         // The shared cell starts at the persisted choice too: the dock labels read it,
         // so seeding it with the default made a saved English start render Chinese.
         let lang_cell = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(lang.code_u8()));
@@ -2787,6 +2791,7 @@ mod tests {
         cx.update(|cx| {
             let workspace = workspace.read(cx);
             assert!(!workspace.has_session());
+            assert_eq!(workspace.lang, Lang::Zh, "first run defaults to Chinese");
             assert_eq!(workspace.status, "");
             assert_eq!(workspace.status_text(Lang::Zh), "未打开工程");
             assert_eq!(workspace.status_text(Lang::En), "No project open");
