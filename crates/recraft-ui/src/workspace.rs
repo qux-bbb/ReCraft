@@ -800,6 +800,13 @@ impl Workspace {
             workspace.pseudo_title.clone(),
             cx,
         );
+        // Screenshot hook: open on the decompile tab with the local declarations
+        // already collapsed, to capture the folded state without a key press.
+        if std::env::var("RECRAFT_GPUI_COLLAPSE_DECLS").is_ok() {
+            workspace.pseudo_view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(true, cx);
+            });
+        }
         // Screenshot hook: show the cross-reference window for the first row.
         if std::env::var("RECRAFT_GPUI_XREF").is_ok() {
             workspace.show_xrefs(

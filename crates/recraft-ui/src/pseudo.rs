@@ -11,6 +11,7 @@
 //! numbers**, not addresses (the address of a row is on the gutter's tooltip),
 //! and the C text is painted per token by [`crate::syntax`].
 
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -19,11 +20,19 @@ use gpui_kit::{
 };
 
 use recraft_common::Address;
+use std::ops::Range;
 
 use crate::metrics::px;
 use crate::syntax;
 
 pub const ROW_H: f32 = 19.0;
+
+/// Space the gutter reserves left of the line number for the fold toggle.
+const FOLD_W: f32 = 12.0;
+
+/// The single row IDA leaves behind when the local declarations are collapsed.
+const COLLAPSED_ZH: &str = "    // [局部变量声明已折叠，按 + 展开]";
+const COLLAPSED_EN: &str = "    // [COLLAPSED LOCAL DECLARATIONS. PRESS + TO EXPAND]";
 
 /// Width reserved for one gutter digit. The font is 12 px Consolas (~6.6 px per
 /// character); the margin keeps a five-digit count inside the gutter when the
@@ -88,8 +97,117 @@ impl Row {
     }
 }
 
+/// One displayed row: a decompiled row, or the line that stands in for the
+/// collapsed local-variable declarations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Row(usize),
+    Folded,
+}
+
+fn is_identifier(token: &str) -> bool {
+    let mut chars = token.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Whether `text` is one line of the declaration block the decompiler emits
+/// after the function signature: `uint32 v4; // rax` or `uint8 var_30[0x28];`.
+///
+/// The first body statement must never be mistaken for a declaration, so a
+/// statement keyword in type position (`return sub_…;`, `goto loc_…;`) rejects
+/// the line, as do initialisers and calls. Anything this does not recognise
+/// stops the block: the fold then covers the declarations before it, nothing
+/// of the body, which is safe even if the decompiler grows a new local form.
+fn is_declaration(text: &str) -> bool {
+    let line = text.trim();
+    if line.is_empty() || line.starts_with("//") || line.starts_with("/*") {
+        return false;
+    }
+    let code = match line.split_once("//") {
+        Some((code, _)) => code.trim_end(),
+        None => line,
+    };
+    let Some(inner) = code.strip_suffix(';') else {
+        return false;
+    };
+    if inner.contains('=') || inner.contains('(') {
+        return false;
+    }
+    let mut parts = inner.split_whitespace();
+    let (Some(ty), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let keyword = matches!(
+        ty,
+        "return"
+            | "goto"
+            | "case"
+            | "default"
+            | "if"
+            | "else"
+            | "while"
+            | "for"
+            | "do"
+            | "switch"
+            | "break"
+            | "continue"
+            | "sizeof"
+    );
+    if keyword || !is_identifier(ty) {
+        return false;
+    }
+    match name.split_once('[') {
+        Some((base, rest)) => {
+            is_identifier(base)
+                && rest.strip_suffix(']').is_some_and(|size| {
+                    !size.is_empty()
+                        && size.chars().all(|ch| {
+                            ch.is_ascii_alphanumeric()
+                                || matches!(ch, '_' | 'x' | 'X' | '+' | '-' | '*' | '/')
+                        })
+                })
+        }
+        None => is_identifier(name),
+    }
+}
+
+/// The local-variable declaration block of `rows`: its function (the signature
+/// row's address) and the raw row range it covers.
+///
+/// The decompiler writes the block contiguously after the signature (`) {`),
+/// which is also how `recraft_decompile` finds it to insert the declarations.
+fn local_declarations(rows: &[(u64, String)]) -> Option<(u64, Range<usize>)> {
+    let signature = rows.iter().position(|(_, text)| {
+        let trimmed = text.trim_start();
+        !trimmed.starts_with("//") && text.trim_end().ends_with(") {")
+    })?;
+    let start = signature + 1;
+    let end = start
+        + rows[start..]
+            .iter()
+            .take_while(|(_, text)| is_declaration(text))
+            .count();
+    (end > start).then(|| (rows[signature].0, start..end))
+}
+
 pub struct PseudoView {
+    /// Every row the decompiler returned, including folded declarations.
     rows: std::sync::Arc<Vec<Row>>,
+    /// The rows on screen, in order. When the declarations are collapsed this
+    /// holds one [`Slot::Folded`] where the block used to be.
+    display: std::sync::Arc<Vec<Slot>>,
+    /// Raw row range of the current function's local declarations.
+    declarations: Option<Range<usize>>,
+    /// The current function's key: its signature address. Collapsed state is kept
+    /// per function, like IDA's per-database fold state, so visiting another
+    /// function and coming back leaves the declarations as the user left them.
+    function: Option<u64>,
+    collapsed: std::collections::HashSet<u64>,
+    /// The placeholder row in both UI languages, indexed by `Lang::code_u8`.
+    folded: std::sync::Arc<Vec<Row>>,
     /// Quoted C literals of the current body, with the data address each one names
     /// (`"Unknown exception"` → `.rdata`). `X` and double-click resolve a row's
     /// literal through this table instead of guessing from the instruction address.
@@ -120,6 +238,11 @@ impl PseudoView {
     ) -> Self {
         Self {
             rows: std::sync::Arc::new(Vec::new()),
+            display: std::sync::Arc::new(Vec::new()),
+            declarations: None,
+            function: None,
+            collapsed: std::collections::HashSet::new(),
+            folded: std::sync::Arc::new(Vec::new()),
             literals: Vec::new(),
             title: String::new(),
             cursor: 0,
@@ -139,14 +262,85 @@ impl PseudoView {
         title: String,
         cx: &mut Context<Self>,
     ) {
+        let declarations = local_declarations(&rows);
         self.rows = std::sync::Arc::new(
             rows.iter()
                 .map(|(addr, text)| Row::new(*addr, text.clone()))
                 .collect(),
         );
+        self.declarations = declarations.as_ref().map(|(_, range)| range.clone());
+        self.function = declarations.as_ref().map(|(function, _)| *function);
+        self.folded = std::sync::Arc::new(match &self.declarations {
+            Some(range) => {
+                let addr = self
+                    .rows
+                    .get(range.start)
+                    .map(|row| row.addr)
+                    .unwrap_or_default();
+                vec![Row::new(addr, COLLAPSED_ZH), Row::new(addr, COLLAPSED_EN)]
+            }
+            None => Vec::new(),
+        });
         self.literals = literals;
         self.title = title;
-        self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+        self.rebuild_display();
+        self.cursor = self.cursor.min(self.display.len().saturating_sub(1));
+        self.scroll_to_cursor();
+        cx.notify();
+    }
+
+    /// Whether the current function's declarations are folded away.
+    fn is_collapsed(&self) -> bool {
+        self.declarations.is_some()
+            && self
+                .function
+                .is_some_and(|function| self.collapsed.contains(&function))
+    }
+
+    /// Rebuild the visible-row table from the raw rows and the fold state.
+    fn rebuild_display(&mut self) {
+        let mut display = Vec::with_capacity(self.rows.len());
+        match (&self.declarations, self.is_collapsed()) {
+            (Some(range), true) => {
+                display.extend((0..range.start).map(Slot::Row));
+                display.push(Slot::Folded);
+                display.extend((range.end..self.rows.len()).map(Slot::Row));
+            }
+            _ => display.extend((0..self.rows.len()).map(Slot::Row)),
+        }
+        self.display = std::sync::Arc::new(display);
+    }
+
+    /// Collapse or expand the current function's local declarations, the way
+    /// IDA's Collapse/Uncollapse declarations replaces them with one comment.
+    ///
+    /// The cursor stays on the statement it was naming: a body row keeps its
+    /// text and address as the rows above it disappear or come back, and a
+    /// cursor inside the declarations lands on (or starts from) the single
+    /// placeholder row. The fold state is remembered per function.
+    pub fn set_local_declarations_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        let (Some(range), Some(function)) = (self.declarations.clone(), self.function) else {
+            return;
+        };
+        if self.is_collapsed() == collapsed {
+            return;
+        }
+        let hidden = range.len().saturating_sub(1);
+        if collapsed {
+            self.collapsed.insert(function);
+            if self.cursor >= range.end {
+                self.cursor -= hidden;
+            } else if self.cursor > range.start {
+                self.cursor = range.start;
+            }
+        } else {
+            self.collapsed.remove(&function);
+            if self.cursor > range.start {
+                self.cursor += hidden;
+            }
+        }
+        self.rebuild_display();
+        self.cursor = self.cursor.min(self.display.len().saturating_sub(1));
         self.scroll_to_cursor();
         cx.notify();
     }
@@ -163,9 +357,19 @@ impl PseudoView {
     }
 
     pub fn cursor_row(&self) -> Option<(Address, String)> {
-        self.rows
-            .get(self.cursor)
-            .map(|row| (Address(row.addr), row.text.to_string()))
+        let row = self.shown_row(self.cursor)?;
+        Some((Address(row.addr), row.text.to_string()))
+    }
+
+    /// The row painted at display index `ix`: a decompiled row, or the
+    /// placeholder that stands in for the folded declarations.
+    fn shown_row(&self, ix: usize) -> Option<&Row> {
+        match *self.display.get(ix)? {
+            Slot::Row(raw) => self.rows.get(raw),
+            Slot::Folded => self
+                .folded
+                .get(crate::i18n::lang_of(&self.lang_cell).code_u8() as usize),
+        }
     }
 
     /// Data address of the first quoted literal on `text`, if this body recorded it.
@@ -187,7 +391,7 @@ impl PseudoView {
 
     /// Move the row cursor, clamped to the body, and bring it into view.
     fn move_cursor(&mut self, to: usize) {
-        self.cursor = to.min(self.rows.len().saturating_sub(1));
+        self.cursor = to.min(self.display.len().saturating_sub(1));
         self.scroll_to_cursor();
     }
 
@@ -206,19 +410,31 @@ impl Render for PseudoView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = crate::i18n::lang_of(&self.lang_cell);
         let rows = self.rows.clone();
-        let count = rows.len();
+        let display = self.display.clone();
+        let folded = self.folded.clone();
+        let count = display.len();
         let cursor = self.cursor;
+        let collapsed_now = self.is_collapsed();
+        // The fold toggle sits on the first declaration when expanded and on the
+        // single placeholder row when collapsed. Both are display index `start`.
+        let fold_ix = self.declarations.as_ref().map(|range| range.start);
         // Fixed gutter width for the whole body: the numbers stay put while the
         // code clips at the pane edge, and two digits keep small functions from
-        // producing a gutter narrower than their neighbours.
+        // producing a gutter narrower than their neighbours. The fold box keeps
+        // its own column in every row so the numbers stay aligned.
         let digits = count.max(1).to_string().len().max(2);
-        let gutter_w = digits as f32 * DIGIT_W;
+        let gutter_w = digits as f32 * DIGIT_W + FOLD_W;
         let focus = self.focus.clone();
         let entity = cx.entity();
+        let lang_ix = lang.code_u8() as usize;
         let list = uniform_list("pseudo-lines", count, move |range, _window, _cx| {
             let mut out = Vec::with_capacity(range.len());
             for ix in range {
-                let row = &rows[ix];
+                let slot = display[ix];
+                let row = match slot {
+                    Slot::Row(raw) => &rows[raw],
+                    Slot::Folded => &folded[lang_ix],
+                };
                 let number = format!("{:>width$}", ix + 1, width = digits);
                 let text = StyledText::new(row.text.clone()).with_highlights(row.highlights());
                 let addr = row.addr;
@@ -247,7 +463,7 @@ impl Render for PseudoView {
                             // a string literal opens its data, anything else the
                             // row's own address.
                             if event.click_count >= 2 {
-                                let target = this.rows.get(ix).map(|row| {
+                                let target = this.shown_row(ix).map(|row| {
                                     this.literal_address(&row.text).unwrap_or(Address(row.addr))
                                 });
                                 if let Some(target) = target {
@@ -262,6 +478,46 @@ impl Render for PseudoView {
                 } else {
                     line = line.hover(|style| style.bg(rgb(crate::theme::listing().alt)));
                 }
+                let fold_control: gpui_kit::AnyElement = if fold_ix == Some(ix) {
+                    let fold_focus = focus.clone();
+                    let fold_entity = entity.clone();
+                    div()
+                        .id(("pseudo-fold", ix))
+                        .test_support()
+                        .w(px(FOLD_W - 3.0))
+                        .h(px(11.0))
+                        .mr(px(3.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(2.0))
+                        .border_1()
+                        .border_color(rgb(crate::theme::muted()))
+                        .text_size(px(9.0))
+                        .line_height(px(9.0))
+                        .text_color(rgb(crate::theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| {
+                            style
+                                .border_color(rgb(crate::theme::accent()))
+                                .text_color(rgb(crate::theme::accent()))
+                                .bg(rgb(crate::theme::surface_2()))
+                        })
+                        .child(if collapsed_now { "+" } else { "-" })
+                        .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                            // A fold box toggles; it must not also move the row
+                            // cursor or reach the pane's focus handler.
+                            cx.stop_propagation();
+                            window.focus(&fold_focus, cx);
+                            fold_entity.update(cx, |this, cx| {
+                                this.set_local_declarations_collapsed(!collapsed_now, cx);
+                            });
+                        })
+                        .into_any_element()
+                } else {
+                    div().w(px(FOLD_W)).flex_none().into_any_element()
+                };
                 out.push(
                     line.child(
                         // The address the row maps back to stays available on the
@@ -270,12 +526,21 @@ impl Render for PseudoView {
                             .id(("pseudo-gutter", ix))
                             .test_support()
                             .w(px(gutter_w))
-                            .text_align(TextAlign::Right)
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_end()
                             .text_color(rgb(crate::theme::listing().line_number))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(format!("{addr:016X}")).build(window, cx)
                             })
-                            .child(number),
+                            .child(fold_control)
+                            .child(
+                                div()
+                                    .w(px(digits as f32 * DIGIT_W))
+                                    .text_align(TextAlign::Right)
+                                    .child(number),
+                            ),
                     )
                     .child(
                         div()
@@ -294,6 +559,7 @@ impl Render for PseudoView {
         .track_scroll(&self.scroll);
 
         let mut body = div()
+            .id("pseudo-body")
             .size_full()
             .min_w_0()
             .overflow_hidden()
@@ -350,7 +616,7 @@ impl Render for PseudoView {
                         cx.notify();
                         return;
                     }
-                    let rows = this.rows.len().saturating_sub(1);
+                    let rows = this.display.len().saturating_sub(1);
                     let command = event.keystroke.modifiers.control;
                     match event.keystroke.key.as_str() {
                         "down" => this.move_cursor(this.cursor + 1),
@@ -359,6 +625,15 @@ impl Render for PseudoView {
                         "pageup" => this.move_cursor(this.cursor.saturating_sub(20)),
                         "home" => this.move_cursor(0),
                         "end" => this.move_cursor(rows),
+                        // IDA's numpad `-`/`+`: the numpad keys arrive as plain
+                        // "-" and "+" here, so the main-row keys work too.
+                        // Ctrl+`-`/`+` stays bound to the shell's zoom.
+                        "-" if !command => {
+                            this.set_local_declarations_collapsed(true, cx);
+                        }
+                        "+" if !command => {
+                            this.set_local_declarations_collapsed(false, cx);
+                        }
                         "/" => this.open_prompt(PromptKind::Comment, String::new()),
                         "v" => {
                             if let Some((_, text)) = this.cursor_row()
@@ -447,15 +722,38 @@ impl Render for PseudoView {
                 );
         }
 
-        body.child(
+        let body = body.child(
             div()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .overflow_hidden()
                 .child(list.size_full()),
-        )
-        .into_any_element()
+        );
+        // IDA's pseudocode context menu: one declarations entry, whose wording
+        // follows the current state (Collapse vs Uncollapse declarations).
+        if self.declarations.is_some() {
+            let menu_entity = cx.entity();
+            let menu_label = if collapsed_now {
+                crate::i18n::pick(lang, "展开局部变量声明", "Expand local declarations")
+            } else {
+                crate::i18n::pick(lang, "折叠局部变量声明", "Collapse local declarations")
+            };
+            let target = !collapsed_now;
+            body.context_menu(move |menu, _window, _cx| {
+                let menu_entity = menu_entity.clone();
+                menu.item(
+                    PopupMenuItem::new(menu_label).on_click(move |_event, _window, cx| {
+                        menu_entity.update(cx, |this, cx| {
+                            this.set_local_declarations_collapsed(target, cx);
+                        });
+                    }),
+                )
+            })
+            .into_any_element()
+        } else {
+            body.into_any_element()
+        }
     }
 }
 
@@ -469,6 +767,7 @@ impl Focusable for PseudoView {
 mod tests {
     use super::*;
     use gpui_kit::base::Root;
+    use gpui_kit::test::TestQueryExt;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{
         Bounds, Entity, TestAppContext, WindowBounds, WindowHandle, WindowOptions, size,
@@ -492,18 +791,20 @@ mod tests {
                             std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
                             cx,
                         );
-                        view.rows = std::sync::Arc::new(vec![
-                            Row::new(0x140001000, "int main(int argc)".to_owned()),
-                            Row::new(0x140001004, "  var_30 = 0;".to_owned()),
-                            Row::new(
-                                0x140001008,
-                                "  return arg1->field_8 ? arg1->field_8 : \"Unknown exception\";"
-                                    .to_owned(),
-                            ),
-                        ]);
-                        view.literals =
-                            vec![("\"Unknown exception\"".to_owned(), Address(0x140002000))];
-                        view.title = "sub_140001000".to_owned();
+                        view.replace(
+                            std::sync::Arc::new(vec![
+                                (0x140001000, "int main(int argc)".to_owned()),
+                                (0x140001004, "  var_30 = 0;".to_owned()),
+                                (
+                                    0x140001008,
+                                    "  return arg1->field_8 ? arg1->field_8 : \"Unknown exception\";"
+                                        .to_owned(),
+                                ),
+                            ]),
+                            vec![("\"Unknown exception\"".to_owned(), Address(0x140002000))],
+                            "sub_140001000".to_owned(),
+                            cx,
+                        );
                         view
                     })
                 },
@@ -772,6 +1073,344 @@ mod tests {
         // An empty row has nothing to colour and must not be a special case.
         assert!(Row::new(0, String::new()).spans.is_empty());
         assert!(Row::new(0, String::new()).highlights().is_empty());
+    }
+
+    /// A realistic L2 body: header comment, signature, register and stack locals
+    /// (including the aggregate array form), then four body rows.
+    fn declarative_rows() -> Vec<(u64, String)> {
+        vec![
+            (
+                0x140001000,
+                "// L2 structure recovery (2 blocks)".to_owned(),
+            ),
+            (0x140001000, "int64 sub_140001000(void* arg1) {".to_owned()),
+            (
+                0x140001000,
+                "    uint64 v1;                                    // rbx".to_owned(),
+            ),
+            (
+                0x140001000,
+                "    uint32 v2;                                    // rax".to_owned(),
+            ),
+            (
+                0x140001000,
+                "    uint8 var_30[0x28];                           // [rsp+30h]".to_owned(),
+            ),
+            (0x140001000, "    v1 = 0;".to_owned()),
+            (0x140001004, "    v2 = (uint32)v1;".to_owned()),
+            (0x140001008, "    return v2;".to_owned()),
+            (0x14000100c, "}".to_owned()),
+        ]
+    }
+
+    fn open_rows(
+        cx: &mut TestAppContext,
+        rows: Vec<(u64, String)>,
+    ) -> (WindowHandle<Root>, Entity<PseudoView>) {
+        cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(900.0), px(600.0)),
+            };
+            let (window, content) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |_window, cx| {
+                    cx.new(|cx| {
+                        let mut view = PseudoView::new(
+                            std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                            cx,
+                        );
+                        view.replace(
+                            std::sync::Arc::new(rows),
+                            Vec::new(),
+                            "sub_140001000".to_owned(),
+                            cx,
+                        );
+                        view
+                    })
+                },
+            )
+            .expect("open test window");
+            (window.downcast::<Root>().expect("Root"), content)
+        })
+    }
+
+    #[test]
+    fn declarations_are_the_block_after_the_signature() {
+        let rows = declarative_rows();
+        assert_eq!(
+            local_declarations(&rows),
+            Some((0x140001000, 2..5)),
+            "the three declarations sit right below the signature"
+        );
+        // Without a signature, or when the body comes first, there is no block:
+        // `return 0;` must not be mistaken for a declaration of a type `return`.
+        assert!(local_declarations(&[(0, "int main()".to_owned())]).is_none());
+        assert!(
+            local_declarations(&[
+                (0, "int main() {".to_owned()),
+                (4, "    return 0;".to_owned()),
+                (8, "    uint32 v1;".to_owned()),
+            ])
+            .is_none()
+        );
+        // A function with no locals has nothing to fold.
+        assert!(
+            local_declarations(&[
+                (0, "int main() {".to_owned()),
+                (4, "    return 0;".to_owned()),
+                (8, "}".to_owned()),
+            ])
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn declaration_lines_exclude_body_statements_and_calls() {
+        for text in [
+            "    return sub_140001000;",
+            "    return 0;",
+            "    goto loc_140001000;",
+            "    break;",
+            "    continue;",
+            "    __security_init_cookie();",
+            "    qword_140035368 = sub_1400052e0;",
+            "    var_30 = 0;",
+            "    if (v1 != 0) {",
+            "    } else {",
+            "    // uint32 v1;",
+            "    /* uint32 v1; */",
+            "",
+        ] {
+            assert!(!is_declaration(text), "{text:?} is not a declaration");
+        }
+        for text in [
+            "    __m128 v1;                                    // xmm0",
+            "    uint8 var_30[0x28];                           // [rsp+30h]",
+            "    int64 v5;",
+        ] {
+            assert!(is_declaration(text), "{text:?} is a declaration");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn minus_collapses_declarations_and_plus_expands_them(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        // Cursor on the first body statement below the three declarations.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 5));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("-", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert!(view.is_collapsed());
+                assert_eq!(view.declarations, Some(2..5));
+                assert_eq!(view.display.len(), 7, "three declarations become one row");
+                assert_eq!(view.display[2], Slot::Folded);
+                assert_eq!(view.display[3], Slot::Row(5));
+                assert_eq!(view.cursor, 3, "the cursor keeps naming the body statement");
+                let (addr, text) = view.cursor_row().expect("body row");
+                assert_eq!(addr, Address(0x140001000));
+                assert_eq!(text, "    v1 = 0;");
+                assert_eq!(
+                    view.shown_row(2).expect("placeholder").text.as_ref(),
+                    COLLAPSED_ZH
+                );
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("+", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert!(!view.is_collapsed());
+                assert_eq!(view.display.len(), 9);
+                assert_eq!(view.cursor, 5, "expanding puts the cursor back on v1 = 0;");
+                let (_, text) = view.cursor_row().expect("body row");
+                assert_eq!(text, "    v1 = 0;");
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_cursor_inside_the_declarations_lands_on_and_expands_from_the_placeholder(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        // Cursor on the second declaration row.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 3));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("-", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(
+                    view.cursor, 2,
+                    "the declarations become the placeholder row"
+                );
+                let (addr, text) = view.cursor_row().expect("placeholder");
+                assert_eq!(addr, Address(0x140001000));
+                assert_eq!(text, COLLAPSED_ZH);
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("+", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.cursor, 2);
+                assert_eq!(
+                    view.cursor_row().expect("first declaration").1,
+                    "    uint64 v1;                                    // rbx"
+                );
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_fold_state_is_remembered_per_function_and_keeps_the_language(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open_rows(cx, declarative_rows());
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(true, cx);
+                view.lang_cell.store(
+                    crate::i18n::Lang::En.code_u8(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            });
+        });
+        // The same function is pushed again after an edit or language switch: the
+        // rows are rebuilt, the fold stays, and the placeholder follows the UI language.
+        let rows = declarative_rows();
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.replace(
+                    std::sync::Arc::new(rows.clone()),
+                    Vec::new(),
+                    "sub_140001000".to_owned(),
+                    cx,
+                );
+                assert!(view.is_collapsed());
+                assert_eq!(view.display.len(), 7);
+                assert_eq!(
+                    view.shown_row(2).expect("placeholder").text.as_ref(),
+                    COLLAPSED_EN
+                );
+            });
+        });
+        // Visiting another function starts expanded; coming back restores the fold.
+        let mut other = declarative_rows();
+        for (addr, _) in other.iter_mut() {
+            *addr += 0x1000;
+        }
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.replace(
+                    std::sync::Arc::new(other),
+                    Vec::new(),
+                    "sub_140002000".to_owned(),
+                    cx,
+                );
+                assert!(!view.is_collapsed());
+                assert_eq!(view.display.len(), 9);
+                view.replace(
+                    std::sync::Arc::new(rows),
+                    Vec::new(),
+                    "sub_140001000".to_owned(),
+                    cx,
+                );
+                assert!(view.is_collapsed());
+                assert_eq!(view.display.len(), 7);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn clicking_the_fold_box_toggles_without_moving_the_row_cursor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 5));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("pseudo-fold", 2usize), cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert!(view.is_collapsed());
+                assert_eq!(
+                    view.cursor, 3,
+                    "the body row stays current, not the fold row"
+                );
+                assert_eq!(view.cursor_row().expect("body row").1, "    v1 = 0;");
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("pseudo-fold", 2usize), cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert!(!view.is_collapsed());
+                assert_eq!(view.cursor, 5);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn the_context_menu_collapses_and_expands_the_declarations(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(("pseudo-code", 5usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("折叠局部变量声明");
+            let id = item.path().last().cloned().expect("popup item path");
+            window.within("pseudo-body").click(id, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| assert!(view.read(cx).is_collapsed()));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.right_click(("pseudo-code", 2usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("展开局部变量声明");
+            let id = item.path().last().cloned().expect("popup item path");
+            window.within("pseudo-body").click(id, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| assert!(!view.read(cx).is_collapsed()));
     }
 }
 
