@@ -877,8 +877,27 @@ impl Shell {
     }
 }
 
-/// Shaped width of one menu-bar title at the bar's 13 px text size. The titles are bare
-/// text, so this is also the width the flex row gives them; the dropdown is placed with it.
+/// Unscaled menu-bar geometry, shared by the flex row and the dropdown anchor calculation.
+/// A title's box is its shaped label plus `MENU_TITLE_PAD_X` on both sides.
+const MENU_BAR_PAD_X: f32 = 12.0;
+const MENU_BAR_GAP: f32 = 20.0;
+const MENU_TITLE_PAD_X: f32 = 8.0;
+const MENU_TITLE_HEIGHT: f32 = 24.0;
+const MENU_DROPDOWN_WIDTH: f32 = 240.0;
+const MENU_DROPDOWN_EDGE: f32 = 8.0;
+
+/// Hover wash for a menu row. Disabled rows stay inert and keep their normal surface.
+fn menu_hover_color(palette: crate::theme::Palette, enabled: bool) -> Option<u32> {
+    enabled.then_some(palette.surface_2)
+}
+
+/// Width taken by one title box plus the flex gap that follows it.
+fn menu_title_advance(label_width: f32, scale: f32) -> f32 {
+    label_width + (2.0 * MENU_TITLE_PAD_X + MENU_BAR_GAP) * scale
+}
+
+/// Shaped width of one menu-bar title at the bar's 13 px text size. The flex row adds
+/// the title's horizontal padding around this label; the dropdown anchor accounts for it.
 fn menu_title_width(window: &mut Window, label: &str) -> f32 {
     let run = TextRun {
         len: label.len(),
@@ -1272,6 +1291,7 @@ impl Render for Shell {
                     .text_color(rgb(text()));
                 let mut items = menu_items(index, lang);
                 let has_project = self.workspace.read(cx).has_session();
+                let palette = crate::theme::palette();
                 if index == 5 {
                     // 选项: one slot that starts the re-analysis, then asks to cancel it
                     // (egui shows the same item as a progress + Cancel row).
@@ -1304,6 +1324,7 @@ impl Render for Shell {
                 for (item_index, (label, action)) in items.into_iter().enumerate() {
                     let enabled = menu_action_enabled(action, has_project);
                     let is_language = matches!(action, MenuAction::LanguageSubmenu);
+                    let hover_color = menu_hover_color(palette, enabled);
                     let mut row = div()
                         .id(("menu-item", item_index))
                         .test_support()
@@ -1340,6 +1361,9 @@ impl Render for Shell {
                             }
                         })
                         .when(!enabled, |item| item.text_color(rgb(muted())))
+                        .when_some(hover_color, |item, color| {
+                            item.hover(move |style| style.bg(rgb(color)))
+                        })
                         .aria_label(label.clone());
                     row = if is_language {
                         row.child(label)
@@ -1351,6 +1375,8 @@ impl Render for Shell {
                 }
                 if let Some(row_index) = language_row.filter(|_| self.language_submenu_open) {
                     let current = self.workspace.read(cx).lang;
+                    let palette = crate::theme::palette();
+                    let hover_color = menu_hover_color(palette, true);
                     let mut submenu = div()
                         .id("language-submenu")
                         .test_support()
@@ -1385,6 +1411,9 @@ impl Render for Shell {
                                     item.text_color(rgb(accent()))
                                         .font_weight(gpui_kit::FontWeight::BOLD)
                                 })
+                                .when_some(hover_color, |item, color| {
+                                    item.hover(move |style| style.bg(rgb(color)))
+                                })
                                 .on_click(cx.listener(move |this, _event, window, cx| {
                                     this.open_menu = None;
                                     this.language_submenu_open = false;
@@ -1401,6 +1430,7 @@ impl Render for Shell {
         };
         let recent_menu =
             if self.recent_open {
+                let hover_color = menu_hover_color(crate::theme::palette(), true);
                 let mut list = div()
                     .absolute()
                     .top(px(38.0))
@@ -1436,6 +1466,9 @@ impl Render for Shell {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .cursor_pointer()
+                            .when_some(hover_color, |item, color| {
+                                item.hover(move |style| style.bg(rgb(color)))
+                            })
                             .on_click(cx.listener(move |this, _event, window, cx| {
                                 this.recent_open = false;
                                 this.load_project(Some(path.clone()), window, cx);
@@ -1678,22 +1711,24 @@ impl Shell {
     /// right of the title it belonged to (and out of a narrow window).
     fn menu_anchor_x(&self, window: &mut Window, lang: crate::i18n::Lang, index: usize) -> f32 {
         let scale = crate::metrics::scale();
-        let bar_pad = 12.0 * scale; // `.px_3()`
-        let gap = 20.0 * scale; // `.gap_5()`
-        let dropdown_w = 240.0 * scale;
-        let edge = 8.0 * scale;
+        let bar_pad = MENU_BAR_PAD_X * scale;
+        let dropdown_w = MENU_DROPDOWN_WIDTH * scale;
+        let edge = MENU_DROPDOWN_EDGE * scale;
         let mut x = bar_pad;
         for (slot, label) in crate::i18n::menus(lang).iter().enumerate() {
             if slot == index {
                 break;
             }
-            x += menu_title_width(window, label) + gap;
+            x += menu_title_advance(menu_title_width(window, label), scale);
         }
         let limit = window.viewport_size().width.as_f32() - dropdown_w - edge;
         x.clamp(edge, limit.max(edge))
     }
     fn menu_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.workspace.read(cx).lang;
+        let palette = crate::theme::palette();
+        let hover_color = menu_hover_color(palette, true);
+        let open_menu = self.open_menu;
         div()
             .id("menu-bar")
             .test_support()
@@ -1701,8 +1736,8 @@ impl Shell {
             .h(px(34.0))
             .flex()
             .items_center()
-            .gap_5()
-            .px_3()
+            .gap(px(MENU_BAR_GAP))
+            .px(px(MENU_BAR_PAD_X))
             .bg(rgb(surface_1()))
             .border_b_1()
             .border_color(rgb(border()))
@@ -1712,11 +1747,21 @@ impl Shell {
                     .into_iter()
                     .enumerate()
                     .map(|(index, label)| {
+                        let open = open_menu == Some(index);
                         div()
                             .id(("menu", index))
                             .test_support()
+                            .h(px(MENU_TITLE_HEIGHT))
+                            .px(px(MENU_TITLE_PAD_X))
+                            .flex()
+                            .items_center()
+                            .rounded_sm()
                             .cursor_pointer()
                             .text_color(rgb(text()))
+                            .when(open, |item| item.bg(rgb(palette.surface_2)))
+                            .when_some(hover_color, |item, color| {
+                                item.hover(move |style| style.bg(rgb(color)))
+                            })
                             .child(label)
                             .on_click(cx.listener(move |this, _e, _w, cx| {
                                 this.open_menu = if this.open_menu == Some(index) {
@@ -3104,6 +3149,28 @@ mod tests {
         assert!(menu_action_enabled(MenuAction::Analyze, true));
         assert!(menu_action_enabled(MenuAction::CancelAnalysis, true));
         assert!(menu_action_enabled(MenuAction::OpenProject, false));
+    }
+
+    #[test]
+    fn menu_hover_has_a_distinct_surface_in_both_themes_and_skips_disabled_rows() {
+        for palette in [crate::theme::DARK, crate::theme::LIGHT] {
+            assert_ne!(palette.surface_2, palette.surface_1);
+            assert_eq!(menu_hover_color(palette, true), Some(palette.surface_2));
+            assert_eq!(menu_hover_color(palette, false), None);
+        }
+    }
+
+    #[test]
+    fn menu_title_advance_includes_the_tile_padding_and_gap() {
+        for scale in [1.0, 1.5] {
+            let label_width = 42.0;
+            let expected = label_width + (2.0 * MENU_TITLE_PAD_X + MENU_BAR_GAP) * scale;
+            let advance = menu_title_advance(label_width, scale);
+            assert!(
+                (advance - expected).abs() < f32::EPSILON,
+                "menu title advance must include its hover tile padding: {advance} != {expected}"
+            );
+        }
     }
 
     /// IDA greys out `Reanalyze program` with no database loaded; the 选项 slot must
