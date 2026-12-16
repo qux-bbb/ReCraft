@@ -233,43 +233,75 @@ fn drop_write_only_locals(lines: &mut Vec<PseudoLine>) {
             None => break,
         }
     }
-    for (index, name) in declared.iter().rev() {
-        let mut read = false;
-        let mut definition: Option<(usize, String)> = None;
-        for (position, line) in lines.iter().enumerate() {
-            if position == *index {
+    if declared.is_empty() {
+        return;
+    }
+    // One pass over the body collects every declaration's only definition and whether any
+    // other statement mentions it. Per-declaration rescans made this quadratic in the
+    // number of locals times the function size (3445 locals in the 45 KB reference).
+    struct Scan {
+        definition: Option<(usize, String)>,
+        read: bool,
+    }
+    let mut scans: Vec<Scan> = (0..declared.len())
+        .map(|_| Scan {
+            definition: None,
+            read: false,
+        })
+        .collect();
+    let by_name = candidate_index(&declared);
+    let mut mentioned = Vec::new();
+    for (position, line) in lines.iter().enumerate() {
+        let text = line.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        collect_mentions(text, &by_name, &mut mentioned);
+        if mentioned.is_empty() {
+            continue;
+        }
+        let assignment = text.split_once(" = ");
+        for &id in &mentioned {
+            if declared[id].0 == position || scans[id].read {
                 continue;
             }
-            let text = line.text.trim();
-            if text.is_empty() {
-                continue;
-            }
-            if let Some((lhs, rhs)) = text.split_once(" = ")
+            let name = declared[id].1.as_str();
+            if let Some((lhs, rhs)) = assignment
                 && lhs.trim() == name
             {
-                if definition.is_some() {
-                    read = true;
-                    break;
+                if scans[id].definition.is_some() {
+                    scans[id].read = true;
+                } else {
+                    scans[id].definition =
+                        Some((position, rhs.trim().trim_end_matches(';').trim().to_owned()));
                 }
-                definition = Some((position, rhs.trim().trim_end_matches(';').trim().to_owned()));
-                continue;
-            }
-            if mentions_name(text, name) {
-                read = true;
-                break;
+            } else {
+                scans[id].read = true;
             }
         }
-        let Some((position, value)) = definition else {
+    }
+    // Removing a definition shifts every later line; keep the original → current mapping so
+    // each declaration still finds its own definition while the adjacency checks see the
+    // text that is actually there at that point (same order as the old reverse loop).
+    let mut origin: Vec<usize> = (0..lines.len()).collect();
+    for id in (0..declared.len()).rev() {
+        if scans[id].read {
+            continue;
+        }
+        let Some((definition, value)) = &scans[id].definition else {
             continue;
         };
-        if read || !is_constant_text(&value) {
+        if !is_constant_text(value) {
             continue;
         }
-        // The call that consumed the setup must already carry the constant, and the statement
-        // must not be the only body of an unbraced `if`/`while`.
+        let Ok(position) = origin.binary_search(definition) else {
+            continue;
+        };
+        // The call that consumed the setup must already carry the constant, and the
+        // statement must not be the only body of an unbraced `if`/`while`.
         let carries = lines
             .get(position + 1)
-            .is_some_and(|line| line.text.contains('(') && mentions_name(&line.text, &value));
+            .is_some_and(|line| line.text.contains('(') && mentions_name(&line.text, value));
         let safe = lines.get(position.wrapping_sub(1)).is_some_and(|line| {
             let text = declaration_code(&line.text);
             text.ends_with('{') || text.ends_with(';') || text.ends_with('}') || text.ends_with(':')
@@ -277,8 +309,19 @@ fn drop_write_only_locals(lines: &mut Vec<PseudoLine>) {
         if !carries || !safe {
             continue;
         }
+        let declaration_orig = declared[id].0;
+        let Ok(declaration) = origin.binary_search(&declaration_orig) else {
+            continue;
+        };
         lines.remove(position);
-        lines.remove(*index);
+        origin.remove(position);
+        let declaration = if declaration > position {
+            declaration - 1
+        } else {
+            declaration
+        };
+        lines.remove(declaration);
+        origin.remove(declaration);
     }
 }
 /// Inline a local whose only definition is a copy of a parameter and which is used once.
@@ -295,80 +338,112 @@ fn inline_single_use_parameter_copies(lines: &mut Vec<PseudoLine>) {
     if params.is_empty() {
         return;
     }
+    let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
     loop {
-        let plan = plan_single_use_copy(lines, signature, &params);
-        let Some((use_site, definition, declaration, value)) = plan else {
+        // Collect every declaration once and score them together in a single pass over the
+        // body; the old planner re-tokenized every line once per declaration.
+        let declarations: Vec<(usize, String)> = lines
+            .iter()
+            .enumerate()
+            .skip(signature + 1)
+            .filter_map(|(index, line)| {
+                declaration_name(line.text.trim()).map(|name| (index, name))
+            })
+            .filter(|(_, name)| !param_set.contains(name.as_str()))
+            .collect();
+        if declarations.is_empty() {
             return;
-        };
-        lines[use_site].text =
-            replace_word(&lines[use_site].text, &name_at(lines, declaration), &value);
-        lines.remove(definition);
-        let declaration = if definition < declaration {
-            declaration - 1
-        } else {
-            declaration
-        };
-        lines.remove(declaration);
-    }
-}
-
-fn name_at(lines: &[PseudoLine], declaration: usize) -> String {
-    declaration_name(lines[declaration].text.trim()).unwrap_or_default()
-}
-
-/// `(use_site, definition_line, declaration_line, value)` for one inlinable copy.
-fn plan_single_use_copy(
-    lines: &[PseudoLine],
-    signature: usize,
-    params: &[String],
-) -> Option<(usize, usize, usize, String)> {
-    let declarations: Vec<(usize, String)> = lines
-        .iter()
-        .enumerate()
-        .skip(signature + 1)
-        .filter_map(|(index, line)| declaration_name(line.text.trim()).map(|name| (index, name)))
-        .collect();
-    for (declaration, name) in declarations {
-        if params.contains(&name) {
-            continue;
         }
-        let mut definition: Option<(usize, String)> = None;
-        let mut uses = 0usize;
-        let mut use_site: Option<usize> = None;
-        let mut address_taken = false;
+        struct Scan {
+            definition: Option<(usize, String)>,
+            uses: usize,
+            use_site: Option<usize>,
+            address_taken: bool,
+        }
+        let mut scans: Vec<Scan> = (0..declarations.len())
+            .map(|_| Scan {
+                definition: None,
+                uses: 0,
+                use_site: None,
+                address_taken: false,
+            })
+            .collect();
+        let by_name = candidate_index(&declarations);
+        let mut mentioned = Vec::new();
         for (index, line) in lines.iter().enumerate().skip(signature + 1) {
-            if index == declaration {
-                continue;
-            }
             let text = line.text.as_str();
-            if !mentions_name(text, &name) {
+            collect_mentions(text, &by_name, &mut mentioned);
+            if mentioned.is_empty() {
                 continue;
             }
-            if text.contains('&') {
-                address_taken = true;
+            let has_address = text.contains('&');
+            let definition = plain_definition(text);
+            for &id in &mentioned {
+                if declarations[id].0 == index || scans[id].address_taken {
+                    continue;
+                }
+                if has_address {
+                    scans[id].address_taken = true;
+                    continue;
+                }
+                let name = declarations[id].1.as_str();
+                if let Some((lhs, rhs)) = definition
+                    && lhs == name
+                {
+                    scans[id].definition = Some((index, rhs.trim().to_owned()));
+                } else {
+                    scans[id].uses += 1;
+                    scans[id].use_site = Some(index);
+                }
+            }
+        }
+        let mut eligible: Vec<(usize, usize, usize, String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (id, (declaration, name)) in declarations.iter().enumerate() {
+            let scan = &scans[id];
+            if scan.address_taken || scan.uses != 1 {
+                continue;
+            }
+            // The old planner returned `None` from `definition?` for a one-use candidate
+            // with no definition, which stopped it from looking at any later declaration.
+            // Keep that early exit so the recovered text stays byte-for-byte identical.
+            let Some((definition, value)) = &scan.definition else {
                 break;
+            };
+            let Some(use_site) = scan.use_site else {
+                break;
+            };
+            if !param_set.contains(value.as_str()) || !seen.insert(name.as_str()) {
+                continue;
             }
-            match plain_definition(text) {
-                Some((lhs, rhs)) if lhs == name => {
-                    definition = Some((index, rhs.trim().to_owned()));
-                }
-                _ => {
-                    uses += 1;
-                    use_site = Some(index);
-                }
-            }
+            eligible.push((
+                use_site,
+                *definition,
+                *declaration,
+                name.clone(),
+                value.clone(),
+            ));
         }
-        if address_taken || uses != 1 {
-            continue;
+        if eligible.is_empty() {
+            return;
         }
-        let (definition, value) = definition?;
-        let use_site = use_site?;
-        if !params.contains(&value) {
-            continue;
+        // Inlining one copy only touches its own declaration, its own definition and its
+        // single use site, so all copies that are eligible together can be applied in one
+        // batch; copies exposed by this batch are picked up by the next round.
+        for (use_site, _, _, name, value) in &eligible {
+            lines[*use_site].text = replace_word(&lines[*use_site].text, name, value);
         }
-        return Some((use_site, definition, declaration, value));
+        let mut remove: Vec<usize> = Vec::with_capacity(eligible.len() * 2);
+        for (_, definition, declaration, _, _) in &eligible {
+            remove.push(*definition);
+            remove.push(*declaration);
+        }
+        remove.sort_unstable();
+        remove.dedup();
+        for index in remove.into_iter().rev() {
+            lines.remove(index);
+        }
     }
-    None
 }
 
 /// Parameter names from a signature line: `int32 verify(int64 arg1, char* arg2)`.
@@ -454,24 +529,41 @@ fn inline_literal_locals_once(lines: &mut Vec<PseudoLine>) -> bool {
             None => break,
         }
     }
-    for (decl_index, name) in declarations.iter().rev() {
-        let mut definition: Option<(usize, String)> = None;
-        let mut blocked = false;
-        for (index, line) in lines.iter().enumerate() {
-            if index == *decl_index {
+    if declarations.is_empty() {
+        return false;
+    }
+    // One tokenization pass feeds every declaration: candidates are identified by their
+    // declared name, and each mention only inspects that candidate's own shape.
+    struct Scan {
+        definition: Option<(usize, String)>,
+        blocked: bool,
+    }
+    let mut scans: Vec<Scan> = (0..declarations.len())
+        .map(|_| Scan {
+            definition: None,
+            blocked: false,
+        })
+        .collect();
+    let by_name = candidate_index(&declarations);
+    let mut mentioned = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let text = line.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        collect_mentions(text, &by_name, &mut mentioned);
+        for &id in &mentioned {
+            if declarations[id].0 == index || scans[id].blocked {
                 continue;
             }
-            let text = line.text.trim();
-            if !mentions_name(text, name) {
-                continue;
-            }
+            let name = declarations[id].1.as_str();
             if let Some(rest) = text.strip_prefix(&format!("{name} = ")) {
                 let value = rest.trim_end_matches(';').trim();
-                if definition.is_some() || !is_literal_text(value) {
-                    blocked = true;
-                    break;
+                if scans[id].definition.is_some() || !is_literal_text(value) {
+                    scans[id].blocked = true;
+                } else {
+                    scans[id].definition = Some((index, value.to_owned()));
                 }
-                definition = Some((index, value.to_owned()));
                 continue;
             }
             // Any other assignment, address-of or update mutates the local.
@@ -480,16 +572,18 @@ fn inline_literal_locals_once(lines: &mut Vec<PseudoLine>) -> bool {
                 || text.contains(&format!("{name}++"))
                 || text.contains(&format!("{name}--"))
             {
-                blocked = true;
-                break;
+                scans[id].blocked = true;
             }
         }
-        if blocked {
+    }
+    for (id, (decl_index, name)) in declarations.iter().enumerate().rev() {
+        if scans[id].blocked {
             continue;
         }
-        let Some((definition_index, value)) = definition else {
+        let Some((definition_index, value)) = &scans[id].definition else {
             continue;
         };
+        let definition_index = *definition_index;
         // Removing the assignment must not leave a braceless body or a dangling `else`. A
         // comment above the definition is not part of the block structure.
         let previous_safe = definition_index == 0
@@ -509,7 +603,7 @@ fn inline_literal_locals_once(lines: &mut Vec<PseudoLine>) -> bool {
                 continue;
             }
             if mentions_name(&line.text, name) {
-                line.text = crate::structuring::replace_token(&line.text, name, &value);
+                line.text = crate::structuring::replace_token(&line.text, name, value);
             }
         }
         lines.remove(definition_index);
@@ -578,6 +672,27 @@ pub(crate) fn declaration_name(text: &str) -> Option<String> {
         return None;
     }
     Some(name.to_owned())
+}
+
+/// Declaration name → candidate indices, for the token-indexed text passes.
+fn candidate_index(declarations: &[(usize, String)]) -> HashMap<&str, Vec<usize>> {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (id, (_, name)) in declarations.iter().enumerate() {
+        by_name.entry(name.as_str()).or_default().push(id);
+    }
+    by_name
+}
+
+/// Collect the candidate indices whose names occur in `text` as whole tokens.
+fn collect_mentions(text: &str, by_name: &HashMap<&str, Vec<usize>>, out: &mut Vec<usize>) {
+    out.clear();
+    for token in text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        if let Some(ids) = by_name.get(token) {
+            out.extend(ids.iter().copied());
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
 }
 
 /// Whether the text mentions the name as a whole token.
@@ -2798,7 +2913,6 @@ impl Program {
                 live_out[index] |= live_in[succ];
             }
         }
-
         let mut vars = Vars::new();
         let mut nodes = nodes;
         for node in &mut nodes {
@@ -2944,7 +3058,6 @@ impl Program {
                 }
             }
         }
-
         // Resolve every read to the variable live at that point.
         for index in 0..count {
             let reads = std::mem::take(&mut nodes[index].reads);
@@ -3026,7 +3139,6 @@ impl Program {
         let signed: Vec<bool> = (0..total)
             .map(|root| signed_uses[root] > 0 && unsigned_uses[root] == 0)
             .collect();
-
         // Where each local lives, for the declaration comment. A definition is the value's
         // home; a value the body only reads keeps the register it was read from. The first
         // definition in source order wins, so a value copied between registers is reported
@@ -3976,5 +4088,90 @@ mod tests {
             Some("v1")
         );
         assert!(lines[1].text.ends_with("// rax"), "{}", lines[1].text);
+    }
+
+    #[test]
+    fn a_copied_literal_is_inlined_through_its_chain() {
+        let mut lines = vec![
+            line(0x1000, "int64 foo(void) {"),
+            line(0x1001, "    uint64 v1;"),
+            line(0x1002, "    uint64 v2;"),
+            line(0x1003, "    v1 = \"abc\";"),
+            line(0x1004, "    v2 = v1;"),
+            line(0x1005, "    puts(v2);"),
+            line(0x2000, "}"),
+        ];
+        inline_literal_locals(&mut lines);
+        let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            text,
+            vec!["int64 foo(void) {", "    puts(\"abc\");", "}"],
+            "both copies of the literal are inlined across sweeps"
+        );
+    }
+
+    #[test]
+    fn parameter_copies_are_inlined_through_their_chain() {
+        let mut lines = vec![
+            line(0x1000, "int64 foo(int64 arg1) {"),
+            line(0x1001, "    uint64 v1;"),
+            line(0x1002, "    uint64 v2;"),
+            line(0x1003, "    v1 = arg1;"),
+            line(0x1004, "    v2 = v1;"),
+            line(0x1005, "    return v2;"),
+            line(0x2000, "}"),
+        ];
+        inline_single_use_parameter_copies(&mut lines);
+        let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            text,
+            vec!["int64 foo(int64 arg1) {", "    return arg1;", "}"]
+        );
+    }
+
+    #[test]
+    fn a_one_use_local_without_definition_stops_later_parameter_inlining() {
+        let mut lines = vec![
+            line(0x1000, "int64 foo(int64 arg1) {"),
+            line(0x1001, "    uint64 v1;"),
+            line(0x1002, "    uint64 v2;"),
+            line(0x1003, "    puts(v1);"),
+            line(0x1004, "    v2 = arg1;"),
+            line(0x1005, "    return v2;"),
+            line(0x2000, "}"),
+        ];
+        let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        inline_single_use_parameter_copies(&mut lines);
+        let after: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+        // The old planner's `definition?` returned None at v1, so v2 was never reached;
+        // the indexed planner keeps that boundary so recovered text is unchanged.
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn independent_write_only_constants_are_all_dropped() {
+        let mut lines = vec![
+            line(0x1000, "int64 foo(void) {"),
+            line(0x1001, "    uint32 v1; // rcx"),
+            line(0x1002, "    uint32 v2; // rdx"),
+            line(0x1003, "    v1 = 0;"),
+            line(0x1004, "    sub_a(0);"),
+            line(0x1005, "    v2 = 1;"),
+            line(0x1006, "    sub_b(1);"),
+            line(0x1007, "    return 0;"),
+            line(0x2000, "}"),
+        ];
+        drop_write_only_locals(&mut lines);
+        let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            text,
+            vec![
+                "int64 foo(void) {",
+                "    sub_a(0);",
+                "    sub_b(1);",
+                "    return 0;",
+                "}"
+            ]
+        );
     }
 }

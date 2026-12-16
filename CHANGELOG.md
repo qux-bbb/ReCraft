@@ -55,6 +55,13 @@
 
 ### 变更
 
+- **巨型函数的 L2 变量恢复提速约 24 倍。** notepad 的 45 KB 状态机函数（`sub_140013150`，
+  1620 块、13,075 行 L2、3445 个局部声明）`--l2` 反编译在 debug 构建下从约 **20.3 s** 降到
+  约 **0.8 s**。耗时来自三个后处理 pass 对每个局部声明重复全表扫描并逐字符切词；现在
+  `inline_single_use_parameter_copies`、`drop_write_only_locals`、`inline_literal_locals`
+  都改为单趟按行索引，并保留既有选择顺序与提前退出边界，因此 L2 文本与旧实现逐字节一致
+  （对比 7 个工程共 1046 个函数无差异）。详见 [docs/PERF.md](docs/PERF.md)。
+
 - **列表搜索改为 IDA 式按需激活。** Functions / Strings / Names / Imports / Exports / Segments / Xrefs
   顶部现在是未激活的轻量搜索框（提示「点击或按 Ctrl+F 激活搜索」），选中窗格、按窗格快捷键或直接在列表里
   打字都不会再自动进入实时过滤。只有 **Ctrl+F** 或**鼠标点击搜索框**才把键盘交给搜索字段并显示计数与

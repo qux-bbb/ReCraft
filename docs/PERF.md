@@ -137,3 +137,35 @@ notepad.exe 全部 **502** 个函数逐个 `decompile --l2`（每次一个进程
 notepad 全量 502 个快照的 `golden --check` 约 **12.7 s**（debug 构建，含 576 KB 的那个巨型函数），
 Go 的 60 个快照约 **0.6 s**。快照集扩到全部函数后，`--check` 的耗时主要由巨型函数主导，
 其余 501 个函数合计约 2 s。
+
+## 巨型函数 L2 变量恢复提速（2026-12-17）
+
+`sub_140013150`（45 KB、1620 块、13,075 行 L2、3445 个局部声明）在 debug 构建下：
+
+| 版本 | `decompile --l2` 墙钟 |
+|---|---|
+| 优化前 | 20.3 s |
+| 优化后 | 0.80–0.92 s（多次运行约 0.8 s） |
+
+`RECRAFT_PROFILE=1` 显示 `recover_structured` 的两次分析合计约 130 ms，耗时不在解析或值流；
+全部在 `recover_variables` 的文本后处理里，且三个 pass 各约 5–7.5 秒：
+`inline_single_use_parameter_copies` 7.49 s、`drop_write_only_locals` 7.33 s、
+`inline_literal_locals` 4.99 s。它们虽然命中次数为 0（没有可内联/可删除的局部量），
+仍会为**每个局部声明各扫一遍全部 13,100 行并逐字符切词**（3445 × 13,100）；其余步骤都在
+毫秒级（`inline_single_use_parameter_copies` 0.017 s、`drop_write_only_locals` 0.013 s、
+`inline_literal_locals` 0.007 s，`fold_copy_then_update` 约 8 ms）。
+
+修法是把三个 pass 都改为**单趟按行扫描、一次切词得到所有候选声明**：
+
+- `drop_write_only_locals`：一趟收集每个声明的唯一定义与读标记，仍按原顺序逆序处理候选，
+  用「原行号 → 当前行号」映射保持相邻行安全检查使用的是删除后的实际文本。
+- `inline_single_use_parameter_copies`：每轮一趟给所有候选打分，把同一轮各自独立的可内联
+  拷贝一起应用，下一轮再处理级联；原实现里「单次使用却无定义」触发的提前退出边界也保留，
+  使输出与旧实现逐字节一致。
+- `inline_literal_locals_once`：每趟一趟同时评估所有声明，仍只内联一个（按声明逆序选中的
+  最后一个合法项），所以字面量拷贝链的级联行为不变。
+
+验证：用同一工程、同一组函数对比优化前后两个 CLI 的 `--l2` 输出，7 个工程共 **1046** 个函数
+逐字节一致（corpus 31、corpus86 32、crackme-win 前 120、notepad 506、Go 前 250、ELF64 52、
+ELF32 55；0 个差异）；基准函数输出与优化前的 13,075 行样本 SHA-256 相同。golden 快照是 L1
+文本，不受 L2 变量恢复改动影响。
