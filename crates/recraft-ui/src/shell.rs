@@ -18,6 +18,21 @@ use crate::workspace::{AnalysisNotice, Workspace};
 
 use crate::theme::{accent, border, muted, surface_0, surface_1, text};
 
+/// The submenu attached to the open menu-bar dropdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuSubmenu {
+    Recent,
+    Language,
+}
+
+fn action_submenu(action: MenuAction) -> Option<MenuSubmenu> {
+    match action {
+        MenuAction::Recent => Some(MenuSubmenu::Recent),
+        MenuAction::LanguageSubmenu => Some(MenuSubmenu::Language),
+        _ => None,
+    }
+}
+
 pub struct Shell {
     area: Entity<DockArea>,
     workspace: Entity<Workspace>,
@@ -31,13 +46,11 @@ pub struct Shell {
     focus: gpui_kit::FocusHandle,
     /// Last pane a shortcut asked for (tests and debugging).
     pub last_focused: Option<Pane>,
-    /// Recent-projects menu open?
-    pub recent_open: bool,
+    /// Submenu attached to the open menu-bar dropdown.
+    submenu: Option<MenuSubmenu>,
     /// Panel-navigation menu open (View menu).
     /// Index of the open menu-bar dropdown (`None` = closed).
     pub open_menu: Option<usize>,
-    /// Options → Language submenu is open.
-    pub language_submenu_open: bool,
     /// Last status-bar cursor line; the observer only repaints when it changes.
     last_cursor_row: String,
     /// Analysis state last mirrored from the workspace for status-bar repaints.
@@ -141,10 +154,17 @@ impl Shell {
         skin.set_close_button_visible(true, cx);
 
         // S3: the workspace owns the session; the default pane is its listing.
+        let initial_text = initial.as_ref().map(|path| path.display().to_string());
         let workspace = match initial {
             Some(path) => cx.new(|cx| Workspace::open(&path, cx)),
             None => cx.new(Workspace::empty),
         };
+        let mut recent = saved_state.recent.clone();
+        if workspace.read(cx).has_session()
+            && let Some(path) = initial_text
+        {
+            crate::persist::push_recent(&mut recent, &path);
+        }
         // `随 ReCraft 启动`: the panel's auto-start switch starts the hosted MCP server once
         // the window exists (egui's `maybe_auto_start_mcp` does the same at launch).
         workspace.update(cx, |workspace, cx| workspace.maybe_auto_start_mcp(cx));
@@ -298,9 +318,8 @@ impl Shell {
             saved: (0.0, 0.0),
             focus: cx.focus_handle(),
             last_focused: None,
-            recent_open: false,
+            submenu: None,
             open_menu,
-            language_submenu_open: false,
             bench_done: false,
             about_open: false,
             drop_hover: false,
@@ -309,7 +328,7 @@ impl Shell {
             last_cursor_row: String::new(),
             last_analysis_running: false,
             last_analysis_notice: None,
-            recent: saved_state.recent.clone(),
+            recent,
             persisted: (0.0, 0.0),
             mcp_window: None,
             mcp_panel: None,
@@ -376,10 +395,6 @@ impl Shell {
             MenuAction::OpenProject => self.open_project_dialog(window, cx),
             MenuAction::ImportFile => self.import_file_dialog(cx),
             MenuAction::CloseProject => self.load_project(None, window, cx),
-            MenuAction::Recent => {
-                self.recent_open = true;
-                cx.notify();
-            }
             MenuAction::Undo => {
                 self.workspace
                     .update(cx, |workspace, cx| workspace.undo(cx));
@@ -444,9 +459,9 @@ impl Shell {
             MenuAction::ZoomOut => self.zoom_out(cx),
             MenuAction::ZoomReset => self.reset_zoom(cx),
             MenuAction::SetLang(lang) => self.set_language(lang, cx),
-            // The dropdown handles this entry by opening the Language submenu;
-            // it never runs as a regular leaf action.
-            MenuAction::LanguageSubmenu => {}
+            // The dropdown handles these entries by opening their submenu; they
+            // never run as regular leaf actions.
+            MenuAction::Recent | MenuAction::LanguageSubmenu => {}
             MenuAction::Bytes => {
                 let disasm = self.workspace.read(cx).disasm.clone();
                 disasm.update(cx, |view, cx| view.run_palette(10, cx));
@@ -731,6 +746,25 @@ impl Shell {
             Some(path) => cx.new(|cx| Workspace::open(path, cx)),
             None => cx.new(Workspace::empty),
         };
+        if let Some(path) = &path
+            && !workspace.read(cx).has_session()
+        {
+            // A stale recent entry must not tear down the project that is still
+            // open. Report why it failed and drop it from the list.
+            let reason = workspace.read(cx).status.clone();
+            let failed = path.display().to_string();
+            self.recent.retain(|entry| entry != &failed);
+            self.workspace.update(cx, |workspace, cx| {
+                workspace.push_log(
+                    format!("最近工程打开失败：{failed}（{reason}）"),
+                    format!("Could not open recent project {failed}: {reason}"),
+                );
+                cx.notify();
+            });
+            self.persist_now(cx);
+            cx.notify();
+            return;
+        }
         // The MCP panel is installation-wide (egui's panel is the same window's server): carry
         // its state — and a server that is already listening — to the new workspace instead of
         // leaving the accept loop bound to a workspace nobody can reach any more.
@@ -1318,12 +1352,15 @@ impl Render for Shell {
                         },
                     ));
                 }
+                let recent_row = items
+                    .iter()
+                    .position(|(_, action)| matches!(action, MenuAction::Recent));
                 let language_row = items
                     .iter()
                     .position(|(_, action)| matches!(action, MenuAction::LanguageSubmenu));
                 for (item_index, (label, action)) in items.into_iter().enumerate() {
                     let enabled = menu_action_enabled(action, has_project);
-                    let is_language = matches!(action, MenuAction::LanguageSubmenu);
+                    let submenu = action_submenu(action);
                     let hover_color = menu_hover_color(palette, enabled);
                     let mut row = div()
                         .id(("menu-item", item_index))
@@ -1335,26 +1372,26 @@ impl Render for Shell {
                         // A hovered sibling closes the submenu; leaving the parent
                         // row towards the submenu itself does not.
                         .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
-                            if *hovered && this.language_submenu_open != is_language {
-                                this.language_submenu_open = is_language;
+                            if *hovered && this.submenu != submenu {
+                                this.submenu = submenu;
                                 cx.notify();
                             }
                         }))
                         // IDA leaves `Reanalyze program` unavailable until a database
                         // is loaded; a disabled entry stays visible but muted and inert.
                         .when(enabled, |item| {
-                            if is_language {
+                            if let Some(submenu) = submenu {
                                 item.cursor_pointer()
                                     .justify_between()
-                                    .on_click(cx.listener(|this, _event, _window, cx| {
-                                        this.language_submenu_open = true;
+                                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                                        this.submenu = Some(submenu);
                                         cx.notify();
                                     }))
                             } else {
                                 item.cursor_pointer().on_click(cx.listener(
                                     move |this, _event, window, cx| {
                                         this.open_menu = None;
-                                        this.language_submenu_open = false;
+                                        this.submenu = None;
                                         this.run_menu_action(action, window, cx);
                                     },
                                 ))
@@ -1365,7 +1402,7 @@ impl Render for Shell {
                             item.hover(move |style| style.bg(rgb(color)))
                         })
                         .aria_label(label.clone());
-                    row = if is_language {
+                    row = if submenu.is_some() {
                         row.child(label)
                             .child(div().text_color(rgb(muted())).child("›"))
                     } else {
@@ -1373,7 +1410,60 @@ impl Render for Shell {
                     };
                     list = list.child(row);
                 }
-                if let Some(row_index) = language_row.filter(|_| self.language_submenu_open) {
+                if let Some(row_index) =
+                    recent_row.filter(|_| self.submenu == Some(MenuSubmenu::Recent))
+                {
+                    let hover_color = menu_hover_color(palette, true);
+                    let mut submenu = div()
+                        .id("recent-submenu")
+                        .test_support()
+                        .absolute()
+                        .top(px(22.0 * row_index as f32))
+                        .left(px(238.0))
+                        .w(px(360.0))
+                        .flex()
+                        .flex_col()
+                        .bg(rgb(surface_1()))
+                        .border_1()
+                        .border_color(rgb(border()))
+                        .rounded_sm()
+                        .text_size(px(11.5))
+                        .text_color(rgb(text()));
+                    if self.recent.is_empty() {
+                        submenu = submenu.child(div().p_2().text_color(rgb(muted())).child(
+                            crate::i18n::pick(lang, "还没有打开过工程", "No recent projects"),
+                        ));
+                    }
+                    for (recent_index, entry) in self.recent.clone().into_iter().enumerate() {
+                        let path = std::path::PathBuf::from(entry.clone());
+                        submenu = submenu.child(
+                            div()
+                                .id(("recent-item", recent_index))
+                                .test_support()
+                                .aria_label(entry.clone())
+                                .h(px(22.0))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .when_some(hover_color, |item, color| {
+                                    item.hover(move |style| style.bg(rgb(color)))
+                                })
+                                .on_click(cx.listener(move |this, _event, window, cx| {
+                                    this.open_menu = None;
+                                    this.submenu = None;
+                                    this.load_project(Some(path.clone()), window, cx);
+                                }))
+                                .child(entry),
+                        );
+                    }
+                    list = list.child(submenu);
+                }
+                if let Some(row_index) =
+                    language_row.filter(|_| self.submenu == Some(MenuSubmenu::Language))
+                {
                     let current = self.workspace.read(cx).lang;
                     let palette = crate::theme::palette();
                     let hover_color = menu_hover_color(palette, true);
@@ -1416,7 +1506,7 @@ impl Render for Shell {
                                 })
                                 .on_click(cx.listener(move |this, _event, window, cx| {
                                     this.open_menu = None;
-                                    this.language_submenu_open = false;
+                                    this.submenu = None;
                                     this.run_menu_action(action, window, cx);
                                 }))
                                 .child(label),
@@ -1428,58 +1518,6 @@ impl Render for Shell {
             }
             None => div(),
         };
-        let recent_menu =
-            if self.recent_open {
-                let hover_color = menu_hover_color(crate::theme::palette(), true);
-                let mut list = div()
-                    .absolute()
-                    .top(px(38.0))
-                    .right(px(8.0))
-                    .w(px(360.0))
-                    .flex()
-                    .flex_col()
-                    .bg(rgb(surface_1()))
-                    .border_1()
-                    .border_color(rgb(border()))
-                    .rounded_sm()
-                    .text_size(px(11.5))
-                    .text_color(rgb(text()));
-                if self.recent.is_empty() {
-                    list = list.child(div().p_2().text_color(rgb(muted())).child(
-                        crate::i18n::pick(
-                            self.workspace.read(cx).lang,
-                            "还没有打开过工程",
-                            "No recent projects",
-                        ),
-                    ));
-                }
-                for (index, entry) in self.recent.clone().into_iter().enumerate() {
-                    let path = std::path::PathBuf::from(entry.clone());
-                    list = list.child(
-                        div()
-                            .id(("recent-item", index))
-                            .test_support()
-                            .h(px(22.0))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .when_some(hover_color, |item, color| {
-                                item.hover(move |style| style.bg(rgb(color)))
-                            })
-                            .on_click(cx.listener(move |this, _event, window, cx| {
-                                this.recent_open = false;
-                                this.load_project(Some(path.clone()), window, cx);
-                            }))
-                            .child(entry),
-                    );
-                }
-                list
-            } else {
-                div()
-            };
         let lang = self.workspace.read(cx).lang;
         let focus = self.focus.clone();
         div()
@@ -1572,7 +1610,6 @@ impl Render for Shell {
                 self.workspace.read(cx).has_session(),
             ))
             .child(menu_dropdown)
-            .child(recent_menu)
             .children(self.about_open.then(|| self.about_card(cx)))
             .children(self.drop_hover.then(|| self.drop_overlay(lang)))
     }
@@ -1769,8 +1806,7 @@ impl Shell {
                                 } else {
                                     Some(index)
                                 };
-                                this.recent_open = false;
-                                this.language_submenu_open = false;
+                                this.submenu = None;
                                 cx.notify();
                             }))
                     }),
@@ -1961,6 +1997,21 @@ mod tests {
             (window.downcast::<Root>().expect("Root"), content)
         })
     }
+
+    fn make_test_project(tag: &str) -> std::path::PathBuf {
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-recent-{tag}-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        project
+    }
+
     #[test]
     fn import_lands_next_to_the_binary_and_leaves_projects_alone() {
         let exe = std::path::Path::new("C:/samples/hello.exe");
@@ -2789,7 +2840,7 @@ mod tests {
                 "the shared cell reaches the panes and listing"
             );
             assert_eq!(shell.open_menu, None, "a language pick closes the menu");
-            assert!(!shell.language_submenu_open);
+            assert_eq!(shell.submenu, None);
         });
 
         // Reopen the menu in English and pick the default language back.
@@ -2841,23 +2892,139 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn recent_menu_toggles_and_lists_entries(cx: &mut TestAppContext) {
+    fn recent_menu_attaches_to_file_and_opens_its_project(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        let project = make_test_project("open");
+        let project_text = project.display().to_string();
         let (handle, shell) = open_shell(cx);
         cx.update(|cx| {
             shell.update(cx, |shell, _| {
-                shell.recent = vec!["C:/demo/a.rcraft".to_owned(), "C:/demo/b.rcraft".to_owned()];
+                shell.recent = vec![project_text.clone()];
             })
         });
-        cx.update_window(handle.into(), |_, window, cx| {
+        let handle: gpui_kit::AnyWindowHandle = handle.into();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("menu", 0usize), cx);
+            window.render_frame(cx);
+            window.hover(("menu-item", 3usize), cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("recent-submenu").is_some(),
+                "hovering Recent opens its submenu"
+            );
+
+            let row = window.find(("menu-item", 3usize)).bounds();
+            let submenu = window.find("recent-submenu").bounds();
+            assert!(
+                submenu.origin.x >= row.origin.x + row.size.width - px(2.0)
+                    && submenu.origin.x <= row.origin.x + row.size.width + px(4.0),
+                "the submenu sits beside the Recent row: {submenu:?}, {row:?}"
+            );
+            assert!(
+                submenu.origin.y >= row.origin.y - px(2.0)
+                    && submenu.origin.y <= row.origin.y + px(2.0),
+                "the submenu aligns with the Recent row: {submenu:?}, {row:?}"
+            );
+            assert!(
+                submenu.origin.x + submenu.size.width < px(1000.0),
+                "the submenu is no longer pinned to the far-right window edge: {submenu:?}"
+            );
+
+            window.hover(("menu-item", 0usize), cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("recent-submenu").is_none(),
+                "hovering another row closes the submenu"
+            );
+
+            window.hover(("menu-item", 3usize), cx);
+            window.render_frame(cx);
+            window.click(("menu-item", 3usize), cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("recent-submenu").is_some(),
+                "clicking Recent keeps its submenu open"
+            );
+            window.click(("recent-item", 0usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            assert_eq!(shell.open_menu, None, "picking a project closes the menu");
+            assert_eq!(shell.submenu, None);
+            assert!(shell.workspace.read(cx).has_session());
+            assert_eq!(
+                shell.workspace.read(cx).last_project.as_deref(),
+                Some(project_text.as_str())
+            );
+            assert_eq!(shell.recent.first(), Some(&project_text));
+        });
+        let _ = std::fs::remove_file(project);
+    }
+
+    #[gpui_kit::test]
+    fn project_passed_at_startup_enters_the_recent_list(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = make_test_project("startup");
+        let project_text = project.display().to_string();
+        let (_handle, shell) = open_shell_with(cx, Some(project.clone()));
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            assert!(shell.workspace.read(cx).has_session());
+            assert_eq!(shell.recent.first(), Some(&project_text));
+        });
+        let _ = std::fs::remove_file(project);
+    }
+
+    #[gpui_kit::test]
+    fn failed_recent_project_keeps_the_current_session_and_is_removed(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let current = make_test_project("current");
+        let current_text = current.display().to_string();
+        let missing = std::env::temp_dir().join(format!(
+            "recraft-recent-missing-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&missing);
+        let missing_text = missing.display().to_string();
+        let (handle, shell) = open_shell_with(cx, Some(current.clone()));
+        let handle: gpui_kit::AnyWindowHandle = handle.into();
+        cx.update(|cx| {
+            shell.update(cx, |shell, _| {
+                shell.recent = vec![missing_text.clone(), current_text.clone()];
+            })
+        });
+        cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             window.click(("menu", 0usize), cx);
             window.render_frame(cx);
             window.click(("menu-item", 3usize), cx);
+            window.render_frame(cx);
+            window.click(("recent-item", 0usize), cx);
+            window.render_frame(cx);
         })
         .unwrap();
-        assert!(cx.update(|cx| shell.read(cx).recent_open));
-        assert_eq!(cx.update(|cx| shell.read(cx).recent.len()), 2);
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            let workspace = shell.workspace.read(cx);
+            assert!(workspace.has_session(), "the current project stays open");
+            assert_eq!(
+                workspace.last_project.as_deref(),
+                Some(current_text.as_str())
+            );
+            assert_eq!(shell.recent, vec![current_text.clone()]);
+            assert_eq!(shell.open_menu, None);
+            assert_eq!(shell.submenu, None);
+            let log = workspace.log_rows(crate::i18n::Lang::Zh);
+            assert!(
+                log.iter()
+                    .any(|(_, line)| line.contains("最近工程打开失败")),
+                "the failure is reported in the output pane: {log:?}"
+            );
+        });
+        let _ = std::fs::remove_file(current);
     }
     #[gpui_kit::test]
     fn theme_toggle_switches_the_palette(cx: &mut TestAppContext) {

@@ -22,7 +22,7 @@
 | # | 项 | egui 版 | gpui 版 | 验收方式 |
 |---|---|---|---|---|
 | B1 | 后退 / 前进（`Back`/`Forward`） | ✅ | ✅ | 测试 `history_records_jumps_and_steps_both_ways`（三次跳转→后退两次→前进一次→新跳转截断前向）+ `escape_raises_the_back_command`；`Esc` 后退，命令面板有「后退/前进」 |
-| B2 | 最近文件列表 | ✅ | ✅ | 打开工程时写入 `gpui-state.json` 的 `recent`（去重、最多 8 条）；菜单栏「最近」弹出列表，点条目走 `load_project`；测试 `recent_list_dedupes_and_caps`、`recent_menu_toggles_and_lists_entries` |
+| B2 | 最近文件列表 | ✅ | ✅ | 成功打开工程时写入 `gpui-state.json` 的 `recent`（去重、最多 8 条，启动工程也记录）；「文件 → 最近工程」在菜单项旁展开子菜单，点条目走 `load_project`，失效条目会被移除且不替换当前工程；测试 `recent_list_dedupes_and_caps`、`recent_menu_attaches_to_file_and_opens_its_project`、`project_passed_at_startup_enters_the_recent_list`、`failed_recent_project_keeps_the_current_session_and_is_removed` |
 
 ### C. 编辑与写回
 
@@ -108,7 +108,7 @@
 | A3 跳转 | 测试 `g_prefills_the_cursor_address_and_enter_raises_goto` |
 | A4 xref 类型过滤 | 测试 `xref_kind_filter_narrows_the_rows` |
 | B1 后退/前进 | 测试 `history_records_jumps_and_steps_both_ways`、`escape_raises_the_back_command` |
-| B2 最近工程 | 测试 `recent_list_dedupes_and_caps`、`recent_menu_toggles_and_lists_entries` |
+| B2 最近工程 | 测试 `recent_list_dedupes_and_caps`、`recent_menu_attaches_to_file_and_opens_its_project`、`project_passed_at_startup_enters_the_recent_list`、`failed_recent_project_keeps_the_current_session_and_is_removed` |
 | C1/C2 改名/注释 | 测试 `ctrl_c_...`/`;`/`x` 系列与 `semicolon_opens_...` |
 | C3 伪代码行尾注释 | 测试 `slash_opens_the_trailing_comment_bar_and_enter_emits_it`；截图 `spike/gpui-pseudo.png` |
 | C4 原型 | 测试 `y_requests_the_prototype_and_enter_writes_it_back` + 端到端（ignore） |
