@@ -30,7 +30,7 @@ use crate::command::{
     StructField,
 };
 use crate::flags::{CodeData, Flags, FlagsStore};
-use crate::listing::{self, ListingSymbols, SharedSymbols};
+use crate::listing::{self, ListingHints, ListingSymbols, SharedSymbols};
 use crate::segments::{self, Segment};
 use crate::snapshot::SessionSnapshot;
 use crate::view::{
@@ -55,6 +55,20 @@ pub const FUNC_FLAG_AUTO: u32 = 1;
 /// Salt for the rendered-pseudocode cache. Bump it when the emitter's output changes in a way
 /// [`Session::pseudocode_fingerprint`] cannot see (formatting, pass order, ...).
 pub const PSEUDOCODE_CACHE_SALT: u32 = 1;
+
+/// Result of IDA's `A` (MakeStrlit) on one listing address or selection.
+///
+/// Only [`Created`](Self::Created) and [`Restored`](Self::Restored) change the
+/// project. The remaining cases are refusals that leave the store untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MakeStringOutcome {
+    Created { addr: Address, len: u32 },
+    Restored { addr: Address },
+    AlreadyPresent { addr: Address },
+    NotUndefined { addr: Address },
+    OverlapsString { addr: Address },
+    NoTerminatedText { addr: Address },
+}
 
 /// One journal record as reported to callers of [`Session::undo_report`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1170,6 +1184,223 @@ impl Session {
             .map_err(command::db_err)
     }
 
+    /// IDA's `A` / "Convert to string literal" for the ASCII, NUL-terminated C
+    /// style ReCraft supports.
+    ///
+    /// Without `last_selected`, the text is the maximal run of IDA's default
+    /// [`StrlitChars`](https://docs.hex-rays.com/ida-actions/makestrlit) from
+    /// `first`, and must end in a NUL. With `last_selected`, the selected rows
+    /// are an explicit byte extent: the final selected byte may be that NUL, or
+    /// the following byte must be it.
+    ///
+    /// New items require every body and terminator byte to be [`CodeData::Undefined`]
+    /// (the state `U` leaves). An existing string at `first` is restored when
+    /// hidden, or reported as already present; any other overlap with a stored
+    /// string — including strings hidden only by a `U` override — is refused.
+    /// Successful writes and the byte classification share one undo batch.
+    pub fn make_string_item(
+        &mut self,
+        first: Address,
+        last_selected: Option<Address>,
+        hints: ListingHints<'_>,
+    ) -> Result<MakeStringOutcome> {
+        const STRING_ENC_ASCII: i64 = 1;
+        const MAX_TEXT_BYTES: usize = 4096;
+
+        // An existing item at its exact start is restored rather than scanned.
+        // This also covers a string hidden by E6's pane command without U.
+        if last_selected.is_none() {
+            if let Some((len, enc)) = self.string_meta_at(first)? {
+                let hidden = self
+                    .string_override_at(first)?
+                    .is_some_and(|edit| edit.hidden);
+                if !hidden {
+                    return Ok(MakeStringOutcome::AlreadyPresent { addr: first });
+                }
+                let item_len = u64::from(len).saturating_add(listing::string_terminator_len(enc));
+                let item =
+                    AddressRange::new(first, Address::new(first.get().saturating_add(item_len)));
+                let text = self.string_override_at(first)?.and_then(|edit| edit.text);
+                let commands = [
+                    Command::SetString {
+                        addr: first,
+                        text,
+                        hidden: false,
+                    },
+                    Command::SetCodeData {
+                        range: item,
+                        kind: CodeData::Data,
+                    },
+                ];
+                self.execute_batch(&commands)?;
+                return Ok(MakeStringOutcome::Restored { addr: first });
+            }
+            if let Some(start) = self.stored_string_covering(first)? {
+                return Ok(MakeStringOutcome::OverlapsString { addr: start });
+            }
+        }
+
+        let (text_len, target_end) = match last_selected {
+            Some(last) => {
+                if last < first {
+                    return Err(Error::invalid_argument(
+                        "string selection must be in address order",
+                    ));
+                }
+                let selected_end = self.next_listing_row(last, hints)?.ok_or_else(|| {
+                    Error::invalid_argument(format!("no listing item starts at {:#x}", last.get()))
+                })?;
+                if selected_end <= first {
+                    return Err(Error::invalid_argument(
+                        "string selection must contain at least one byte",
+                    ));
+                }
+                let selected_len = selected_end.get() - first.get();
+                if selected_len > MAX_TEXT_BYTES as u64 + 1 {
+                    return Ok(MakeStringOutcome::NoTerminatedText { addr: first });
+                }
+                let mut bytes = vec![0u8; selected_len as usize];
+                let read = self.read_at(first, &mut bytes)?;
+                bytes.truncate(read);
+                if bytes.is_empty() {
+                    return Ok(MakeStringOutcome::NoTerminatedText { addr: first });
+                }
+                let (body_len, terminator_at) = if bytes.last() == Some(&0) {
+                    (bytes.len() - 1, None)
+                } else {
+                    let mut one = [0u8; 1];
+                    let read = self.read_at(selected_end, &mut one)?;
+                    if read != 1 || one[0] != 0 {
+                        return Ok(MakeStringOutcome::NoTerminatedText { addr: first });
+                    }
+                    (bytes.len(), Some(selected_end))
+                };
+                let body = &bytes[..body_len];
+                if body.is_empty()
+                    || body_len > MAX_TEXT_BYTES
+                    || !body.iter().all(|byte| is_string_text_byte(*byte))
+                {
+                    return Ok(MakeStringOutcome::NoTerminatedText { addr: first });
+                }
+                let target_end = terminator_at
+                    .map(|addr| Address::new(addr.get().saturating_add(1)))
+                    .unwrap_or(selected_end);
+                (body_len, target_end)
+            }
+            None => {
+                if !self.flags_at(first)?.is_undefined() {
+                    return Ok(MakeStringOutcome::NotUndefined { addr: first });
+                }
+                let mut bytes = vec![0u8; MAX_TEXT_BYTES + 1];
+                let read = self.read_at(first, &mut bytes)?;
+                bytes.truncate(read);
+                let text_len = bytes
+                    .iter()
+                    .take_while(|byte| is_string_text_byte(**byte))
+                    .count();
+                if text_len == 0 || text_len > MAX_TEXT_BYTES || bytes.get(text_len) != Some(&0) {
+                    return Ok(MakeStringOutcome::NoTerminatedText { addr: first });
+                }
+                let target_end = Address::new(
+                    first
+                        .get()
+                        .saturating_add(text_len as u64)
+                        .saturating_add(1),
+                );
+                (text_len, target_end)
+            }
+        };
+
+        let target = AddressRange::new(first, target_end);
+        if let Some(start) = self.stored_string_overlapping(target)? {
+            return Ok(MakeStringOutcome::OverlapsString { addr: start });
+        }
+        let mut addr = first;
+        while addr < target_end {
+            if !self.flags_at(addr)?.is_undefined() {
+                return Ok(MakeStringOutcome::NotUndefined { addr });
+            }
+            addr = Address::new(addr.get() + 1);
+        }
+
+        let len =
+            u32::try_from(text_len).map_err(|_| Error::internal("string literal is too long"))?;
+        let commands = [
+            Command::DefineString {
+                addr: first,
+                len,
+                enc: STRING_ENC_ASCII,
+            },
+            Command::SetCodeData {
+                range: target,
+                kind: CodeData::Data,
+            },
+        ];
+        self.execute_batch(&commands)?;
+        Ok(MakeStringOutcome::Created { addr: first, len })
+    }
+
+    /// Start of the stored string (visible or hidden) covering `addr`.
+    fn stored_string_covering(&self, addr: Address) -> Result<Option<Address>> {
+        let mut stmt = self
+            .project
+            .conn()
+            .prepare("SELECT addr, len, enc FROM string ORDER BY addr")
+            .map_err(command::db_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    Address::new(row.get::<_, i64>(0)? as u64),
+                    row.get::<_, i64>(1)? as u32,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(command::db_err)?;
+        for row in rows {
+            let (start, len, enc) = row.map_err(command::db_err)?;
+            let end = Address::new(
+                start
+                    .get()
+                    .saturating_add(u64::from(len))
+                    .saturating_add(listing::string_terminator_len(enc)),
+            );
+            if start <= addr && addr < end {
+                return Ok(Some(start));
+            }
+        }
+        Ok(None)
+    }
+
+    fn stored_string_overlapping(&self, range: AddressRange) -> Result<Option<Address>> {
+        let mut stmt = self
+            .project
+            .conn()
+            .prepare("SELECT addr, len, enc FROM string ORDER BY addr")
+            .map_err(command::db_err)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    Address::new(row.get::<_, i64>(0)? as u64),
+                    row.get::<_, i64>(1)? as u32,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(command::db_err)?;
+        for row in rows {
+            let (start, len, enc) = row.map_err(command::db_err)?;
+            let end = Address::new(
+                start
+                    .get()
+                    .saturating_add(u64::from(len))
+                    .saturating_add(listing::string_terminator_len(enc)),
+            );
+            if start < range.end && end > range.start {
+                return Ok(Some(start));
+            }
+        }
+        Ok(None)
+    }
+
     /// The user's name for the stack variable at `offset` in `func`, if any.
     pub fn var_name(&self, func: Address, offset: i64) -> Result<Option<String>> {
         self.project
@@ -2159,6 +2390,12 @@ fn describe_value(value: &Option<String>) -> String {
     }
 }
 
+/// Bytes a NUL-terminated ASCII literal accepts: printable ASCII plus IDA's
+/// default `StrlitChars` controls (`\a \b \t \n \v \f \r ESC`).
+fn is_string_text_byte(byte: u8) -> bool {
+    matches!(byte, 0x20..=0x7e | 0x07..=0x0d | 0x1b)
+}
+
 impl SessionView for Session {
     fn image(&self) -> &Image {
         &self.image
@@ -2266,6 +2503,70 @@ mod tests {
         let bytes = sample_pe()?;
         let path = dir.path().join("test.rcraft");
         Some(Session::create(&path, &bytes, &mut |_, _| {}, &|| false).expect("create session"))
+    }
+
+    /// First mapped NUL-terminated ASCII run with at least `min_body` characters.
+    fn find_ascii_run(session: &Session, min_body: usize) -> Option<(Address, usize)> {
+        for segment in session.segments() {
+            let len = usize::try_from(segment.range.len().min(16 * 1024 * 1024)).ok()?;
+            let bytes = session.read_bytes(segment.range.start, len).ok()?;
+            let mut index = 0usize;
+            while index < bytes.len() {
+                if !is_string_text_byte(bytes[index]) {
+                    index += 1;
+                    continue;
+                }
+                let start = index;
+                while index < bytes.len() && is_string_text_byte(bytes[index]) {
+                    index += 1;
+                }
+                let body_len = index - start;
+                if body_len >= min_body && bytes.get(index) == Some(&0) {
+                    return Some((
+                        Address::new(segment.range.start.get() + start as u64),
+                        body_len,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn find_mapped_byte(session: &Session, needle: u8) -> Option<Address> {
+        for segment in session.segments() {
+            let len = usize::try_from(segment.range.len().min(16 * 1024 * 1024)).ok()?;
+            let bytes = session.read_bytes(segment.range.start, len).ok()?;
+            if let Some(offset) = bytes.iter().position(|byte| *byte == needle) {
+                return Some(Address::new(segment.range.start.get() + offset as u64));
+            }
+        }
+        None
+    }
+
+    fn mark_undefined(session: &mut Session, start: Address, len: u64) {
+        session
+            .execute(Command::SetCodeData {
+                range: AddressRange::new(start, Address::new(start.get() + len)),
+                kind: CodeData::Undefined,
+            })
+            .unwrap();
+    }
+
+    fn listing_strings(session: &Session) -> Vec<crate::ListingString> {
+        session
+            .strings()
+            .unwrap()
+            .into_iter()
+            .filter_map(|entry| {
+                let text = session.string_at(entry.addr).ok().flatten()?;
+                Some(crate::ListingString {
+                    addr: entry.addr,
+                    len: entry.len,
+                    enc: entry.enc,
+                    text,
+                })
+            })
+            .collect()
     }
 
     /// The loader label the entry point gets: IDA names an executable's entry `start` and a
@@ -3441,6 +3742,251 @@ mod tests {
             })
             .unwrap_err();
         assert!(format!("{error}").contains("already defined"), "{error}");
+    }
+
+    /// `A` scans allowed bytes only on undefined input and the new item plus its
+    /// byte classification undo as one step. Listing resolves the new row and name.
+    #[test]
+    fn make_string_item_scans_undefined_text_and_shares_one_undo_batch() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let Some((addr, body_len)) = find_ascii_run(&session, 4) else {
+            return;
+        };
+        let hints = ListingHints::default();
+
+        // Raw image bytes start as Unknown, not U's undefined state.
+        assert_eq!(
+            session.make_string_item(addr, None, hints).unwrap(),
+            MakeStringOutcome::NotUndefined { addr }
+        );
+        assert!(session.strings().unwrap().is_empty());
+        assert!(
+            session.undo().unwrap().is_none(),
+            "refusal adds no undo step"
+        );
+
+        let item_len = body_len as u64 + 1;
+        mark_undefined(&mut session, addr, item_len);
+        assert_eq!(
+            session.make_string_item(addr, None, hints).unwrap(),
+            MakeStringOutcome::Created {
+                addr,
+                len: body_len as u32,
+            }
+        );
+        assert_eq!(
+            session.string_meta_at(addr).unwrap(),
+            Some((body_len as u32, 1))
+        );
+        assert_eq!(
+            session.strings().unwrap()[0].kind,
+            STRING_KIND_USER,
+            "A creates a user item that re-analysis keeps"
+        );
+        for offset in 0..item_len {
+            assert_eq!(
+                session
+                    .flags_at(Address::new(addr.get() + offset))
+                    .unwrap()
+                    .kind,
+                CodeData::Data
+            );
+        }
+
+        let strings = listing_strings(&session);
+        let hints = ListingHints {
+            strings: &strings,
+            literals: &[],
+        };
+        let row = session.listing_rows(addr, 1, hints).unwrap();
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].addr, addr);
+        assert_eq!(row[0].mnemonic, "db");
+        assert_eq!(row[0].flags.kind, CodeData::Data);
+        assert!(row[0].operands.ends_with(",0"), "{:?}", row[0].operands);
+        let name = row[0].name.as_deref().expect("A generates an auto name");
+        assert!(name.starts_with('a') || name.starts_with("asc_"), "{name}");
+
+        session.undo().unwrap();
+        assert!(session.string_meta_at(addr).unwrap().is_none());
+        assert!(session.flags_at(addr).unwrap().is_undefined());
+        session.redo().unwrap();
+        assert_eq!(
+            session.string_meta_at(addr).unwrap(),
+            Some((body_len as u32, 1))
+        );
+        assert_eq!(session.flags_at(addr).unwrap().kind, CodeData::Data);
+    }
+
+    /// A multi-row selection is the explicit extent. Selecting only the body is
+    /// valid when the next byte is NUL; selecting through NUL is valid too, while
+    /// a selection that stops before NUL or swallows it into the body is refused.
+    #[test]
+    fn make_string_item_selection_needs_an_undefined_nul_boundary() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let Some((addr, body_len)) = find_ascii_run(&session, 5) else {
+            return;
+        };
+        let hints = ListingHints::default();
+        mark_undefined(&mut session, addr, body_len as u64 + 1);
+
+        let early_last = Address::new(addr.get() + 2);
+        assert_eq!(
+            session
+                .make_string_item(addr, Some(early_last), hints)
+                .unwrap(),
+            MakeStringOutcome::NoTerminatedText { addr }
+        );
+        assert!(session.string_meta_at(addr).unwrap().is_none());
+
+        let body_last = Address::new(addr.get() + body_len as u64 - 1);
+        assert_eq!(
+            session
+                .make_string_item(addr, Some(body_last), hints)
+                .unwrap(),
+            MakeStringOutcome::Created {
+                addr,
+                len: body_len as u32,
+            }
+        );
+        session.undo().unwrap();
+
+        let terminator = Address::new(addr.get() + body_len as u64);
+        assert_eq!(
+            session
+                .make_string_item(addr, Some(terminator), hints)
+                .unwrap(),
+            MakeStringOutcome::Created {
+                addr,
+                len: body_len as u32,
+            }
+        );
+        session.undo().unwrap();
+
+        // The first non-selected byte must also be Undefined: the terminator is
+        // part of the item, even when it is outside the explicit body selection.
+        session
+            .execute(Command::SetCodeData {
+                range: AddressRange::new(terminator, Address::new(terminator.get() + 1)),
+                kind: CodeData::Unknown,
+            })
+            .unwrap();
+        assert_eq!(
+            session
+                .make_string_item(addr, Some(body_last), hints)
+                .unwrap(),
+            MakeStringOutcome::NotUndefined { addr: terminator }
+        );
+
+        // Selecting past the NUL puts it inside the body, which no C string accepts.
+        let after = Address::new(terminator.get() + 1);
+        if session
+            .read_bytes(after, 1)
+            .is_ok_and(|bytes| bytes.len() == 1)
+        {
+            mark_undefined(&mut session, terminator, 1);
+            mark_undefined(&mut session, after, 1);
+            assert_eq!(
+                session.make_string_item(addr, Some(after), hints).unwrap(),
+                MakeStringOutcome::NoTerminatedText { addr }
+            );
+        }
+    }
+
+    /// Existing strings are not duplicated: visible ones are reported, hidden ones
+    /// restored with their text override; interior or hidden overlaps are refused.
+    #[test]
+    fn make_string_item_restores_hidden_strings_and_refuses_overlap() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let Some((addr, body_len)) = find_ascii_run(&session, 4) else {
+            return;
+        };
+        mark_undefined(&mut session, addr, body_len as u64 + 1);
+        let hints = ListingHints::default();
+        assert!(matches!(
+            session.make_string_item(addr, None, hints).unwrap(),
+            MakeStringOutcome::Created { .. }
+        ));
+        assert_eq!(
+            session.make_string_item(addr, None, hints).unwrap(),
+            MakeStringOutcome::AlreadyPresent { addr }
+        );
+
+        session
+            .execute(Command::SetString {
+                addr,
+                text: Some("kept override".to_owned()),
+                hidden: false,
+            })
+            .unwrap();
+        let strings = listing_strings(&session);
+        let hints = ListingHints {
+            strings: &strings,
+            literals: &[],
+        };
+        assert!(session.undefine_listing_items(addr, addr, hints).unwrap());
+        assert!(session.strings().unwrap().is_empty());
+        assert!(session.flags_at(addr).unwrap().is_undefined());
+
+        // Pointing inside a U-hidden row must not create an overlapping user item.
+        assert_eq!(
+            session
+                .make_string_item(Address::new(addr.get() + 1), None, hints)
+                .unwrap(),
+            MakeStringOutcome::OverlapsString { addr }
+        );
+        assert!(session.strings().unwrap().is_empty());
+
+        assert_eq!(
+            session.make_string_item(addr, None, hints).unwrap(),
+            MakeStringOutcome::Restored { addr }
+        );
+        assert_eq!(
+            session.string_override_at(addr).unwrap(),
+            Some(StringOverride {
+                text: Some("kept override".to_owned()),
+                hidden: false,
+            })
+        );
+        assert_eq!(session.flags_at(addr).unwrap().kind, CodeData::Data);
+
+        // Undo restores the hidden row and the Undefined bytes as one batch.
+        session.undo().unwrap();
+        assert!(session.strings().unwrap().is_empty());
+        assert!(session.flags_at(addr).unwrap().is_undefined());
+        session.redo().unwrap();
+        assert_eq!(session.strings().unwrap().len(), 1);
+        assert_eq!(session.flags_at(addr).unwrap().kind, CodeData::Data);
+    }
+
+    /// A zero or an unclosed allowed run is not a C string and changes nothing.
+    #[test]
+    fn make_string_item_refuses_non_strings_without_editing() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let Some(nul) = find_mapped_byte(&session, 0) else {
+            return;
+        };
+        mark_undefined(&mut session, nul, 1);
+        assert_eq!(
+            session
+                .make_string_item(nul, None, ListingHints::default())
+                .unwrap(),
+            MakeStringOutcome::NoTerminatedText { addr: nul }
+        );
+        assert!(session.strings().unwrap().is_empty());
+        assert!(session.string_meta_at(nul).unwrap().is_none());
     }
 
     #[test]

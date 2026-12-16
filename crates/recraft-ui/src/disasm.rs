@@ -220,8 +220,13 @@ pub enum Command {
     DefineFunction(recraft_common::Address, recraft_common::Address),
     /// Undefine the function starting at the cursor address.
     UndefineFunction(recraft_common::Address),
-    /// IDA's `A`: turn the cursor address into an ASCII string item.
-    MarkString(recraft_common::Address),
+    /// IDA's `A`: turn the cursor address, or the selected listing rows, into an
+    /// ASCII string item. `last` is `None` for the cursor row and `Some(last row
+    /// start)` when a multi-row selection supplies an explicit extent.
+    MarkString {
+        start: recraft_common::Address,
+        last: Option<recraft_common::Address>,
+    },
     /// `Ctrl+Z`: undo the last session edit.
     Undo,
     /// `Ctrl+Y`: redo the last undone edit.
@@ -693,8 +698,11 @@ impl DisasmView {
                 }
             }
             16 => {
-                if let Some(addr) = self.cursor_addr() {
-                    self.pending.push(Command::MarkString(addr));
+                if let Some((first, last)) = self.selected_bounds() {
+                    self.pending.push(Command::MarkString {
+                        start: first,
+                        last: (first != last).then_some(last),
+                    });
                 }
             }
             5 => {
@@ -1289,6 +1297,19 @@ impl Render for DisasmView {
                         "u" if bare => {
                             if let Some((first, last)) = this.selected_bounds() {
                                 this.pending.push(Command::Undefine { first, last });
+                            }
+                        }
+                        // IDA's `A` (MakeStrlit): only an unmodified `A` is the
+                        // shortcut; overlays above already claimed their keys.
+                        "a" if !command
+                            && !event.keystroke.modifiers.alt
+                            && !event.keystroke.modifiers.shift =>
+                        {
+                            if let Some((first, last)) = this.selected_bounds() {
+                                this.pending.push(Command::MarkString {
+                                    start: first,
+                                    last: (first != last).then_some(last),
+                                });
                             }
                         }
                         "z" if command => this.pending.push(Command::Undo),
@@ -2377,6 +2398,84 @@ mod tests {
             }],
             "the selected range is one command; Ctrl+U is not a listing shortcut"
         );
+    }
+
+    #[gpui_kit::test]
+    fn bare_a_marks_the_cursor_or_whole_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 3usize), cx);
+            window.press("a", cx);
+        })
+        .unwrap();
+        let cursor = Address(0x1400_0000 + 3 * 4);
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::MarkString {
+                start: cursor,
+                last: None,
+            }]
+        );
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            let shift = gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            window.click_with_modifiers(("disasm-row", 6usize), shift, cx);
+            window.press("a", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::MarkString {
+                start: cursor,
+                last: Some(Address(0x1400_0000 + 6 * 4)),
+            }]
+        );
+
+        // Only unmodified A is IDA's MakeStrlit; other chords belong to whatever
+        // binds them in the listing or the platform.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("ctrl-a", cx);
+            window.press("alt-a", cx);
+            window.press("shift-a", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert!(
+            commands.is_empty(),
+            "modified A must not raise MarkString: {commands:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_keeps_filtering_an_open_palette(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 2usize), cx);
+            view.update(cx, |view, cx| {
+                view.palette = Some(Palette {
+                    filter: String::new(),
+                    cursor: 0,
+                });
+                cx.notify();
+            });
+            window.press("a", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| view.read(cx).palette.as_ref().map(|p| p.filter.clone())),
+            Some("a".to_owned())
+        );
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert!(commands.is_empty(), "the palette owns A while it is open");
     }
 
     #[gpui_kit::test]

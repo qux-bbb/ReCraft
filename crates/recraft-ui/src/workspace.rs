@@ -1403,13 +1403,7 @@ impl Workspace {
                     );
                     self.edit(cx, recraft_core::Command::UndefineFunc { start });
                 }
-                Command::MarkString(addr) => {
-                    self.push_log(
-                        format!("标为字符串 {:016X}", addr.0),
-                        format!("Marked as string {:016X}", addr.0),
-                    );
-                    self.mark_as_string(addr, cx);
-                }
+                Command::MarkString { start, last } => self.mark_as_string(start, last, cx),
                 Command::TogglePseudo => {
                     crate::shell::keylog("workspace-toggle-pseudo");
                     self.focus_request = Some(crate::panes::Pane::Pseudo);
@@ -2062,9 +2056,15 @@ impl Workspace {
         }
     }
 
-    /// IDA's `A` / "标为字符串": create an ASCII string item at `addr`, or un-hide an
-    /// existing one. An address inside another string item is refused (no overlap).
-    pub fn mark_as_string(&mut self, addr: Address, cx: &mut Context<Self>) {
+    /// IDA's `A` / "标为字符串": create an ASCII string item at `first`, or from the
+    /// explicit multi-row selection through `last_selected`. One refusal path leaves
+    /// the project untouched; a creation or restore is one undo batch in core.
+    pub fn mark_as_string(
+        &mut self,
+        first: Address,
+        last_selected: Option<Address>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mut session) = self.session.take() else {
             self.push_log(
                 "先打开一个工程".to_owned(),
@@ -2073,85 +2073,61 @@ impl Workspace {
             cx.notify();
             return;
         };
-        enum Outcome {
-            Created,
-            InsideString(Address),
-            NoText,
-        }
-        let outcome = (|| -> recraft_common::Result<Outcome> {
-            if let Some(row) = session
-                .strings()?
-                .into_iter()
-                .find(|row| addr.0 > row.addr.0 && addr.0 < row.addr.0 + u64::from(row.len))
-            {
-                return Ok(Outcome::InsideString(row.addr));
-            }
-            let existing = session.string_meta_at(addr).ok().flatten();
-            let (text_len, enc) = match existing {
-                Some((text_len, enc)) => (text_len, enc),
-                None => match infer_ascii_string(&mut session, addr) {
-                    Some(text_len) => (text_len, recraft_analysis::STRING_ENC_ASCII),
-                    None => return Ok(Outcome::NoText),
-                },
-            };
-            let item = recraft_common::AddressRange::new(
-                addr,
-                Address::new(
-                    addr.0 + u64::from(text_len) + recraft_core::string_terminator_len(enc),
-                ),
-            );
-            let mut commands = Vec::with_capacity(2);
-            if existing.is_some() {
-                // Undo a previous Hide only; a replacement text stays.
-                if let Some(edit) = session
-                    .string_override_at(addr)
-                    .ok()
-                    .flatten()
-                    .filter(|edit| edit.hidden)
-                {
-                    commands.push(recraft_core::Command::SetString {
-                        addr,
-                        text: edit.text,
-                        hidden: false,
-                    });
-                }
-            } else {
-                commands.push(recraft_core::Command::DefineString {
-                    addr,
-                    len: text_len,
-                    enc,
-                });
-            }
-            commands.push(recraft_core::Command::SetCodeData {
-                range: item,
-                kind: recraft_core::CodeData::Data,
-            });
-            session.execute_batch(&commands)?;
-            Ok(Outcome::Created)
-        })();
+        let hints = ListingHints {
+            strings: &self.strings_hint,
+            literals: &[],
+        };
+        let result = session.make_string_item(first, last_selected, hints);
         self.session = Some(session);
-        match outcome {
-            Ok(Outcome::Created) => {
+        match result {
+            Ok(recraft_core::MakeStringOutcome::Created { addr, len }) => {
                 self.push_log(
-                    format!("已标为字符串：{:016X}", addr.0),
-                    format!("Marked as string: {:016X}", addr.0),
+                    format!("已标为字符串：{:016X}（{len} 字节）", addr.0),
+                    format!("Marked as string: {:016X} ({len} bytes)", addr.0),
                 );
                 self.refresh_after_string_change(cx);
             }
-            Ok(Outcome::InsideString(start)) => {
+            Ok(recraft_core::MakeStringOutcome::Restored { addr }) => {
                 self.push_log(
-                    format!("{:016X} 落在字符串 {:016X} 内，未创建", addr.0, start.0),
+                    format!("已恢复字符串：{:016X}", addr.0),
+                    format!("String restored: {:016X}", addr.0),
+                );
+                self.refresh_after_string_change(cx);
+            }
+            Ok(recraft_core::MakeStringOutcome::AlreadyPresent { addr }) => {
+                self.push_log(
+                    format!("已是字符串：{:016X}，未改动", addr.0),
+                    format!("Already a string: {:016X}; nothing changed", addr.0),
+                );
+                cx.notify();
+            }
+            Ok(recraft_core::MakeStringOutcome::NotUndefined { addr }) => {
+                self.push_log(
+                    format!("{:016X} 不是未定义字节，未创建；请先按 U 取消定义", addr.0),
                     format!(
-                        "{:016X} is inside string {:016X}; nothing created",
-                        addr.0, start.0
+                        "{:016X} is not undefined; nothing created. Press U first",
+                        addr.0
                     ),
                 );
                 cx.notify();
             }
-            Ok(Outcome::NoText) => {
+            Ok(recraft_core::MakeStringOutcome::OverlapsString { addr }) => {
                 self.push_log(
-                    format!("{:016X} 处没有可识别的 ASCII 字符串", addr.0),
-                    format!("No recognisable ASCII string at {:016X}", addr.0),
+                    format!("目标与已有字符串 {:016X} 重叠，未创建", addr.0),
+                    format!(
+                        "Target overlaps existing string {:016X}; nothing created",
+                        addr.0
+                    ),
+                );
+                cx.notify();
+            }
+            Ok(recraft_core::MakeStringOutcome::NoTerminatedText { addr }) => {
+                self.push_log(
+                    format!("{:016X} 起没有合法、以 NUL 收尾的 ASCII 字符串", addr.0),
+                    format!(
+                        "No valid NUL-terminated ASCII string starts at {:016X}",
+                        addr.0
+                    ),
                 );
                 cx.notify();
             }
@@ -2692,30 +2668,6 @@ fn read_strings(session: &Session) -> Vec<StringRow> {
         .collect()
 }
 
-/// Text length of the NUL-terminated printable run at `addr`, if there is one.
-/// IDA's default `StrlitChars` control characters count as text, so a CRLF-separated
-/// message stays one string.
-fn infer_ascii_string(session: &mut Session, addr: Address) -> Option<u32> {
-    const MAX_CHARS: usize = 4096;
-    let mut bytes = vec![0u8; MAX_CHARS + 1];
-    let read = session.read_at(addr, &mut bytes).ok()?;
-    bytes.truncate(read);
-    let len = bytes
-        .iter()
-        .take_while(|byte| is_string_text_byte(**byte))
-        .count();
-    if len == 0 || bytes.get(len) != Some(&0) {
-        return None;
-    }
-    u32::try_from(len).ok()
-}
-
-/// Bytes an ASCII literal accepts: printable ASCII plus IDA's `StrlitChars`
-/// (`\a \b \t \n \v \f \r ESC`).
-fn is_string_text_byte(byte: u8) -> bool {
-    matches!(byte, 0x20..=0x7e | 0x07..=0x0d | 0x1b)
-}
-
 /// IDA-style hex dump around `at`: 16 bytes per row, ASCII gutter on the right.
 fn hex_rows(session: &Session, at: Address) -> Vec<(u64, String)> {
     let mut rows = Vec::new();
@@ -3198,7 +3150,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// `A` on a hidden string un-hides the item; the ASCII probe matches the decoded row.
+    /// `A` on a hidden string un-hides the item and keeps its decoded text.
     #[gpui_kit::test]
     #[ignore = "needs .tmp/w3-notepad.rcraft next to the crate"]
     fn marking_a_hidden_string_restores_the_row(cx: &mut TestAppContext) {
@@ -3211,14 +3163,6 @@ mod tests {
             let row = &workspace.read(cx).strings_rows[0];
             (row.addr, row.text.clone())
         });
-        // The probe reads the very bytes analysis decoded into the row.
-        {
-            let mut session = Session::open(&project).expect("second connection");
-            assert_eq!(
-                infer_ascii_string(&mut session, Address(addr)),
-                Some(text.len() as u32)
-            );
-        }
         workspace.update(cx, |workspace, cx| {
             workspace.set_string_hidden(addr, true, cx)
         });
@@ -3233,7 +3177,7 @@ mod tests {
             "the row is hidden first"
         );
         workspace.update(cx, |workspace, cx| {
-            workspace.mark_as_string(Address(addr), cx)
+            workspace.mark_as_string(Address(addr), None, cx)
         });
         let row = cx.update(|cx| {
             workspace
@@ -3253,7 +3197,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let workspace = cx.update(|cx| cx.new(Workspace::empty));
         workspace.update(cx, |workspace, cx| {
-            workspace.mark_as_string(Address::new(0x1000), cx)
+            workspace.mark_as_string(Address::new(0x1000), None, cx)
         });
         let log = cx.update(|cx| workspace.read(cx).log_rows(Lang::Zh));
         assert!(

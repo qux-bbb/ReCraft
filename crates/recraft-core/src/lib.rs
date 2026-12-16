@@ -38,7 +38,7 @@ pub use plt::PltStub;
 pub use recraft_format::{Arch, Format, Image, LoadedImage, PdataEntry};
 pub use script::{COMMAND_TYPES, parse_command, resolve_address};
 pub use segments::{Perm, Segment, SegmentKind};
-pub use session::{FUNC_FLAG_AUTO, Session, UndoRecord, UndoReport};
+pub use session::{FUNC_FLAG_AUTO, MakeStringOutcome, Session, UndoRecord, UndoReport};
 pub use snapshot::SessionSnapshot;
 pub use view::{
     DisasmLine, FunctionInfo, STRING_KIND_USER, SessionView, StringEntry, StringOverride, XrefEntry,

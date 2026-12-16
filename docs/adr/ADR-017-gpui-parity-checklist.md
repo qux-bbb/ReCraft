@@ -58,7 +58,7 @@
 | E4 | 拖放打开工程 / 二进制 | ✅ | ✅ | gpui 根元素接 `ExternalPaths`：`on_drag_move` 画「松开以打开…」遮罩、`on_file_drop_exit` 撤掉、`on_drop` 把第一个路径交给 `Shell::import_source`（`.rcraft` 直接打开，其余先导入到同目录同名 `.rcraft`，已存在则直接打开，与选择器同一条分流）；测试 `dropping_a_project_opens_it_and_shows_the_hint` 模拟 `FileDropEvent::Entered/Submit`，断言遮罩出现、工程打开、落点后遮罩消失 |
 | E5 | 重新分析（选项菜单，带取消） | ✅ | ✅ | 「选项」菜单末尾一项在空闲时是「重新分析」、运行中变成「取消分析」；任务在后台线程用第二个连接跑 `analyze_with_options` + `persist` + `apply_builtin`，状态栏显示「分析中… N.Ns」并在完成时刷新函数/名称/字符串/结构体/导航条/图；运行期间 shell 请求动画帧，结果无需等下一次输入；测试 `reanalysis_refreshes_the_function_list`、`analysis_without_a_project_asks_to_open_one` |
 | E6 | 字符串编辑 / 隐藏 / 隐藏表头 | ✅ | ✅ | 行右键菜单「编辑 / 隐藏（文本覆盖后可恢复）」，编辑条预填原文、`Enter` 走 `Command::SetString` 写回、`Esc` 取消；页脚「☑ 隐藏表头」默认开启（HEADER 段是编译器元数据）；`read_strings` 合并 `string_override`（文本覆盖替换解码结果，隐藏行由 `Session::strings` 过滤）；测试 `editing_a_string_writes_it_back`、`hiding_a_string_removes_the_row_and_undo_brings_it_back`（均 `#[ignore]`，本地夹具）、`string_edit_bar_prefills_and_escape_cancels`、`strings_hide_header_toggle_filters_metadata_rows` |
-| E7 | 标为字符串（`A`） | ✅ | ✅ | 命令面板与右键菜单新增「标为字符串」，移植 egui 的 ASCII 探测（可打印 + `\a\b\t\n\v\f\r ESC`，必须以 NUL 收尾）、终止符长度与「落在已有字符串内则拒绝」；已有条目只解除 Hide，新建走 `DefineString` + `SetCodeData(Data)`；测试 `marking_a_hidden_string_restores_the_row`（`#[ignore]` 本地夹具）、`marking_a_string_without_a_project_asks_to_open_one` |
+| E7 | 标为字符串（`A` / MakeStrlit） | ✅ | ✅ | 反汇编裸 `A`、命令面板与右键菜单走同一路径：只对 `U` 后未定义字节新建 NUL 收尾的 ASCII C 串，无选区自动向后探测，多行选区以整段行给出显式范围（末尾含 NUL，或紧随其后的字节为 NUL）；命中可见串报已存在，命中隐藏串会恢复并保留文本覆盖；以代码/数据为目标或与任意已存串（含隐藏）重叠则拒绝。定义与 `Data` 分类同批，一次撤销/重做。UTF-16、Pascal/Delphi 等风格与 `Alt+A` 对话框不在 `A` 内；测试 `make_string_item_*`、`bare_a_marks_the_cursor_or_whole_selection`、`a_keeps_filtering_an_open_palette`、`marking_a_hidden_string_restores_the_row`（`#[ignore]` 本地夹具）、`marking_a_string_without_a_project_asks_to_open_one` |
 
 ### F. AI 与 MCP
 
@@ -333,3 +333,28 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
   `status_bar_indicator_menu_is_disabled_without_a_project`、
   `status_bar_indicator_starts_reanalysis`；`cargo test -p recraft-ui` 118 passed / 11 ignored，
   `cargo build -p recraft-ui -p recraft-cli`、`cargo clippy -p recraft-ui --all-targets -- -D warnings` 通过。
+
+## 2026-12-16 补充（十一）：`A` 的 IDA MakeStrlit 语义
+
+- 调研 IDA 的 [MakeStrlit](https://docs.hex-rays.com/ida-actions/makestrlit) 后确认：`A` 不是“把任意
+  字节改成字符串”的显示切换，而是把**当前未探索/未定义字节**建成当前字符串风格的项；代码、
+  已定义数据或已有字符串要先 `U`。默认风格为 NUL 收尾的 ASCII，允许字符来自 `StrlitChars`；
+  有锚点/选区时选区决定范围，完成后锚点抬起；命令同时生成自动名称。Unicode 是另一种字符串
+  风格（`Alt+A` 对话框或单独的 Unicode 热键），不是 `A` 的自动识别分支；Pascal/Delphi 与
+  `Array` 改长度也不属于 `A`。
+- 反汇编列表现在真正绑定裸 `A`（无 `Ctrl/Alt/Shift`）：存在命令面板、输入条或交叉引用窗口时
+  键归当前层；无覆盖层时单行发 `MarkString { start: 光标/选区首行, last: 多行选区末行 | None }`。
+  命令面板索引 16 与右键“标为字符串”仍复用同一命令，只发单行范围。
+- `Session::make_string_item` 收拢之前散在 UI 的探测、重叠与批次逻辑，返回
+  `MakeStringOutcome`（创建、恢复、已存在、非未定义、重叠、无合法 NUL 结尾）。新串的正文与
+  终止符必须全是 `CodeData::Undefined`；选区结尾含 NUL，或 NUL 紧跟选区正文。全量检索 `string`
+  表（不经过隐藏过滤）防止与可见或 `U` 隐藏的旧串重叠。成功时 `DefineString`/`SetString` 与
+  `SetCodeData(Data)` 同批，失败不改库也不留空撤销项；无多行选区时仍自动探测到 NUL。
+- 边界：ReCraft 的字符串模型只有 NUL 收尾的 ASCII/UTF-16LE C 串，因此选区没有可用 NUL
+  就拒绝，不伪造终止字节；Hex 窗格目前只是被动文本视图，不在本次 `A` 的作用范围内。
+- 验收：core 的 `make_string_item_scans_undefined_text_and_shares_one_undo_batch`、
+  `make_string_item_selection_needs_an_undefined_nul_boundary`、
+  `make_string_item_restores_hidden_strings_and_refuses_overlap`、
+  `make_string_item_refuses_non_strings_without_editing`；UI 的
+  `bare_a_marks_the_cursor_or_whole_selection`、`a_keeps_filtering_an_open_palette` 及原隐藏恢复/
+  无工程测试。
