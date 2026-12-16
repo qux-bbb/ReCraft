@@ -107,7 +107,13 @@ impl Pane {
 pub struct PaneView {
     kind: Pane,
     workspace: Entity<Workspace>,
+    /// The list's ordinary keyboard owner. Opening or clicking a list hands the
+    /// keyboard here, not to the search field, so typing never starts a filter
+    /// until the user asks for search explicitly.
     focus: FocusHandle,
+    /// The quick-search field's own keyboard handle (IDA's Ctrl+F filter line).
+    /// Separate from `focus` so selecting a pane can no longer activate search.
+    search_focus: FocusHandle,
     /// Shared language cell: the dock label follows a language switch live.
     lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
@@ -130,6 +136,7 @@ impl PaneView {
             kind,
             workspace,
             focus: cx.focus_handle(),
+            search_focus: cx.focus_handle(),
             lang_cell,
         }
     }
@@ -151,6 +158,12 @@ impl PaneView {
             Pane::Pseudo => pseudo.update(cx, |view, cx| view.focus_view(window, cx)),
             _ => window.focus(&self.focus, cx),
         }
+    }
+
+    /// Hand the keyboard to this pane's quick-search field. Only an explicit
+    /// search invocation (Ctrl+F, a click in the box, or 搜索 menu) calls this.
+    pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.search_focus, cx);
     }
 }
 
@@ -179,11 +192,12 @@ impl Focusable for PaneView {
 }
 
 impl PaneView {
-    /// A list pane with its substring filter bar (ADR-017 A1).
+    /// A list pane with its IDA-style quick-search box (ADR-017 A1).
     ///
-    /// The bar captures keys through plain closures over the workspace handle, so
-    /// it does not need `&mut Context<PaneView>` while the render arm still holds
-    /// a read guard on the workspace.
+    /// The idle box only advertises Ctrl+F; the list owns the keyboard until
+    /// Ctrl+F or a click activates the search field. Key handlers use plain
+    /// closures over the workspace and focus handles, so they do not need
+    /// `&mut Context<PaneView>` while render still holds a workspace read guard.
     // The pane kind, its element ids, the empty-state text and the snapshot are all
     // per-list values; bundling them into a struct would only move the call sites around.
     #[allow(clippy::too_many_arguments)]
@@ -197,14 +211,15 @@ impl PaneView {
         cursor: usize,
         lang: crate::i18n::Lang,
         filter: String,
+        search_active: bool,
     ) -> AnyElement {
-        div()
+        let content = div()
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(self.filter_bar(key, id, rows.len(), total, &filter))
+            .child(self.filter_bar(key, id, rows.len(), total, &filter, search_active))
             .child(div().flex_1().min_h_0().child(list_pane(
                 id,
                 empty,
@@ -214,11 +229,64 @@ impl PaneView {
                 lang,
                 self.workspace.clone(),
             )))
+            .into_any_element();
+        self.searchable(key, content)
+    }
+
+    /// Wrap a searchable list in IDA's list-viewer key semantics. The list has
+    /// its own focus handle; `Ctrl+F` moves focus to the quick-search field,
+    /// while clicking the list moves it back. Typing in the list itself does
+    /// nothing until the search box has actually been activated.
+    fn searchable(&self, key: &'static str, content: AnyElement) -> AnyElement {
+        let ws = self.workspace.clone();
+        let content_focus = self.focus.clone();
+        let search_focus = self.search_focus.clone();
+        div()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .on_mouse_down(MouseButton::Left, {
+                let focus = content_focus.clone();
+                move |_event, window, cx| window.focus(&focus, cx)
+            })
+            .on_key_down(
+                move |event: &gpui_kit::KeyDownEvent, window, cx: &mut gpui_kit::App| {
+                    // Search-box and string-edit keystrokes are handled by their
+                    // own controls; this shortcut belongs to the ordinary list.
+                    if !content_focus.is_focused(window) {
+                        return;
+                    }
+                    let command =
+                        event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                    let alt = event.keystroke.modifiers.alt;
+                    if command && !alt && event.keystroke.key == "f" {
+                        window.focus(&search_focus, cx);
+                        ws.update(cx, |_, cx| cx.notify());
+                        cx.stop_propagation();
+                    } else if !command
+                        && !alt
+                        && event.keystroke.key == "escape"
+                        && !ws.read(cx).filter_of(key).is_empty()
+                    {
+                        ws.update(cx, |workspace, cx| {
+                            workspace.set_filter(key, String::new());
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                    }
+                },
+            )
+            .child(content)
             .into_any_element()
     }
 
-    /// The substring filter bar a list pane carries: focus ring, typed text and
-    /// the `M / N` count.
+    /// The quick-search strip a list pane carries. When idle it is only a compact
+    /// clickable search box (IDA's filter line stays out of the keyboard's way);
+    /// after Ctrl+F or a click it becomes the focused live filter with the
+    /// `M / N` count and the Esc hint.
     fn filter_bar(
         &self,
         key: &'static str,
@@ -226,11 +294,30 @@ impl PaneView {
         shown: usize,
         total: usize,
         filter: &str,
+        active: bool,
     ) -> AnyElement {
         let ws = self.workspace.clone();
-        let focus = self.focus.clone();
+        let focus = self.search_focus.clone();
+        let content_focus = self.focus.clone();
         let lang = lang_of(&self.lang_cell);
-        div()
+        let has_filter = !filter.is_empty();
+        let shown_text = if has_filter {
+            if active {
+                format!("{filter}|")
+            } else {
+                filter.to_owned()
+            }
+        } else if active {
+            crate::i18n::pick(lang, "输入要搜索的内容…", "Type to search…").to_owned()
+        } else {
+            crate::i18n::pick(
+                lang,
+                "点击或按 Ctrl+F 激活搜索",
+                "Click or press Ctrl+F to search",
+            )
+            .to_owned()
+        };
+        let bar = div()
             .id(gpui_kit::ElementId::Name(
                 format!("list-filter-{id}").into(),
             ))
@@ -250,15 +337,50 @@ impl PaneView {
             .cursor_text()
             .on_mouse_down(gpui_kit::MouseButton::Left, {
                 let focus = focus.clone();
-                move |_event, window, cx| window.focus(&focus, cx)
+                let ws = ws.clone();
+                move |_event, window, cx| {
+                    window.focus(&focus, cx);
+                    // Keep the list root's mouse handler from taking the
+                    // keyboard straight back out of the search box.
+                    cx.stop_propagation();
+                    ws.update(cx, |_, cx| cx.notify());
+                }
             })
             .on_key_down(
-                move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut gpui_kit::App| {
-                    let mut text = ws.read(cx).filter_of(key).to_owned();
+                move |event: &gpui_kit::KeyDownEvent,
+                      window: &mut gpui_kit::Window,
+                      cx: &mut gpui_kit::App| {
+                    let command =
+                        event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                    let alt = event.keystroke.modifiers.alt;
+                    // Ctrl+F inside an already-active search is a no-op. Let
+                    // other chords through untouched rather than inserting the
+                    // chord's letter into the filter.
+                    if command {
+                        if !alt && event.keystroke.key == "f" {
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+                    if alt {
+                        return;
+                    }
                     match event.keystroke.key.as_str() {
-                        "escape" => text.clear(),
+                        "escape" => {
+                            ws.update(cx, |workspace, cx| {
+                                workspace.set_filter(key, String::new());
+                                cx.notify();
+                            });
+                            window.focus(&content_focus, cx);
+                            cx.stop_propagation();
+                        }
                         "backspace" => {
+                            let mut text = ws.read(cx).filter_of(key).to_owned();
                             text.pop();
+                            ws.update(cx, |workspace, cx| {
+                                workspace.set_filter(key, text);
+                                cx.notify();
+                            });
                         }
                         _ => {
                             let typed = event
@@ -267,36 +389,71 @@ impl PaneView {
                                 .clone()
                                 .unwrap_or_else(|| event.keystroke.key.clone());
                             if typed.chars().count() == 1 {
+                                let mut text = ws.read(cx).filter_of(key).to_owned();
                                 text.push_str(&typed);
+                                ws.update(cx, |workspace, cx| {
+                                    workspace.set_filter(key, text);
+                                    cx.notify();
+                                });
                             }
                         }
                     }
-                    ws.update(cx, |workspace, cx| {
-                        workspace.set_filter(key, text);
-                        cx.notify();
-                    });
                 },
             )
-            .child(div().child(crate::i18n::pick(lang, "过滤", "Filter")))
+            .child(
+                div()
+                    .flex_none()
+                    .when(active, |label| {
+                        label.text_color(rgb(crate::theme::accent()))
+                    })
+                    .child(crate::i18n::pick(lang, "搜索", "Search")),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
+                    .h(px(18.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded_sm()
+                    .bg(rgb(crate::theme::surface_2()))
+                    .border_1()
+                    .border_color(rgb(if active {
+                        crate::theme::accent()
+                    } else {
+                        crate::theme::border()
+                    }))
                     .whitespace_nowrap()
-                    .text_color(rgb(crate::theme::text()))
-                    .child(filter.to_owned()),
+                    .overflow_hidden()
+                    .text_color(rgb(if has_filter {
+                        crate::theme::text()
+                    } else {
+                        crate::theme::muted()
+                    }))
+                    .child(shown_text),
             )
-            .child(
-                div()
-                    .text_size(px(10.5))
-                    .child(show_count(lang, shown, total)),
-            )
-            .child(div().text_size(px(10.5)).child(crate::i18n::pick(
-                lang,
-                "Esc 清空",
-                "Esc clears",
-            )))
-            .into_any_element()
+            .when(active || has_filter, |bar| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5))
+                        .child(show_count(lang, shown, total)),
+                )
+            })
+            .when(active, |bar| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.5))
+                        .child(crate::i18n::pick(
+                            lang,
+                            "Esc 清空并收起",
+                            "Esc clears and closes",
+                        )),
+                )
+            });
+        bar.into_any_element()
     }
 
     /// Inline editor for one string: `Enter` writes it back, `Esc` closes it.
@@ -322,7 +479,12 @@ impl PaneView {
             .cursor_text()
             .on_mouse_down(MouseButton::Left, {
                 let focus = focus.clone();
-                move |_event, window, cx| window.focus(&focus, cx)
+                move |_event, window, cx| {
+                    window.focus(&focus, cx);
+                    // The edit line is its own text field inside the searchable
+                    // Strings pane; do not let the list root steal its focus.
+                    cx.stop_propagation();
+                }
             })
             .on_key_down(
                 move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut App| {
@@ -394,18 +556,20 @@ impl PaneView {
             .into_any_element()
     }
 
-    /// IDA's Strings window (egui's `strings_list`): filter bar, a column header,
+    /// IDA's Strings window (egui's `strings_list`): quick-search box, a column header,
     /// the rows, and the minimum-length controls with `行 N / 总数`.
     ///
     /// A click selects the row and syncs the disassembly cursor (egui's
     /// `SyncDisasm`); a double click also raises the listing tab, which is how
     /// IDA's Strings window opens a string.
+    #[allow(clippy::too_many_arguments)]
     fn strings_pane(
         &self,
         rows: Arc<Vec<StringRow>>,
         selected: Option<u64>,
         min_len: usize,
         filter: String,
+        search_active: bool,
         hide_header: bool,
         edit: Option<(StringEditDraft, FocusHandle)>,
     ) -> AnyElement {
@@ -433,30 +597,34 @@ impl PaneView {
             visible.len(),
             rows.len(),
             &filter,
+            search_active,
         );
         let edit_bar = edit_draft
             .as_ref()
             .map(|draft| self.string_edit_bar(draft, edit_focus.clone()));
         if rows.is_empty() {
-            return div()
-                .size_full()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(bar)
-                .children(edit_bar)
-                .child(
-                    div()
-                        .p_4()
-                        .text_size(px(12.5))
-                        .text_color(rgb(crate::theme::muted()))
-                        .child(crate::i18n::pick(
-                            lang,
-                            "字符串：空（未打开工程或没有条目）",
-                            "Strings: empty (no project or no entries)",
-                        )),
-                )
-                .into_any_element();
+            return self.searchable(
+                "pane_strings",
+                div()
+                    .size_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(bar)
+                    .children(edit_bar)
+                    .child(
+                        div()
+                            .p_4()
+                            .text_size(px(12.5))
+                            .text_color(rgb(crate::theme::muted()))
+                            .child(crate::i18n::pick(
+                                lang,
+                                "字符串：空（未打开工程或没有条目）",
+                                "Strings: empty (no project or no entries)",
+                            )),
+                    )
+                    .into_any_element(),
+            );
         }
 
         let header = div()
@@ -770,24 +938,28 @@ impl PaneView {
                     }),
             );
 
-        div()
-            .size_full()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(bar)
-            .children(edit_bar)
-            .child(header)
-            .child(div().flex_1().min_h_0().child(body))
-            .child(footer)
-            .into_any_element()
+        self.searchable(
+            "pane_strings",
+            div()
+                .size_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(bar)
+                .children(edit_bar)
+                .child(header)
+                .child(div().flex_1().min_h_0().child(body))
+                .child(footer)
+                .into_any_element(),
+        )
     }
 }
 
 impl Render for PaneView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let workspace = self.workspace.read(cx);
         let lang = workspace.lang;
+        let search_active = self.search_focus.is_focused(window);
         match self.kind {
             Pane::View if !workspace.has_session() => {
                 welcome(&self.workspace, &workspace.recent, workspace.lang).into_any_element()
@@ -833,6 +1005,7 @@ impl Render for PaneView {
                 workspace.function_cursor,
                 workspace.lang,
                 workspace.filter_of("pane_functions").to_owned(),
+                search_active,
             ),
             Pane::Xrefs => self.filtered_list(
                 "pane_xrefs",
@@ -843,6 +1016,7 @@ impl Render for PaneView {
                 workspace.function_cursor,
                 workspace.lang,
                 workspace.filter_of("pane_xrefs").to_owned(),
+                search_active,
             ),
             Pane::Names => self.filtered_list(
                 "pane_names",
@@ -853,12 +1027,14 @@ impl Render for PaneView {
                 workspace.function_cursor,
                 workspace.lang,
                 workspace.filter_of("pane_names").to_owned(),
+                search_active,
             ),
             Pane::Strings => self.strings_pane(
                 workspace.strings_rows.clone(),
                 workspace.strings_selected,
                 workspace.strings_min_len,
                 workspace.filter_of("pane_strings").to_owned(),
+                search_active,
                 workspace.strings_hide_header,
                 workspace
                     .string_edit
@@ -926,6 +1102,7 @@ impl Render for PaneView {
                 workspace.function_cursor,
                 workspace.lang,
                 workspace.filter_of("pane_imports").to_owned(),
+                search_active,
             ),
             Pane::Exports => self.filtered_list(
                 "pane_exports",
@@ -936,6 +1113,7 @@ impl Render for PaneView {
                 workspace.function_cursor,
                 workspace.lang,
                 workspace.filter_of("pane_exports").to_owned(),
+                search_active,
             ),
             Pane::Output => text_pane(
                 "pane-output-lines",
@@ -953,6 +1131,7 @@ impl Render for PaneView {
                 workspace.function_cursor,
                 workspace.lang,
                 workspace.filter_of("pane_segments").to_owned(),
+                search_active,
             ),
             Pane::Pseudo => workspace.pseudo_view.clone().into_any_element(),
             Pane::Hex => text_pane(
@@ -2835,6 +3014,141 @@ mod tests {
             window.downcast::<gpui_kit::base::Root>().expect("Root")
         });
         (handle, view)
+    }
+
+    /// IDA's list-viewer quick filter is not a permanently active filter box:
+    /// selecting the list leaves search idle, Ctrl+F or clicking the search box
+    /// activates typing, and Esc clears the filter and hands the keyboard back.
+    #[gpui_kit::test]
+    fn list_search_waits_for_ctrl_f_or_click_and_esc_closes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.names = Arc::new(vec![
+                    (0x1000, "main".to_owned()),
+                    (0x2000, "printf".to_owned()),
+                    (0x3000, "print_hex".to_owned()),
+                ]);
+            });
+        });
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Names);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("list-filter-list-names").focused(),
+                Some(false),
+                "the search box starts inactive"
+            );
+            // Selecting the pane, the way F3 or the View menu does, focuses the
+            // list itself. Typing there must not silently start filtering.
+            pane.update(cx, |pane, cx| pane.focus_content(window, cx));
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("list-filter-list-names").focused(),
+                Some(false),
+                "selecting a pane must not activate its search box"
+            );
+            window.input("printf", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_names"), "");
+            assert_eq!(workspace.read(cx).rows_for("pane_names").len(), 3);
+
+            // Ctrl+F opens quick search and moves the keyboard into the box.
+            window.press("ctrl-f", cx);
+            assert_eq!(
+                window.find("list-filter-list-names").focused(),
+                Some(true),
+                "Ctrl+F activates the search box"
+            );
+            window.input("print", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_names"), "print");
+            assert_eq!(workspace.read(cx).rows_for("pane_names").len(), 2);
+
+            // Clicking a result row returns focus to the list. The filter stays
+            // applied, but further typing in the list is not search input.
+            window.click(("list-row", 0usize), cx);
+            assert_eq!(
+                window.find("list-filter-list-names").focused(),
+                Some(false),
+                "clicking the list leaves the search box"
+            );
+            window.input("zzz", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_names"), "print");
+
+            // Esc on the list clears an already-applied quick filter.
+            window.press("escape", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_names"), "");
+            assert_eq!(workspace.read(cx).rows_for("pane_names").len(), 3);
+
+            // Clicking the idle search box is the mouse activation path.
+            window.click("list-filter-list-names", cx);
+            assert_eq!(
+                window.find("list-filter-list-names").focused(),
+                Some(true),
+                "clicking the search box activates it"
+            );
+            window.input("main", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_names"), "main");
+            assert_eq!(workspace.read(cx).rows_for("pane_names").len(), 1);
+
+            // Esc clears and closes the active quick search.
+            window.press("escape", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_names"), "");
+            assert_eq!(workspace.read(cx).rows_for("pane_names").len(), 3);
+            assert_eq!(
+                window.find("list-filter-list-names").focused(),
+                Some(false),
+                "Esc returns the keyboard to the list"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn strings_search_uses_the_same_explicit_activation(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.strings_rows = sample_strings();
+                workspace.strings_hide_header = false;
+            });
+        });
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Strings);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            pane.update(cx, |pane, cx| pane.focus_content(window, cx));
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("list-filter-list-strings").focused(),
+                Some(false)
+            );
+            window.input("hello", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_strings"), "");
+            assert!(window.try_find(("string-row", 1usize)).is_some());
+
+            window.press("ctrl-f", cx);
+            assert_eq!(
+                window.find("list-filter-list-strings").focused(),
+                Some(true)
+            );
+            window.input("hello", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_strings"), "hello");
+            assert!(window.try_find(("string-row", 0usize)).is_some());
+            assert!(
+                window.try_find(("string-row", 1usize)).is_none(),
+                "an activated search hides the HEADER literal"
+            );
+
+            window.press("escape", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_strings"), "");
+            assert!(window.try_find(("string-row", 1usize)).is_some());
+            assert_eq!(
+                window.find("list-filter-list-strings").focused(),
+                Some(false)
+            );
+        })
+        .unwrap();
     }
 
     /// While auto-analysis runs on a fresh import there are no functions yet;

@@ -438,6 +438,7 @@ impl Shell {
                     cx.notify();
                 });
                 self.focus_pane(kind, window, cx);
+                self.focus_pane_search(kind, window, cx);
             }
             MenuAction::McpWindow => self.open_mcp_window(window, cx),
             MenuAction::McpStart => self
@@ -595,6 +596,26 @@ impl Shell {
         entity.update(cx, |pane, cx| pane.focus_content(window, cx));
         window.refresh();
         self.last_focused = Some(kind);
+        cx.notify();
+    }
+
+    /// Finish an explicit Search-menu choice by activating that list's search
+    /// box. Selecting a pane or pressing its shortcut only focuses its content;
+    /// the search field is otherwise reached solely with Ctrl+F or a click.
+    fn focus_pane_search(&mut self, kind: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entity) = self
+            .panes
+            .iter()
+            .find(|(other, _)| *other == kind)
+            .map(|(_, entity)| entity.clone())
+        else {
+            return;
+        };
+        entity.update(cx, |pane, cx| {
+            pane.focus_search(window, cx);
+            cx.notify();
+        });
+        window.refresh();
         cx.notify();
     }
 
@@ -2637,6 +2658,34 @@ mod tests {
         });
         assert_eq!(open, None, "the menu closes after a pick");
         assert!(focused.is_some(), "a pane should be focused");
+    }
+
+    #[gpui_kit::test]
+    fn search_menu_explicitly_activates_the_lists_search_box(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |shell, cx| {
+                shell.focus_pane(Pane::Strings, window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("list-filter-list-strings").focused(),
+                Some(false),
+                "merely selecting a tab keeps search inactive"
+            );
+            shell.update(cx, |shell, cx| {
+                shell.run_menu_action(MenuAction::Filter(Pane::Strings), window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("list-filter-list-strings").focused(),
+                Some(true),
+                "choosing 搜索 → 搜索字符串 explicitly activates its search box"
+            );
+        })
+        .unwrap();
     }
 
     #[test]

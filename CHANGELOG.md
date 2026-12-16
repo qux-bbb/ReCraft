@@ -55,6 +55,14 @@
 
 ### 变更
 
+- **列表搜索改为 IDA 式按需激活。** Functions / Strings / Names / Imports / Exports / Segments / Xrefs
+  顶部现在是未激活的轻量搜索框（提示「点击或按 Ctrl+F 激活搜索」），选中窗格、按窗格快捷键或直接在列表里
+  打字都不会再自动进入实时过滤。只有 **Ctrl+F** 或**鼠标点击搜索框**才把键盘交给搜索字段并显示计数与
+  `Esc 清空并收起` 提示；此时输入才按子串实时过滤，`Esc` 清空过滤并退回列表，点击列表行也会退出搜索
+  （保留已有过滤，之后在列表里打字不会改搜索词，再按 `Esc` 可清掉它）。`搜索 → 搜索函数/字符串/名称`
+  仍会显式激活对应列表的搜索框。测试 `list_search_waits_for_ctrl_f_or_click_and_esc_closes`、
+  `strings_search_uses_the_same_explicit_activation`、`search_menu_explicitly_activates_the_lists_search_box`。
+
 - **界面只剩 gpui-kit 一条线，egui 版退役（ADR-019）。** `crates/recraft-ui` 现在是 gpui 应用
   （原 `crates/recraft-ui-gpui`），产物从
   `crates\recraft-ui-gpui\target\debug\recraft-gpui.exe` 换成 `target\debug\recraft.exe`；
