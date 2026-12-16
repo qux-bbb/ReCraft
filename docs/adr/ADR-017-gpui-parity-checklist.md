@@ -34,7 +34,7 @@
 | C4 | 函数原型编辑 | ✅ | ✅ | `Y` 打开原型条（工作区从会话取当前原型预填）；测试 `y_requests_the_prototype_and_enter_writes_it_back` + 端到端 `prototype_round_trips_on_a_real_project` |
 | C5 | 栈变量改名（`var_XX`） | ✅ | ✅ | 伪代码行内 `V`：解析 `var_XX`（十六进制）→ 预填 → `VarName(addr, offset, name)` → 工作区解析所属函数后执行 `RenameVar`；测试 `var_tokens_parse_as_hex_offsets`、`v_opens_the_stack_variable_bar_and_enter_emits_it` |
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
-| C7 | 数据定义（ApplyData/DataOp） | ✅ | ✅ 缺「标为字符串」 | 命令面板：标为代码 / 标为数据 / 未定义（`SetCodeData`）、定义为函数 / 取消函数（`DefineFunc` / `UndefineFunc`）；函数终点用启发式（下一个带标签的行，兜底最后一行 +0x10）。测试 `palette_marks_the_cursor_as_code_or_data`、`palette_defines_and_undefines_functions`。仍缺 egui 的「标为字符串」（依赖字符串项与端点测量） |
+| C7 | 数据定义（ApplyData/DataOp） | ✅ | ✅ | 列表内裸 `U` 是 IDA 的 Undefine：按 listing 边界覆盖当前/选区完整项，字符串同时从 Strings 隐藏，函数记录保留；`Session::undefine_listing_items` 把字节命令与隐藏命令放进一个可一次撤销、完整重做的批次。命令面板与右键的「取消定义」走同一路径，独立的取消函数不再占用 `U`；`A` 标为字符串见 E7。测试 `bare_u_undefines_the_cursor_or_whole_selection`、`u_keeps_filtering_an_open_palette`、`u_undefines_whole_items_keeps_functions_and_is_one_undo`、`u_hides_strings_and_undo_restores_the_item_and_override` |
 | C8 | 结构体视图与新建 | ✅ | ✅ | 只读渲染 + 「新建结构体」表单（五槽位、添加字段、Enter 保存）；测试 `struct_rows_flatten_structs_and_fields`、`struct_draft_validates_and_builds_fields`；截图 `spike/gpui-structform.png` |
 | C9 | 反编译视图内查交叉引用（`X` / `Ctrl+J` / 双击字符串） | ✅ | ✅ | 光标行的字符串字面量经反编译器的 `literals` 表换成数据地址后查 `xrefs to …`；`Ctrl+J` 查该行自己的引用，双击跟到字符串数据；测试 `x_on_a_string_literal_raises_xrefs_to_its_data`、`ctrl_j_raises_xrefs_from_the_row`、`double_clicking_a_string_follows_its_data`；截图 `spike/gpui-pseudo-xref.png` |
 

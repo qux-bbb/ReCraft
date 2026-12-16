@@ -364,8 +364,8 @@ enum Commands {
         kind: CommentSlot,
     },
     /// Mark a range as code, data, undefined or unknown (no user decision). Sets the
-    /// classification only; the GUI's `C`/`D`/`U` also replace the item itself (a stored
-    /// string, or the function at an undefined entry) and `A` creates or restores a string.
+    /// classification only; the GUI's `U` also covers the whole selected listing items and
+    /// hides strings (never function records), while `A` creates or restores a string.
     Mark {
         project: PathBuf,
         #[arg(long)]

@@ -16,10 +16,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use recraft_common::{Address, Result};
+use recraft_common::{Address, AddressRange, Error, Result};
 use recraft_decode::{FlowKind, Formatter, Insn, Symbols};
 
-use crate::flags::{CodeData, Flags};
+use crate::command::Command;
+use crate::flags::{CodeData, Flags, PAGE_BYTES};
 use crate::segments::SegmentKind;
 use crate::session::Session;
 use crate::view::{DisasmLine, FunctionInfo, StringOverride, XrefEntry};
@@ -616,6 +617,82 @@ impl Session {
         hints: ListingHints<'_>,
     ) -> Result<Option<Address>> {
         Ok(self.next_row_start(addr, hints))
+    }
+
+    /// IDA's `U`: replace the listing items starting at `first` through `last` with
+    /// undefined bytes.
+    ///
+    /// `last` is the start of the final selected row; its real end comes from the
+    /// listing walk, so an instruction or a string is removed in full (a string's
+    /// terminator included). Stored strings that intersect the range leave the Strings
+    /// window through a Hide override, preserving their definition and user text for
+    /// `A` and for undo. The flags and every Hide are one command batch, so one undo
+    /// restores both. Functions, names and comments are separate user data and stay.
+    ///
+    /// Returns `false` when the whole range is already undefined and no string needs
+    /// hiding, so pressing `U` twice does not add an empty undo step.
+    pub fn undefine_listing_items(
+        &mut self,
+        first: Address,
+        last: Address,
+        hints: ListingHints<'_>,
+    ) -> Result<bool> {
+        if last < first {
+            return Err(Error::invalid_argument(
+                "undefine range must be in address order",
+            ));
+        }
+        let end = self.next_listing_row(last, hints)?.ok_or_else(|| {
+            Error::invalid_argument(format!("no listing item starts at {:#x}", last.get()))
+        })?;
+        if end <= first {
+            return Err(Error::invalid_argument(
+                "undefine range must contain at least one byte",
+            ));
+        }
+        let range = AddressRange::new(first, end);
+
+        let mut commands = Vec::new();
+        for row in self.strings()? {
+            let row_end = Address::new(
+                row.addr
+                    .get()
+                    .saturating_add(u64::from(row.len))
+                    .saturating_add(string_terminator_len(row.enc)),
+            );
+            if row.addr < end && row_end > first {
+                let text = self
+                    .string_override_at(row.addr)?
+                    .and_then(|edit| edit.text);
+                commands.push(Command::SetString {
+                    addr: row.addr,
+                    text,
+                    hidden: true,
+                });
+            }
+        }
+
+        // `SetCodeData`'s inverse snapshots the old flags and is limited to one flags
+        // page. Split a larger selection so a long anchor selection is still one undo.
+        let already_undefined = self
+            .snapshot_flags(range)?
+            .iter()
+            .all(|flags| flags.is_undefined());
+        if !(already_undefined && commands.is_empty()) {
+            let mut start = first;
+            while start < end {
+                let chunk_end = Address::new(start.get().saturating_add(PAGE_BYTES).min(end.get()));
+                commands.push(Command::SetCodeData {
+                    range: AddressRange::new(start, chunk_end),
+                    kind: CodeData::Undefined,
+                });
+                start = chunk_end;
+            }
+            self.execute_batch(&commands)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Step the listing by `rows` rows of its address walk, returning the new anchor.

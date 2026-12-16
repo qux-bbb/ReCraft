@@ -1415,6 +1415,9 @@ impl Workspace {
                     self.focus_request = Some(crate::panes::Pane::Pseudo);
                     cx.notify();
                 }
+                Command::Undefine { first, last } => {
+                    self.undefine_items(first, last, cx);
+                }
                 Command::SetKind(addr, kind) => {
                     self.push_log(
                         format!("标记 {:016X}", addr.0),
@@ -2018,6 +2021,45 @@ impl Workspace {
         self.analysis_cache.clear();
         self.refresh_after_edit(cx);
         cx.notify();
+    }
+
+    /// IDA's `U`: let the core turn the selected listing items into undefined bytes and
+    /// hide any strings they contain in one undo batch, then refresh every view that
+    /// reads strings or the listing.
+    fn undefine_items(&mut self, first: Address, last: Address, cx: &mut Context<Self>) {
+        let Some(mut session) = self.session.take() else {
+            self.push_log(
+                "先打开一个工程".to_owned(),
+                "Open a project first".to_owned(),
+            );
+            cx.notify();
+            return;
+        };
+        let result = {
+            let hints = ListingHints {
+                strings: &self.strings_hint,
+                literals: &[],
+            };
+            session.undefine_listing_items(first, last, hints)
+        };
+        self.session = Some(session);
+        match result {
+            Ok(true) => {
+                self.push_log(
+                    format!("取消定义 {:016X}..{:016X}", first.0, last.0),
+                    format!("Undefined {:016X}..{:016X}", first.0, last.0),
+                );
+                self.refresh_after_string_change(cx);
+            }
+            Ok(false) => cx.notify(),
+            Err(error) => {
+                self.push_log(
+                    format!("取消定义失败：{error}"),
+                    format!("Undefine failed: {error}"),
+                );
+                cx.notify();
+            }
+        }
     }
 
     /// IDA's `A` / "标为字符串": create an ASCII string item at `addr`, or un-hide an

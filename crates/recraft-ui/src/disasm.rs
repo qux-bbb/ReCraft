@@ -211,6 +211,11 @@ pub enum Command {
     Forward,
     /// Mark the cursor address as code / data / unknown (`SetCodeData`).
     SetKind(recraft_common::Address, recraft_core::CodeData),
+    /// IDA's `U`: undefine every listing item from `first` through `last`, in full.
+    Undefine {
+        first: Address,
+        last: Address,
+    },
     /// Define a function from the cursor address to `end`.
     DefineFunction(recraft_common::Address, recraft_common::Address),
     /// Undefine the function starting at the cursor address.
@@ -348,7 +353,7 @@ pub const PALETTE: [PaletteEntry; 17] = [
         hint: ("D", "D"),
     },
     PaletteEntry {
-        label: ("未定义", "Undefined"),
+        label: ("取消定义", "Undefine"),
         hint: ("U", "U"),
     },
     PaletteEntry {
@@ -357,7 +362,7 @@ pub const PALETTE: [PaletteEntry; 17] = [
     },
     PaletteEntry {
         label: ("取消函数", "Undefine function"),
-        hint: ("U", "U"),
+        hint: ("", ""),
     },
     PaletteEntry {
         label: ("标为字符串", "Mark as string"),
@@ -672,9 +677,8 @@ impl DisasmView {
                 }
             }
             13 => {
-                if let Some(addr) = self.cursor_addr() {
-                    self.pending
-                        .push(Command::SetKind(addr, recraft_core::CodeData::Unknown));
+                if let Some((first, last)) = self.selected_bounds() {
+                    self.pending.push(Command::Undefine { first, last });
                 }
             }
             14 => {
@@ -776,6 +780,14 @@ impl DisasmView {
         self.anchor
             .zip(self.head)
             .map(|(a, b)| (a.min(b), a.max(b)))
+    }
+
+    /// First and last row addresses of the selection, or the cursor row when there is no
+    /// anchor. The workspace turns the last start into the real item end with the listing
+    /// walk, so long strings and multi-byte instructions are converted in full.
+    fn selected_bounds(&self) -> Option<(Address, Address)> {
+        let (first, last) = self.selected().unwrap_or((self.cursor, self.cursor));
+        Some((self.items.get(first)?.addr, self.items.get(last)?.addr))
     }
 
     /// First item that intersects the viewport.
@@ -1034,6 +1046,7 @@ impl Render for DisasmView {
                     }
                     let command =
                         event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                    let bare = !command && !event.keystroke.modifiers.alt;
                     // The right-click menu is the innermost layer: it owns Esc and Enter.
                     if let Some(cursor) = this.menu {
                         match event.keystroke.key.as_str() {
@@ -1268,6 +1281,14 @@ impl Render for DisasmView {
                         "y" if !command => {
                             if let Some(addr) = this.cursor_addr() {
                                 this.pending.push(Command::RequestPrototype(addr));
+                            }
+                        }
+                        // IDA's `U` acts on the whole current/selected listing items. The
+                        // overlays above returned first, so prompts and palette filtering
+                        // keep receiving the letter.
+                        "u" if bare => {
+                            if let Some((first, last)) = this.selected_bounds() {
+                                this.pending.push(Command::Undefine { first, last });
                             }
                         }
                         "z" if command => this.pending.push(Command::Undo),
@@ -2271,8 +2292,18 @@ mod tests {
             vec![
                 Command::SetKind(addr, recraft_core::CodeData::Code),
                 Command::SetKind(addr, recraft_core::CodeData::Data),
-                Command::SetKind(addr, recraft_core::CodeData::Unknown),
+                Command::Undefine {
+                    first: addr,
+                    last: addr,
+                },
             ]
+        );
+        assert_eq!(PALETTE[13].hint(Lang::En), "U");
+        assert_eq!(PALETTE[13].label(Lang::En), "Undefine");
+        assert_eq!(
+            PALETTE[15].hint(Lang::En),
+            "",
+            "U belongs to Undefine, not to the separate function command"
         );
     }
     #[gpui_kit::test]
@@ -2304,6 +2335,75 @@ mod tests {
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
         assert_eq!(commands, vec![Command::Undo, Command::Redo]);
     }
+
+    #[gpui_kit::test]
+    fn bare_u_undefines_the_cursor_or_whole_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 3usize), cx);
+            window.press("u", cx);
+        })
+        .unwrap();
+        let cursor = Address(0x1400_0000 + 3 * 4);
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::Undefine {
+                first: cursor,
+                last: cursor,
+            }]
+        );
+
+        // Shift-click extends from the existing anchor; U sends the anchor and cursor
+        // addresses, and the workspace derives the true item ends from the listing walk.
+        cx.update_window(handle.into(), |_, window, cx| {
+            let shift = gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            window.click_with_modifiers(("disasm-row", 6usize), shift, cx);
+            window.press("u", cx);
+            window.press("ctrl-u", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::Undefine {
+                first: cursor,
+                last: Address(0x1400_0000 + 6 * 4),
+            }],
+            "the selected range is one command; Ctrl+U is not a listing shortcut"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn u_keeps_filtering_an_open_palette(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 2usize), cx);
+            view.update(cx, |view, cx| {
+                view.palette = Some(Palette {
+                    filter: String::new(),
+                    cursor: 0,
+                });
+                cx.notify();
+            });
+            window.press("u", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| view.read(cx).palette.as_ref().map(|p| p.filter.clone())),
+            Some("u".to_owned())
+        );
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert!(commands.is_empty(), "the palette owns U while it is open");
+    }
+
     #[gpui_kit::test]
     fn escape_raises_the_back_command(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);

@@ -1652,18 +1652,33 @@ impl Session {
         })
     }
 
-    /// Redo the oldest undone command.
+    /// Redo the oldest undone command, or its whole batch in original order.
     pub fn redo(&mut self) -> Result<Option<Effect>> {
         let first = {
             let Session { project, .. } = self;
             command::first_undone_record(project.conn())?
         };
-        let Some((seq, payload)) = first else {
+        let Some((first_seq, batch, first_payload)) = first else {
             return Ok(None);
         };
-        let record: JournalRecord = serde_json::from_slice(&payload)
-            .map_err(|error| Error::internal(format!("corrupt journal: {error}")))?;
-        let effect = record.command.effect();
+        let entries = match batch {
+            Some(batch) => {
+                let Session { project, .. } = self;
+                command::undone_batch_records(project.conn(), batch)?
+            }
+            None => vec![(first_seq, first_payload)],
+        };
+        let records = entries
+            .iter()
+            .map(|(_, payload)| {
+                serde_json::from_slice::<JournalRecord>(payload)
+                    .map_err(|error| Error::internal(format!("corrupt journal: {error}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut effect = Effect { dirty: Vec::new() };
+        for record in &records {
+            effect.dirty.extend(record.command.effect().dirty);
+        }
 
         {
             let Session {
@@ -1673,9 +1688,11 @@ impl Session {
                 ..
             } = self;
             let tx = project.conn_mut().transaction().map_err(command::db_err)?;
-            tx.execute("UPDATE journal SET undone = 0 WHERE seq = ?1", [seq])
-                .map_err(command::db_err)?;
-            command::apply(&tx, segments, flags, &record.command)?;
+            for ((seq, _), record) in entries.iter().zip(&records) {
+                tx.execute("UPDATE journal SET undone = 0 WHERE seq = ?1", [seq])
+                    .map_err(command::db_err)?;
+                command::apply(&tx, segments, flags, &record.command)?;
+            }
             tx.commit().map_err(command::db_err)?;
         }
 
@@ -3163,6 +3180,212 @@ mod tests {
             byte.is_ascii_graphic().then_some(byte as char)
         );
         assert_eq!(rows[1].addr, Address::new(addr.get() + 1));
+    }
+
+    /// `U` removes every byte of every selected item, keeps separate user data, and is
+    /// one undo step. A second press on the same already-undefined item is a no-op.
+    #[test]
+    fn u_undefines_whole_items_keeps_functions_and_is_one_undo() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let hints = crate::ListingHints::default();
+        let entry = session.entry_point();
+        let rows = session.listing_rows(entry, 2, hints).unwrap();
+        assert!(
+            rows.len() >= 2,
+            "the fixture entry must have at least two instructions"
+        );
+        let first = rows[0].addr;
+        let first_len = u64::from(rows[0].len);
+        let second = rows[1].addr;
+        assert_eq!(first, entry);
+        assert!(first_len > 0);
+        assert!(second > first);
+
+        session
+            .execute(Command::DefineFunc {
+                start: first,
+                end: Address::new(second.get() + u64::from(rows[1].len)),
+            })
+            .unwrap();
+        session
+            .execute(Command::Rename {
+                addr: first,
+                name: Some("u_keeps_this_name".to_owned()),
+            })
+            .unwrap();
+        session
+            .execute(Command::SetComment {
+                addr: first,
+                kind: CommentKind::Regular,
+                text: Some("u keeps this comment".to_owned()),
+            })
+            .unwrap();
+
+        // Select both rows by passing the last row's start: its real end comes from the
+        // listing walk, and the first instruction is removed in full too.
+        assert!(
+            session
+                .undefine_listing_items(first, second, hints)
+                .unwrap()
+        );
+        for addr in [
+            first,
+            Address::new(first.get() + first_len - 1),
+            second,
+            Address::new(second.get() + u64::from(rows[1].len) - 1),
+        ] {
+            assert!(session.flags_at(addr).unwrap().is_undefined(), "{addr}");
+        }
+        assert_eq!(
+            session.name_at(first).unwrap().as_deref(),
+            Some("u_keeps_this_name")
+        );
+        assert_eq!(
+            session
+                .comment_at(first, CommentKind::Regular)
+                .unwrap()
+                .as_deref(),
+            Some("u keeps this comment")
+        );
+        assert!(session.func_at(first).unwrap().is_some());
+
+        assert!(
+            !session
+                .undefine_listing_items(first, second, hints)
+                .unwrap(),
+            "an already undefined selection must not add an empty undo step"
+        );
+
+        session.undo().unwrap();
+        for addr in [first, Address::new(first.get() + first_len - 1), second] {
+            assert!(!session.flags_at(addr).unwrap().is_undefined(), "{addr}");
+        }
+        assert!(session.func_at(first).unwrap().is_some());
+        assert_eq!(
+            session.name_at(first).unwrap().as_deref(),
+            Some("u_keeps_this_name")
+        );
+        session.redo().unwrap();
+        assert!(session.flags_at(first).unwrap().is_undefined());
+    }
+
+    /// The string case: Hide takes the row out of both the Strings list and the listing,
+    /// while undo restores the full string item and the user's replacement text together.
+    #[test]
+    fn u_hides_strings_and_undo_restores_the_item_and_override() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let Some(segment) = session
+            .segments()
+            .iter()
+            .find(|segment| !segment.perm.is_executable() && segment.range.len() > 0x40)
+            .cloned()
+        else {
+            return;
+        };
+        let addr = Address::new(segment.range.start.get() + 8);
+        session.replace_auto_strings(&[(addr, 4, 1, 0)]).unwrap();
+        session
+            .execute(Command::SetString {
+                addr,
+                text: Some("u keeps this text".to_owned()),
+                hidden: false,
+            })
+            .unwrap();
+        let hints = [crate::ListingString {
+            addr,
+            len: 4,
+            enc: 1,
+            text: "u keeps this text".to_owned(),
+        }];
+        let hints = crate::ListingHints {
+            strings: &hints,
+            literals: &[],
+        };
+        let row = session.listing_rows(addr, 1, hints).unwrap();
+        assert_eq!(row.len(), 1);
+        assert_eq!(row[0].addr, addr);
+        assert!(row[0].mnemonic == "db");
+
+        assert!(session.undefine_listing_items(addr, addr, hints).unwrap());
+        assert!(session.strings().unwrap().is_empty());
+        let edit = session.string_override_at(addr).unwrap().unwrap();
+        assert!(edit.hidden);
+        assert_eq!(edit.text.as_deref(), Some("u keeps this text"));
+        for offset in 0..5 {
+            let byte = Address::new(addr.get() + offset);
+            assert!(session.flags_at(byte).unwrap().is_undefined());
+        }
+        let rows = session.listing_rows(addr, 1, hints).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len, 1, "undefined bytes are one-byte rows");
+        assert!(rows[0].flags.is_undefined());
+        assert!(!session.undefine_listing_items(addr, addr, hints).unwrap());
+
+        session.undo().unwrap();
+        assert_eq!(session.strings().unwrap().len(), 1);
+        let edit = session.string_override_at(addr).unwrap().unwrap();
+        assert!(!edit.hidden);
+        assert_eq!(edit.text.as_deref(), Some("u keeps this text"));
+        for offset in 0..5 {
+            let byte = Address::new(addr.get() + offset);
+            assert!(!session.flags_at(byte).unwrap().is_undefined());
+        }
+        assert_eq!(session.listing_rows(addr, 1, hints).unwrap().len(), 1);
+
+        session.redo().unwrap();
+        assert!(session.strings().unwrap().is_empty());
+        assert!(session.flags_at(addr).unwrap().is_undefined());
+    }
+
+    /// `A` keeps a user string as `kind & STRING_KIND_USER`; `U` must remove that row
+    /// too, and undo must return the user's creation rather than only a derived row.
+    #[test]
+    fn u_hides_user_created_strings_and_undo_restores_their_kind() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let Some(segment) = session
+            .segments()
+            .iter()
+            .find(|segment| !segment.perm.is_executable() && segment.range.len() > 0x40)
+            .cloned()
+        else {
+            return;
+        };
+        let addr = Address::new(segment.range.start.get() + 0x20);
+        let range = AddressRange::new(addr, Address::new(addr.get() + 5));
+        session
+            .execute_batch(&[
+                Command::DefineString {
+                    addr,
+                    len: 4,
+                    enc: 1,
+                },
+                Command::SetCodeData {
+                    range,
+                    kind: CodeData::Data,
+                },
+            ])
+            .unwrap();
+        assert_eq!(session.strings().unwrap()[0].kind, STRING_KIND_USER);
+        let hints = crate::ListingHints::default();
+
+        assert!(session.undefine_listing_items(addr, addr, hints).unwrap());
+        assert!(session.strings().unwrap().is_empty());
+        assert!(session.flags_at(addr).unwrap().is_undefined());
+
+        session.undo().unwrap();
+        let strings = session.strings().unwrap();
+        assert_eq!(strings.len(), 1);
+        assert_eq!(strings[0].kind, STRING_KIND_USER);
+        assert_eq!(session.flags_at(addr).unwrap().kind, CodeData::Data);
     }
 
     /// IDA's `A`: the user's own string item. It is user data — a re-analysis rewrite keeps

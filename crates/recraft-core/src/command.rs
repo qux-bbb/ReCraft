@@ -823,15 +823,29 @@ pub(crate) fn apply(
     Ok(())
 }
 
+/// Sequence, batch and payload of the oldest undone journal record.
+type FirstUndoneRecord = (i64, Option<i64>, Vec<u8>);
+
 /// Read the oldest undone journal record for redo.
-pub(crate) fn first_undone_record(conn: &Connection) -> Result<Option<(i64, Vec<u8>)>> {
+pub(crate) fn first_undone_record(conn: &Connection) -> Result<Option<FirstUndoneRecord>> {
     conn.query_row(
-        "SELECT seq, payload FROM journal WHERE undone = 1 ORDER BY seq ASC LIMIT 1",
+        "SELECT seq, batch, payload FROM journal WHERE undone = 1 ORDER BY seq ASC LIMIT 1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )
     .optional()
     .map_err(db_err)
+}
+
+/// Every still-undone record of one batch in original application order.
+pub(crate) fn undone_batch_records(conn: &Connection, batch: i64) -> Result<Vec<(i64, Vec<u8>)>> {
+    let mut statement = conn
+        .prepare("SELECT seq, payload FROM journal WHERE batch = ?1 AND undone = 1 ORDER BY seq")
+        .map_err(db_err)?;
+    let rows = statement
+        .query_map([batch], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(db_err)?;
+    rows.map(|row| row.map_err(db_err)).collect()
 }
 
 pub(crate) fn db_err(error: rusqlite::Error) -> Error {
