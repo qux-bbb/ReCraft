@@ -1711,6 +1711,30 @@ impl Shell {
                         ),
                     ))
                     .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(px(11.5))
+                            .child(div().text_color(rgb(muted())).child("GitHub"))
+                            .child(
+                                div()
+                                    .id("about-github")
+                                    .test_support()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_color(rgb(accent()))
+                                    .whitespace_nowrap()
+                                    .hover(|style| style.bg(rgb(crate::theme::surface_2())))
+                                    .aria_label(env!("CARGO_PKG_REPOSITORY"))
+                                    .child(env!("CARGO_PKG_REPOSITORY"))
+                                    .on_click(|_event, _window, cx: &mut gpui_kit::App| {
+                                        cx.open_url(env!("CARGO_PKG_REPOSITORY"));
+                                    }),
+                            ),
+                    )
+                    .child(
                         div().flex().justify_end().child(
                             div()
                                 .id("about-close")
@@ -3527,6 +3551,33 @@ mod tests {
             "completion is logged: {log:?}"
         );
         let _ = std::fs::remove_file(&project);
+    }
+
+    /// Help → About carries the project's GitHub address and opens it.
+    #[gpui_kit::test]
+    fn about_card_shows_and_opens_the_project_github_page(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |shell, cx| {
+                shell.about_open = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let link = window.find("about-github");
+            assert_eq!(link.label(), Some(env!("CARGO_PKG_REPOSITORY")));
+            window.click("about-github", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.opened_url().as_deref(),
+            Some(env!("CARGO_PKG_REPOSITORY"))
+        );
+        assert_eq!(
+            env!("CARGO_PKG_REPOSITORY"),
+            "https://github.com/qux-bbb/ReCraft"
+        );
     }
 }
 
