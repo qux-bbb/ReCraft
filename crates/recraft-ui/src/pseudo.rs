@@ -11,6 +11,7 @@
 //! numbers**, not addresses (the address of a row is on the gutter's tooltip),
 //! and the C text is painted per token by [`crate::syntax`].
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
@@ -21,8 +22,10 @@ use gpui_kit::{
 };
 
 use recraft_common::Address;
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 
 use crate::metrics::px;
 use crate::syntax;
@@ -121,6 +124,113 @@ impl Row {
             })
             .collect()
     }
+
+    /// End of the decompiler's code on this row (before a user comment).
+    fn code_end(&self) -> usize {
+        self.comment_from.unwrap_or(self.text.len())
+    }
+
+    /// Whether `range` sits inside a string literal or a comment.
+    fn in_literal_or_comment(&self, range: &Range<usize>) -> bool {
+        self.spans.iter().any(|span| {
+            matches!(span.kind, syntax::Kind::String | syntax::Kind::Comment)
+                && span.start < range.end
+                && range.start < span.end
+        })
+    }
+
+    /// Whole-word occurrences of `name` in this row's code, excluding text
+    /// literals, comments and member accesses.
+    fn variable_occurrences(&self, name: &str) -> Vec<Range<usize>> {
+        let code = &self.text[..self.code_end()];
+        identifier_ranges(code)
+            .into_iter()
+            .filter(|range| {
+                &code[range.clone()] == name
+                    && !preceded_by_member_access(code, range.start)
+                    && !self.in_literal_or_comment(range)
+            })
+            .collect()
+    }
+
+    /// The variable name under `byte`, if that token is a selectable variable:
+    /// a known local/parameter, or a plain (uncoloured) identifier. Keywords,
+    /// types, registers and symbol names are not selected.
+    fn selectable_variable_at(&self, byte: usize, locals: &HashSet<String>) -> Option<String> {
+        let code = &self.text[..self.code_end()];
+        let range = identifier_ranges(code)
+            .into_iter()
+            .find(|range| range.start <= byte && byte < range.end)?;
+        if preceded_by_member_access(code, range.start) || self.in_literal_or_comment(&range) {
+            return None;
+        }
+        let name = &code[range.clone()];
+        if locals.contains(name) {
+            return Some(name.to_owned());
+        }
+        let coloured = self
+            .spans
+            .iter()
+            .any(|span| span.start < range.end && range.start < span.end);
+        (!coloured).then(|| name.to_owned())
+    }
+
+    /// Token colours plus, while `selected` is set, a background on every
+    /// occurrence of that variable. Syntax spans and selection ranges may touch
+    /// (e.g. an uppercased renamed local is painted as a symbol), so split both
+    /// at every boundary into non-overlapping styled runs.
+    fn highlights_with_selection(
+        &self,
+        selected: Option<&str>,
+        wash: gpui_kit::Hsla,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let Some(name) = selected else {
+            return self.highlights();
+        };
+        let occurrences = self.variable_occurrences(name);
+        if occurrences.is_empty() {
+            return self.highlights();
+        }
+        let mut boundaries: Vec<usize> = self
+            .spans
+            .iter()
+            .flat_map(|span| [span.start, span.end])
+            .chain(
+                occurrences
+                    .iter()
+                    .flat_map(|range| [range.start, range.end]),
+            )
+            .collect();
+        boundaries.sort_unstable();
+        boundaries.dedup();
+        let mut highlights = Vec::new();
+        for pair in boundaries.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            if start == end {
+                continue;
+            }
+            let color = self
+                .spans
+                .iter()
+                .find(|span| span.start <= start && end <= span.end)
+                .map(|span| rgb(span.kind.color()).into());
+            let background = occurrences
+                .iter()
+                .any(|range| range.start <= start && end <= range.end)
+                .then_some(wash);
+            if color.is_some() || background.is_some() {
+                highlights.push((
+                    start..end,
+                    HighlightStyle {
+                        color,
+                        background_color: background,
+                        ..Default::default()
+                    },
+                ));
+            }
+        }
+        highlights
+    }
 }
 
 /// One displayed row: a decompiled row, or the line that stands in for the
@@ -211,6 +321,119 @@ fn is_identifier(token: &str) -> bool {
         .next()
         .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
         && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// Whole identifier tokens (letters, digits and `_`, not starting with a digit)
+/// with their byte ranges. Unlike [`is_identifier`] this accepts non-ASCII
+/// names too, since a variable can be renamed through the UI's IME input.
+fn identifier_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, ch) in text.char_indices() {
+        if ch.is_alphanumeric() || ch == '_' {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(begin) = start.take() {
+            let first = text[begin..].chars().next().unwrap_or(' ');
+            if first.is_alphabetic() || first == '_' {
+                ranges.push(begin..index);
+            }
+        }
+    }
+    if let Some(begin) = start {
+        let first = text[begin..].chars().next().unwrap_or(' ');
+        if first.is_alphabetic() || first == '_' {
+            ranges.push(begin..text.len());
+        }
+    }
+    ranges
+}
+
+/// Byte index of the `column`-th character (clamped to the end).
+fn byte_at_column(text: &str, column: usize) -> usize {
+    text.char_indices()
+        .nth(column)
+        .map_or(text.len(), |(index, _)| index)
+}
+
+/// Whether the token at `start` is a struct/class member access (`x.f` / `x->f`).
+fn preceded_by_member_access(text: &str, start: usize) -> bool {
+    let before = text[..start].trim_end();
+    before.ends_with('.') || before.ends_with("->")
+}
+
+/// Names declared in the rows of the function's declaration block.
+fn declaration_name(text: &str) -> Option<String> {
+    let code = text.split("//").next().unwrap_or(text).trim();
+    let declarator = code.split(';').next().unwrap_or(code);
+    let declarator = declarator.split('=').next().unwrap_or(declarator);
+    let declarator = declarator.split('[').next().unwrap_or(declarator);
+    identifier_ranges(declarator)
+        .last()
+        .map(|range| declarator[range.clone()].to_owned())
+}
+
+/// Names of the parameters of a one-line decompiler signature (`… name(…){`).
+fn signature_param_names(text: &str) -> Vec<String> {
+    let code = text.split("//").next().unwrap_or(text).trim();
+    if !code.ends_with('{') {
+        return Vec::new();
+    }
+    let Some(open) = code.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = code.rfind(')') else {
+        return Vec::new();
+    };
+    if close <= open + 1 {
+        return Vec::new();
+    }
+    let mut names = Vec::new();
+    for part in code[open + 1..close].split(',') {
+        let identifiers = identifier_ranges(part);
+        // `int64 arg1` / `char **argv`: the last identifier is the name. A lone
+        // `void` (or an unnamed type) has fewer than two tokens and is skipped.
+        if identifiers.len() >= 2
+            && let Some(last) = identifiers.last()
+        {
+            names.push(part[last.clone()].to_owned());
+        }
+    }
+    names
+}
+
+/// Local names of a function: parameters from the signature plus the names
+/// declared in its local declaration block. Renamed variables are covered
+/// because the decompiler output already carries their new names.
+fn local_variable_names(
+    rows: &[(u64, String)],
+    declarations: Option<Range<usize>>,
+) -> HashSet<String> {
+    let mut names = HashSet::new();
+    match declarations {
+        Some(range) => {
+            for (index, (_, text)) in rows.iter().enumerate() {
+                if index < range.start {
+                    names.extend(signature_param_names(text));
+                } else if index < range.end
+                    && let Some(name) = declaration_name(text)
+                {
+                    names.insert(name);
+                }
+            }
+        }
+        None => {
+            for (_, text) in rows {
+                let params = signature_param_names(text);
+                if !params.is_empty() {
+                    names.extend(params);
+                    break;
+                }
+            }
+        }
+    }
+    names
 }
 
 /// Whether `text` is one line of the declaration block the decompiler emits
@@ -329,6 +552,10 @@ pub struct PseudoView {
     prompt: Option<PromptState>,
     /// Uncommitted IME composition at the caret of the prompt's text field.
     ime_marked: Option<String>,
+    /// The variable whose occurrences are highlighted; set by clicking its name.
+    selected_var: Option<String>,
+    /// Parameters and declared locals of the current function.
+    locals: HashSet<String>,
     pending: Vec<Command>,
     /// Shared language cell (0 = zh, 1 = en): the title fallback and the prompt
     /// labels follow a switch on the next frame.
@@ -362,6 +589,8 @@ impl PseudoView {
             scroll: UniformListScrollHandle::new(),
             prompt: None,
             ime_marked: None,
+            selected_var: None,
+            locals: HashSet::new(),
             pending: Vec::new(),
             lang_cell,
         }
@@ -377,6 +606,8 @@ impl PseudoView {
         cx: &mut Context<Self>,
     ) {
         let declarations = local_declarations(&rows);
+        let locals =
+            local_variable_names(&rows, declarations.as_ref().map(|(_, range)| range.clone()));
         let declaration_addr = declarations
             .as_ref()
             .and_then(|(_, range)| rows.get(range.start).map(|(addr, _)| *addr))
@@ -390,6 +621,8 @@ impl PseudoView {
         );
         self.owners = std::sync::Arc::new(merged.iter().map(|row| row.owner).collect());
         self.comments = comments;
+        self.locals = locals;
+        self.selected_var = None;
         self.declarations = declarations.as_ref().map(|(_, range)| range.clone());
         self.function = declarations.as_ref().map(|(function, _)| *function);
         self.folded = std::sync::Arc::new(match &self.declarations {
@@ -606,6 +839,10 @@ impl Render for PseudoView {
         let focus = self.focus.clone();
         let entity = cx.entity();
         let lang_ix = lang.code_u8() as usize;
+        let selected = self.selected_var.clone();
+        let locals = Rc::new(self.locals.clone());
+        let mut wash: gpui_kit::Hsla = rgb(crate::theme::accent()).into();
+        wash.a = 0.26;
         let list = uniform_list("pseudo-lines", count, move |range, _window, _cx| {
             let mut out = Vec::with_capacity(range.len());
             for ix in range {
@@ -615,10 +852,14 @@ impl Render for PseudoView {
                     Slot::Folded => &folded[lang_ix],
                 };
                 let number = format!("{:>width$}", ix + 1, width = digits);
-                let text = StyledText::new(row.text.clone()).with_highlights(row.highlights());
+                let text = StyledText::new(row.text.clone())
+                    .with_highlights(row.highlights_with_selection(selected.as_deref(), wash));
                 let addr = row.addr;
                 let this = entity.clone();
                 let row_focus = focus.clone();
+                let code_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
+                let pointer_bounds = code_bounds.clone();
+                let row_locals = locals.clone();
                 let mut line = div()
                     .id(("pseudo-row", ix))
                     .test_support()
@@ -638,6 +879,23 @@ impl Render for PseudoView {
                         window.focus(&row_focus, cx);
                         this.update(cx, |this, cx| {
                             this.move_cursor(ix);
+                            // Select the variable token under the pointer (if any);
+                            // every same-name occurrence in the function lights up.
+                            let selected = pointer_bounds.get().and_then(|bounds| {
+                                let x = event.position.x - (bounds.origin.x + px(10.0));
+                                if x < px(0.0) {
+                                    return None;
+                                }
+                                let char_w = px(12.0).as_f32() * 0.55;
+                                let column = (x.as_f32() / char_w).floor() as usize;
+                                let row = this.shown_row(ix)?;
+                                let byte = byte_at_column(&row.text, column);
+                                row.selectable_variable_at(byte, &row_locals)
+                            });
+                            if this.selected_var != selected {
+                                this.selected_var = selected;
+                                cx.notify();
+                            }
                             // A double click follows the item, like the listing:
                             // a string literal opens its data, anything else the
                             // row's own address.
@@ -722,7 +980,8 @@ impl Render for PseudoView {
                                     .child(number),
                             ),
                     )
-                    .child(
+                    .child({
+                        let bounds_sink = code_bounds.clone();
                         div()
                             .id(("pseudo-code", ix))
                             .test_support()
@@ -730,8 +989,11 @@ impl Render for PseudoView {
                             .min_w_0()
                             .pl(px(10.0))
                             .text_color(rgb(crate::theme::text()))
-                            .child(text),
-                    ),
+                            .on_prepaint(move |bounds, _, _| {
+                                bounds_sink.set(Some(bounds));
+                            })
+                            .child(text)
+                    }),
                 );
             }
             out
@@ -793,12 +1055,31 @@ impl Render for PseudoView {
                     let rows = this.display.len().saturating_sub(1);
                     let command = event.keystroke.modifiers.control;
                     match event.keystroke.key.as_str() {
-                        "down" => this.move_cursor(this.cursor + 1),
-                        "up" => this.move_cursor(this.cursor.saturating_sub(1)),
-                        "pagedown" => this.move_cursor(this.cursor + 20),
-                        "pageup" => this.move_cursor(this.cursor.saturating_sub(20)),
-                        "home" => this.move_cursor(0),
-                        "end" => this.move_cursor(rows),
+                        "escape" if this.selected_var.is_some() => this.selected_var = None,
+                        "down" => {
+                            this.selected_var = None;
+                            this.move_cursor(this.cursor + 1);
+                        }
+                        "up" => {
+                            this.selected_var = None;
+                            this.move_cursor(this.cursor.saturating_sub(1));
+                        }
+                        "pagedown" => {
+                            this.selected_var = None;
+                            this.move_cursor(this.cursor + 20);
+                        }
+                        "pageup" => {
+                            this.selected_var = None;
+                            this.move_cursor(this.cursor.saturating_sub(20));
+                        }
+                        "home" => {
+                            this.selected_var = None;
+                            this.move_cursor(0);
+                        }
+                        "end" => {
+                            this.selected_var = None;
+                            this.move_cursor(rows);
+                        }
                         // IDA's numpad `-`/`+`: the numpad keys arrive as plain
                         // "-" and "+" here, so the main-row keys work too.
                         // Ctrl+`-`/`+` stays bound to the shell's zoom.
@@ -2146,6 +2427,140 @@ mod tests {
                 "中文注释".to_owned()
             )]
         );
+    }
+
+    fn selection_wash() -> gpui_kit::Hsla {
+        let mut wash: gpui_kit::Hsla = rgb(crate::theme::accent()).into();
+        wash.a = 0.26;
+        wash
+    }
+
+    #[test]
+    fn locals_cover_parameters_and_declared_variables_only() {
+        let rows = declarative_rows();
+        let declarations = local_declarations(&rows).map(|(_, range)| range);
+        let names = local_variable_names(&rows, declarations);
+        for expected in ["arg1", "v1", "v2", "var_30"] {
+            assert!(names.contains(expected), "missing {expected}: {names:?}");
+        }
+        for col in ["uint64", "uint32", "void", "sub_140001000", "rax", "rbx"] {
+            assert!(!names.contains(col), "{col} is not a local: {names:?}");
+        }
+    }
+
+    #[test]
+    fn variable_highlights_skip_comments_literals_member_access_and_longer_names() {
+        let row = Row::new(0x140001000, "    v2 = \"v2\" + v22 + v2; // v2 /* v2 */");
+        let occurrences = row.variable_occurrences("v2");
+        assert_eq!(
+            occurrences
+                .iter()
+                .map(|range| &row.text[range.clone()])
+                .collect::<Vec<_>>(),
+            vec!["v2", "v2"]
+        );
+        let highlights = row.highlights_with_selection(Some("v2"), selection_wash());
+        let washed = highlights
+            .iter()
+            .filter(|(_, style)| style.background_color.is_some())
+            .map(|(range, _)| &row.text[range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(washed, vec!["v2", "v2"]);
+        // Syntax colours survive around the wash.
+        assert!(highlights.iter().any(|(range, style)| {
+            style.color.is_some() && &row.text[range.clone()] == "\"v2\""
+        }));
+
+        let member = Row::new(0x140001000, "    arg1->field_8 = field_8;");
+        let hits = member.variable_occurrences("field_8");
+        assert_eq!(hits.len(), 1, "only the standalone field_8 is a variable");
+        assert_eq!(&member.text[hits[0].clone()], "field_8");
+
+        // User comments are excluded by `comment_from`, even without syntax spans.
+        let annotated = Row::with_comment(0x140001000, "    v2 = 1;  // v2", Some(13));
+        assert_eq!(annotated.variable_occurrences("v2").len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn clicking_a_variable_highlights_same_name_and_clears_on_elsewhere_or_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let column_offset =
+            |column: f32| gpui_kit::point(px(10.0) + px(12.0) * 0.55 * (column + 0.5), px(8.0));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // Row 6: `    v2 = (uint32)v1;` — click the `v2` token at column 4.
+            window.click_at(("pseudo-code", 6usize), column_offset(4.0), cx);
+            assert_eq!(view.read(cx).selected_var.as_deref(), Some("v2"));
+            let selected_rows: Vec<usize> = view
+                .read(cx)
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| !row.variable_occurrences("v2").is_empty())
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(selected_rows, vec![3, 6, 7]);
+            let wash = selection_wash();
+            let highlighted: Vec<(usize, String)> = view
+                .read(cx)
+                .rows
+                .iter()
+                .enumerate()
+                .flat_map(|(index, row)| {
+                    row.highlights_with_selection(Some("v2"), wash)
+                        .into_iter()
+                        .filter(|(_, style)| style.background_color.is_some())
+                        .map(move |(range, _)| (index, row.text[range].to_string()))
+                })
+                .collect();
+            assert_eq!(highlighted.len(), 3);
+            assert!(highlighted.iter().all(|(_, text)| text == "v2"));
+            assert!(highlighted.iter().any(|(index, _)| *index == 7));
+
+            // Clicking a keyword (`uint32`) is not a variable: selection clears.
+            window.click_at(("pseudo-code", 6usize), column_offset(12.0), cx);
+            assert_eq!(view.read(cx).selected_var, None);
+
+            // Clicking `v1` on the same row selects it instead.
+            window.click_at(("pseudo-code", 6usize), column_offset(18.0), cx);
+            assert_eq!(view.read(cx).selected_var.as_deref(), Some("v1"));
+            let v1_rows: Vec<usize> = view
+                .read(cx)
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| !row.variable_occurrences("v1").is_empty())
+                .map(|(index, _)| index)
+                .collect();
+            assert_eq!(v1_rows, vec![2, 5, 6]);
+
+            // Keyboard navigation clears the explicit selection.
+            window.press("down", cx);
+            assert_eq!(view.read(cx).selected_var, None);
+        })
+        .unwrap();
+
+        // A new function (replace) starts without a stale selection.
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.selected_var = Some("v2".to_owned());
+            });
+        });
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.replace(
+                    std::sync::Arc::new(declarative_rows()),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    "sub_140001000".to_owned(),
+                    cx,
+                );
+            });
+        });
+        assert_eq!(cx.update(|cx| view.read(cx).selected_var.clone()), None);
     }
 }
 
