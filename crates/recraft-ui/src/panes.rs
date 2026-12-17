@@ -1480,6 +1480,7 @@ fn list_pane(
             ))
             .into_any_element();
     }
+    let colors = row_colors(crate::theme::palette());
     div()
         .size_full()
         // Flex children default to `min-width: auto`, so without this the list
@@ -1511,7 +1512,7 @@ fn list_pane(
                             .font_family("Consolas")
                             .line_height(px(18.0))
                             .whitespace_nowrap()
-                            .text_color(rgb(0xd4d4d4))
+                            .text_color(rgb(colors.text))
                             .hover(|style| style.bg(rgb(crate::theme::surface_2())))
                             .cursor_pointer()
                             .on_click(move |_, _window, cx| {
@@ -1524,7 +1525,7 @@ fn list_pane(
                                     div()
                                         .w(px(132.0))
                                         .flex_none()
-                                        .text_color(rgb(0x7f7f7f))
+                                        .text_color(rgb(colors.addr))
                                         .child(format!("{addr:016X}")),
                                 )
                             })
@@ -1544,6 +1545,23 @@ fn list_pane(
             .w_full(),
         )
         .into_any_element()
+}
+
+/// Colours for the plain data rows shared by the Hex, Imports, Exports and
+/// Output panes. Both come from the active palette: the dark listing's pale
+/// greys used to be hard-coded here and nearly vanished on the default light
+/// theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowColors {
+    text: u32,
+    addr: u32,
+}
+
+fn row_colors(palette: crate::theme::Palette) -> RowColors {
+    RowColors {
+        text: palette.text,
+        addr: palette.muted,
+    }
 }
 
 /// Full-width monospace text rows (pseudo-C, and later the hex dump): one
@@ -1568,6 +1586,7 @@ fn text_pane(
             ))
             .into_any_element();
     }
+    let colors = row_colors(crate::theme::palette());
     div()
         .size_full()
         .min_w_0()
@@ -1592,7 +1611,7 @@ fn text_pane(
                             .font_family("Consolas")
                             .whitespace_nowrap()
                             .overflow_hidden()
-                            .text_color(rgb(0xd4d4d4))
+                            .text_color(rgb(colors.text))
                             .hover(|style| style.bg(rgb(crate::theme::surface_2())))
                             .cursor_pointer()
                             .on_click(move |_, _window, cx| {
@@ -2964,6 +2983,58 @@ mod tests {
         }
         assert!(!cjk(&show_count(crate::i18n::Lang::En, 3, 506)));
         assert!(!cjk(&show_count(crate::i18n::Lang::En, 506, 506)));
+    }
+
+    /// The Hex, Imports, Exports and Output panes share plain data rows. They
+    /// used to hard-code the dark listing's greys, which nearly vanished on the
+    /// default light theme; both colours now follow the active palette.
+    #[test]
+    fn plain_row_colors_follow_the_active_palette() {
+        fn channel(value: u32) -> f32 {
+            let value = value as f32 / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        fn luminance(color: u32) -> f32 {
+            0.2126 * channel((color >> 16) & 0xff)
+                + 0.7152 * channel((color >> 8) & 0xff)
+                + 0.0722 * channel(color & 0xff)
+        }
+        fn contrast(a: u32, b: u32) -> f32 {
+            let (a, b) = (luminance(a), luminance(b));
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+
+        for palette in [crate::theme::LIGHT, crate::theme::DARK] {
+            let colors = row_colors(palette);
+            assert_eq!(colors.text, palette.text);
+            assert_eq!(colors.addr, palette.muted);
+            for background in [palette.surface_0, palette.surface_2] {
+                assert!(
+                    contrast(colors.text, background) >= 7.0,
+                    "row text {:#06x} on {background:#06x} is too faint",
+                    colors.text
+                );
+                assert!(
+                    contrast(colors.addr, background) >= 4.5,
+                    "row address {:#06x} on {background:#06x} is too faint",
+                    colors.addr
+                );
+            }
+        }
+        assert_ne!(
+            row_colors(crate::theme::LIGHT).text,
+            0xd4d4d4,
+            "light rows must not reuse the dark listing's pale text grey"
+        );
+        assert_ne!(
+            row_colors(crate::theme::LIGHT).addr,
+            0x7f7f7f,
+            "light addresses must not reuse the dark listing's mid grey"
+        );
     }
 
     fn sample_strings() -> Arc<Vec<StringRow>> {
