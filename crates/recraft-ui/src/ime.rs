@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (c) 2026 ReCraft contributors
+
+//! Input-method (IME) support for the hand-drawn inline editors.
+//!
+//! GPUI delivers committed text and composition updates (Windows `WM_CHAR`,
+//! `WM_IME_COMPOSITION`, macOS/Linux IME protocols) to the [`InputHandler`]
+//! installed for the focused control through `Window::handle_input`. The
+//! panes paint their own text fields and therefore had no handler: Chinese
+//! typed through an IME never reached them. Views implementing
+//! [`EntityInputHandler`] keep the committed text in their model and the
+//! uncommitted preedit (`marked`) text next to it; the helpers below splice
+//! UTF-16 ranges (the platform protocol's unit) into `committed + marked`.
+//!
+//! [`InputHandler`]: gpui_kit::InputHandler
+
+use std::ops::Range;
+
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, UTF16Selection,
+    canvas,
+};
+
+/// The full text a control currently shows: committed text plus the uncommitted
+/// composition at its tail.
+pub fn combined(base: &str, marked: Option<&str>) -> String {
+    let mut text = String::with_capacity(base.len() + marked.map_or(0, str::len));
+    text.push_str(base);
+    if let Some(marked) = marked {
+        text.push_str(marked);
+    }
+    text
+}
+
+fn utf16_to_byte(text: &str, target: usize) -> usize {
+    let mut units = 0;
+    for (index, ch) in text.char_indices() {
+        if units >= target {
+            return index;
+        }
+        units += ch.len_utf16();
+    }
+    text.len()
+}
+
+/// Extract the UTF-16 range `range` from `text`, the way `EntityInputHandler::text_for_range` asks.
+pub fn text_for_range(
+    text: &str,
+    range: Range<usize>,
+    adjusted: &mut Option<Range<usize>>,
+) -> Option<String> {
+    if range.start > range.end {
+        return None;
+    }
+    let start = utf16_to_byte(text, range.start);
+    let end = utf16_to_byte(text, range.end);
+    *adjusted = Some(range);
+    Some(text[start..end].to_owned())
+}
+
+/// The UTF-16 range occupied by a non-empty composition preview at the tail.
+pub fn marked_range(base: &str, marked: Option<&str>) -> Option<Range<usize>> {
+    let marked = marked.filter(|text| !text.is_empty())?;
+    let start = base.encode_utf16().count();
+    Some(start..start + marked.encode_utf16().count())
+}
+
+/// A collapsed caret at the end of `base + marked`: the inline editors only append.
+pub fn selection_at_end(base: &str, marked: Option<&str>) -> UTF16Selection {
+    let end = base.encode_utf16().count() + marked.map_or(0, |text| text.encode_utf16().count());
+    UTF16Selection {
+        range: end..end,
+        reversed: false,
+    }
+}
+
+/// The total length in UTF-16 code units, the unit native text services use for ranges.
+pub fn utf16_len(base: &str, marked: Option<&str>) -> usize {
+    base.encode_utf16().count() + marked.map_or(0, |text| text.encode_utf16().count())
+}
+
+/// Apply one platform text edit to `base` + `marked`, returning the new committed text.
+///
+/// `range` is in UTF-16 units over the combined buffer; `None` replaces the
+/// current composition (or inserts at the end when there is none). With
+/// `composing`, the inserted text becomes the new composition preview at the
+/// tail; otherwise it is committed and the preview is cleared. Inline editors
+/// only put their caret at the end, so a composition that does not reach the
+/// tail is committed as plain text rather than kept in an unrepresentable spot.
+pub fn apply(
+    base: &str,
+    marked: &mut Option<String>,
+    range: Option<Range<usize>>,
+    new_text: &str,
+    composing: bool,
+) -> String {
+    let mut text = combined(base, marked.as_deref());
+    let old_len = text.len();
+    let tail_start = base.len();
+    let (start_utf16, end_utf16) = match range {
+        Some(range) => (range.start.min(range.end), range.start.max(range.end)),
+        None => match marked {
+            Some(preview) if !preview.is_empty() => {
+                let start = base.encode_utf16().count();
+                (start, utf16_len(base, Some(preview)))
+            }
+            _ => {
+                let end = text.encode_utf16().count();
+                (end, end)
+            }
+        },
+    };
+    let start = utf16_to_byte(&text, start_utf16);
+    let end = utf16_to_byte(&text, end_utf16);
+    text.replace_range(start..end, new_text);
+
+    if composing && !new_text.is_empty() && end == old_len {
+        if start >= tail_start {
+            *marked = Some(new_text.to_owned());
+            return text[..start].to_owned();
+        }
+    } else if composing && new_text.is_empty() {
+        *marked = None;
+        return text;
+    }
+    *marked = None;
+    text
+}
+
+/// Registers `view` as the IME input handler for whichever of `focuses` owns
+/// keyboard focus this frame. Put the returned element inside the view's
+/// `relative` root; it paints nothing and does not take pointer input.
+pub fn input_overlay<V: EntityInputHandler + 'static>(
+    focuses: Vec<FocusHandle>,
+    view: Entity<V>,
+) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, cx| {
+            for focus in &focuses {
+                if focus.is_focused(window) {
+                    window.handle_input(focus, ElementInputHandler::new(bounds, view.clone()), cx);
+                }
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composing_then_committing_replaces_the_preview() {
+        let mut marked = None;
+        let base = apply("ab", &mut marked, None, "ni", true);
+        assert_eq!(base, "ab");
+        assert_eq!(marked.as_deref(), Some("ni"));
+        let base = apply(&base, &mut marked, None, "nih", true);
+        assert_eq!(base, "ab");
+        assert_eq!(marked.as_deref(), Some("nih"));
+        let base = apply(&base, &mut marked, None, "你好", false);
+        assert_eq!(base, "ab你好");
+        assert_eq!(marked, None);
+    }
+
+    #[test]
+    fn cancelling_composition_drops_only_the_preview() {
+        let mut marked = None;
+        let base = apply("ab", &mut marked, None, "ni", true);
+        let base = apply(&base, &mut marked, None, "", false);
+        assert_eq!(base, "ab");
+        assert_eq!(marked, None);
+    }
+
+    #[test]
+    fn composition_ranges_and_utf16_offsets_count_surrogate_pairs() {
+        let mut marked = None;
+        let base = apply("a😀", &mut marked, None, "ni", true);
+        assert_eq!(marked_range(&base, marked.as_deref()), Some(3..5));
+        let combined = combined(&base, marked.as_deref());
+        let mut adjusted = None;
+        assert_eq!(
+            text_for_range(&combined, 3..5, &mut adjusted).as_deref(),
+            Some("ni")
+        );
+        assert_eq!(adjusted, Some(3..5));
+        assert_eq!(selection_at_end(&base, marked.as_deref()).range, 5..5);
+        let base = apply(&base, &mut marked, Some(3..5), "你", false);
+        assert_eq!(base, "a😀你");
+    }
+
+    #[test]
+    fn a_selection_commit_replaces_the_utf16_range() {
+        let mut marked = None;
+        let base = apply("hello", &mut marked, Some(1..4), "i", false);
+        assert_eq!(base, "hio");
+        let base = apply(&base, &mut marked, None, "!", false);
+        assert_eq!(base, "hio!");
+        assert_eq!(base.encode_utf16().count(), utf16_len(&base, None));
+    }
+}

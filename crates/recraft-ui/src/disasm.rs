@@ -14,8 +14,9 @@
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, FocusHandle, MouseButton, MouseDownEvent, MouseMoveEvent,
-    Render, ScrollDelta, ScrollEvent, TestSupportExt, Window, div, rgb,
+    AnyElement, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Render, ScrollDelta, ScrollEvent, TestSupportExt,
+    UTF16Selection, Window, div, rgb,
 };
 use recraft_common::Address;
 use recraft_core::DisasmLine;
@@ -471,6 +472,8 @@ pub struct DisasmView {
     prompt: Option<Prompt>,
     /// Open Ctrl+P command palette.
     palette: Option<Palette>,
+    /// Uncommitted IME composition in the open prompt or palette filter field.
+    ime_marked: Option<String>,
     /// Show the opcode-bytes column (IDA hides it by default).
     pub show_bytes: bool,
     /// Right-click menu (index into `PALETTE` plus where it opened); `None` = closed.
@@ -514,6 +517,7 @@ impl DisasmView {
             xref: None,
             prompt: None,
             palette: None,
+            ime_marked: None,
             // Screenshot hook: open the context menu on the first frame.
             show_bytes: false,
             menu: if std::env::var("RECRAFT_GPUI_MENU").is_ok() {
@@ -590,6 +594,7 @@ impl DisasmView {
     /// Open the quick-input bar (also used by the screenshot hook and, later, the
     /// command palette).
     pub fn open_prompt(&mut self, kind: PromptKind, addr: Address, text: String) {
+        self.ime_marked = None;
         self.prompt = Some(Prompt { kind, text, addr });
     }
 
@@ -889,9 +894,142 @@ impl DisasmView {
     }
 }
 
+impl DisasmView {
+    /// Committed text of whichever quick-input field owns the keyboard.
+    fn ime_base(&self) -> Option<String> {
+        if let Some(palette) = &self.palette {
+            Some(palette.filter.clone())
+        } else {
+            self.prompt.as_ref().map(|prompt| prompt.text.clone())
+        }
+    }
+
+    fn ime_text(&self) -> Option<String> {
+        let base = self.ime_base()?;
+        Some(crate::ime::combined(&base, self.ime_marked.as_deref()))
+    }
+
+    fn ime_replace(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        composing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(base) = self.ime_base() else {
+            return;
+        };
+        let new_base = crate::ime::apply(&base, &mut self.ime_marked, range, text, composing);
+        if let Some(palette) = self.palette.as_mut() {
+            palette.filter = new_base;
+            palette.cursor = 0;
+        } else if let Some(prompt) = self.prompt.as_mut() {
+            prompt.text = new_base;
+        }
+        cx.notify();
+    }
+}
+
+impl EntityInputHandler for DisasmView {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.ime_text()?;
+        crate::ime::text_for_range(&text, range, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let text = self.ime_text()?;
+        Some(crate::ime::selection_at_end(&text, None))
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let base = self.ime_base()?;
+        crate::ime::marked_range(&base, self.ime_marked.as_deref())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_replace(range, text, false, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_replace(range, new_text, true, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui_kit::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.ime_text()?.encode_utf16().count())
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.prompt.is_some() || self.palette.is_some()
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.ime_text()?.encode_utf16().count())
+    }
+}
+
 impl Render for DisasmView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.lang();
+        if self.prompt.is_none() && self.palette.is_none() {
+            self.ime_marked = None;
+        }
+        let ime_entity = cx.entity();
+        let ime_focus = self.focus.clone();
+        let ime_marked = self.ime_marked.clone();
+        let ime_editing = self.prompt.is_some() || self.palette.is_some();
         let viewport_h = window.viewport_size().height.as_f32();
         self.last_viewport_h = viewport_h;
         let total = *self.prefix.last().unwrap_or(&0.0);
@@ -1109,18 +1247,8 @@ impl Render for DisasmView {
                                     palette.cursor = 0;
                                 }
                             }
-                            _ => {
-                                let typed = event
-                                    .keystroke
-                                    .key_char
-                                    .clone()
-                                    .unwrap_or_else(|| event.keystroke.key.clone());
-                                if typed.chars().count() == 1
-                                    && let Some(palette) = this.palette.as_mut() {
-                                        palette.filter.push_str(&typed);
-                                        palette.cursor = 0;
-                                    }
-                            }
+                            // Printable text arrives through the IME/input handler.
+                            _ => {}
                         }
                         cx.notify();
                         return;
@@ -1129,9 +1257,11 @@ impl Render for DisasmView {
                     if this.prompt.is_some() {
                         match event.keystroke.key.as_str() {
                             "escape" => {
+                                this.ime_marked = None;
                                 this.prompt = None;
                             }
                             "enter" => {
+                                this.ime_marked = None;
                                 if let Some(prompt) = this.prompt.take() {
                                     let text = prompt.text.trim().to_owned();
                                     match prompt.kind {
@@ -1161,17 +1291,8 @@ impl Render for DisasmView {
                                     prompt.text.pop();
                                 }
                             }
-                            _ => {
-                                let typed = event
-                                    .keystroke
-                                    .key_char
-                                    .clone()
-                                    .unwrap_or_else(|| event.keystroke.key.clone());
-                                if typed.chars().count() == 1
-                                    && let Some(prompt) = this.prompt.as_mut() {
-                                        prompt.text.push_str(&typed);
-                                    }
-                            }
+                            // Printable text arrives through the IME/input handler.
+                            _ => {}
                         }
                         cx.notify();
                         return;
@@ -1243,6 +1364,7 @@ impl Render for DisasmView {
                         }
                         // IDA's `G` / `N` / `;`: open the quick-input bar.
                         "p" if command => {
+                            this.ime_marked = None;
                             this.palette = Some(Palette {
                                 filter: String::new(),
                                 cursor: 0,
@@ -1250,6 +1372,7 @@ impl Render for DisasmView {
                         }
                         "g" if !command => {
                             if let Some(addr) = this.cursor_addr() {
+                                this.ime_marked = None;
                                 this.prompt = Some(Prompt {
                                     kind: PromptKind::Goto,
                                     text: format!("{:016X}", addr.0),
@@ -1259,6 +1382,7 @@ impl Render for DisasmView {
                         }
                         "n" if !command => {
                             if let Some(addr) = this.cursor_addr() {
+                                this.ime_marked = None;
                                 this.prompt = Some(Prompt {
                                     kind: PromptKind::Rename,
                                     text: String::new(),
@@ -1268,6 +1392,7 @@ impl Render for DisasmView {
                         }
                         ";" => {
                             if let Some(addr) = this.cursor_addr() {
+                                this.ime_marked = None;
                                 this.prompt = Some(Prompt {
                                     kind: PromptKind::Comment,
                                     text: String::new(),
@@ -1371,11 +1496,21 @@ impl Render for DisasmView {
             .children(
                 self.prompt
                     .as_ref()
-                    .map(|prompt| prompt_panel(prompt, lang)),
+                    .map(|prompt| prompt_panel(prompt, lang, ime_marked.as_deref())),
             )
             // Command palette (Ctrl+P).
             .children(self.menu.map(|menu| menu_panel(menu, lang, cx)))
-            .children(self.palette.as_ref().map(|palette| palette_panel(palette, lang)))
+            .children(
+                self.palette
+                    .as_ref()
+                    .map(|palette| palette_panel(palette, lang, ime_marked.as_deref())),
+            )
+            .when(ime_editing, |root| {
+                root.child(crate::ime::input_overlay(
+                    vec![ime_focus.clone()],
+                    ime_entity.clone(),
+                ))
+            })
     }
 }
 
@@ -1610,7 +1745,7 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
 }
 
 /// The quick-input bar: a small dialog anchored above the status line.
-fn prompt_panel(prompt: &Prompt, lang: Lang) -> AnyElement {
+fn prompt_panel(prompt: &Prompt, lang: Lang, ime_marked: Option<&str>) -> AnyElement {
     div()
         .absolute()
         .left_0()
@@ -1642,7 +1777,7 @@ fn prompt_panel(prompt: &Prompt, lang: Lang) -> AnyElement {
                         .flex_1()
                         .whitespace_nowrap()
                         .text_color(rgb(crate::theme::text()))
-                        .child(format!("{}▌", prompt.text)),
+                        .child(format!("{}{}▌", prompt.text, ime_marked.unwrap_or(""))),
                 )
                 .child(div().text_color(rgb(crate::theme::muted())).child(pick(
                     lang,
@@ -1654,13 +1789,14 @@ fn prompt_panel(prompt: &Prompt, lang: Lang) -> AnyElement {
 }
 
 /// The command palette overlay (`Ctrl+P`).
-fn palette_panel(palette: &Palette, lang: Lang) -> AnyElement {
+fn palette_panel(palette: &Palette, lang: Lang, ime_marked: Option<&str>) -> AnyElement {
     let matches = palette.matches(lang);
     let colors = crate::theme::palette();
-    let filter = if palette.filter.is_empty() {
+    let shown = format!("{}{}", palette.filter, ime_marked.unwrap_or(""));
+    let filter = if shown.is_empty() {
         pick(lang, "输入命令…", "Type a command…").to_owned()
     } else {
-        palette.filter.clone()
+        shown
     };
     let mut panel = div()
         .w(px(420.0))
@@ -2640,5 +2776,67 @@ mod tests {
             copied.starts_with("向下\tj\t0000000014000008\t"),
             "clipboard was {copied:?}"
         );
+    }
+
+    /// Chinese text arrives through the IME/input handler for both the quick
+    /// prompt and the command palette, with a separate composition preview.
+    #[gpui_kit::test]
+    fn ime_input_reaches_prompt_and_palette(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 2usize), cx);
+            window.press(";", cx);
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(560.0), px(34.0)),
+            };
+            let mut input = gpui_kit::test::TestInput::new(
+                gpui_kit::ElementInputHandler::new(bounds, view.clone()),
+                window,
+            );
+            input.compose_text(None, "zhong", None, cx);
+            assert_eq!(view.read(cx).ime_marked.as_deref(), Some("zhong"));
+            assert_eq!(
+                view.read(cx).prompt.as_ref().map(|p| p.text.clone()),
+                Some(String::new()),
+                "preedit is not committed text"
+            );
+            input.commit_text("中文", cx);
+            assert_eq!(view.read(cx).ime_marked, None);
+            assert_eq!(
+                view.read(cx).prompt.as_ref().map(|p| p.text.clone()),
+                Some("中文".to_owned())
+            );
+            window.input("注释", cx);
+            assert_eq!(
+                view.read(cx).prompt.as_ref().map(|p| p.text.clone()),
+                Some("中文注释".to_owned())
+            );
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::Comment(
+                Address(0x1400_0008),
+                "中文注释".to_owned()
+            )]
+        );
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 2usize), cx);
+            window.press("ctrl-p", cx);
+            window.input("重命", cx);
+            assert_eq!(
+                view.read(cx).palette.as_ref().map(|p| p.filter.clone()),
+                Some("重命".to_owned())
+            );
+            assert_eq!(view.read(cx).ime_marked, None);
+        })
+        .unwrap();
     }
 }

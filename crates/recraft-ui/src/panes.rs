@@ -15,8 +15,9 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    IntoElement, MouseButton, Render, TestSupportExt, Window, div, rgb, uniform_list,
+    AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, IntoElement, MouseButton, Pixels, Render, TestSupportExt,
+    UTF16Selection, Window, div, rgb, uniform_list,
 };
 
 use crate::metrics::px;
@@ -116,6 +117,21 @@ pub struct PaneView {
     search_focus: FocusHandle,
     /// Shared language cell: the dock label follows a language switch live.
     lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Uncommitted IME composition (pinyin and the like) shown at the caret.
+    ime_marked: Option<String>,
+    /// Which inline editor the composition belongs to.
+    ime_owner: Option<PaneEdit>,
+}
+
+/// The inline editors a pane renders itself; the IME handler routes committed
+/// text back to the one that owns keyboard focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneEdit {
+    Filter,
+    StringEdit,
+    AiInput,
+    AiField(usize),
+    Struct(usize),
 }
 
 /// Strings window column widths. egui fits its columns to the widest literal;
@@ -138,6 +154,8 @@ impl PaneView {
             focus: cx.focus_handle(),
             search_focus: cx.focus_handle(),
             lang_cell,
+            ime_marked: None,
+            ime_owner: None,
         }
     }
 
@@ -165,6 +183,149 @@ impl PaneView {
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.search_focus, cx);
     }
+
+    /// Panes whose body starts with the IDA-style quick-search field.
+    fn has_list_filter(kind: Pane) -> bool {
+        matches!(
+            kind,
+            Pane::Functions
+                | Pane::Names
+                | Pane::Xrefs
+                | Pane::Strings
+                | Pane::Imports
+                | Pane::Exports
+                | Pane::Segments
+        )
+    }
+
+    /// The pane's inline editor that currently owns the keyboard, if any.
+    fn ime_target(&self, window: &Window, cx: &App) -> Option<PaneEdit> {
+        let workspace = self.workspace.read(cx);
+        match self.kind {
+            Pane::Ai if workspace.ai.focus.is_focused(window) => Some(match workspace.ai.draft {
+                Some(_) => PaneEdit::AiField(workspace.ai.focus_field),
+                None => PaneEdit::AiInput,
+            }),
+            Pane::Structs if workspace.struct_draft.is_some() && self.focus.is_focused(window) => {
+                Some(PaneEdit::Struct(
+                    workspace
+                        .struct_draft
+                        .as_ref()
+                        .map_or(0, |draft| draft.focus),
+                ))
+            }
+            Pane::Strings
+                if workspace.string_edit.is_some()
+                    && workspace.string_edit_focus.is_focused(window) =>
+            {
+                Some(PaneEdit::StringEdit)
+            }
+            _ if Self::has_list_filter(self.kind) && self.search_focus.is_focused(window) => {
+                Some(PaneEdit::Filter)
+            }
+            _ => None,
+        }
+    }
+
+    /// The committed text of the inline editor `target`.
+    fn ime_base(&self, target: PaneEdit, cx: &App) -> String {
+        let workspace = self.workspace.read(cx);
+        match target {
+            PaneEdit::Filter => workspace.filter_of(self.kind.key()).to_owned(),
+            PaneEdit::StringEdit => workspace
+                .string_edit
+                .as_ref()
+                .map(|draft| draft.text.clone())
+                .unwrap_or_default(),
+            PaneEdit::AiInput => workspace.ai.input.clone(),
+            PaneEdit::AiField(field) => workspace
+                .ai
+                .draft
+                .as_ref()
+                .map(|draft| match field {
+                    0 => draft.endpoint.clone(),
+                    1 => draft.model.clone(),
+                    2 => draft.api_key_env.clone(),
+                    _ => draft.api_key.clone(),
+                })
+                .unwrap_or_default(),
+            PaneEdit::Struct(field) => workspace
+                .struct_draft
+                .as_ref()
+                .map(|draft| match field {
+                    0 => draft.name.clone(),
+                    1 => draft.size.clone(),
+                    2 => draft.field_offset.clone(),
+                    3 => draft.field_kind.clone(),
+                    _ => draft.field_name.clone(),
+                })
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Write committed text back into the inline editor's own draft.
+    fn ime_commit(&mut self, target: PaneEdit, text: String, cx: &mut Context<Self>) {
+        let workspace = self.workspace.clone();
+        let kind = self.kind;
+        workspace.update(cx, |workspace, cx| {
+            match target {
+                PaneEdit::Filter => workspace.set_filter(kind.key(), text),
+                PaneEdit::StringEdit => {
+                    if let Some(draft) = workspace.string_edit.as_mut() {
+                        draft.text = text;
+                    }
+                }
+                PaneEdit::AiInput => workspace.ai.input = text,
+                PaneEdit::AiField(field) => {
+                    if let Some(draft) = workspace.ai.draft.as_mut() {
+                        *match field {
+                            0 => &mut draft.endpoint,
+                            1 => &mut draft.model,
+                            2 => &mut draft.api_key_env,
+                            _ => &mut draft.api_key,
+                        } = text;
+                    }
+                }
+                PaneEdit::Struct(field) => {
+                    if let Some(draft) = workspace.struct_draft.as_mut() {
+                        *match field {
+                            0 => &mut draft.name,
+                            1 => &mut draft.size,
+                            2 => &mut draft.field_offset,
+                            3 => &mut draft.field_kind,
+                            _ => &mut draft.field_name,
+                        } = text;
+                    }
+                }
+            }
+            cx.notify();
+        });
+    }
+
+    /// The composition preview when it belongs to `edit`.
+    fn ime_preview(&self, edit: PaneEdit) -> Option<&str> {
+        (self.ime_owner == Some(edit))
+            .then_some(self.ime_marked.as_deref())
+            .flatten()
+    }
+
+    /// The composition preview while it belongs to the focused editor `target`.
+    fn ime_marked_for(&self, target: PaneEdit, window: &Window, cx: &App) -> Option<&str> {
+        if self.ime_owner != Some(target) || self.ime_target(window, cx) != Some(target) {
+            return None;
+        }
+        self.ime_marked.as_deref()
+    }
+
+    /// Complete text (committed + composition) of the focused inline editor.
+    fn ime_current_text(&self, window: &Window, cx: &App) -> Option<String> {
+        let target = self.ime_target(window, cx)?;
+        let base = self.ime_base(target, cx);
+        Some(crate::ime::combined(
+            &base,
+            self.ime_marked_for(target, window, cx),
+        ))
+    }
 }
 
 impl BasePanel for PaneView {
@@ -188,6 +349,123 @@ impl EventEmitter<PanelEvent> for PaneView {}
 impl Focusable for PaneView {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+impl PaneView {
+    /// One platform text edit against the inline editor that has focus.
+    fn ime_replace(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        composing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.ime_target(window, cx) else {
+            return;
+        };
+        let base = self.ime_base(target, cx);
+        let mut marked = if self.ime_owner == Some(target) {
+            self.ime_marked.take()
+        } else {
+            None
+        };
+        let new_base = crate::ime::apply(&base, &mut marked, range, text, composing);
+        self.ime_owner = marked.as_ref().map(|_| target);
+        self.ime_marked = marked;
+        self.ime_commit(target, new_base, cx);
+    }
+}
+
+impl EntityInputHandler for PaneView {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.ime_current_text(window, cx)?;
+        crate::ime::text_for_range(&text, range, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let text = self.ime_current_text(window, cx)?;
+        Some(crate::ime::selection_at_end(&text, None))
+    }
+
+    fn marked_text_range(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let target = self.ime_target(window, cx)?;
+        let base = self.ime_base(target, cx);
+        let marked = self.ime_marked_for(target, window, cx);
+        crate::ime::marked_range(&base, marked)
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked.take().is_some() {
+            self.ime_owner = None;
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_replace(range, text, false, window, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_replace(range, new_text, true, window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui_kit::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let text = self.ime_current_text(window, cx)?;
+        Some(text.encode_utf16().count())
+    }
+
+    fn accepts_text_input(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.ime_target(window, cx).is_some()
+    }
+
+    fn text_length_utf16(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        let text = self.ime_current_text(window, cx)?;
+        Some(text.encode_utf16().count())
     }
 }
 
@@ -301,12 +579,21 @@ impl PaneView {
         let content_focus = self.focus.clone();
         let lang = lang_of(&self.lang_cell);
         let has_filter = !filter.is_empty();
+        let preview = if active {
+            self.ime_preview(PaneEdit::Filter).unwrap_or("")
+        } else {
+            ""
+        };
         let shown_text = if has_filter {
             if active {
-                format!("{filter}|")
-            } else {
+                format!("{filter}{preview}|")
+            } else if preview.is_empty() {
                 filter.to_owned()
+            } else {
+                format!("{filter}{preview}")
             }
+        } else if !preview.is_empty() {
+            format!("{preview}|")
         } else if active {
             crate::i18n::pick(lang, "输入要搜索的内容…", "Type to search…").to_owned()
         } else {
@@ -383,19 +670,9 @@ impl PaneView {
                             });
                         }
                         _ => {
-                            let typed = event
-                                .keystroke
-                                .key_char
-                                .clone()
-                                .unwrap_or_else(|| event.keystroke.key.clone());
-                            if typed.chars().count() == 1 {
-                                let mut text = ws.read(cx).filter_of(key).to_owned();
-                                text.push_str(&typed);
-                                ws.update(cx, |workspace, cx| {
-                                    workspace.set_filter(key, text);
-                                    cx.notify();
-                                });
-                            }
+                            // Printable text arrives through the IME/input handler
+                            // (`EntityInputHandler::replace_text_in_range`), which
+                            // covers both direct typing and IME composition.
                         }
                     }
                 },
@@ -426,7 +703,7 @@ impl PaneView {
                     }))
                     .whitespace_nowrap()
                     .overflow_hidden()
-                    .text_color(rgb(if has_filter {
+                    .text_color(rgb(if has_filter || !preview.is_empty() {
                         crate::theme::text()
                     } else {
                         crate::theme::muted()
@@ -461,6 +738,7 @@ impl PaneView {
         let lang = lang_of(&self.lang_cell);
         let ws = self.workspace.clone();
         let text = draft.text.clone();
+        let preview = self.ime_preview(PaneEdit::StringEdit).unwrap_or("");
         let addr = draft.addr;
         div()
             .id("string-edit-bar")
@@ -510,22 +788,8 @@ impl PaneView {
                                 cx.notify();
                             });
                         }
-                        _ => {
-                            let typed = event
-                                .keystroke
-                                .key_char
-                                .clone()
-                                .unwrap_or_else(|| event.keystroke.key.clone());
-                            if typed.chars().count() == 1 {
-                                text.push_str(&typed);
-                                ws.update(cx, |workspace, cx| {
-                                    if let Some(draft) = workspace.string_edit.as_mut() {
-                                        draft.text = text;
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        }
+                        // Printable text arrives through the IME/input handler.
+                        _ => {}
                     }
                 },
             )
@@ -542,7 +806,7 @@ impl PaneView {
                     .whitespace_nowrap()
                     .font_family("Consolas")
                     .text_size(px(12.0))
-                    .child(format!("{text}|")),
+                    .child(format!("{text}{preview}|")),
             )
             .child(
                 div()
@@ -957,10 +1221,17 @@ impl PaneView {
 
 impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A composition belongs to the field that was focused when it started;
+        // once focus moves elsewhere in the pane it must not leak into the next
+        // editor that happens to be rendered.
+        if self.ime_owner.is_some() && self.ime_target(window, cx) != self.ime_owner {
+            self.ime_marked = None;
+            self.ime_owner = None;
+        }
         let workspace = self.workspace.read(cx);
         let lang = workspace.lang;
         let search_active = self.search_focus.is_focused(window);
-        match self.kind {
+        let content: AnyElement = match self.kind {
             Pane::View if !workspace.has_session() => {
                 welcome(&self.workspace, &workspace.recent, workspace.lang).into_any_element()
             }
@@ -1043,7 +1314,13 @@ impl Render for PaneView {
             ),
             Pane::Structs => {
                 if let Some(draft) = workspace.struct_draft.clone() {
-                    struct_form(&draft, self.focus.clone(), lang, self.workspace.clone())
+                    struct_form(
+                        &draft,
+                        self.focus.clone(),
+                        lang,
+                        self.workspace.clone(),
+                        self.ime_preview(PaneEdit::Struct(draft.focus)),
+                    )
                 } else {
                     let ws = self.workspace.clone();
                     div()
@@ -1086,7 +1363,19 @@ impl Render for PaneView {
                         .into_any_element()
                 }
             }
-            Pane::Ai => ai_pane(&workspace.ai, lang, self.workspace.clone()),
+            Pane::Ai => {
+                let edit = if workspace.ai.draft.is_some() {
+                    PaneEdit::AiField(workspace.ai.focus_field)
+                } else {
+                    PaneEdit::AiInput
+                };
+                ai_pane(
+                    &workspace.ai,
+                    lang,
+                    self.workspace.clone(),
+                    self.ime_preview(edit),
+                )
+            }
             Pane::GraphOverview => crate::graph::pane(
                 &workspace.graph,
                 &workspace.graph_view,
@@ -1141,6 +1430,29 @@ impl Render for PaneView {
                 lang,
                 self.workspace.clone(),
             ),
+        };
+        // The dock caches panel views; install the IME handler on the editors
+        // this pane owns while one of their focus handles is focused. The
+        // transparent overlay paints nothing and takes no pointer input.
+        let focuses = match self.kind {
+            Pane::Ai => vec![workspace.ai.focus.clone()],
+            Pane::Structs if workspace.struct_draft.is_some() => vec![self.focus.clone()],
+            Pane::Strings => vec![
+                self.search_focus.clone(),
+                workspace.string_edit_focus.clone(),
+            ],
+            kind if Self::has_list_filter(kind) => vec![self.search_focus.clone()],
+            _ => Vec::new(),
+        };
+        if focuses.is_empty() {
+            content
+        } else {
+            div()
+                .relative()
+                .size_full()
+                .child(content)
+                .child(crate::ime::input_overlay(focuses, cx.entity()))
+                .into_any_element()
         }
     }
 }
@@ -2295,6 +2607,7 @@ fn ai_pane(
     state: &crate::workspace::AiState,
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
+    marked: Option<&str>,
 ) -> AnyElement {
     use crate::workspace::AiRole;
     if let Some(draft) = state.draft.clone() {
@@ -2304,6 +2617,7 @@ fn ai_pane(
             state.focus.clone(),
             lang,
             workspace,
+            marked,
         );
     }
     let analyze = workspace.clone();
@@ -2467,19 +2781,8 @@ fn ai_pane(
                                     cx.notify();
                                 });
                             }
-                            _ => {
-                                let typed = event
-                                    .keystroke
-                                    .key_char
-                                    .clone()
-                                    .unwrap_or_else(|| event.keystroke.key.clone());
-                                if typed.chars().count() == 1 {
-                                    key_ws.update(cx, |workspace, cx| {
-                                        workspace.ai.input.push_str(&typed);
-                                        cx.notify();
-                                    });
-                                }
-                            }
+                            // Printable text arrives through the IME/input handler.
+                            _ => {}
                         }
                     },
                 )
@@ -2489,7 +2792,12 @@ fn ai_pane(
                         .flex_1()
                         .whitespace_nowrap()
                         .overflow_hidden()
-                        .child(format!("{}{}", state.input, if busy { "" } else { "|" })),
+                        .child(format!(
+                            "{}{}{}",
+                            state.input,
+                            marked.unwrap_or(""),
+                            if busy { "" } else { "|" }
+                        )),
                 )
                 .child(
                     div()
@@ -2521,6 +2829,7 @@ fn ai_settings_pane(
     focus: gpui_kit::FocusHandle,
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
+    marked: Option<&str>,
 ) -> AnyElement {
     let rows = [
         (
@@ -2589,27 +2898,8 @@ fn ai_settings_pane(
                         cx.notify();
                     });
                 }
-                _ => {
-                    let typed = event
-                        .keystroke
-                        .key_char
-                        .clone()
-                        .unwrap_or_else(|| event.keystroke.key.clone());
-                    if typed.chars().count() == 1 {
-                        keys.update(cx, |workspace, cx| {
-                            let field = workspace.ai.focus_field;
-                            if let Some(draft) = workspace.ai.draft.as_mut() {
-                                crate::workspace::edit_draft_field(
-                                    draft,
-                                    field,
-                                    Some(&typed),
-                                    false,
-                                );
-                            }
-                            cx.notify();
-                        });
-                    }
-                }
+                // Printable text arrives through the IME/input handler.
+                _ => {}
             },
         );
     body = body.child(
@@ -2623,6 +2913,11 @@ fn ai_settings_pane(
     );
     for (index, (label, value)) in rows.iter().enumerate() {
         let active = index == focus_index;
+        let value = if active {
+            format!("{value}{}", marked.unwrap_or(""))
+        } else {
+            value.clone()
+        };
         body = body.child(
             div()
                 .id(("ai-field", index))
@@ -2644,13 +2939,7 @@ fn ai_settings_pane(
                 }))
                 .cursor_pointer()
                 .child(div().w(px(64.0)).child(*label))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .child(value.clone()),
-                ),
+                .child(div().flex_1().min_w_0().whitespace_nowrap().child(value)),
         );
     }
     let save = workspace.clone();
@@ -2719,6 +3008,7 @@ fn struct_form(
     focus: gpui_kit::FocusHandle,
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
+    marked: Option<&str>,
 ) -> AnyElement {
     let slots = [
         (crate::i18n::pick(lang, "名字", "Name"), draft.name.clone()),
@@ -2782,21 +3072,8 @@ fn struct_form(
                         cx.notify();
                     });
                 }
-                _ => {
-                    let typed = event
-                        .keystroke
-                        .key_char
-                        .clone()
-                        .unwrap_or_else(|| event.keystroke.key.clone());
-                    if typed.chars().count() == 1 {
-                        keys.update(cx, |workspace, cx| {
-                            if let Some(draft) = workspace.struct_draft.as_mut() {
-                                crate::workspace::edit_struct_field(draft, Some(&typed), false);
-                            }
-                            cx.notify();
-                        });
-                    }
-                }
+                // Printable text arrives through the IME/input handler.
+                _ => {}
             },
         )
         .child(
@@ -2810,6 +3087,11 @@ fn struct_form(
         );
     for (index, (label, value)) in slots.iter().enumerate() {
         let active = index == draft.focus;
+        let value = if active {
+            format!("{value}{}", marked.unwrap_or(""))
+        } else {
+            value.clone()
+        };
         body = body.child(
             div()
                 .id(("struct-field", index))
@@ -2830,13 +3112,7 @@ fn struct_form(
                     crate::theme::text()
                 }))
                 .child(div().w(px(56.0)).child(*label))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .child(value.clone()),
-                ),
+                .child(div().flex_1().min_w_0().whitespace_nowrap().child(value)),
         );
     }
     for field in &draft.fields {
@@ -3402,5 +3678,132 @@ mod tests {
             cx.update(|cx| workspace.read(cx).string_edit.is_none()),
             "Esc closes the bar"
         );
+    }
+
+    /// Pinyin composition is previewed without filtering; the committed Chinese
+    /// text reaches every pane-owned inline editor through the IME handler.
+    #[gpui_kit::test]
+    fn ime_composition_enters_chinese_into_pane_editors(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.names = Arc::new(vec![
+                    (0x1000, "主函数".to_owned()),
+                    (0x2000, "helper".to_owned()),
+                ]);
+                workspace.strings_rows = sample_strings();
+            });
+        });
+
+        // List search: the submitted composition becomes the filter.
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Names);
+        let search_focus = pane.read_with(cx, |pane, _| pane.search_focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.focus(&search_focus, cx);
+            window.render_frame(cx);
+            let bounds = window.find("list-filter-list-names").bounds();
+            let mut input = gpui_kit::test::TestInput::new(
+                gpui_kit::ElementInputHandler::new(bounds, pane.clone()),
+                window,
+            );
+            input.compose_text(None, "zhu", None, cx);
+            assert_eq!(pane.read(cx).ime_marked.as_deref(), Some("zhu"));
+            assert_eq!(workspace.read(cx).filter_of("pane_names"), "");
+            input.compose_text(None, "zhuc", None, cx);
+            assert_eq!(pane.read(cx).ime_marked.as_deref(), Some("zhuc"));
+            input.commit_text("主", cx);
+            assert_eq!(pane.read(cx).ime_marked, None);
+            assert_eq!(workspace.read(cx).filter_of("pane_names"), "主");
+            input.commit_text("函数", cx);
+            assert_eq!(workspace.read(cx).rows_for("pane_names").len(), 1);
+        })
+        .unwrap();
+
+        // What production Windows does: WM_CHAR/IME reaches the installed handler.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("escape", cx);
+            window.press("ctrl-f", cx);
+            window.input("中文", cx);
+            assert_eq!(workspace.read(cx).filter_of("pane_names"), "中文");
+        })
+        .unwrap();
+
+        // String edit bar.
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_string_edit(0x1_4000_2000, "旧".to_owned(), cx);
+            });
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
+        let edit_focus = cx.update(|cx| workspace.read(cx).string_edit_focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.focus(&edit_focus, cx);
+            window.render_frame(cx);
+            window.input("中文", cx);
+            let text = workspace
+                .read(cx)
+                .string_edit
+                .as_ref()
+                .map(|draft| draft.text.clone());
+            assert_eq!(text.as_deref(), Some("旧中文"));
+        })
+        .unwrap();
+
+        // AI prompt and its setup form.
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        let ai_focus = cx.update(|cx| workspace.read(cx).ai.focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.focus(&ai_focus, cx);
+            window.render_frame(cx);
+            window.input("请解释", cx);
+            assert_eq!(workspace.read(cx).ai.input, "请解释");
+        })
+        .unwrap();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.draft = Some(crate::workspace::AiSettingsDraft::default());
+                workspace.ai.focus_field = 1;
+                cx.notify();
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.input("模型", cx);
+            let model = workspace
+                .read(cx)
+                .ai
+                .draft
+                .as_ref()
+                .map(|draft| draft.model.clone());
+            assert_eq!(model.as_deref(), Some("模型"));
+        })
+        .unwrap();
+
+        // Struct creation form (its focus is the PaneView's own handle).
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.struct_draft = Some(crate::workspace::StructDraft::with_defaults());
+                cx.notify();
+            });
+        });
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Structs);
+        let struct_focus = cx.update(|cx| pane.read(cx).focus_handle(cx));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.focus(&struct_focus, cx);
+            window.render_frame(cx);
+            window.input("测试", cx);
+            let name = workspace
+                .read(cx)
+                .struct_draft
+                .as_ref()
+                .map(|draft| draft.name.clone());
+            assert_eq!(name.as_deref(), Some("测试"));
+        })
+        .unwrap();
     }
 }

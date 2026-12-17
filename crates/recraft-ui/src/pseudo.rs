@@ -15,8 +15,9 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Focusable, HighlightStyle, IntoElement, MouseButton, SharedString, StyledText,
-    TestSupportExt, TextAlign, UniformListScrollHandle, Window, div, rgb, uniform_list,
+    Bounds, Context, EntityInputHandler, Focusable, HighlightStyle, IntoElement, MouseButton,
+    Pixels, SharedString, StyledText, TestSupportExt, TextAlign, UTF16Selection,
+    UniformListScrollHandle, Window, div, rgb, uniform_list,
 };
 
 use recraft_common::Address;
@@ -326,6 +327,8 @@ pub struct PseudoView {
     scroll: UniformListScrollHandle,
     /// Open quick-input bar: `(address, text)`.
     prompt: Option<PromptState>,
+    /// Uncommitted IME composition at the caret of the prompt's text field.
+    ime_marked: Option<String>,
     pending: Vec<Command>,
     /// Shared language cell (0 = zh, 1 = en): the title fallback and the prompt
     /// labels follow a switch on the next frame.
@@ -358,6 +361,7 @@ impl PseudoView {
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             prompt: None,
+            ime_marked: None,
             pending: Vec::new(),
             lang_cell,
         }
@@ -567,6 +571,7 @@ impl PseudoView {
 
     fn open_prompt(&mut self, kind: PromptKind, prefill: String) {
         if let Some((addr, _)) = self.cursor_row() {
+            self.ime_marked = None;
             self.prompt = Some(PromptState {
                 addr,
                 kind,
@@ -578,6 +583,9 @@ impl PseudoView {
 
 impl Render for PseudoView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.prompt.is_none() {
+            self.ime_marked = None;
+        }
         let lang = crate::i18n::lang_of(&self.lang_cell);
         let rows = self.rows.clone();
         let display = self.display.clone();
@@ -758,32 +766,26 @@ impl Render for PseudoView {
                     }
                     if let Some(mut prompt) = this.prompt.take() {
                         match event.keystroke.key.as_str() {
-                            "escape" => {}
-                            "enter" => match prompt.kind {
-                                PromptKind::Comment => this
-                                    .pending
-                                    .push(Command::Trailing(prompt.addr, prompt.text)),
-                                PromptKind::Var(offset) => this.pending.push(Command::VarName(
-                                    prompt.addr,
-                                    offset,
-                                    prompt.text,
-                                )),
-                            },
+                            "escape" => this.ime_marked = None,
+                            "enter" => {
+                                this.ime_marked = None;
+                                match prompt.kind {
+                                    PromptKind::Comment => this
+                                        .pending
+                                        .push(Command::Trailing(prompt.addr, prompt.text)),
+                                    PromptKind::Var(offset) => this.pending.push(Command::VarName(
+                                        prompt.addr,
+                                        offset,
+                                        prompt.text,
+                                    )),
+                                }
+                            }
                             "backspace" => {
                                 prompt.text.pop();
                                 this.prompt = Some(prompt);
                             }
-                            _ => {
-                                let typed = event
-                                    .keystroke
-                                    .key_char
-                                    .clone()
-                                    .unwrap_or_else(|| event.keystroke.key.clone());
-                                if typed.chars().count() == 1 {
-                                    prompt.text.push_str(&typed);
-                                }
-                                this.prompt = Some(prompt);
-                            }
+                            // Printable text arrives through the IME/input handler.
+                            _ => this.prompt = Some(prompt),
                         }
                         cx.notify();
                         return;
@@ -875,6 +877,7 @@ impl Render for PseudoView {
                 ),
             };
             let text = &prompt.text;
+            let preview = self.ime_marked.as_deref().unwrap_or("");
             body =
                 body.child(
                     div()
@@ -889,7 +892,7 @@ impl Render for PseudoView {
                         .text_size(px(11.5))
                         .text_color(rgb(crate::theme::text()))
                         .child(label)
-                        .child(div().flex_1().min_w_0().child(format!("{text}|")))
+                        .child(div().flex_1().min_w_0().child(format!("{text}{preview}|")))
                         .child(div().text_color(rgb(crate::theme::muted())).child(
                             crate::i18n::pick(
                                 lang,
@@ -900,7 +903,7 @@ impl Render for PseudoView {
                 );
         }
 
-        let body = body.child(
+        let mut body = body.child(
             div()
                 .flex_1()
                 .min_h_0()
@@ -908,6 +911,13 @@ impl Render for PseudoView {
                 .overflow_hidden()
                 .child(list.size_full()),
         );
+        if self.prompt.is_some() {
+            // Route IME text to this view while the prompt's field is focused.
+            body = body.child(crate::ime::input_overlay(
+                vec![self.focus.clone()],
+                cx.entity(),
+            ));
+        }
         // IDA's pseudocode context menu: one declarations entry, whose wording
         // follows the current state (Collapse vs Uncollapse declarations).
         if self.declarations.is_some() {
@@ -938,6 +948,124 @@ impl Render for PseudoView {
 impl Focusable for PseudoView {
     fn focus_handle(&self, _cx: &gpui_kit::App) -> gpui_kit::FocusHandle {
         self.focus.clone()
+    }
+}
+
+impl PseudoView {
+    fn ime_base(&self) -> Option<String> {
+        self.prompt.as_ref().map(|prompt| prompt.text.clone())
+    }
+
+    fn ime_replace(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        composing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(base) = self.ime_base() else {
+            return;
+        };
+        let new_base = crate::ime::apply(&base, &mut self.ime_marked, range, text, composing);
+        if let Some(prompt) = self.prompt.as_mut() {
+            prompt.text = new_base;
+        }
+        cx.notify();
+    }
+
+    fn ime_text(&self) -> Option<String> {
+        let base = self.ime_base()?;
+        Some(crate::ime::combined(&base, self.ime_marked.as_deref()))
+    }
+}
+
+impl EntityInputHandler for PseudoView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.ime_text()?;
+        crate::ime::text_for_range(&text, range, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let text = self.ime_text()?;
+        Some(crate::ime::selection_at_end(&text, None))
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let base = self.ime_base()?;
+        crate::ime::marked_range(&base, self.ime_marked.as_deref())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_replace(range, text, false, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_replace(range, new_text, true, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui_kit::Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.ime_text()?.encode_utf16().count())
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        self.prompt.is_some()
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.ime_text()?.encode_utf16().count())
     }
 }
 
@@ -1971,6 +2099,53 @@ mod tests {
         })
         .unwrap();
         cx.update(|cx| assert!(!view.read(cx).is_collapsed()));
+    }
+
+    /// Pseudo-C prompt: pinyin preedit stays separate from the committed comment,
+    /// and Chinese text reaches the field through the IME handler.
+    #[gpui_kit::test]
+    fn ime_input_reaches_the_pseudo_comment_prompt(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 7));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("/", cx);
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(600.0), px(24.0)),
+            };
+            let mut input = gpui_kit::test::TestInput::new(
+                gpui_kit::ElementInputHandler::new(bounds, view.clone()),
+                window,
+            );
+            input.compose_text(None, "zhu", None, cx);
+            assert_eq!(view.read(cx).ime_marked.as_deref(), Some("zhu"));
+            assert_eq!(
+                view.read(cx).prompt.as_ref().map(|p| p.text.clone()),
+                Some(String::new()),
+                "preedit is not committed comment text"
+            );
+            input.commit_text("中文", cx);
+            assert_eq!(view.read(cx).ime_marked, None);
+            window.input("注释", cx);
+            assert_eq!(
+                view.read(cx).prompt.as_ref().map(|p| p.text.clone()),
+                Some("中文注释".to_owned())
+            );
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::Trailing(
+                Address(0x140001008),
+                "中文注释".to_owned()
+            )]
+        );
     }
 }
 

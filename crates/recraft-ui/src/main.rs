@@ -11,6 +11,7 @@
 mod disasm;
 mod graph;
 mod i18n;
+mod ime;
 mod mcp;
 mod mcp_panel;
 mod metrics;
