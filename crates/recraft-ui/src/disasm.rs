@@ -11,6 +11,7 @@
 //! S2 scope: rendering, cursor, drag selection, Ctrl+C, wheel, `G`. Session
 //! paging, `X`/`N`/`;` and the context menu land in S3–S5.
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -27,6 +28,10 @@ use crate::i18n::{Lang, lang_of, pick, pick_owned};
 use crate::metrics::px;
 
 pub const ROW_H: f32 = 20.0;
+/// The custom context menu's fixed width, row height and outer border.
+const CTX_MENU_W: f32 = 220.0;
+const CTX_MENU_ROW_H: f32 = 24.0;
+const CTX_MENU_BORDER: f32 = 2.0;
 /// IDA moves anything that would overrun the comment column to the next line.
 const COMMENT_WRAP: usize = 96;
 /// Ask for the previous page once a wheel-up reaches this many rows from the start.
@@ -478,6 +483,10 @@ pub struct DisasmView {
     pub show_bytes: bool,
     /// Right-click menu (index into `PALETTE` plus where it opened); `None` = closed.
     menu: Option<MenuState>,
+    /// Window-space bounds of the listing root, observed at prepaint. Mouse
+    /// events carry window coordinates while the menu is positioned inside
+    /// this root, so opening it must subtract this origin.
+    window_bounds: Bounds<Pixels>,
     /// Shared language cell (0 = zh, 1 = en): the status line, the palette and
     /// the overlays read it on every frame so a switch is live.
     lang_cell: Arc<AtomicU8>,
@@ -520,6 +529,7 @@ impl DisasmView {
             ime_marked: None,
             // Screenshot hook: open the context menu on the first frame.
             show_bytes: false,
+            window_bounds: Bounds::default(),
             menu: if std::env::var("RECRAFT_GPUI_MENU").is_ok() {
                 Some(MenuState {
                     cursor: 0,
@@ -1094,10 +1104,17 @@ impl Render for DisasmView {
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus, cx);
                         this.select(i, false);
+                        let bounds = this.window_bounds;
+                        let menu_w = px(CTX_MENU_W);
+                        let menu_h = px(CTX_MENU_ROW_H * PALETTE.len() as f32 + CTX_MENU_BORDER);
+                        let x = (event.position.x - bounds.origin.x)
+                            .clamp(px(0.0), (bounds.size.width - menu_w).max(px(0.0)));
+                        let y = (event.position.y - bounds.origin.y)
+                            .clamp(px(0.0), (bounds.size.height - menu_h).max(px(0.0)));
                         this.menu = Some(MenuState {
                             cursor: 0,
-                            x: event.position.x.as_f32() + 24.0,
-                            y: y + event.position.y.as_f32(),
+                            x: x.as_f32(),
+                            y: y.as_f32(),
                         });
                         cx.notify();
                     }),
@@ -1167,12 +1184,16 @@ impl Render for DisasmView {
         // Paging: the workspace appends the next page when the bottom is on screen.
         self.want_more = last_drawn + 2 >= self.items.len();
 
+        let bounds_entity = cx.entity();
         div()
             .size_full()
             .relative()
             .overflow_hidden()
             .bg(rgb(bg_color()))
             .track_focus(&self.focus)
+            .on_prepaint(move |bounds, _, cx| {
+                bounds_entity.update(cx, |this, _| this.window_bounds = bounds);
+            })
             // IDA's Tab lives only while the listing has focus: the binding is scoped by
             // this context so text fields (filter/edit bars) keep Tab traversal (D5).
             .key_context("recraft-listing")
@@ -1892,7 +1913,7 @@ fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
             div()
                 .id(("ctx-menu", index))
                 .test_support()
-                .h(px(24.0))
+                .h(px(CTX_MENU_ROW_H))
                 .px_2()
                 .flex()
                 .items_center()
@@ -1917,7 +1938,7 @@ fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
         .absolute()
         .left(px(menu.x))
         .top(px(menu.y))
-        .w(px(220.0))
+        .w(px(CTX_MENU_W))
         .flex()
         .flex_col()
         .bg(rgb(colors.surface_2))
@@ -2836,6 +2857,81 @@ mod tests {
                 Some("重命".to_owned())
             );
             assert_eq!(view.read(cx).ime_marked, None);
+        })
+        .unwrap();
+    }
+
+    /// Hosts the listing at an offset so the menu-coordinate test sees a
+    /// non-zero window origin for the view.
+    struct OffsetHost {
+        view: Entity<DisasmView>,
+    }
+
+    impl Render for OffsetHost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .pt(px(50.0))
+                .pl(px(70.0))
+                .child(self.view.clone())
+        }
+    }
+
+    /// Right-click coordinates are window-space; the menu is positioned inside
+    /// the listing root. Offsetting the view inside a parent must not push the
+    /// menu away from the pointer.
+    #[gpui_kit::test]
+    fn right_click_menu_opens_at_the_pointer_inside_the_listing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let view = cx.update(|cx| {
+            cx.new(|cx| {
+                DisasmView::new(
+                    sample_items(),
+                    "demo".to_owned(),
+                    Arc::new(AtomicU8::new(Lang::Zh.code_u8())),
+                    cx,
+                )
+            })
+        });
+        let handle = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(1100.0), px(720.0)),
+            };
+            let (window, _wrapped) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |_window, cx| {
+                    let view = view.clone();
+                    cx.new(|_| OffsetHost { view })
+                },
+            )
+            .expect("open test window");
+            window.downcast::<Root>().expect("Root")
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let row = window.find(("disasm-row", 3usize)).bounds();
+            let press = gpui_kit::point(
+                row.origin.x + row.size.width / 2.0,
+                row.origin.y + row.size.height / 2.0,
+            );
+            window.right_click(("disasm-row", 3usize), cx);
+            window.render_frame(cx);
+            let menu = view.read(cx).menu.expect("row context menu opens");
+            let dx = menu.x - (press.x.as_f32() - 70.0);
+            let dy = menu.y - (press.y.as_f32() - 50.0);
+            assert!(
+                dx.abs() <= 1.0 && dy.abs() <= 1.0,
+                "menu at ({}, {}) should open at the pointer ({}, {}) relative to the listing",
+                menu.x,
+                menu.y,
+                press.x.as_f32() - 70.0,
+                press.y.as_f32() - 50.0
+            );
         })
         .unwrap();
     }
