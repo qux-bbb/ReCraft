@@ -20,6 +20,7 @@ use gpui_kit::{
 };
 
 use recraft_common::Address;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use crate::metrics::px;
@@ -69,13 +70,37 @@ pub struct Row {
     /// `SharedString` so a frame clones a refcount, not the text.
     pub text: SharedString,
     spans: Vec<syntax::Span>,
+    /// Byte offset where the user's pseudo comment starts (at its `//`), when the
+    /// row carries one. Code actions parse only [`Row::code`], so a name, quoted
+    /// literal or `var_XX` inside a comment is never a jump or rename target.
+    comment_from: Option<usize>,
 }
 
 impl Row {
     pub fn new(addr: u64, text: impl Into<SharedString>) -> Self {
+        Self::with_comment(addr, text, None)
+    }
+
+    fn with_comment(addr: u64, text: impl Into<SharedString>, comment_from: Option<usize>) -> Self {
         let text: SharedString = text.into();
         let spans = syntax::spans(&text);
-        Self { addr, text, spans }
+        Self {
+            addr,
+            text,
+            spans,
+            comment_from,
+        }
+    }
+
+    /// The decompiled code before the user's trailing comment. Without a user
+    /// comment this is the whole row, including any comment the decompiler wrote.
+    fn code(&self) -> &str {
+        match self.comment_from {
+            // The separator inserted before the `//` marker belongs to the
+            // presentation, not to the decompiler's code text.
+            Some(from) => self.text[..from].trim_end(),
+            None => &self.text,
+        }
     }
 
     /// What [`StyledText`] paints for this row: every token's byte range and its
@@ -103,6 +128,80 @@ impl Row {
 enum Slot {
     Row(usize),
     Folded,
+}
+
+/// One row after the user's pseudo comments have been laid into the body.
+#[derive(Debug, PartialEq, Eq)]
+struct MergedRow {
+    addr: u64,
+    text: String,
+    /// Byte offset of the inserted `//`, `None` for an uncommented source row.
+    comment_from: Option<usize>,
+    /// The raw decompiler row this display row belongs to. Orphan comments have
+    /// no raw row: they are shown at the end, outside the declarations fold.
+    owner: Option<usize>,
+}
+
+/// Append each stored pseudo comment to the first decompiler row with its
+/// address, like IDA's trailing comment column. Extra comment lines follow on
+/// their own rows aligned under the first marker; comments whose address no
+/// longer appears in the output become comment-only rows at the end.
+fn merge_pseudo_comments(
+    rows: &[(u64, String)],
+    comments: &BTreeMap<u64, String>,
+) -> Vec<MergedRow> {
+    let mut remaining = comments.clone();
+    remaining.retain(|_, text| !text.is_empty());
+    let mut out = Vec::with_capacity(rows.len() + remaining.len());
+    for (owner, (addr, raw)) in rows.iter().enumerate() {
+        let Some(text) = remaining.remove(addr) else {
+            out.push(MergedRow {
+                addr: *addr,
+                text: raw.clone(),
+                comment_from: None,
+                owner: Some(owner),
+            });
+            continue;
+        };
+        let mut parts = text.lines();
+        let first = parts.next().unwrap_or_default();
+        let mut line = raw.clone();
+        let from = line.len() + 2;
+        line.push_str("  // ");
+        line.push_str(first);
+        out.push(MergedRow {
+            addr: *addr,
+            text: line,
+            comment_from: Some(from),
+            owner: Some(owner),
+        });
+        for extra in parts {
+            let mut line = " ".repeat(raw.chars().count() + 2);
+            let from = line.len();
+            line.push_str("// ");
+            line.push_str(extra);
+            out.push(MergedRow {
+                addr: *addr,
+                text: line,
+                comment_from: Some(from),
+                owner: Some(owner),
+            });
+        }
+    }
+    // BTreeMap iteration keeps orphan comments ordered by address.
+    for (addr, text) in remaining {
+        for line in text.lines() {
+            let mut row = String::from("// ");
+            row.push_str(line);
+            out.push(MergedRow {
+                addr,
+                text: row,
+                comment_from: Some(0),
+                owner: None,
+            });
+        }
+    }
+    out
 }
 
 fn is_identifier(token: &str) -> bool {
@@ -196,6 +295,14 @@ fn local_declarations(rows: &[(u64, String)]) -> Option<(u64, Range<usize>)> {
 pub struct PseudoView {
     /// Every row the decompiler returned, including folded declarations.
     rows: std::sync::Arc<Vec<Row>>,
+    /// The raw decompiler row each displayed row belongs to. Rows inserted for
+    /// comment continuation lines keep their statement's owner; orphan
+    /// comments have none.
+    owners: std::sync::Arc<Vec<Option<usize>>>,
+    /// The stored pseudo comments of the current function, by row address.
+    /// The rows already carry them as text; this copy is what re-editing
+    /// pre-fills instead of the `// …` presentation.
+    comments: BTreeMap<u64, String>,
     /// The rows on screen, in order. When the declarations are collapsed this
     /// holds one [`Slot::Folded`] where the block used to be.
     display: std::sync::Arc<Vec<Slot>>,
@@ -238,6 +345,8 @@ impl PseudoView {
     ) -> Self {
         Self {
             rows: std::sync::Arc::new(Vec::new()),
+            owners: std::sync::Arc::new(Vec::new()),
+            comments: BTreeMap::new(),
             display: std::sync::Arc::new(Vec::new()),
             declarations: None,
             function: None,
@@ -258,27 +367,32 @@ impl PseudoView {
     pub fn replace(
         &mut self,
         rows: std::sync::Arc<Vec<(u64, String)>>,
+        comments: BTreeMap<u64, String>,
         literals: Vec<(String, Address)>,
         title: String,
         cx: &mut Context<Self>,
     ) {
         let declarations = local_declarations(&rows);
+        let declaration_addr = declarations
+            .as_ref()
+            .and_then(|(_, range)| rows.get(range.start).map(|(addr, _)| *addr))
+            .unwrap_or_default();
+        let merged = merge_pseudo_comments(&rows, &comments);
         self.rows = std::sync::Arc::new(
-            rows.iter()
-                .map(|(addr, text)| Row::new(*addr, text.clone()))
+            merged
+                .iter()
+                .map(|row| Row::with_comment(row.addr, row.text.clone(), row.comment_from))
                 .collect(),
         );
+        self.owners = std::sync::Arc::new(merged.iter().map(|row| row.owner).collect());
+        self.comments = comments;
         self.declarations = declarations.as_ref().map(|(_, range)| range.clone());
         self.function = declarations.as_ref().map(|(function, _)| *function);
         self.folded = std::sync::Arc::new(match &self.declarations {
-            Some(range) => {
-                let addr = self
-                    .rows
-                    .get(range.start)
-                    .map(|row| row.addr)
-                    .unwrap_or_default();
-                vec![Row::new(addr, COLLAPSED_ZH), Row::new(addr, COLLAPSED_EN)]
-            }
+            Some(_) => vec![
+                Row::new(declaration_addr, COLLAPSED_ZH),
+                Row::new(declaration_addr, COLLAPSED_EN),
+            ],
             None => Vec::new(),
         });
         self.literals = literals;
@@ -302,9 +416,24 @@ impl PseudoView {
         let mut display = Vec::with_capacity(self.rows.len());
         match (&self.declarations, self.is_collapsed()) {
             (Some(range), true) => {
-                display.extend((0..range.start).map(Slot::Row));
-                display.push(Slot::Folded);
-                display.extend((range.end..self.rows.len()).map(Slot::Row));
+                let mut placeholder = false;
+                for (index, owner) in self.owners.iter().enumerate() {
+                    let visible = match owner {
+                        Some(raw) => *raw < range.start || *raw >= range.end,
+                        None => true,
+                    };
+                    if !visible {
+                        continue;
+                    }
+                    if !placeholder && owner.is_none_or(|raw| raw >= range.end) {
+                        display.push(Slot::Folded);
+                        placeholder = true;
+                    }
+                    display.push(Slot::Row(index));
+                }
+                if !placeholder {
+                    display.push(Slot::Folded);
+                }
             }
             _ => display.extend((0..self.rows.len()).map(Slot::Row)),
         }
@@ -325,21 +454,31 @@ impl PseudoView {
         if self.is_collapsed() == collapsed {
             return;
         }
-        let hidden = range.len().saturating_sub(1);
+        let current = self.display.get(self.cursor).copied();
         if collapsed {
             self.collapsed.insert(function);
-            if self.cursor >= range.end {
-                self.cursor -= hidden;
-            } else if self.cursor > range.start {
-                self.cursor = range.start;
-            }
         } else {
             self.collapsed.remove(&function);
-            if self.cursor > range.start {
-                self.cursor += hidden;
-            }
         }
         self.rebuild_display();
+        // Keep the cursor on the same presentation row. A row hidden with the
+        // declarations lands on the placeholder; expanding from the placeholder
+        // returns to the first declaration.
+        let fallback = match current {
+            Some(Slot::Folded) if !collapsed => self
+                .owners
+                .iter()
+                .position(|owner| *owner == Some(range.start)),
+            Some(Slot::Row(index)) => self
+                .display
+                .iter()
+                .position(|slot| *slot == Slot::Row(index))
+                .or_else(|| self.display.iter().position(|slot| *slot == Slot::Folded)),
+            _ => None,
+        };
+        if let Some(cursor) = fallback {
+            self.cursor = cursor;
+        }
         self.cursor = self.cursor.min(self.display.len().saturating_sub(1));
         self.scroll_to_cursor();
         cx.notify();
@@ -356,6 +495,16 @@ impl PseudoView {
         self.pending.push(command);
     }
 
+    /// Every row text currently on screen, in display order. Workspace tests
+    /// use this to check what the pane actually shows after a write-back.
+    #[cfg(test)]
+    pub fn display_texts_for_test(&self) -> Vec<String> {
+        (0..self.display.len())
+            .filter_map(|ix| self.shown_row(ix))
+            .map(|row| row.text.to_string())
+            .collect()
+    }
+
     pub fn cursor_row(&self) -> Option<(Address, String)> {
         let row = self.shown_row(self.cursor)?;
         Some((Address(row.addr), row.text.to_string()))
@@ -370,6 +519,27 @@ impl PseudoView {
                 .folded
                 .get(crate::i18n::lang_of(&self.lang_cell).code_u8() as usize),
         }
+    }
+
+    /// Display index of the fold toggle: the first declaration row while
+    /// expanded, or the placeholder while collapsed. Comment rows above the
+    /// declarations mean raw and display indices are not interchangeable.
+    fn fold_index(&self) -> Option<usize> {
+        if self.is_collapsed() {
+            return self.display.iter().position(|slot| *slot == Slot::Folded);
+        }
+        let start = self.declarations.as_ref()?.start;
+        self.display.iter().position(|slot| match *slot {
+            Slot::Row(index) => self.owners.get(index).copied().flatten() == Some(start),
+            Slot::Folded => false,
+        })
+    }
+
+    /// Address and code text of the cursor row, excluding any user comment
+    /// appended to it. Key actions that interpret C text use this view.
+    fn cursor_code(&self) -> Option<(Address, String)> {
+        let row = self.shown_row(self.cursor)?;
+        Some((Address(row.addr), row.code().to_owned()))
     }
 
     /// Data address of the first quoted literal on `text`, if this body recorded it.
@@ -415,9 +585,10 @@ impl Render for PseudoView {
         let count = display.len();
         let cursor = self.cursor;
         let collapsed_now = self.is_collapsed();
-        // The fold toggle sits on the first declaration when expanded and on the
-        // single placeholder row when collapsed. Both are display index `start`.
-        let fold_ix = self.declarations.as_ref().map(|range| range.start);
+        // The fold toggle sits on the first declaration row when expanded and on
+        // the placeholder when collapsed; either may have moved down from the raw
+        // row index because comment rows precede it.
+        let fold_ix = self.fold_index();
         // Fixed gutter width for the whole body: the numbers stay put while the
         // code clips at the pane edge, and two digits keep small functions from
         // producing a gutter narrower than their neighbours. The fold box keeps
@@ -464,7 +635,8 @@ impl Render for PseudoView {
                             // row's own address.
                             if event.click_count >= 2 {
                                 let target = this.shown_row(ix).map(|row| {
-                                    this.literal_address(&row.text).unwrap_or(Address(row.addr))
+                                    this.literal_address(row.code())
+                                        .unwrap_or(Address(row.addr))
                                 });
                                 if let Some(target) = target {
                                     this.pending.push(Command::Follow(target));
@@ -634,9 +806,15 @@ impl Render for PseudoView {
                         "+" if !command => {
                             this.set_local_declarations_collapsed(false, cx);
                         }
-                        "/" => this.open_prompt(PromptKind::Comment, String::new()),
+                        "/" => {
+                            let prefill = this
+                                .cursor_row()
+                                .and_then(|(addr, _)| this.comments.get(&addr.0).cloned())
+                                .unwrap_or_default();
+                            this.open_prompt(PromptKind::Comment, prefill);
+                        }
                         "v" => {
-                            if let Some((_, text)) = this.cursor_row()
+                            if let Some((_, text)) = this.cursor_code()
                                 && let (Some(offset), Some(token)) =
                                     (var_offset(&text), var_token(&text))
                             {
@@ -647,7 +825,7 @@ impl Render for PseudoView {
                         // a row without one asks about its own instruction, the way
                         // the listing's cursor does.
                         "x" if !command => {
-                            if let Some((addr, text)) = this.cursor_row() {
+                            if let Some((addr, text)) = this.cursor_code() {
                                 let target = this.literal_address(&text).unwrap_or(addr);
                                 this.pending.push(Command::XrefsTo {
                                     target,
@@ -801,6 +979,7 @@ mod tests {
                                         .to_owned(),
                                 ),
                             ]),
+                            BTreeMap::new(),
                             vec![("\"Unknown exception\"".to_owned(), Address(0x140002000))],
                             "sub_140001000".to_owned(),
                             cx,
@@ -1107,6 +1286,15 @@ mod tests {
         cx: &mut TestAppContext,
         rows: Vec<(u64, String)>,
     ) -> (WindowHandle<Root>, Entity<PseudoView>) {
+        open_rows_with(cx, rows, BTreeMap::new(), Vec::new())
+    }
+
+    fn open_rows_with(
+        cx: &mut TestAppContext,
+        rows: Vec<(u64, String)>,
+        comments: BTreeMap<u64, String>,
+        literals: Vec<(String, Address)>,
+    ) -> (WindowHandle<Root>, Entity<PseudoView>) {
         cx.update(|cx| {
             let bounds = Bounds {
                 origin: Default::default(),
@@ -1126,7 +1314,8 @@ mod tests {
                         );
                         view.replace(
                             std::sync::Arc::new(rows),
-                            Vec::new(),
+                            comments,
+                            literals,
                             "sub_140001000".to_owned(),
                             cx,
                         );
@@ -1195,6 +1384,374 @@ mod tests {
         ] {
             assert!(is_declaration(text), "{text:?} is a declaration");
         }
+    }
+
+    #[test]
+    fn stored_pseudo_comments_trail_their_rows_and_orphans_come_last() {
+        let rows = vec![
+            (0x1000, "int main(void) {".to_owned()),
+            (0x1000, "    v1 = 1;".to_owned()),
+            (0x1004, "    return v1;".to_owned()),
+        ];
+        let comments = BTreeMap::from([
+            (0x1000, "setup".to_owned()),
+            (0x1004, "done\nsecond line".to_owned()),
+            (0x1020, "orphan\nnote".to_owned()),
+            (0x1030, String::new()),
+        ]);
+        let merged = merge_pseudo_comments(&rows, &comments);
+        let texts: Vec<&str> = merged.iter().map(|row| row.text.as_str()).collect();
+        let second_indent = " ".repeat("    return v1;".chars().count() + 2);
+        assert_eq!(
+            texts,
+            vec![
+                "int main(void) {  // setup",
+                "    v1 = 1;",
+                "    return v1;  // done",
+                &format!("{second_indent}// second line"),
+                "// orphan",
+                "// note",
+            ]
+        );
+        assert_eq!(
+            merged.iter().map(|row| row.owner).collect::<Vec<_>>(),
+            vec![Some(0), Some(1), Some(2), Some(2), None, None],
+            "continuation rows belong to their statement; orphans belong to none"
+        );
+        assert_eq!(
+            merged.first().and_then(|row| row.comment_from),
+            Some("int main(void) {".len() + 2),
+            "the marker offset identifies where user comment text begins"
+        );
+        assert_eq!(
+            merged.last().map(|row| row.addr),
+            Some(0x1020),
+            "orphans keep their address and the empty comment produces no row"
+        );
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| text.contains("// setup"))
+                .count(),
+            1,
+            "a comment on an address shared by several rows is shown once"
+        );
+        // A row without a user comment has no marker boundary.
+        assert_eq!(merged[1].comment_from, None);
+    }
+
+    #[gpui_kit::test]
+    fn comments_shift_display_rows_but_folding_keeps_the_cursor_on_its_row(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let rows = declarative_rows();
+        let header_cont = format!("{}// continued", " ".repeat(rows[0].1.chars().count() + 2));
+        let comments = BTreeMap::from([
+            (0x140001000, "header\ncontinued".to_owned()),
+            (0x140001008, "return it\nmore".to_owned()),
+            (0x140001020, "orphan".to_owned()),
+        ]);
+        let (_handle, view) = open_rows_with(cx, rows, comments, Vec::new());
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                let texts = view.display_texts_for_test();
+                assert_eq!(
+                    texts.len(),
+                    12,
+                    "two continuations and one orphan were added"
+                );
+                assert!(texts[0].ends_with("// header"));
+                assert_eq!(texts[1], header_cont);
+                assert!(texts[8].ends_with("// return it"));
+                assert!(texts[9].ends_with("// more"));
+                assert_eq!(texts[11], "// orphan");
+                assert_eq!(
+                    view.fold_index(),
+                    Some(3),
+                    "the toggle follows the first declaration's display row"
+                );
+                assert_eq!(view.rows[8].code(), "    return v2;");
+            });
+        });
+
+        // The cursor sits on the return statement's annotated row.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 8));
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(true, cx);
+            })
+        });
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert!(view.is_collapsed());
+                assert_eq!(view.display.len(), 10);
+                assert_eq!(view.display[3], Slot::Folded);
+                assert_eq!(
+                    view.fold_index(),
+                    Some(3),
+                    "the collapsed toggle sits on the placeholder"
+                );
+                assert_eq!(view.cursor, 6, "the same statement stays under the cursor");
+                assert_eq!(
+                    view.cursor_row().expect("annotated return").1,
+                    "    return v2;  // return it"
+                );
+                let texts = view.display_texts_for_test();
+                assert!(
+                    !texts.iter().any(|text| text.contains("uint64 v1;")),
+                    "declarations are hidden with their comments"
+                );
+                assert!(texts.last().unwrap().contains("// orphan"));
+            });
+        });
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(false, cx);
+            })
+        });
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.cursor, 8);
+                assert_eq!(view.display.len(), 12);
+                assert!(view.display.contains(&Slot::Row(9)));
+            })
+        });
+
+        // A cursor inside the declarations lands on the placeholder and expands
+        // back to the first declaration, not to a raw-row index.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 4));
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(true, cx);
+            })
+        });
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.cursor, 3);
+                assert_eq!(view.display[view.cursor], Slot::Folded);
+            })
+        });
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(false, cx);
+            })
+        });
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.cursor, 3);
+                assert!(
+                    view.cursor_row()
+                        .expect("first declaration")
+                        .1
+                        .contains("uint64 v1;")
+                );
+            })
+        });
+
+        // Continuation rows keep their place with their owner when rows above
+        // them fold, and orphan rows shift back to the end when expanded.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 1));
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(true, cx);
+            })
+        });
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.cursor, 1);
+                assert_eq!(
+                    view.cursor_row().expect("header continuation").1,
+                    header_cont
+                );
+            })
+        });
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(false, cx);
+            })
+        });
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 11));
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(true, cx);
+            })
+        });
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.cursor, 9);
+                assert_eq!(view.cursor_row().expect("orphan comment").1, "// orphan");
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn slash_prefills_the_stored_comment_and_enter_replaces_or_deletes_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let addr = Address(0x140001008);
+        let rows = declarative_rows();
+        let mut comments = BTreeMap::from([(addr.0, "original note".to_owned())]);
+        let (handle, view) = open_rows_with(cx, rows.clone(), comments.clone(), Vec::new());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 7));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("/", cx);
+        })
+        .unwrap();
+        let prompt = cx
+            .update(|cx| view.read(cx).prompt.clone())
+            .expect("comment bar");
+        assert_eq!(prompt.addr, addr);
+        assert_eq!(prompt.kind, PromptKind::Comment);
+        assert_eq!(
+            prompt.text, "original note",
+            "re-editing shows the stored text, not the // presentation"
+        );
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.prompt.as_mut().unwrap().text = "edited".to_owned();
+                cx.notify();
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::Trailing(addr, "edited".to_owned())]);
+
+        // The workspace pushes the freshly read comment back after the edit.
+        comments.insert(addr.0, "edited".to_owned());
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.replace(
+                    std::sync::Arc::new(rows.clone()),
+                    comments.clone(),
+                    Vec::new(),
+                    "sub_140001000".to_owned(),
+                    cx,
+                );
+            })
+        });
+        cx.update(|cx| {
+            assert_eq!(
+                view.read_with(cx, |view, _| view.display_texts_for_test()[7].clone()),
+                "    return v2;  // edited"
+            );
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("/", cx);
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| view
+                .read(cx)
+                .prompt
+                .as_ref()
+                .map(|prompt| prompt.text.clone())),
+            Some("edited".to_owned())
+        );
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.prompt.as_mut().unwrap().text.clear();
+                cx.notify();
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::Trailing(addr, String::new())]);
+
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.replace(
+                    std::sync::Arc::new(rows),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    "sub_140001000".to_owned(),
+                    cx,
+                );
+                assert_eq!(
+                    view.display_texts_for_test()[7],
+                    "    return v2;",
+                    "deleting removes the appended comment"
+                );
+                assert!(view.comments.is_empty());
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn literals_and_variables_inside_a_comment_are_not_code_targets(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let body = Address(0x1010);
+        let orphan = Address(0x1020);
+        let rows = vec![
+            (0x1000, "    v1 = 0;".to_owned()),
+            (body.0, "    return v2;".to_owned()),
+        ];
+        let comments = BTreeMap::from([
+            (body.0, "see \"Unknown exception\" and var_30".to_owned()),
+            (orphan.0, "orphan \"Unknown exception\" var_40".to_owned()),
+        ]);
+        let literals = vec![("\"Unknown exception\"".to_owned(), Address(0x2000))];
+        let (handle, view) = open_rows_with(cx, rows, comments, literals);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 1));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("x", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::XrefsTo {
+                target: body,
+                anchor: body,
+            }],
+            "the quoted text inside the comment is not a literal target"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("v", cx);
+        })
+        .unwrap();
+        assert!(
+            cx.update(|cx| view.read(cx).prompt.is_none()),
+            "var_30 inside the comment must not open a stack-variable rename"
+        );
+
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 2));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("x", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::XrefsTo {
+                target: orphan,
+                anchor: orphan,
+            }],
+            "a comment-only row falls back to its own address"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(("pseudo-row", 2usize), cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::Follow(orphan)],
+            "double-clicking an orphan comment follows its address, not the quoted text"
+        );
     }
 
     #[gpui_kit::test]
@@ -1305,6 +1862,7 @@ mod tests {
             view.update(cx, |view, cx| {
                 view.replace(
                     std::sync::Arc::new(rows.clone()),
+                    BTreeMap::new(),
                     Vec::new(),
                     "sub_140001000".to_owned(),
                     cx,
@@ -1326,6 +1884,7 @@ mod tests {
             view.update(cx, |view, cx| {
                 view.replace(
                     std::sync::Arc::new(other),
+                    BTreeMap::new(),
                     Vec::new(),
                     "sub_140002000".to_owned(),
                     cx,
@@ -1334,6 +1893,7 @@ mod tests {
                 assert_eq!(view.display.len(), 9);
                 view.replace(
                     std::sync::Arc::new(rows),
+                    BTreeMap::new(),
                     Vec::new(),
                     "sub_140001000".to_owned(),
                     cx,

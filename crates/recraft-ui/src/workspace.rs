@@ -778,6 +778,7 @@ impl Workspace {
         workspace.hex = Arc::new(hex_rows(&session, start));
         let (pseudo, pseudo_literals, pseudo_title) =
             pseudo_for(&mut session, start, workspace.lang);
+        let pseudo_comments = pseudo_comments_for(&session, start, &pseudo);
         workspace.pseudo = Arc::new(pseudo);
         workspace.pseudo_title = pseudo_title;
         workspace.graph = graph_for(&mut session, start, workspace.lang);
@@ -796,6 +797,7 @@ impl Workspace {
         sync_pseudo(
             &workspace.pseudo_view,
             workspace.pseudo.clone(),
+            pseudo_comments,
             pseudo_literals,
             workspace.pseudo_title.clone(),
             cx,
@@ -2253,11 +2255,13 @@ impl Workspace {
         let (items, next) = load_page(&self.strings_hint, session, anchor);
         self.next_start = next;
         let (pseudo, pseudo_literals, pseudo_title) = pseudo_for(session, anchor, self.lang);
+        let pseudo_comments = pseudo_comments_for(session, anchor, &pseudo);
         self.pseudo = Arc::new(pseudo);
         self.pseudo_title = pseudo_title;
         sync_pseudo(
             &self.pseudo_view,
             self.pseudo.clone(),
+            pseudo_comments,
             pseudo_literals,
             self.pseudo_title.clone(),
             cx,
@@ -2476,11 +2480,13 @@ impl Workspace {
                 entry
             }
         };
+        let pseudo_comments = pseudo_comments_for(session, addr, &pseudo);
         self.pseudo = pseudo;
         self.pseudo_title = pseudo_title;
         sync_pseudo(
             &self.pseudo_view,
             self.pseudo.clone(),
+            pseudo_comments,
             pseudo_literals,
             self.pseudo_title.clone(),
             cx,
@@ -2620,6 +2626,46 @@ fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
             ),
         ),
     }
+}
+
+/// The Decompile view's own comment slot (`CommentKind::Pseudo`) for the
+/// function whose body is about to be shown. A function's range is used so
+/// comments on addresses the decompiler no longer emits are kept as orphan
+/// rows; a raw-listing fallback has no function record, so the span its rows
+/// cover is the range.
+fn pseudo_comments_for(
+    session: &Session,
+    at: Address,
+    rows: &[(u64, String)],
+) -> std::collections::BTreeMap<u64, String> {
+    let function = session.functions().ok().and_then(|functions| {
+        functions
+            .into_iter()
+            .find(|function| at.0 >= function.start.0 && at.0 < function.end.0)
+    });
+    let range = function
+        .map(|function| recraft_common::AddressRange::new(function.start, function.end))
+        .or_else(|| {
+            let first = rows.first()?.0;
+            let last = rows.last()?.0;
+            Some(recraft_common::AddressRange::new(
+                Address::new(first),
+                Address::new(last.saturating_add(1)),
+            ))
+        });
+    range
+        .and_then(|range| {
+            session
+                .comments_in(range, recraft_core::CommentKind::Pseudo)
+                .ok()
+        })
+        .map(|comments| {
+            comments
+                .into_iter()
+                .map(|(addr, text)| (addr.0, text))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Fetch one page of the listing walk.
@@ -3069,6 +3115,122 @@ mod tests {
         assert!(
             !log.iter().any(|(_, line)| line.contains("自动分析…")),
             "a manual re-run must not be logged as an automatic import pass: {log:?}"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    /// `/` on the decompile pane writes the pseudo comment slot; the refreshed
+    /// pane must actually show it, and undo/redo must add and remove the row.
+    #[gpui_kit::test]
+    fn decompile_comment_written_from_the_pane_shows_and_undo_removes_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/aarch64/tiny-arm64.rcraft");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-pseudo-comments-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        std::fs::copy(&fixture, &project).expect("copy the analysed project fixture");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        let addr = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .pseudo
+                .first()
+                .map(|(addr, _)| Address(*addr))
+                .expect("the fixture has a decompiled function")
+        });
+        let note = "note from the pane";
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::Trailing(addr, note.to_owned()));
+            });
+            workspace.handle_commands(cx);
+        });
+        let texts = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .pseudo_view
+                .read_with(cx, |view, _| view.display_texts_for_test())
+        });
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.ends_with(&format!("  // {note}"))),
+            "the comment is appended to the row it annotates: {texts:?}"
+        );
+        let stored = cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            let session = workspace.session.as_ref().expect("open session");
+            (
+                session
+                    .comment_at(addr, recraft_core::CommentKind::Pseudo)
+                    .expect("read pseudo slot"),
+                session
+                    .comment_at(addr, recraft_core::CommentKind::Regular)
+                    .expect("read regular slot"),
+            )
+        });
+        assert_eq!(stored.0.as_deref(), Some(note));
+        assert_eq!(
+            stored.1, None,
+            "the decompile pane must not touch the disassembly comment"
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        let texts = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .pseudo_view
+                .read_with(cx, |view, _| view.display_texts_for_test())
+        });
+        assert!(
+            !texts.iter().any(|text| text.contains(note)),
+            "undo removes the displayed comment: {texts:?}"
+        );
+        workspace.update(cx, |workspace, cx| workspace.redo(cx));
+        let texts = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .pseudo_view
+                .read_with(cx, |view, _| view.display_texts_for_test())
+        });
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.ends_with(&format!("  // {note}"))),
+            "redo brings the comment back after reload: {texts:?}"
+        );
+
+        // Revisiting the function uses the cached decompiler output, but the
+        // comment is user data and must always be read fresh from the session.
+        workspace.update(cx, |workspace, cx| workspace.jump_to(addr, cx));
+        let updated = "after cache";
+        workspace.update(cx, |workspace, _cx| {
+            workspace
+                .session
+                .as_mut()
+                .expect("open session")
+                .execute(recraft_core::Command::SetComment {
+                    addr,
+                    kind: recraft_core::CommentKind::Pseudo,
+                    text: Some(updated.to_owned()),
+                })
+                .expect("update the stored comment");
+        });
+        workspace.update(cx, |workspace, cx| workspace.jump_to(addr, cx));
+        let texts = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .pseudo_view
+                .read_with(cx, |view, _| view.display_texts_for_test())
+        });
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.ends_with(&format!("  // {updated}"))),
+            "a cached revisit shows the latest comment, not the cached text: {texts:?}"
         );
         let _ = std::fs::remove_file(&project);
     }
@@ -3630,11 +3792,14 @@ mod tests {
 fn sync_pseudo(
     view: &Entity<crate::pseudo::PseudoView>,
     rows: Arc<Vec<(u64, String)>>,
+    comments: std::collections::BTreeMap<u64, String>,
     literals: Vec<(String, Address)>,
     title: String,
     cx: &mut Context<Workspace>,
 ) {
-    view.update(cx, |view, cx| view.replace(rows, literals, title, cx));
+    view.update(cx, |view, cx| {
+        view.replace(rows, comments, literals, title, cx)
+    });
 }
 
 /// The AI worker: owns its own `Session` and the running conversation history.

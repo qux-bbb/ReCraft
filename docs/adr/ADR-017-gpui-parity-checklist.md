@@ -30,7 +30,7 @@
 |---|---|---|---|---|
 | C1 | 重命名 | ✅ | ✅ | 已有 `N` 测试 |
 | C2 | 常规注释 | ✅ | ✅ | 已有 `;` 测试 |
-| C3 | 伪代码行尾注释（`/`） | ✅ | ✅ | 测试 `slash_opens_the_trailing_comment_bar_and_enter_emits_it`；截图 `spike/gpui-pseudo.png`（旧：PseudoView 带地址列与行游标）。2026-12-07 起该视图改为 IDA/egui 的「行号槽 + C 语法高亮」，见 ADR-018 追记（十三）；写回走 `SetComment{kind:Pseudo}`，可 `Ctrl+Z` |
+| C3 | 伪代码行尾注释（`/`） | ✅ | ✅ | 写回走 `SetComment{kind:Pseudo}`，可 `Ctrl+Z`；2026-12-17 补上迁移时丢失的显示链路：`Workspace` 用 `comments_in(Pseudo)` 读回注释，`PseudoView` 拼接行尾/续行/孤立行并预填重编辑，只把注释前的代码交给 `X`/双击/`V`。测试 `slash_prefills_the_stored_comment_and_enter_replaces_or_deletes_it`、`stored_pseudo_comments_trail_their_rows_and_orphans_come_last`、`comments_shift_display_rows_but_folding_keeps_the_cursor_on_its_row`、`literals_and_variables_inside_a_comment_are_not_code_targets`、`decompile_comment_written_from_the_pane_shows_and_undo_removes_it`；截图 `spike/gpui-pseudo.png`（旧：PseudoView 带地址列与行游标）。2026-12-07 起该视图改为 IDA/egui 的「行号槽 + C 语法高亮」，见 ADR-018 追记（十三） |
 | C4 | 函数原型编辑 | ✅ | ✅ | `Y` 打开原型条（工作区从会话取当前原型预填）；测试 `y_requests_the_prototype_and_enter_writes_it_back` + 端到端 `prototype_round_trips_on_a_real_project` |
 | C5 | 栈变量改名（`var_XX`） | ✅ | ✅ | 伪代码行内 `V`：解析 `var_XX`（十六进制）→ 预填 → `VarName(addr, offset, name)` → 工作区解析所属函数后执行 `RenameVar`；测试 `var_tokens_parse_as_hex_offsets`、`v_opens_the_stack_variable_bar_and_enter_emits_it` |
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
@@ -110,7 +110,7 @@
 | B1 后退/前进 | 测试 `history_records_jumps_and_steps_both_ways`、`escape_raises_the_back_command` |
 | B2 最近工程 | 测试 `recent_list_dedupes_and_caps`、`recent_menu_attaches_to_file_and_opens_its_project`、`project_passed_at_startup_enters_the_recent_list`、`failed_recent_project_keeps_the_current_session_and_is_removed` |
 | C1/C2 改名/注释 | 测试 `ctrl_c_...`/`;`/`x` 系列与 `semicolon_opens_...` |
-| C3 伪代码行尾注释 | 测试 `slash_opens_the_trailing_comment_bar_and_enter_emits_it`；截图 `spike/gpui-pseudo.png` |
+| C3 伪代码行尾注释 | 测试 `slash_opens_the_trailing_comment_bar_and_enter_emits_it`、`slash_prefills_the_stored_comment_and_enter_replaces_or_deletes_it`、`comments_shift_display_rows_but_folding_keeps_the_cursor_on_its_row`、`decompile_comment_written_from_the_pane_shows_and_undo_removes_it`；截图 `spike/gpui-pseudo.png` |
 | C4 原型 | 测试 `y_requests_the_prototype_and_enter_writes_it_back` + 端到端（ignore） |
 | C5 栈变量 | 测试 `var_tokens_parse_as_hex_offsets`、`v_opens_the_stack_variable_bar_and_enter_emits_it` |
 | C6 撤销/重做 | 测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo` + 端到端（ignore） |
