@@ -1107,12 +1107,19 @@ impl Render for DisasmView {
                         let bounds = this.window_bounds;
                         let menu_w = px(CTX_MENU_W);
                         let menu_h = px(CTX_MENU_ROW_H * PALETTE.len() as f32 + CTX_MENU_BORDER);
-                        let x = (event.position.x - bounds.origin.x)
-                            .clamp(px(0.0), (bounds.size.width - menu_w).max(px(0.0)));
-                        let y = (event.position.y - bounds.origin.y)
-                            .clamp(px(0.0), (bounds.size.height - menu_h).max(px(0.0)));
+                        let pointer_x = event.position.x - bounds.origin.x;
+                        let pointer_y = event.position.y - bounds.origin.y;
+                        let x = pointer_x.clamp(px(0.0), (bounds.size.width - menu_w).max(px(0.0)));
+                        let y =
+                            pointer_y.clamp(px(0.0), (bounds.size.height - menu_h).max(px(0.0)));
+                        // When the menu is clamped upward near the bottom edge, the
+                        // pointer lands on a later row. IDA highlights the item under
+                        // the pointer, not item 0, so seed the active row from the
+                        // menu's actual position.
+                        let inner_y = pointer_y.as_f32() - y.as_f32() - CTX_MENU_BORDER / 2.0;
+                        let cursor = (inner_y / CTX_MENU_ROW_H).floor().max(0.0) as usize;
                         this.menu = Some(MenuState {
-                            cursor: 0,
+                            cursor: cursor.min(PALETTE.len() - 1),
                             x: x.as_f32(),
                             y: y.as_f32(),
                         });
@@ -1922,6 +1929,16 @@ fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                 .text_color(rgb(row_colors.fg))
                 .text_size(px(12.0))
                 .cursor_pointer()
+                .on_mouse_move(
+                    cx.listener(move |this, _event: &MouseMoveEvent, _window, cx| {
+                        if let Some(menu) = this.menu.as_mut()
+                            && menu.cursor != index
+                        {
+                            menu.cursor = index;
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_click(cx.listener(move |this, _event, _window, cx| {
                     this.run_menu(index, cx);
                 }))
@@ -2398,6 +2415,55 @@ mod tests {
         assert_eq!(commands, vec![Command::XrefsTo(Address(0x1400_0010))]);
         assert_eq!(cx.update(|cx| view.read(cx).menu), None);
     }
+
+    /// Near the bottom edge the menu is clamped upward, so the pointer lands on
+    /// a later item. Its hover highlight must be that item, and moving the mouse
+    /// over other items must move the active row with it (Enter follows it too).
+    #[gpui_kit::test]
+    fn right_click_menu_highlight_follows_the_pointer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let pointer = window.find(("disasm-row", 20usize)).bounds().center();
+            window.right_click(("disasm-row", 20usize), cx);
+            window.render_frame(cx);
+            let menu = view.read(cx).menu.expect("row context menu opens");
+            assert!(
+                menu.y + CTX_MENU_ROW_H < pointer.y.as_f32(),
+                "the menu should be clamped upward: menu at {}, pointer at {}",
+                menu.y,
+                pointer.y.as_f32()
+            );
+            let hit = (0..PALETTE.len())
+                .find(|&index| {
+                    let bounds = window.find(("ctx-menu", index)).bounds();
+                    pointer.y >= bounds.origin.y
+                        && pointer.y <= bounds.origin.y + bounds.size.height
+                })
+                .expect("the pointer rests on a menu item");
+            assert_ne!(hit, 0, "the clamped menu puts the pointer past item 0");
+            assert_eq!(
+                menu.cursor, hit,
+                "the highlighted item must be the item under the pointer"
+            );
+
+            window.hover(("ctx-menu", 3usize), cx);
+            assert_eq!(view.read(cx).menu.expect("menu stays open").cursor, 3);
+            window.hover(("ctx-menu", 8usize), cx);
+            assert_eq!(view.read(cx).menu.expect("menu stays open").cursor, 8);
+            window.hover(("ctx-menu", 3usize), cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::XrefsTo(Address(0x1400_0000 + 20 * 4))]
+        );
+        assert_eq!(cx.update(|cx| view.read(cx).menu), None);
+    }
+
     #[gpui_kit::test]
     fn y_requests_the_prototype_and_enter_writes_it_back(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
