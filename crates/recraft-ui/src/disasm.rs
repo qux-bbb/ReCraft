@@ -34,6 +34,9 @@ const CTX_MENU_ROW_H: f32 = 24.0;
 const CTX_MENU_BORDER: f32 = 2.0;
 /// IDA moves anything that would overrun the comment column to the next line.
 const COMMENT_WRAP: usize = 96;
+/// Left inset of the listing text inside the pane. Without it the address column
+/// sits flush against the neighbouring dock's border (the functions window).
+const LISTING_PAD_X: f32 = 8.0;
 /// Ask for the previous page once a wheel-up reaches this many rows from the start.
 const EARLIER_MARGIN_ROWS: f32 = 3.0;
 
@@ -1091,6 +1094,7 @@ impl Render for DisasmView {
                 .w_full()
                 .h(px(h))
                 .bg(rgb(bg))
+                .pl(px(LISTING_PAD_X))
                 .flex()
                 .flex_col()
                 .text_size(px(12.0))
@@ -1179,7 +1183,17 @@ impl Render for DisasmView {
                 if width > 0.0 {
                     cell = cell.w(px(width)).overflow_hidden();
                 }
-                code_row = code_row.child(cell.child(text.clone()));
+                if *tok == Tok::Addr {
+                    cell = cell.child(
+                        div()
+                            .id(("disasm-addr", i))
+                            .test_support()
+                            .child(text.clone()),
+                    );
+                } else {
+                    cell = cell.child(text.clone());
+                }
+                code_row = code_row.child(cell);
             }
             row = row.child(code_row);
             for extra in &item.extra {
@@ -2725,6 +2739,30 @@ mod tests {
         assert_ne!(before, after, "the palette entry should flip the column");
         // IDA hides the column by default.
         assert!(!before);
+    }
+    /// The address column is inset from the pane's left edge instead of
+    /// touching the neighbouring dock's border, and the inset stays inside the
+    /// row rather than pushing its right edge out of the view.
+    #[gpui_kit::test]
+    fn address_column_is_inset_from_the_left_pane_border(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, _view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let row = window.find(("disasm-row", 0usize)).bounds();
+            let addr = window.find(("disasm-addr", 0usize)).bounds();
+            assert_eq!(
+                addr.origin.x - row.origin.x,
+                px(LISTING_PAD_X),
+                "the address text starts LISTING_PAD_X inside the row: row={row:?} addr={addr:?}"
+            );
+            assert_eq!(
+                row.size.width,
+                px(900.0),
+                "the inset must not widen the row past the listing view"
+            );
+        })
+        .unwrap();
     }
     #[gpui_kit::test]
     fn ctrl_z_and_ctrl_y_raise_undo_and_redo(cx: &mut TestAppContext) {
