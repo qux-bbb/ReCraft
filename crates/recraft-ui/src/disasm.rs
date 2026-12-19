@@ -97,6 +97,9 @@ pub struct Item {
     pub label: Option<String>,
     pub code: Vec<(Tok, String)>,
     pub extra: Vec<String>,
+    /// Raw regular-comment text without the listing's `;` prefix or wrapping.
+    /// Newlines stay intact so `;` edits the stored text again.
+    pub comment: Option<String>,
 }
 
 impl Item {
@@ -138,14 +141,20 @@ fn addr_hex(addr: Address) -> String {
 }
 
 fn wrap(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= COMMENT_WRAP {
-        return vec![text.to_owned()];
+    let mut lines = Vec::new();
+    for line in text.split('\n') {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.is_empty() {
+            lines.push(String::new());
+        } else {
+            lines.extend(
+                chars
+                    .chunks(COMMENT_WRAP)
+                    .map(|chunk| chunk.iter().collect()),
+            );
+        }
     }
-    chars
-        .chunks(COMMENT_WRAP)
-        .map(|chunk| chunk.iter().collect())
-        .collect()
+    lines
 }
 
 /// Adapter from the core's rendered line to a listing item.
@@ -176,12 +185,14 @@ pub fn items_from_lines(lines: &[DisasmLine]) -> Vec<Item> {
             if let Some(comment) = &line.comment {
                 let text = comment.trim();
                 if !text.is_empty() {
-                    let text = if text.starts_with(';') {
-                        text.to_owned()
-                    } else {
-                        format!("; {text}")
-                    };
-                    extra.extend(wrap(&text));
+                    for row in text.split('\n') {
+                        let text = if row.starts_with(';') {
+                            row.to_owned()
+                        } else {
+                            format!("; {row}")
+                        };
+                        extra.extend(wrap(&text));
+                    }
                 }
             }
             for xref in &line.xrefs {
@@ -192,6 +203,7 @@ pub fn items_from_lines(lines: &[DisasmLine]) -> Vec<Item> {
                 label: line.name.as_ref().map(|name| format!("{name}:")),
                 code,
                 extra,
+                comment: line.comment.clone(),
             }
         })
         .collect()
@@ -1288,27 +1300,41 @@ impl Render for DisasmView {
                                 this.prompt = None;
                             }
                             "enter" => {
-                                this.ime_marked = None;
-                                if let Some(prompt) = this.prompt.take() {
-                                    let text = prompt.text.trim().to_owned();
-                                    match prompt.kind {
-                                        PromptKind::Goto => {
-                                            if let Some(addr) = parse_addr(&text) {
-                                                this.pending.push(Command::Goto(addr));
+                                let comment = this
+                                    .prompt
+                                    .as_ref()
+                                    .is_some_and(|prompt| prompt.kind == PromptKind::Comment);
+                                if comment && !command {
+                                    // IDA's multiline text dialog: Enter starts a new
+                                    // line and Ctrl+Enter accepts the comment.
+                                    this.ime_marked = None;
+                                    if let Some(prompt) = this.prompt.as_mut() {
+                                        prompt.text.push('\n');
+                                    }
+                                } else {
+                                    this.ime_marked = None;
+                                    if let Some(prompt) = this.prompt.take() {
+                                        let text = prompt.text.trim().to_owned();
+                                        match prompt.kind {
+                                            PromptKind::Goto => {
+                                                if let Some(addr) = parse_addr(&text) {
+                                                    this.pending.push(Command::Goto(addr));
+                                                }
                                             }
-                                        }
-                                        PromptKind::Rename => {
-                                            if !text.is_empty() {
+                                            PromptKind::Rename => {
+                                                if !text.is_empty() {
+                                                    this.pending
+                                                        .push(Command::Rename(prompt.addr, text));
+                                                }
+                                            }
+                                            PromptKind::Comment => {
                                                 this.pending
-                                                    .push(Command::Rename(prompt.addr, text));
+                                                    .push(Command::Comment(prompt.addr, text));
                                             }
-                                        }
-                                        PromptKind::Comment => {
-                                            this.pending.push(Command::Comment(prompt.addr, text));
-                                        }
-                                        PromptKind::Prototype => {
-                                            this.pending
-                                                .push(Command::Prototype(prompt.addr, text));
+                                            PromptKind::Prototype => {
+                                                this.pending
+                                                    .push(Command::Prototype(prompt.addr, text));
+                                            }
                                         }
                                     }
                                 }
@@ -1422,7 +1448,13 @@ impl Render for DisasmView {
                                 this.ime_marked = None;
                                 this.prompt = Some(Prompt {
                                     kind: PromptKind::Comment,
-                                    text: String::new(),
+                                    // Like IDA, `;` edits the comment already on the
+                                    // row instead of starting from an empty field.
+                                    text: this
+                                        .items
+                                        .get(this.cursor)
+                                        .and_then(|item| item.comment.clone())
+                                        .unwrap_or_default(),
                                     addr,
                                 });
                             }
@@ -1781,7 +1813,12 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
         .into_any_element()
 }
 
-/// The quick-input bar: a small dialog anchored above the status line.
+/// The quick-input dialog shared by `G` / `N` / `;` / prototype.
+///
+/// IDA opens its comment prompt (`Please enter text`) as a modal centred over
+/// the main window; the other quick prompts stay a small bar near the top of
+/// the listing. Follow that split: the comment field is centred in the view
+/// behind a pointer-blocking layer, while the rest keep the top anchor.
 fn prompt_panel(
     prompt: &Prompt,
     lang: Lang,
@@ -1789,6 +1826,106 @@ fn prompt_panel(
     ime_focus: FocusHandle,
     view: Entity<DisasmView>,
 ) -> AnyElement {
+    if prompt.kind == PromptKind::Comment {
+        // IDA's "Please enter text" is a multiline editor: Enter starts a new
+        // line, Ctrl+Enter accepts, and the dialog grows with the text. Its
+        // prompt and hint sit on a header row so the full width belongs to
+        // the comment field.
+        let lines = crate::ime::editor_lines(&prompt.text, ime_marked, "▌");
+        let dialog = div()
+            .id("disasm-prompt-dialog")
+            .test_support()
+            .w(px(560.0))
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .bg(rgb(crate::theme::surface_2()))
+            .border_1()
+            .border_color(rgb(crate::theme::accent()))
+            .rounded_md()
+            .text_size(px(12.5))
+            .font_family("Consolas")
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(rgb(crate::theme::muted()))
+                            .child(prompt.title(lang)),
+                    )
+                    .child(div().text_color(rgb(crate::theme::muted())).child(pick(
+                        lang,
+                        "Enter 换行 · Ctrl+Enter 确认 · Esc 取消",
+                        "Enter new line · Ctrl+Enter confirms · Esc cancels",
+                    ))),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .text_color(rgb(crate::theme::text()))
+                    .children(
+                        lines
+                            .into_iter()
+                            .map(|line| div().h(px(18.0)).whitespace_nowrap().child(line)),
+                    )
+                    .child(crate::ime::input_overlay(vec![ime_focus], view)),
+            );
+        return div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            // Like IDA's modal: clicks and wheel must not reach the rows behind.
+            .occlude()
+            .child(dialog)
+            .into_any_element();
+    }
+    let dialog = div()
+        .id("disasm-prompt-dialog")
+        .test_support()
+        .w(px(560.0))
+        .min_h(px(34.0))
+        .py_1()
+        .px_3()
+        .flex()
+        .items_center()
+        .gap_2()
+        .bg(rgb(crate::theme::surface_2()))
+        .border_1()
+        .border_color(rgb(crate::theme::accent()))
+        .rounded_md()
+        .text_size(px(12.5))
+        .font_family("Consolas")
+        .child(
+            div()
+                .text_color(rgb(crate::theme::muted()))
+                .child(prompt.title(lang)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .relative()
+                .whitespace_nowrap()
+                .text_color(rgb(crate::theme::text()))
+                .child(format!("{}{}▌", prompt.text, ime_marked.unwrap_or("")))
+                .child(crate::ime::input_overlay(vec![ime_focus], view)),
+        )
+        .child(div().text_color(rgb(crate::theme::muted())).child(pick(
+            lang,
+            "Enter 确认 · Esc 取消",
+            "Enter confirms · Esc cancels",
+        )));
     div()
         .absolute()
         .left_0()
@@ -1796,40 +1933,7 @@ fn prompt_panel(
         .top(px(40.0))
         .flex()
         .justify_center()
-        .child(
-            div()
-                .w(px(560.0))
-                .h(px(34.0))
-                .px_3()
-                .flex()
-                .items_center()
-                .gap_2()
-                .bg(rgb(crate::theme::surface_2()))
-                .border_1()
-                .border_color(rgb(crate::theme::accent()))
-                .rounded_md()
-                .text_size(px(12.5))
-                .font_family("Consolas")
-                .child(
-                    div()
-                        .text_color(rgb(crate::theme::muted()))
-                        .child(prompt.title(lang)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .relative()
-                        .whitespace_nowrap()
-                        .text_color(rgb(crate::theme::text()))
-                        .child(format!("{}{}▌", prompt.text, ime_marked.unwrap_or("")))
-                        .child(crate::ime::input_overlay(vec![ime_focus], view)),
-                )
-                .child(div().text_color(rgb(crate::theme::muted())).child(pick(
-                    lang,
-                    "Enter 确认 · Esc 取消",
-                    "Enter confirms · Esc cancels",
-                ))),
-        )
+        .child(dialog)
         .into_any_element()
 }
 
@@ -2031,6 +2135,7 @@ mod tests {
                     } else {
                         Vec::new()
                     },
+                    comment: None,
                 }
             })
             .collect()
@@ -2403,6 +2508,37 @@ mod tests {
             assert_ne!(normal.bg, selected.bg);
         }
     }
+
+    /// A regular comment with newlines shows one `;` row per line, and the
+    /// listing remembers the raw text so re-editing gets the line breaks back.
+    #[test]
+    fn multiline_comment_rows_keep_their_breaks_in_the_listing() {
+        let line = DisasmLine {
+            addr: Address(0x1400_0000),
+            len: 1,
+            raw: [0x90; 15],
+            mnemonic: "nop".to_owned(),
+            operands: String::new(),
+            name: None,
+            comment: Some("first note\nsecond note".to_owned()),
+            literal: None,
+            segment: ".text".to_owned(),
+            xrefs: Vec::new(),
+            flags: recraft_core::Flags::code(),
+        };
+        let items = items_from_lines(&[line]);
+        assert_eq!(items[0].extra, vec!["; first note", "; second note"]);
+        assert_eq!(items[0].comment.as_deref(), Some("first note\nsecond note"));
+        assert!(
+            items[0]
+                .copy_text()
+                .ends_with("; first note\n; second note"),
+            "copied multiline comments keep both lines"
+        );
+        assert_eq!(wrap("one\ntwo"), vec!["one", "two"]);
+        assert_eq!(wrap("one\n"), vec!["one", ""]);
+    }
+
     #[gpui_kit::test]
     fn ctrl_p_runs_the_filtered_command(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2778,8 +2914,10 @@ mod tests {
         assert_eq!(commands, vec![Command::XrefsFrom(Address(0x1400_0014))]);
     }
 
+    /// IDA's multiline text dialog: Enter starts a new line for comments and
+    /// Ctrl+Enter accepts. Other prompt kinds keep Enter as their submit key.
     #[gpui_kit::test]
-    fn semicolon_opens_the_comment_bar_and_enter_raises_comment(cx: &mut TestAppContext) {
+    fn semicolon_opens_the_comment_dialog_and_enter_inserts_a_line_break(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = open(cx);
         cx.update_window(handle.into(), |_, window, cx| {
@@ -2787,14 +2925,118 @@ mod tests {
             window.click(("disasm-row", 2usize), cx);
             window.press(";", cx);
             assert!(view.read(cx).prompt_open());
+            window.input("first line", cx);
+            window.render_frame(cx);
+            let one_line = window.find("disasm-prompt-dialog").bounds();
             window.press("enter", cx);
+            window.input("second line", cx);
+            window.render_frame(cx);
+            let two_lines = window.find("disasm-prompt-dialog").bounds();
+            assert!(
+                two_lines.size.height > one_line.size.height,
+                "the dialog grows to show the new line: {two_lines:?} vs {one_line:?}"
+            );
+            let centre = window.bounds().center();
+            let dx = two_lines.center().x.as_f32() - centre.x.as_f32();
+            let dy = two_lines.center().y.as_f32() - centre.y.as_f32();
+            assert!(
+                dx.abs() < 0.01 && dy.abs() < 0.01,
+                "the grown dialog stays centred: {two_lines:?} vs {centre:?}"
+            );
+            let prompt = view
+                .read(cx)
+                .prompt
+                .as_ref()
+                .expect("Enter must keep the comment dialog open");
+            assert_eq!(prompt.text, "first line\nsecond line");
+            window.press("ctrl-enter", cx);
+            assert!(
+                !view.read(cx).prompt_open(),
+                "Ctrl+Enter accepts the multiline comment"
+            );
         })
         .unwrap();
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
         assert_eq!(
             commands,
-            vec![Command::Comment(Address(0x1400_0008), String::new())]
+            vec![Command::Comment(
+                Address(0x1400_0008),
+                "first line\nsecond line".to_owned()
+            )]
         );
+    }
+
+    /// IDA prefills the text dialog when `;` re-edits a comment. Multiline
+    /// comments come back with their line breaks intact.
+    #[gpui_kit::test]
+    fn semicolon_prefills_the_stored_multiline_comment(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.items[2].comment = Some("old first\nold second".to_owned());
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 2usize), cx);
+            window.press(";", cx);
+            let prompt = view.read(cx).prompt.as_ref().expect("comment dialog");
+            assert_eq!(prompt.text, "old first\nold second");
+        })
+        .unwrap();
+    }
+
+    /// IDA's `;` dialog is centred over the main window and modal, not a bar
+    /// hanging from the top of the listing. Other quick prompts keep that
+    /// top anchor.
+    #[gpui_kit::test]
+    fn comment_prompt_is_centred_and_modal_like_ida(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 2usize), cx);
+            window.press(";", cx);
+            window.render_frame(cx);
+
+            let dialog = window.find("disasm-prompt-dialog").bounds();
+            let centre = window.bounds().center();
+            let dx = dialog.center().x.as_f32() - centre.x.as_f32();
+            let dy = dialog.center().y.as_f32() - centre.y.as_f32();
+            assert!(
+                dx.abs() < 0.01 && dy.abs() < 0.01,
+                "the comment dialog must sit at the centre of the view: {dialog:?} vs {centre:?}"
+            );
+            assert!(
+                dialog.origin.y > px(40.0),
+                "the centred comment dialog must not stay the old top bar: {dialog:?}"
+            );
+
+            // Like IDA's modal dialog, it owns the pointer while it is up.
+            window.click(("disasm-row", 5usize), cx);
+            assert_eq!(
+                view.read(cx).cursor,
+                2,
+                "a click behind the dialog must not move the listing cursor"
+            );
+
+            window.press("escape", cx);
+            window.render_frame(cx);
+            window.press("n", cx);
+            window.render_frame(cx);
+            let rename = window.find("disasm-prompt-dialog").bounds();
+            assert!(
+                rename.origin.y < dialog.origin.y,
+                "the other quick prompts keep their top anchor: {rename:?} vs {dialog:?}"
+            );
+            assert_eq!(
+                rename.origin.y.as_f32(),
+                window.bounds().origin.y.as_f32() + 40.0,
+                "the rename bar stays at the top of the listing"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -2926,7 +3168,7 @@ mod tests {
                 view.read(cx).prompt.as_ref().map(|p| p.text.clone()),
                 Some("中文注释".to_owned())
             );
-            window.press("enter", cx);
+            window.press("ctrl-enter", cx);
         })
         .unwrap();
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));

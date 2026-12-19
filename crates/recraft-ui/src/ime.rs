@@ -33,6 +33,18 @@ pub fn combined(base: &str, marked: Option<&str>) -> String {
     text
 }
 
+/// Lines shown by the hand-drawn multiline editors: the committed text plus
+/// the IME preview, split at newlines, with the caret at the tail. A trailing
+/// newline leaves an empty last line so the caret is visible on it.
+pub fn editor_lines(base: &str, marked: Option<&str>, caret: &str) -> Vec<String> {
+    let shown = combined(base, marked);
+    let mut lines: Vec<String> = shown.split('\n').map(str::to_owned).collect();
+    if let Some(last) = lines.last_mut() {
+        last.push_str(caret);
+    }
+    lines
+}
+
 fn utf16_to_byte(text: &str, target: usize) -> usize {
     let mut units = 0;
     for (index, ch) in text.char_indices() {
@@ -218,6 +230,14 @@ mod tests {
         let base = apply(&base, &mut marked, None, "!", false);
         assert_eq!(base, "hio!");
         assert_eq!(base.encode_utf16().count(), utf16_len(&base, None));
+    }
+
+    #[test]
+    fn editor_lines_keep_blank_lines_and_put_the_caret_at_the_tail() {
+        assert_eq!(editor_lines("", None, "|"), vec!["|"]);
+        assert_eq!(editor_lines("a\nb", None, "|"), vec!["a", "b|"]);
+        assert_eq!(editor_lines("a\n", Some("ni"), "|"), vec!["a", "ni|"]);
+        assert_eq!(editor_lines("a", Some("ni"), "|"), vec!["ani|"]);
     }
 
     type SeenBounds = Rc<Cell<Option<Bounds<Pixels>>>>;

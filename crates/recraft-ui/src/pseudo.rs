@@ -1005,6 +1005,7 @@ impl Render for PseudoView {
             .size_full()
             .min_w_0()
             .overflow_hidden()
+            .relative()
             .flex()
             .flex_col()
             .bg(rgb(crate::theme::surface_0()))
@@ -1027,19 +1028,26 @@ impl Render for PseudoView {
                         crate::shell::keylog("pseudo-keydown tab");
                     }
                     if let Some(mut prompt) = this.prompt.take() {
+                        let command =
+                            event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                         match event.keystroke.key.as_str() {
                             "escape" => this.ime_marked = None,
                             "enter" => {
                                 this.ime_marked = None;
-                                match prompt.kind {
-                                    PromptKind::Comment => this
-                                        .pending
-                                        .push(Command::Trailing(prompt.addr, prompt.text)),
-                                    PromptKind::Var(offset) => this.pending.push(Command::VarName(
-                                        prompt.addr,
-                                        offset,
-                                        prompt.text,
-                                    )),
+                                if prompt.kind == PromptKind::Comment && !command {
+                                    // IDA's multiline text dialog: Enter starts a new
+                                    // line and Ctrl+Enter accepts the comment.
+                                    prompt.text.push('\n');
+                                    this.prompt = Some(prompt);
+                                } else {
+                                    match prompt.kind {
+                                        PromptKind::Comment => this
+                                            .pending
+                                            .push(Command::Trailing(prompt.addr, prompt.text)),
+                                        PromptKind::Var(offset) => this.pending.push(
+                                            Command::VarName(prompt.addr, offset, prompt.text),
+                                        ),
+                                    }
                                 }
                             }
                             "backspace" => {
@@ -1144,6 +1152,10 @@ impl Render for PseudoView {
                     }),
             );
 
+        // IDA's `/` prompt is a modal dialog centred over the window, the same
+        // `Please enter text` dialog the disassembly comment uses. The stack
+        // slot rename (`V`) keeps its in-flow bar.
+        let mut comment_layer = None;
         if let Some(prompt) = &self.prompt {
             let label = match prompt.kind {
                 PromptKind::Comment => crate::i18n::pick_owned(
@@ -1159,8 +1171,78 @@ impl Render for PseudoView {
             };
             let text = &prompt.text;
             let preview = self.ime_marked.as_deref().unwrap_or("");
-            body =
-                body.child(
+            if prompt.kind == PromptKind::Comment {
+                // IDA's "Please enter text" is a multiline editor: Enter starts a
+                // new line, Ctrl+Enter accepts, and the dialog grows with the text.
+                let lines = crate::ime::editor_lines(text, self.ime_marked.as_deref(), "|");
+                comment_layer = Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        // The dialog is modal: clicks and wheel stay out of the
+                        // pseudocode lines painted underneath.
+                        .occlude()
+                        .child(
+                            div()
+                                .id("pseudo-prompt-dialog")
+                                .test_support()
+                                .w(px(560.0))
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .bg(rgb(crate::theme::surface_2()))
+                                .border_1()
+                                .border_color(rgb(crate::theme::accent()))
+                                .rounded_md()
+                                .text_size(px(12.5))
+                                .font_family("Consolas")
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_color(rgb(crate::theme::muted()))
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(rgb(crate::theme::muted()))
+                                                .child(crate::i18n::pick(
+                                                    lang,
+                                                    "Enter 换行 · Ctrl+Enter 写回 · Esc 取消",
+                                                    "Enter new line · Ctrl+Enter writes back · Esc cancels",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .relative()
+                                        .flex()
+                                        .flex_col()
+                                        .text_color(rgb(crate::theme::text()))
+                                        .children(lines.into_iter().map(|line| {
+                                            div().h(px(18.0)).whitespace_nowrap().child(line)
+                                        }))
+                                        .child(crate::ime::input_overlay(
+                                            vec![self.focus.clone()],
+                                            cx.entity(),
+                                        )),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            } else {
+                body = body.child(
                     div()
                         .h(px(24.0))
                         .px_2()
@@ -1192,9 +1274,10 @@ impl Render for PseudoView {
                             ),
                         )),
                 );
+            }
         }
 
-        let body = body.child(
+        let mut body = body.child(
             div()
                 .flex_1()
                 .min_h_0()
@@ -1202,6 +1285,9 @@ impl Render for PseudoView {
                 .overflow_hidden()
                 .child(list.size_full()),
         );
+        if let Some(layer) = comment_layer {
+            body = body.child(layer);
+        }
         // IDA's pseudocode context menu: one declarations entry, whose wording
         // follows the current state (Collapse vs Uncollapse declarations).
         if self.declarations.is_some() {
@@ -1405,8 +1491,10 @@ mod tests {
         })
     }
 
+    /// IDA's multiline text dialog: Enter starts a new line for comments and
+    /// Ctrl+Enter accepts. The dialog grows to show the new line.
     #[gpui_kit::test]
-    fn slash_opens_the_trailing_comment_bar_and_enter_emits_it(cx: &mut TestAppContext) {
+    fn slash_opens_the_comment_dialog_and_enter_inserts_a_line_break(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = open(cx);
         let focus = cx.update(|cx| view.read(cx).focus.clone());
@@ -1429,7 +1517,17 @@ mod tests {
             })
         });
         cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let before = window.find("pseudo-prompt-dialog").bounds();
             window.press("enter", cx);
+            window.render_frame(cx);
+            let dialog = window.find("pseudo-prompt-dialog").bounds();
+            assert!(
+                dialog.size.height > before.size.height,
+                "the dialog grows to show the new line: {dialog:?}"
+            );
+            window.input("second line", cx);
+            window.press("ctrl-enter", cx);
         })
         .unwrap();
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
@@ -1437,9 +1535,51 @@ mod tests {
             commands,
             vec![Command::Trailing(
                 Address(0x140001008),
-                "loop counter".to_owned()
+                "loop counter\nsecond line".to_owned()
             )]
         );
+    }
+
+    /// IDA's `/` dialog is centred over the window and blocks the code behind
+    /// it, the same way as the comment prompt in the disassembly window.
+    #[gpui_kit::test]
+    fn trailing_comment_prompt_is_centred_and_modal_like_ida(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("/", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                view.read(cx).prompt.as_ref().map(|prompt| prompt.kind),
+                Some(PromptKind::Comment)
+            );
+
+            let dialog = window.find("pseudo-prompt-dialog").bounds();
+            let centre = window.bounds().center();
+            let dx = dialog.center().x.as_f32() - centre.x.as_f32();
+            let dy = dialog.center().y.as_f32() - centre.y.as_f32();
+            assert!(
+                dx.abs() < 0.01 && dy.abs() < 0.01,
+                "the comment dialog must sit at the centre of the view: {dialog:?} vs {centre:?}"
+            );
+
+            // Clicks behind the modal must not move the pseudocode cursor.
+            window.click(("pseudo-row", 2usize), cx);
+            assert_eq!(
+                view.read(cx).cursor,
+                0,
+                "a click behind the dialog must not move the pseudocode cursor"
+            );
+
+            window.press("escape", cx);
+            window.render_frame(cx);
+            window.click(("pseudo-row", 2usize), cx);
+            assert_eq!(view.read(cx).cursor, 2, "the rows are clickable again");
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1998,7 +2138,9 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn slash_prefills_the_stored_comment_and_enter_replaces_or_deletes_it(cx: &mut TestAppContext) {
+    fn slash_prefills_the_stored_comment_and_ctrl_enter_replaces_or_deletes_it(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(gpui_kit::init);
         let addr = Address(0x140001008);
         let rows = declarative_rows();
@@ -2028,7 +2170,7 @@ mod tests {
             })
         });
         cx.update_window(handle.into(), |_, window, cx| {
-            window.press("enter", cx);
+            window.press("ctrl-enter", cx);
         })
         .unwrap();
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
@@ -2073,7 +2215,7 @@ mod tests {
             })
         });
         cx.update_window(handle.into(), |_, window, cx| {
-            window.press("enter", cx);
+            window.press("ctrl-enter", cx);
         })
         .unwrap();
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
@@ -2419,7 +2561,7 @@ mod tests {
                 view.read(cx).prompt.as_ref().map(|p| p.text.clone()),
                 Some("中文注释".to_owned())
             );
-            window.press("enter", cx);
+            window.press("ctrl-enter", cx);
         })
         .unwrap();
         let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
