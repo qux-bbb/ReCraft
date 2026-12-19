@@ -36,7 +36,7 @@ answer. Answer in the language of the question. You cannot modify the project: p
 as plain text and leave applying them to the user.";
 
 /// Chinese system prompt for the agent (the built-in table pairs it with [`AGENT_SYSTEM`]).
-pub const AGENT_SYSTEM_ZH: &str = "你是 ReCraft 的反向工程智能体。通过调用只读工具回答关于\
+pub const AGENT_SYSTEM_ZH: &str = "你是 ReCraft 的逆向工程智能体。通过调用只读工具回答关于\
 当前项目的问题；绝不臆造没有读过的函数、地址或字符串。安静地调用工具（不要“我先去找……”这类\
 叙述）：先广后深（list_functions、find_api_callers），然后读真正重要的一两个函数\
 （function_summary、get_pseudocode）。两到四次工具调用通常就够了：证据一足够就回答，不要\
