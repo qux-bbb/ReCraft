@@ -17,6 +17,7 @@ mod mcp_panel;
 mod metrics;
 mod panes;
 mod persist;
+mod port_input;
 mod pseudo;
 mod shell;
 mod syntax;

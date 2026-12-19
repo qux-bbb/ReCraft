@@ -10,19 +10,22 @@
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, Context, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Pixels,
-    Render, TestSupportExt, UTF16Selection, Window, div, rgb,
+    App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, Pixels, Render, TestSupportExt, UTF16Selection, Window, div, rgb,
 };
 
 use crate::metrics::px;
 use crate::panes::mcp_panel_body;
+use crate::port_input::PortInput;
 use crate::workspace::Workspace;
 
 /// The MCP server panel, hosted by a second OS window owned by the shell.
 pub struct McpPanel {
     workspace: Entity<Workspace>,
-    /// Uncommitted IME composition shown in the editable port field.
-    ime_marked: Option<String>,
+    /// Caret, selection, IME preview and undo history for the port field. The
+    /// committed digits stay in the workspace (`mcp.port_text`), so the server
+    /// and the saved settings always see the same value as this editor.
+    port: PortInput,
 }
 
 impl McpPanel {
@@ -30,9 +33,10 @@ impl McpPanel {
         // The workspace owns every value the panel shows (server state, port text, token);
         // repaint the window whenever one of them changes.
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        let text = workspace.read(cx).mcp.port_text.clone();
         Self {
             workspace,
-            ime_marked: None,
+            port: PortInput::new(&text),
         }
     }
 
@@ -48,19 +52,36 @@ impl McpPanel {
             return;
         }
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
+        let text = workspace.read(cx).mcp.port_text.clone();
+        self.port = PortInput::new(&text);
         self.workspace = workspace;
-        self.ime_marked = None;
         cx.notify();
     }
 
-    fn ime_base(&self, cx: &App) -> Option<String> {
+    /// The committed digits while the port field is editable; `None` while the
+    /// standard port is pinned and the field is read-only.
+    fn port_base(&self, cx: &App) -> Option<String> {
         let workspace = self.workspace.read(cx);
         (!workspace.mcp.settings.standard_port).then(|| workspace.mcp.port_text.clone())
     }
 
-    fn ime_text(&self, cx: &App) -> Option<String> {
-        let base = self.ime_base(cx)?;
-        Some(crate::ime::combined(&base, self.ime_marked.as_deref()))
+    /// Pick up an external edit to the digits (tests, the pin toggle, a project
+    /// switch) before looking at the selection.
+    fn sync_port(&mut self, cx: &App) {
+        let text = self.workspace.read(cx).mcp.port_text.clone();
+        self.port.sync(&text);
+    }
+
+    fn write_port(&mut self, cx: &mut Context<Self>) {
+        let proposed = self.port.text().to_owned();
+        let workspace = self.workspace.clone();
+        workspace.update(cx, |workspace, cx| {
+            workspace.mcp_set_port_text(&proposed, cx);
+        });
+        let actual = self.workspace.read(cx).mcp.port_text.clone();
+        if actual != proposed {
+            self.port.sync(&actual);
+        }
     }
 
     fn ime_target(&self, window: &Window, cx: &App) -> bool {
@@ -68,34 +89,156 @@ impl McpPanel {
         !workspace.mcp.settings.standard_port && workspace.mcp.port_focus.is_focused(window)
     }
 
-    fn ime_replace(
+    fn replace_port_text(
         &mut self,
         range: Option<std::ops::Range<usize>>,
         text: &str,
         composing: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(base) = self.ime_base(cx) else {
-            self.ime_marked = None;
+        let Some(_base) = self.port_base(cx) else {
+            self.port.unmark();
             return;
         };
-        let mut marked = self.ime_marked.take();
-        let new_base = crate::ime::apply(&base, &mut marked, range, text, composing);
-        self.ime_marked = marked;
-        if new_base != base {
-            let workspace = self.workspace.clone();
-            workspace.update(cx, |workspace, cx| {
-                workspace.mcp_set_port_text(&new_base, cx);
-            });
+        self.sync_port(cx);
+        let before = self.port.text().to_owned();
+        let changed = self.port.replace_range(range, text, composing);
+        if self.port.text() != before {
+            self.write_port(cx);
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Keyboard handling for the editable port field. Printable text arrives
+    /// through the IME/input handler; this covers caret movement, selection,
+    /// deletion, clipboard and undo. Returns whether the chord was consumed.
+    pub(crate) fn port_key_down(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.port_base(cx).is_none() {
+            return false;
+        }
+        self.sync_port(cx);
+        let keystroke = &event.keystroke;
+        let command = keystroke.modifiers.control || keystroke.modifiers.platform;
+        let shift = keystroke.modifiers.shift;
+        let alt = keystroke.modifiers.alt;
+        let before = self.port.text().to_owned();
+        let handled = match keystroke.key.as_str() {
+            "left" => {
+                self.port.move_left(shift, command);
+                true
+            }
+            "right" => {
+                self.port.move_right(shift, command);
+                true
+            }
+            "home" => {
+                self.port.move_home(shift);
+                true
+            }
+            "end" => {
+                self.port.move_end(shift);
+                true
+            }
+            "backspace" => {
+                self.port.backspace(command);
+                true
+            }
+            "delete" => {
+                self.port.delete(command);
+                true
+            }
+            "a" if command && !alt => {
+                self.port.select_all();
+                true
+            }
+            "c" if command && !alt => {
+                if let Some(text) = self.port.selected_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                true
+            }
+            "x" if command && !alt => {
+                if let Some(text) = self.port.cut() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                true
+            }
+            "v" if command && !alt => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.port.insert(&text);
+                }
+                true
+            }
+            "z" if command && !alt => {
+                if shift {
+                    self.port.redo();
+                } else {
+                    self.port.undo();
+                }
+                true
+            }
+            "y" if command && !alt => {
+                self.port.redo();
+                true
+            }
+            _ => false,
+        };
+        if handled {
+            if self.port.text() != before {
+                self.write_port(cx);
+            }
+            cx.notify();
+        }
+        handled
+    }
+
+    pub(crate) fn port_pointer_down(
+        &mut self,
+        index: usize,
+        shift: bool,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if self.port_base(cx).is_none() {
+            return;
+        }
+        self.sync_port(cx);
+        if click_count >= 2 {
+            self.port.end_drag();
+            self.port.select_all();
+        } else {
+            self.port.place_caret(index, shift, true);
         }
         cx.notify();
+    }
+
+    pub(crate) fn port_pointer_move(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.port_base(cx).is_none() {
+            return;
+        }
+        self.sync_port(cx);
+        if self.port.drag_to(index) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn port_pointer_up(&mut self) {
+        self.port.end_drag();
     }
 }
 
 impl Render for McpPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.ime_marked.is_some() && !self.ime_target(window, cx) {
-            self.ime_marked = None;
+        let text = self.workspace.read(cx).mcp.port_text.clone();
+        self.port.sync(&text);
+        if self.port.marked().is_some() && !self.ime_target(window, cx) {
+            self.port.unmark();
         }
         let view = cx.entity();
         let workspace = self.workspace.read(cx);
@@ -111,7 +254,7 @@ impl Render for McpPanel {
                 workspace.lang,
                 self.workspace.clone(),
                 view,
-                self.ime_marked.as_deref(),
+                &self.port,
             ))
     }
 }
@@ -124,8 +267,9 @@ impl EntityInputHandler for McpPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<String> {
-        let text = self.ime_text(cx)?;
-        crate::ime::text_for_range(&text, range, adjusted_range)
+        let _base = self.port_base(cx)?;
+        self.sync_port(cx);
+        crate::ime::text_for_range(&self.port.view_text(), range, adjusted_range)
     }
 
     fn selected_text_range(
@@ -134,8 +278,20 @@ impl EntityInputHandler for McpPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let text = self.ime_text(cx)?;
-        Some(crate::ime::selection_at_end(&text, None))
+        let _base = self.port_base(cx)?;
+        self.sync_port(cx);
+        if let Some(marked) = self.port.marked().filter(|marked| !marked.is_empty()) {
+            let end = self.port.selection().caret + marked.encode_utf16().count();
+            return Some(UTF16Selection {
+                range: end..end,
+                reversed: false,
+            });
+        }
+        let selection = self.port.selection();
+        Some(UTF16Selection {
+            range: selection.anchor.min(selection.caret)..selection.anchor.max(selection.caret),
+            reversed: selection.anchor > selection.caret,
+        })
     }
 
     fn marked_text_range(
@@ -143,12 +299,14 @@ impl EntityInputHandler for McpPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<std::ops::Range<usize>> {
-        let base = self.ime_base(cx)?;
-        crate::ime::marked_range(&base, self.ime_marked.as_deref())
+        let _base = self.port_base(cx)?;
+        let marked = self.port.marked().filter(|marked| !marked.is_empty())?;
+        let start = self.port.selection().caret;
+        Some(start..start + marked.encode_utf16().count())
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.ime_marked.take().is_some() {
+        if self.port.unmark() {
             cx.notify();
         }
     }
@@ -160,7 +318,7 @@ impl EntityInputHandler for McpPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ime_replace(range, text, false, cx);
+        self.replace_port_text(range, text, false, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -171,7 +329,7 @@ impl EntityInputHandler for McpPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ime_replace(range, new_text, true, cx);
+        self.replace_port_text(range, new_text, true, cx);
     }
 
     fn bounds_for_range(
@@ -190,7 +348,11 @@ impl EntityInputHandler for McpPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.ime_text(cx)?.encode_utf16().count())
+        let _base = self.port_base(cx)?;
+        self.sync_port(cx);
+        let view = self.port.view_text();
+        let caret = self.port.caret_in_view().min(view.len());
+        Some(view[..caret].encode_utf16().count())
     }
 
     fn accepts_text_input(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -198,7 +360,9 @@ impl EntityInputHandler for McpPanel {
     }
 
     fn text_length_utf16(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
-        Some(self.ime_text(cx)?.encode_utf16().count())
+        let _base = self.port_base(cx)?;
+        self.sync_port(cx);
+        Some(self.port.view_text().encode_utf16().count())
     }
 }
 
@@ -299,6 +463,7 @@ pub(crate) fn register_launcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::port_input::Selection;
     use gpui_kit::TestAppContext;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Bounds, WindowBounds, WindowOptions, open_window, px, size};
@@ -430,10 +595,10 @@ mod tests {
                 window,
             );
             input.compose_text(None, "zhong", None, cx);
-            assert_eq!(panel.read(cx).ime_marked.as_deref(), Some("zhong"));
+            assert_eq!(panel.read(cx).port.marked(), Some("zhong"));
             assert_eq!(workspace.read(cx).mcp.port_text, "");
             input.commit_text("中文", cx);
-            assert_eq!(panel.read(cx).ime_marked, None);
+            assert_eq!(panel.read(cx).port.marked(), None);
             assert_eq!(
                 workspace.read(cx).mcp.port_text,
                 "",
@@ -442,6 +607,142 @@ mod tests {
             input.commit_text("9002", cx);
             assert_eq!(workspace.read(cx).mcp.port_text, "9002");
             assert_eq!(workspace.read(cx).mcp.settings.port, 9002);
+
+            // The composition preview now sits at the moved caret, and the
+            // ranges the platform sees are UTF-16 offsets over that combined text.
+            window.press("home", cx);
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(0));
+            let bounds = window.find("mcp-port").bounds();
+            let mut input = TestInput::new(
+                gpui_kit::ElementInputHandler::new(bounds, panel.clone()),
+                window,
+            );
+            input.compose_text(None, "zhong", None, cx);
+            assert_eq!(panel.read(cx).port.marked(), Some("zhong"));
+            assert_eq!(panel.read(cx).port.view_text(), "zhong9002");
+            assert_eq!(workspace.read(cx).mcp.port_text, "9002");
+            assert_eq!(input.marked_text_range(cx), Some(0..5));
+            assert_eq!(
+                input
+                    .selected_text_range(cx)
+                    .map(|selection| selection.range),
+                Some(5..5)
+            );
+            input.commit_text("1", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "19002");
+            assert_eq!(panel.read(cx).port.marked(), None);
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(1));
+        })
+        .unwrap();
+    }
+
+    /// The unpinned field behaves like a single-line editor: arrows move the
+    /// caret, typing inserts there, Shift selects, Delete removes at the caret,
+    /// and the clipboard and undo shortcuts work.
+    #[gpui_kit::test]
+    fn the_mcp_port_field_supports_normal_text_editing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (handle, panel) = open_panel(cx, workspace.clone());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("mcp-standard-port", cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.mcp.port_text.clear();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("mcp-port", cx);
+
+            window.input("85", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "85");
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(2));
+
+            window.press("left", cx);
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(1));
+            window.input("7", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "875");
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(2));
+
+            window.press("home", cx);
+            window.input("1", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "1875");
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(1));
+            window.press("delete", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "175");
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(1));
+            window.press("backspace", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "75");
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(0));
+
+            window.press("end", cx);
+            window.press("shift-left", cx);
+            assert_eq!(
+                panel.read(cx).port.selection(),
+                Selection {
+                    anchor: 2,
+                    caret: 1
+                }
+            );
+            window.input("9", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "79");
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(2));
+
+            // Ctrl+A selects all digits; Ctrl+C copies, Ctrl+X cuts.
+            window.press("ctrl-a", cx);
+            assert_eq!(
+                panel.read(cx).port.selection(),
+                Selection {
+                    anchor: 0,
+                    caret: 2
+                }
+            );
+            window.press("ctrl-c", cx);
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("79")
+            );
+            window.press("ctrl-x", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "");
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(0));
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("79")
+            );
+
+            // Ctrl+V filters pasted text to digits; undo and redo cover it.
+            cx.write_to_clipboard(ClipboardItem::new_string("12x34".to_owned()));
+            window.press("ctrl-v", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "1234");
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(4));
+            window.press("ctrl-z", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "");
+            window.press("ctrl-y", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "1234");
+
+            // Clicking inside the digits puts the caret on the nearest boundary.
+            window.click_at("mcp-port", gpui_kit::point(px(20.0), px(11.0)), cx);
+            assert_eq!(panel.read(cx).port.selection(), Selection::collapsed(2));
+
+            // A double click selects the whole numeric value.
+            window.double_click("mcp-port", cx);
+            assert_eq!(
+                panel.read(cx).port.selection(),
+                Selection {
+                    anchor: 0,
+                    caret: 4
+                }
+            );
+
+            // Pinning makes the field read-only again and ignores further edits.
+            window.click("mcp-standard-port", cx);
+            window.input("8", cx);
+            assert!(workspace.read(cx).mcp.settings.standard_port);
+            assert_eq!(workspace.read(cx).mcp.port_text, "8765");
         })
         .unwrap();
     }

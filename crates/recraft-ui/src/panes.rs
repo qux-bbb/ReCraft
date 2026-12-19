@@ -7,8 +7,11 @@
 //! render real session data and jump the listing on click (S3). The remaining
 //! panes still show a placeholder until their stage lands.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -2064,18 +2067,84 @@ fn mcp_section(title: String) -> AnyElement {
         .into_any_element()
 }
 
-/// The port field: editable digits only while the standard port is unpinned.
+/// One span of the hand-drawn port field: digits, an optional selection wash
+/// and the caret bar at its right edge.
+fn mcp_port_piece(piece: &crate::port_input::Piece) -> AnyElement {
+    let mut span = div()
+        .relative()
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .child(piece.text.clone());
+    if piece.selected {
+        span = span.bg(rgb(crate::theme::selection()));
+    }
+    if piece.caret {
+        span = span.child(
+            div()
+                .absolute()
+                .top(px(1.0))
+                .bottom(px(1.0))
+                .right(px(-0.75))
+                .w(px(1.5))
+                .bg(rgb(crate::theme::text())),
+        );
+    }
+    span.into_any_element()
+}
+
+/// Width of one Consolas digit at the port field's 11.5 px text size; clicking
+/// uses it to turn the pointer x into a caret index.
+fn mcp_port_char_width(window: &mut Window) -> f32 {
+    let font = gpui_kit::Font {
+        family: "Consolas".into(),
+        ..Default::default()
+    };
+    let run = gpui_kit::TextRun {
+        len: 1,
+        font,
+        color: gpui_kit::hsla(0.0, 0.0, 0.0, 1.0),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let width = window
+        .text_system()
+        .layout_line("0", px(11.5), std::slice::from_ref(&run), None)
+        .width
+        .as_f32();
+    if width.is_finite() && width > 0.0 {
+        width
+    } else {
+        px(11.5).as_f32() * 0.55
+    }
+}
+
+/// The caret boundary nearest the pointer (clamped to the bit of text drawn).
+fn mcp_port_index_at(
+    window: &mut Window,
+    x: Pixels,
+    text_left: Option<Pixels>,
+    len: usize,
+) -> usize {
+    let char_width = mcp_port_char_width(window).max(1.0);
+    let left = text_left.unwrap_or(x);
+    let offset = (x - left).as_f32().max(0.0);
+    ((offset / char_width).round() as usize).min(len)
+}
+
+/// The port field: editable digits with a caret, selection, mouse editing and
+/// the platform text/IME handler while the standard port is unpinned.
 fn mcp_port_field(
     focus: FocusHandle,
     value: String,
     editable: bool,
-    workspace: Entity<Workspace>,
     view: Entity<crate::mcp_panel::McpPanel>,
-    marked: Option<&str>,
+    port: &crate::port_input::PortInput,
 ) -> AnyElement {
-    let keys = workspace.clone();
     let ime_focus = focus.clone();
-    div()
+    let field = div()
         .id("mcp-port")
         .test_support()
         .w(px(64.0))
@@ -2101,26 +2170,72 @@ fn mcp_port_field(
         } else {
             crate::theme::muted()
         }))
-        .track_focus(&focus)
-        .when(editable, move |this| {
-            this.cursor_text()
-                .relative()
-                .on_mouse_down(gpui_kit::MouseButton::Left, move |_e, window, cx| {
-                    window.focus(&focus, cx);
-                })
-                .on_key_down(
-                    move |event: &gpui_kit::KeyDownEvent, _w, cx: &mut gpui_kit::App| {
-                        if event.keystroke.key == "backspace" {
-                            keys.update(cx, |workspace, cx| {
-                                workspace.mcp_edit_port(None, true, cx);
-                            });
-                        }
-                        // Printable text arrives through the IME/input handler.
-                    },
-                )
-                .child(crate::ime::input_overlay(vec![ime_focus], view))
+        .track_focus(&focus);
+    if !editable {
+        return field
+            .child(mcp_port_piece(&crate::port_input::Piece {
+                text: value,
+                selected: false,
+                caret: false,
+            }))
+            .into_any_element();
+    }
+
+    let text_bounds: Rc<Cell<Option<Pixels>>> = Rc::new(Cell::new(None));
+    let bounds_sink = text_bounds.clone();
+    let down_bounds = text_bounds.clone();
+    let drag_bounds = text_bounds;
+    let len = port.text().len();
+    let pieces = port.pieces(true);
+    let down_view = view.clone();
+    let drag_view = view.clone();
+    let up_view = view.clone();
+    let key_view = view.clone();
+    let overlay_view = view;
+    let down_focus = focus;
+    field
+        .cursor_text()
+        .relative()
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            window.focus(&down_focus, cx);
+            let index = mcp_port_index_at(window, event.position.x, down_bounds.get(), len);
+            let shift = event.modifiers.shift;
+            let click_count = event.click_count;
+            down_view.update(cx, |panel, cx| {
+                panel.port_pointer_down(index, shift, click_count, cx);
+            });
+            cx.stop_propagation();
         })
-        .child(format!("{value}{}", marked.unwrap_or("")))
+        .on_mouse_move(move |event, window, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let index = mcp_port_index_at(window, event.position.x, drag_bounds.get(), len);
+            drag_view.update(cx, |panel, cx| panel.port_pointer_move(index, cx));
+        })
+        .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+            up_view.update(cx, |panel, _cx| panel.port_pointer_up());
+        })
+        .on_key_down(
+            move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut gpui_kit::App| {
+                let handled = key_view.update(cx, |panel, cx| panel.port_key_down(event, cx));
+                if handled {
+                    cx.stop_propagation();
+                }
+            },
+        )
+        .child(
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .on_prepaint(move |bounds, _, _| {
+                    bounds_sink.set(Some(bounds.origin.x));
+                })
+                .children(pieces.iter().map(mcp_port_piece)),
+        )
+        .child(crate::ime::input_overlay(vec![ime_focus], overlay_view))
         .into_any_element()
 }
 
@@ -2134,7 +2249,7 @@ pub(crate) fn mcp_panel_body(
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
     view: Entity<crate::mcp_panel::McpPanel>,
-    marked: Option<&str>,
+    port: &crate::port_input::PortInput,
 ) -> AnyElement {
     use crate::mcp::Transport;
 
@@ -2224,9 +2339,8 @@ pub(crate) fn mcp_panel_body(
             state.port_focus.clone(),
             port_value,
             !pinned,
-            workspace.clone(),
             view,
-            marked,
+            port,
         ))
         .child(standard_toggle)
         .child(auto_toggle);
