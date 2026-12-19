@@ -433,6 +433,62 @@ fn structure(
     start: Address,
     info: Option<L2Info>,
 ) -> Result<Pseudocode> {
+    // First render the function unchanged. Only when the final listing still contains
+    // `goto loc_…` lines that fit the bounded local-clone plan do we render again with the
+    // planned edges redirected to clones (Phase 1 of the 2026-12-17 CFG spike).
+    let (baseline, plans) = structure_once(session, start, info.clone(), &[], true)?;
+    let Some(plans) = plans else {
+        return Ok(baseline);
+    };
+    if plans.is_empty() {
+        return Ok(baseline);
+    }
+    if std::env::var_os("RECRAFT_DEBUG_CLONES").is_some() {
+        for plan in &plans {
+            eprintln!(
+                "[clone] src={} target={} join={} region={:?}",
+                plan.src, plan.target, plan.join, plan.region
+            );
+        }
+    }
+    let (cloned, _) = structure_once(session, start, info, &plans, false)?;
+    if cloned_listing_is_better(&baseline, &cloned) {
+        Ok(cloned)
+    } else {
+        Ok(baseline)
+    }
+}
+
+fn goto_count(lines: &[PseudoLine]) -> usize {
+    lines
+        .iter()
+        .filter(|line| line.text.contains("goto loc_"))
+        .count()
+}
+
+/// Keep a cloned render only when it removes every fallback jump, introduces no duplicate
+/// `loc_…` label (a clone shares its instruction addresses with the original), and does not
+/// blow the listing up. Partial rewrites are left on the baseline listing.
+fn cloned_listing_is_better(baseline: &Pseudocode, cloned: &Pseudocode) -> bool {
+    let mut labels: BTreeSet<&str> = BTreeSet::new();
+    for line in &cloned.lines {
+        let text = line.text.trim_start();
+        if text.starts_with("loc_") && !labels.insert(text) {
+            return false;
+        }
+    }
+    goto_count(&cloned.lines) == 0
+        && goto_count(&baseline.lines) > 0
+        && cloned.lines.len() <= baseline.lines.len() * 2 + 16
+}
+
+fn structure_once(
+    session: &dyn SessionView,
+    start: Address,
+    info: Option<L2Info>,
+    plans: &[ClonePlan],
+    plan_more: bool,
+) -> Result<(Pseudocode, Option<Vec<ClonePlan>>)> {
     let mut info = info;
     let functions = session.functions()?;
     let Some(function) = functions.iter().find(|function| function.start == start) else {
@@ -444,7 +500,7 @@ fn structure(
                 text: "// no function starts here: showing the flat instruction listing".to_owned(),
             },
         );
-        return Ok(fallback);
+        return Ok((fallback, None));
     };
     let cfg = build_cfg(session, function.start, function.end)?;
     if cfg.blocks.is_empty() {
@@ -771,6 +827,17 @@ fn structure(
     structurer.compute_dominators();
     structurer.compute_post_dominators();
     structurer.compute_loops();
+    if !plans.is_empty() {
+        structurer.apply_local_clones(plans);
+        structurer.reset_emission();
+        for index in cfg.blocks.len()..structurer.blocks.len() {
+            structurer.labeled[index] = true;
+        }
+        structurer.compute_rpo();
+        structurer.compute_dominators();
+        structurer.compute_post_dominators();
+        structurer.compute_loops();
+    }
 
     let mut name = session
         .name_at(start)?
@@ -808,11 +875,14 @@ fn structure(
             addr: start,
             text: "}".to_owned(),
         });
-        return Ok(Pseudocode {
-            func_start: start,
-            lines,
-            literals: Vec::new(),
-        });
+        return Ok((
+            Pseudocode {
+                func_start: start,
+                lines,
+                literals: Vec::new(),
+            },
+            None,
+        ));
     }
     let mut lines = Vec::with_capacity(64);
     lines.push(PseudoLine {
@@ -1137,11 +1207,20 @@ fn structure(
             },
         );
     }
-    Ok(Pseudocode {
-        func_start: start,
-        lines,
-        literals,
-    })
+    let plans = if plan_more {
+        let plans = structurer.plan_local_clones(&lines);
+        (!plans.is_empty()).then_some(plans)
+    } else {
+        None
+    };
+    Ok((
+        Pseudocode {
+            func_start: start,
+            lines,
+            literals,
+        },
+        plans,
+    ))
 }
 
 /// Collapse the five compiler-generated statements of an x86 SEH frame installation:
@@ -3502,6 +3581,41 @@ struct Block {
     table_selector: Option<recraft_ir::RegView>,
 }
 
+/// One bounded, acyclic local clone planned for a `goto loc_…` printed by the emitter
+/// (docs/REPORT-2026-12-17-cfg-structuring-spike.md §4).
+#[derive(Clone)]
+struct ClonePlan {
+    src: usize,
+    target: usize,
+    join: usize,
+    region: Vec<usize>,
+    join_case: bool,
+    /// Blocks whose edge into `target` belongs to the same local convergence and moves to
+    /// the clone entry as well (the source itself, plus the other arm's path when the
+    /// target is the branch's own join).
+    redirect_from: Vec<usize>,
+}
+
+fn clone_lift(body: &BlockLift) -> BlockLift {
+    BlockLift {
+        statements: body.statements.clone(),
+        condition: body.condition.clone(),
+        flow: body.flow,
+        term: body.term,
+        written: body.written.clone(),
+        calls: body.calls.clone(),
+        pushes: body.pushes.clone(),
+        pops: body.pops.clone(),
+        stack_net: body.stack_net,
+        stack_min: body.stack_min,
+        stack_pointers: body.stack_pointers.clone(),
+        arg_writes: body.arg_writes.clone(),
+        alias_writes: body.alias_writes.clone(),
+        literals: body.literals.clone(),
+        slots: body.slots.clone(),
+    }
+}
+
 struct Structurer {
     blocks: Vec<Block>,
     entry: usize,
@@ -3536,6 +3650,8 @@ struct Structurer {
     /// Blocks a `goto` names although they have a single predecessor: the label has to be
     /// printed wherever the block ends up.
     forced_labels: Vec<bool>,
+    /// Instruction count of each block (before cloning); bounds a cloned region.
+    insn_counts: Vec<usize>,
     bodies: Vec<BlockLift>,
     /// Instruction addresses of `push`/`pop` bookkeeping kept out of the listing.
     hidden: BTreeSet<u64>,
@@ -3630,6 +3746,7 @@ impl Structurer {
                 emitted[index] = true;
             }
         }
+        let insn_counts = cfg.blocks.iter().map(|block| block.insns.len()).collect();
         Structurer {
             blocks,
             entry,
@@ -3650,6 +3767,7 @@ impl Structurer {
             emitted,
             labeled: vec![false; bodies.len()],
             forced_labels: vec![false; bodies.len()],
+            insn_counts,
             hidden: hidden_push_pop_pairs(
                 cfg.blocks
                     .iter()
@@ -3903,6 +4021,10 @@ impl Structurer {
 
     fn compute_loops(&mut self) {
         let count = self.blocks.len();
+        // Recomputing after cloning must not keep loops of the untransformed graph.
+        self.loop_headers.clear();
+        self.loop_of = vec![None; count];
+        self.loop_blocks.clear();
         let mut loops: Vec<(usize, BTreeSet<usize>)> = Vec::new();
         for node in 0..count {
             for &next in &self.successors[node] {
@@ -4010,6 +4132,415 @@ impl Structurer {
             self.emit_simple(lines, index, 1);
             self.emit_raw_flow(lines, index, 1);
         }
+    }
+
+    /// Plan bounded local clones for the `goto loc_…` lines the final listing still contains.
+    ///
+    /// Each plan copies the blocks reachable from the goto target up to the source's
+    /// immediate post-dominator (the join): the region must be acyclic, closed at the join,
+    /// and within 16 blocks / 64 instructions. The function-level guard rejects all plans
+    /// when their total clone cost exceeds half of the original block count.
+    fn plan_local_clones(&self, lines: &[PseudoLine]) -> Vec<ClonePlan> {
+        // Phase 1 starts with the smallest measured regions (the 5-block epilogue copy of
+        // sub_14000e950 is the largest accepted seed); larger regions stay on the old path
+        // until their emission is validated.
+        const MAX_BLOCKS: usize = 5;
+        const MAX_INSNS: usize = 64;
+        if std::env::var_os("RECRAFT_DISABLE_LOCAL_CLONES").is_some() {
+            return Vec::new();
+        }
+        let debug = std::env::var_os("RECRAFT_DEBUG_CLONES").is_some();
+        let original = self.blocks.len();
+        // The 1,620-block state machine `sub_140013150` stays on the old safe `goto`
+        // fallback (docs/REPORT-2026-12-17-cfg-structuring-spike.md §6.3): local clones in
+        // it multiply into hundreds of tiny copies without structuring the function.
+        if original > 512 {
+            return Vec::new();
+        }
+        let mut by_entry: Vec<(u64, usize)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| (block.entry.get(), index))
+            .collect();
+        by_entry.sort_unstable();
+        let mut entry_to_block: HashMap<u64, usize> = HashMap::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            entry_to_block.entry(block.entry.get()).or_insert(index);
+        }
+        let mut gotos: Vec<(usize, usize)> = Vec::new();
+        for line in lines {
+            let text = line.text.trim();
+            let (conditional, rest) = if let Some(rest) = text.strip_prefix("goto loc_") {
+                (false, rest)
+            } else if text.starts_with("if (") {
+                let Some(index) = text.rfind(") goto loc_") else {
+                    continue;
+                };
+                (true, &text[index + ") goto loc_".len()..])
+            } else {
+                continue;
+            };
+            let Some(hex) = rest.strip_suffix(';') else {
+                continue;
+            };
+            if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Ok(target_address) = u64::from_str_radix(hex, 16) else {
+                continue;
+            };
+            let addr = line.addr.get();
+            let src = match by_entry.binary_search_by_key(&addr, |(entry, _)| *entry) {
+                Ok(position) => by_entry[position].1,
+                Err(position) if position > 0 => {
+                    let block = by_entry[position - 1].1;
+                    if addr > self.blocks[block].term.get() {
+                        continue;
+                    }
+                    block
+                }
+                Err(_) => continue,
+            };
+            let Some(&target) = entry_to_block.get(&target_address) else {
+                continue;
+            };
+            let edge_ok = if conditional {
+                matches!(self.blocks[src].flow, Flow::CondGoto { .. })
+                    && self.blocks[src].taken == Some(target)
+                    && self.blocks[src].not_taken != Some(target)
+            } else {
+                matches!(self.blocks[src].flow, Flow::Goto(_))
+                    && self.blocks[src].goto_target == Some(target)
+            };
+            if edge_ok && src != target && !gotos.contains(&(src, target)) {
+                gotos.push((src, target));
+            } else if debug && !edge_ok {
+                eprintln!(
+                    "[clone-plan] {text} at {:#x}: no matching CFG edge (src={src} target={target})",
+                    line.addr.get()
+                );
+            }
+        }
+        if debug {
+            eprintln!("[clone-plan] candidate edges: {gotos:?}");
+        }
+        let mut plans = Vec::new();
+        for (src, target) in gotos {
+            let Some(mut join) = self.ipdom[src] else {
+                if debug {
+                    eprintln!("[clone-plan] {src}->{target}: no immediate post-dominator");
+                }
+                continue;
+            };
+            // The branch target itself can be the branch's join (both arms reach it). Then
+            // the region worth copying is the shared continuation *after* that join: walk
+            // post-dominators until a real boundary block is reached.
+            let mut hops = 0usize;
+            let mut join_case = false;
+            while join == target && hops < 8 {
+                join_case = true;
+                let Some(next) = self.ipdom.get(join).copied().flatten() else {
+                    break;
+                };
+                if next == join || next >= original {
+                    break;
+                }
+                join = next;
+                hops += 1;
+            }
+            if join == target || join >= original {
+                if debug {
+                    eprintln!(
+                        "[clone-plan] {src}->{target}: join {join} equals target or external"
+                    );
+                }
+                continue;
+            }
+            let mut region: BTreeSet<usize> = BTreeSet::new();
+            let mut work = vec![target];
+            let mut closed = true;
+            while let Some(node) = work.pop() {
+                if node == join {
+                    continue;
+                }
+                if node >= original {
+                    closed = false;
+                    break;
+                }
+                if !region.insert(node) {
+                    continue;
+                }
+                for &next in &self.successors[node] {
+                    if next != join {
+                        work.push(next);
+                    }
+                }
+            }
+            if !closed || region.is_empty() || region.contains(&src) {
+                if debug {
+                    eprintln!(
+                        "[clone-plan] {src}->{target} join={join}: rejected closed={closed} region={region:?}"
+                    );
+                }
+                continue;
+            }
+            if region.iter().any(|&node| {
+                self.successors[node]
+                    .iter()
+                    .any(|&next| next != join && next < original && !region.contains(&next))
+                    || self.blocks[node].has_table
+                    || self.blocks[node].entry.get() >= self.end.get()
+            }) {
+                if debug {
+                    eprintln!(
+                        "[clone-plan] {src}->{target} join={join}: region has table/external/open edge"
+                    );
+                }
+                continue;
+            }
+            // Kahn's algorithm over the region: any cycle keeps the region with the loop model.
+            let mut indegree: HashMap<usize, usize> =
+                region.iter().map(|&node| (node, 0)).collect();
+            for &node in &region {
+                for &next in &self.successors[node] {
+                    if region.contains(&next) {
+                        *indegree.entry(next).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut ready: Vec<usize> = indegree
+                .iter()
+                .filter(|(_, degree)| **degree == 0)
+                .map(|(&node, _)| node)
+                .collect();
+            let mut settled = 0usize;
+            while let Some(node) = ready.pop() {
+                settled += 1;
+                for &next in &self.successors[node] {
+                    if let Some(degree) = indegree.get_mut(&next) {
+                        *degree -= 1;
+                        if *degree == 0 {
+                            ready.push(next);
+                        }
+                    }
+                }
+            }
+            if settled != region.len() || region.len() > MAX_BLOCKS {
+                if debug {
+                    eprintln!(
+                        "[clone-plan] {src}->{target} join={join}: settled={settled} region={} rejected (cycle/budget)",
+                        region.len()
+                    );
+                }
+                continue;
+            }
+            let insns: usize = region.iter().map(|&node| self.insn_counts[node]).sum();
+            if insns > MAX_INSNS {
+                if debug {
+                    eprintln!(
+                        "[clone-plan] {src}->{target} join={join}: {insns} insns over budget"
+                    );
+                }
+                continue;
+            }
+            let mut redirect_from = vec![src];
+            if join_case && matches!(self.blocks[src].flow, Flow::CondGoto { .. }) {
+                // Both arms of `src` converge on `target`. The other arm's path into the
+                // target has to enter the same clone, otherwise that arm would be left
+                // jumping into the original copy that was emitted elsewhere.
+                let other = match (self.blocks[src].taken, self.blocks[src].not_taken) {
+                    (Some(taken), Some(not_taken)) if taken == target => Some(not_taken),
+                    (Some(taken), Some(not_taken)) if not_taken == target => Some(taken),
+                    _ => None,
+                };
+                if let Some(start) = other
+                    && start != target
+                {
+                    let mut seen = BTreeSet::new();
+                    let mut work = vec![start];
+                    while let Some(node) = work.pop() {
+                        if node == target || node >= original || !seen.insert(node) {
+                            continue;
+                        }
+                        for &next in &self.successors[node] {
+                            if next == target {
+                                if !redirect_from.contains(&node) {
+                                    redirect_from.push(node);
+                                }
+                            } else {
+                                work.push(next);
+                            }
+                        }
+                    }
+                }
+            }
+            plans.push(ClonePlan {
+                src,
+                target,
+                join,
+                join_case,
+                region: region.into_iter().collect(),
+                redirect_from,
+            });
+        }
+        let total: usize = plans.iter().map(|plan| plan.region.len()).sum();
+        if total > original / 2 {
+            if debug {
+                eprintln!("[clone-plan] function guard: {total} cloned blocks > {original}/2");
+            }
+            return Vec::new();
+        }
+        plans
+    }
+
+    /// Append clone blocks for `plan` and return `(first clone index, clone entry for target)`.
+    /// The clones share instruction addresses with their originals; they never print labels.
+    fn materialize_clones(&mut self, plan: &ClonePlan) -> (usize, usize) {
+        let base = self.blocks.len();
+        let count = plan.region.len();
+        let mut local: BTreeMap<usize, usize> = BTreeMap::new();
+        for (offset, &node) in plan.region.iter().enumerate() {
+            local.insert(node, base + offset);
+        }
+        let mut new_blocks = Vec::with_capacity(count);
+        let mut new_bodies = Vec::with_capacity(count);
+        let mut new_insns = Vec::with_capacity(count);
+        let mut new_successors = Vec::with_capacity(count);
+        let mut new_ipdom = Vec::with_capacity(count);
+        let mut new_join_ipdom = Vec::with_capacity(count);
+        let mut new_idom = Vec::with_capacity(count);
+        for &node in &plan.region {
+            let original = &self.blocks[node];
+            let map = |value: Option<usize>| {
+                value.map(|target| local.get(&target).copied().unwrap_or(target))
+            };
+            new_blocks.push(Block {
+                entry: original.entry,
+                term: original.term,
+                flow: original.flow,
+                condition: original.condition.clone(),
+                taken: map(original.taken),
+                not_taken: map(original.not_taken),
+                goto_target: map(original.goto_target),
+                has_table: false,
+                table_targets: original
+                    .table_targets
+                    .iter()
+                    .map(|target| local.get(target).copied().unwrap_or(*target))
+                    .collect(),
+                table_selector: original.table_selector,
+            });
+            new_bodies.push(clone_lift(&self.bodies[node]));
+            new_insns.push(self.insn_counts[node]);
+            new_successors.push(
+                self.successors[node]
+                    .iter()
+                    .map(|target| local.get(target).copied().unwrap_or(*target))
+                    .collect::<Vec<usize>>(),
+            );
+            // Post-dominators inside the cloned region: an internal node maps to its clone,
+            // the join stays the original join, and anything past the join becomes the join
+            // (the region is closed at it) or `None` when the original had no continuation.
+            new_ipdom.push(self.ipdom[node].and_then(|target| {
+                local
+                    .get(&target)
+                    .copied()
+                    .or_else(|| (target == plan.join).then_some(plan.join))
+            }));
+            new_join_ipdom.push(
+                self.join_ipdom[node]
+                    .map(|target| local.get(&target).copied().unwrap_or(plan.join)),
+            );
+            new_idom
+                .push(self.idom[node].map(|target| local.get(&target).copied().unwrap_or(target)));
+        }
+        // Predecessors of clones only count edges inside the cloned region; adding a clone
+        // as a predecessor of the shared join would change how the rest of the function is
+        // structured and labelled.
+        let mut new_predecessors = vec![Vec::new(); count];
+        for (offset, successors) in new_successors.iter().enumerate() {
+            for &next in successors {
+                if next >= base && next < base + count {
+                    new_predecessors[next - base].push(base + offset);
+                }
+            }
+        }
+        self.blocks.extend(new_blocks);
+        self.bodies.extend(new_bodies);
+        self.insn_counts.extend(new_insns);
+        self.successors.extend(new_successors);
+        self.predecessors.extend(new_predecessors);
+        self.ipdom.extend(new_ipdom);
+        self.join_ipdom.extend(new_join_ipdom);
+        self.idom.extend(new_idom);
+        self.loop_of.extend(std::iter::repeat_n(None, count));
+        self.emitted.extend(std::iter::repeat_n(false, count));
+        // Clones share statement addresses with the original listing: never print a second
+        // `loc_…` label for them.
+        self.labeled.extend(std::iter::repeat_n(true, count));
+        self.forced_labels.extend(std::iter::repeat_n(false, count));
+        (base, local[&plan.target])
+    }
+
+    fn reset_emission(&mut self) {
+        let count = self.blocks.len();
+        self.emitted = self
+            .blocks
+            .iter()
+            .map(|block| block.entry.get() >= self.end.get())
+            .collect();
+        self.labeled = vec![false; count];
+        self.forced_labels = vec![false; count];
+        self.loop_stack.clear();
+        self.fallback_headers.clear();
+        self.infinite_headers.clear();
+        self.flat_headers.clear();
+    }
+
+    /// Pre-emission variant of node splitting: append clones for every planned edge, redirect
+    /// the source CFG edges to the clone entries, and rebuild the graph analyses.
+    fn apply_local_clones(&mut self, plans: &[ClonePlan]) {
+        let mut ordered: Vec<&ClonePlan> = plans.iter().collect();
+        // Join-case plans first: their secondary-arm redirects may already move another
+        // plan's goto edge onto the same clone, in which case that plan is redundant.
+        ordered.sort_by_key(|plan| !plan.join_case);
+        for plan in ordered {
+            let primary_still = self.blocks[plan.src].goto_target == Some(plan.target)
+                || self.blocks[plan.src].taken == Some(plan.target)
+                || self.blocks[plan.src].not_taken == Some(plan.target);
+            if !primary_still {
+                continue;
+            }
+            let (_, entry) = self.materialize_clones(plan);
+            for &from in &plan.redirect_from {
+                let block = &mut self.blocks[from];
+                if block.goto_target == Some(plan.target) {
+                    block.goto_target = Some(entry);
+                }
+                if block.taken == Some(plan.target) {
+                    block.taken = Some(entry);
+                }
+                if block.not_taken == Some(plan.target) {
+                    block.not_taken = Some(entry);
+                }
+                for target in &mut self.successors[from] {
+                    if *target == plan.target {
+                        *target = entry;
+                    }
+                }
+            }
+        }
+        let count = self.blocks.len();
+        let mut predecessors = vec![Vec::new(); count];
+        for (index, nexts) in self.successors.iter().enumerate() {
+            for &next in nexts {
+                if next < count {
+                    predecessors[next].push(index);
+                }
+            }
+        }
+        self.predecessors = predecessors;
     }
 
     /// Top-level loops that contain a nested loop whose body jumps out of the top loop into
@@ -5375,7 +5906,8 @@ impl Structurer {
 
     fn emit_raw_flow(&mut self, lines: &mut Vec<PseudoLine>, block: usize, level: usize) {
         let term = self.term(block);
-        match &self.blocks[block].flow {
+        let flow = self.blocks[block].flow;
+        match flow {
             Flow::Return => lines.push(PseudoLine {
                 addr: term,
                 text: format!("{}return;", indent(level)),
@@ -14403,5 +14935,43 @@ mod tests {
         assert_eq!(lines.len(), 4, "{lines:?}");
         assert!(lines[1].starts_with("    uint32 var_8;"), "{lines:?}");
         assert!(lines[1].ends_with("// [esp+8h]"), "{lines:?}");
+    }
+
+    fn listing(texts: &[&str]) -> Pseudocode {
+        Pseudocode {
+            func_start: Address::new(0x1000),
+            lines: texts
+                .iter()
+                .map(|text| PseudoLine {
+                    addr: Address::new(0x1000),
+                    text: (*text).to_owned(),
+                })
+                .collect(),
+            literals: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn local_clone_listing_is_kept_only_when_gotos_vanish_without_duplicate_labels() {
+        let baseline = listing(&["void f() {", "    goto loc_10;", "loc_10:", "}"]);
+        let cloned = listing(&[
+            "void f() {",
+            "    if (a != 0) {",
+            "        x = 1;",
+            "    }",
+            "}",
+        ]);
+        assert!(cloned_listing_is_better(&baseline, &cloned));
+        // A partial rewrite (still a goto) falls back to the baseline.
+        let partial = listing(&["void f() {", "    goto loc_10;", "    x = 1;", "}"]);
+        assert!(!cloned_listing_is_better(&baseline, &partial));
+        // A clone shares its address with the original block: duplicate labels reject it.
+        let duplicate = listing(&["void f() {", "loc_10:", "loc_10:", "}"]);
+        assert!(!cloned_listing_is_better(&baseline, &duplicate));
+        // Only accept ordinary growth, not a runaway copy.
+        let mut huge = vec!["void f() {"];
+        huge.extend(std::iter::repeat_n("    x = 1;", 40));
+        huge.push("}");
+        assert!(!cloned_listing_is_better(&baseline, &listing(&huge)));
     }
 }

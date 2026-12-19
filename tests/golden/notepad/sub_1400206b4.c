@@ -75,7 +75,6 @@ void sub_1400206b4_l1(void) {
     CreateFontIndirectW(&var_e0);
     r13 = rax;
     if (rax == 0) {
-        loc_ADDR:
         GetLastError();
         esi = eax;
         r12d = 0;
@@ -130,130 +129,151 @@ void sub_1400206b4_l1(void) {
                     if (eax <= 0 /* signed */) {
                         MessageBoxW(qword_ADDR, qword_ADDR, qword_ADDR, 0xADDR);
                         SetLastError(0);
-                        goto loc_ADDR;
-                    }
-                    SetAbortProc(rdi, sub_140020260);
-                    esi = eax;
-                    if (eax >= 0 /* signed */) {
-                        SendMessageW(qword_ADDR, 0xADDR, 0, 0);
-                        esi = 0;
-                        var_30 = rax;
-                        if (rax == 0) {
-                            rbx = rax;
-                        } else {
-                            LocalLock(rax);
-                            r15 = rax;
+                        GetLastError();
+                        esi = eax;
+                        r12d = 0;
+                    } else {
+                        SetAbortProc(rdi, sub_140020260);
+                        esi = eax;
+                        if (eax >= 0 /* signed */) {
+                            SendMessageW(qword_ADDR, 0xADDR, 0, 0);
+                            esi = 0;
+                            var_30 = rax;
                             if (rax == 0) {
-                                loc_ADDR:
-                                rbx = var_30;
-                                goto loc_ADDR;
-                            }
-                            GetWindowTextLengthW(qword_ADDR);
-                            edx = 0;
-                            ebx = (rax + 1);
-                            sub_140009e44(&var_40, 0, (int64)(ebx));
-                            r8d = ebx;
-                            rbx = var_40;
-                            GetWindowTextW(qword_ADDR, rbx, ebx);
-                            if (eax == 0) {
-                                *(u16*)(rbx) = si;
-                            }
-                            EnableWindow(qword_ADDR, 0);
-                            var_20 = rsi;
-                            CreateDialogParamW(qword_ADDR, 0xADDR, qword_ADDR, sub_140020110, rsi);
-                            qword_ADDR = rax;
-                            if (rax != 0) {
-                                xmm0 = 0;
-                                var_48 = 0xADDR;
-                                var_50 = rbx;
-                                var_58 = xmm0;
-                                var_68 = esi;
-                                SetLastError(0);
-                                StartDocW(rdi, &var_48);
-                                if (eax > 0 /* signed */) {
-                                    edx = dword_ADDR;
-                                    var_80 = 0;
-                                    eax = dword_ADDR;
-                                    xmm0 = 0;
-                                    var_88 = eax;
-                                    eax = dword_ADDR;
-                                    eax -= dword_ADDR;
-                                    var_38 = 1;
-                                    dword_ADDR = 1;
-                                    ecx = dword_ADDR;
-                                    ecx -= dword_ADDR;
-                                    var_90 = eax;
-                                    eax = dword_ADDR;
-                                    var_8c = eax;
-                                    var_70 = xmm0;
-                                    var_94 = ecx;
-                                    if (word_ADDR != si) {
-                                        eax += edx;
-                                        var_8c = eax;
+                                rbx = rax;
+                            } else {
+                                LocalLock(rax);
+                                r15 = rax;
+                                if (rax == 0) {
+                                    rbx = var_30;
+                                    GetLastError();
+                                    esi = eax;
+                                    r12d = 0;
+                                } else {
+                                    GetWindowTextLengthW(qword_ADDR);
+                                    edx = 0;
+                                    ebx = (rax + 1);
+                                    sub_140009e44(&var_40, 0, (int64)(ebx));
+                                    r8d = ebx;
+                                    rbx = var_40;
+                                    GetWindowTextW(qword_ADDR, rbx, ebx);
+                                    if (eax == 0) {
+                                        *(u16*)(rbx) = si;
                                     }
-                                    if (word_ADDR != si) {
-                                        ecx -= edx;
-                                        var_94 = ecx;
-                                    }
-                                    wcsnlen(r15, 0xADDR);
-                                    rsi = rax;
-                                    GetWindowLongW(qword_ADDR, 0xADDR);
-                                    eax &= 0xADDR;
-                                    var_40 = eax;
-                                    if (dword_ADDR != r12d) {
-                                        esi = r12d;
+                                    EnableWindow(qword_ADDR, 0);
+                                    var_20 = rsi;
+                                    CreateDialogParamW(qword_ADDR, 0xADDR, qword_ADDR, sub_140020110, rsi);
+                                    qword_ADDR = rax;
+                                    if (rax != 0) {
+                                        xmm0 = 0;
+                                        var_48 = 0xADDR;
+                                        var_50 = rbx;
+                                        var_58 = xmm0;
+                                        var_68 = esi;
+                                        SetLastError(0);
+                                        StartDocW(rdi, &var_48);
+                                        if (eax > 0 /* signed */) {
+                                            edx = dword_ADDR;
+                                            var_80 = 0;
+                                            eax = dword_ADDR;
+                                            xmm0 = 0;
+                                            var_88 = eax;
+                                            eax = dword_ADDR;
+                                            eax -= dword_ADDR;
+                                            var_38 = 1;
+                                            dword_ADDR = 1;
+                                            ecx = dword_ADDR;
+                                            ecx -= dword_ADDR;
+                                            var_90 = eax;
+                                            eax = dword_ADDR;
+                                            var_8c = eax;
+                                            var_70 = xmm0;
+                                            var_94 = ecx;
+                                            if (word_ADDR != si) {
+                                                eax += edx;
+                                                var_8c = eax;
+                                            }
+                                            if (word_ADDR != si) {
+                                                ecx -= edx;
+                                                var_94 = ecx;
+                                            }
+                                            wcsnlen(r15, 0xADDR);
+                                            rsi = rax;
+                                            GetWindowLongW(qword_ADDR, 0xADDR);
+                                            eax &= 0xADDR;
+                                            var_40 = eax;
+                                            if (dword_ADDR != r12d) {
+                                                esi = r12d;
+                                                if (rbx != 0) {
+                                                    CoTaskMemFree(rbx);
+                                                }
+                                                rbx = var_30;
+                                            } else {
+                                                ecx = dword_ADDR;
+                                                while (esi > 0 /* signed */) {
+                                                    r9d = ecx;
+                                                    sub_1400083f8(&var_140, 0xADDR, qword_ADDR, ecx);
+                                                    SetDlgItemTextW(qword_ADDR, 0xADDR, &var_140);
+                                                    edx = 0;
+                                                    sub_140021140(rdi, 0);
+                                                    eax = dword_ADDR;
+                                                    var_74 = eax;
+                                                    var_78 = r12;
+                                                    var_80 = r12d;
+                                                    var_70 = 0xADDR;
+                                                    StartPage(rdi);
+                                                    if (eax > 0 /* signed */) {
+                                                        eax = var_40;
+                                                        eax = -(eax);
+                                                        rax = &var_70;
+                                                        ecx = ((eax != 0) ? -1 : 0);
+                                                        var_28 = rax;
+                                                        ecx &= 0xADDR;
+                                                        r12d = 1;
+                                                        ecx += 0xADDR;
+                                                        var_20 = ecx;
+                                                        DrawTextExW(rdi, r15, esi, &var_88, (ecx + 0xADDR), &var_70);
+                                                        sub_140021140(rdi, r12d);
+                                                        EndPage(rdi);
+                                                        if (eax > 0 /* signed */) {
+                                                            ecx = dword_ADDR;
+                                                            r12d = 0;
+                                                            edx = var_80;
+                                                            ecx += 1;
+                                                            dword_ADDR = ecx;
+                                                            if (edx != 0) {
+                                                                esi -= edx;
+                                                                r15 += (rdx * 2);
+                                                                if (dword_ADDR != r12d) break;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            GetLastError();
+                                            esi = eax;
+                                        }
+                                    } else {
                                         if (rbx != 0) {
                                             CoTaskMemFree(rbx);
                                         }
                                         rbx = var_30;
-                                    } else {
-                                        ecx = dword_ADDR;
-                                        while (esi > 0 /* signed */) {
-                                            r9d = ecx;
-                                            sub_1400083f8(&var_140, 0xADDR, qword_ADDR, ecx);
-                                            SetDlgItemTextW(qword_ADDR, 0xADDR, &var_140);
-                                            edx = 0;
-                                            sub_140021140(rdi, 0);
-                                            eax = dword_ADDR;
-                                            var_74 = eax;
-                                            var_78 = r12;
-                                            var_80 = r12d;
-                                            var_70 = 0xADDR;
-                                            StartPage(rdi);
-                                            if (eax > 0 /* signed */) {
-                                                eax = var_40;
-                                                eax = -(eax);
-                                                rax = &var_70;
-                                                ecx = ((eax != 0) ? -1 : 0);
-                                                var_28 = rax;
-                                                ecx &= 0xADDR;
-                                                r12d = 1;
-                                                ecx += 0xADDR;
-                                                var_20 = ecx;
-                                                DrawTextExW(rdi, r15, esi, &var_88, (ecx + 0xADDR), &var_70);
-                                                sub_140021140(rdi, r12d);
-                                                EndPage(rdi);
-                                                if (eax > 0 /* signed */) {
-                                                    ecx = dword_ADDR;
-                                                    r12d = 0;
-                                                    edx = var_80;
-                                                    ecx += 1;
-                                                    dword_ADDR = ecx;
-                                                    if (edx != 0) {
-                                                        esi -= edx;
-                                                        r15 += (rdx * 2);
-                                                        if (dword_ADDR != 0) break;
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        GetLastError();
+                                        esi = eax;
+                                        r12d = 0;
+                                        DeleteDC(rdi);
+                                        EnableWindow(qword_ADDR, 1);
+                                        DestroyWindow(qword_ADDR);
+                                        rcx = qword_ADDR;
+                                        qword_ADDR = r14;
+                                        SetCursor(qword_ADDR);
+                                        eax = 0xADDR;
+                                        eax = ((dword_ADDR == r14d) ? esi : eax);
+                                        r11 = &var_220;
+                                        return;
                                     }
-                                } else {
-                                    GetLastError();
-                                    esi = eax;
                                 }
-                            } else {
-                                if (rbx == 0) goto loc_ADDR;
                             }
                         }
                     }

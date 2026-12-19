@@ -65,24 +65,49 @@ void sub_140004f4c_l1(void) {
                     }
                 }
             }
-            loc_ADDR:
             __asm("if (jne short 0xADDR /* unmodelled flags */) goto 0xADDR");
             dl = var_46;
             if (dl == 0) {
                 if (*(u8*)((r13 + 0xADDR)) != bl) {
-                    loc_ADDR:
                     bl = 1;
                 }
             } else {
                 r8d = var_d8;
                 r8d += var_44;
                 if (var_44 == r8d) {
-                    bl = 1;
                     *(u8*)((r13 + 0xADDR)) = 1;
                     eax = 0;
                     return;
+                } else if (dl != 1) {
+                    if (dl != 2) {
+                        bl = 1;
+                    } else {
+                        rax = var_38;
+                        if (rax == 0) {
+                            _o__errno();
+                            *(u32*)(rax) = 0xADDR;
+                            sub_140002934();
+                            bl = 1;
+                        } else {
+                            *(u32*)(rax) = r8d;
+                            *(u8*)((r13 + 0xADDR)) = 1;
+                            eax = 0;
+                            return;
+                        }
+                    }
+                } else {
+                    rax = var_38;
+                    if (rax == 0) {
+                        _o__errno();
+                        *(u32*)(rax) = 0xADDR;
+                        sub_140002934();
+                        *(u8*)((r13 + 0xADDR)) = 1;
+                        eax = 0;
+                        return;
+                    }
+                    *(u16*)(rax) = r8w;
+                    bl = 1;
                 }
-                if (dl != 1) goto loc_ADDR;
             }
             *(u8*)((r13 + 0xADDR)) = bl;
             eax = 0;
@@ -148,7 +173,13 @@ void sub_140004f4c_l1(void) {
                     sub_1400274a0(var_c8, var_10);
                     ecx = eax;
                 }
-                if (ecx <= 0 /* signed */) goto loc_ADDR;
+                if (ecx <= 0 /* signed */) {
+                    rsi = r15;
+                    r8 = rdi;
+                    sub_1400274a0(var_c8, var_30);
+                    r12d = eax;
+                    return;
+                }
             }
             r14 = var_b0;
             rax = r12;
@@ -162,40 +193,12 @@ void sub_140004f4c_l1(void) {
         var_b0 = r14;
         sub_1400068f0(&var_48, &var_b0, *(u64*)((r13 + 0xADDR)));
         eax = (uint32)(var_40);
-        if (rdi != rax) goto loc_ADDR;
+        if (rdi != rax) {
+            eax = (uint32)(var_40);
+            edi -= eax;
+            r12d = edi;
+            return;
+        }
     }
     return;
-    loc_ADDR:
-    rsi = r15;
-    r8 = rdi;
-    sub_1400274a0(var_c8, var_30);
-    r12d = eax;
-    goto loc_ADDR;
-    loc_ADDR:
-    eax = (uint32)(var_40);
-    edi -= eax;
-    r12d = edi;
-    goto loc_ADDR;
-    rax = var_38;
-    if (rax != 0) {
-        *(u16*)(rax) = r8w;
-        goto loc_ADDR;
-    }
-    _o__errno();
-    *(u32*)(rax) = 0xADDR;
-    sub_140002934();
-    goto loc_ADDR;
-    loc_ADDR:
-    if (dl != 2) goto loc_ADDR;
-    rax = var_38;
-    if (rax == 0) {
-        _o__errno();
-        *(u32*)(rax) = 0xADDR;
-        sub_140002934();
-        *(u8*)((r13 + 0xADDR)) = 1;
-        eax = 0;
-        return;
-    }
-    *(u32*)(rax) = r8d;
-    goto loc_ADDR;
 }

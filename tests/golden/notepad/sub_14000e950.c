@@ -32,7 +32,6 @@ void sub_14000e950_l1(void) {
                     SendMessageW(qword_ADDR, (r12 + 0xADDR), rdi, (r12 - 4));
                 }
                 RedrawWindow(qword_ADDR, 0, 0, r12d);
-                loc_ADDR:
                 eax = 0;
             } else {
                 eax -= 0xADDR;
@@ -42,7 +41,6 @@ void sub_14000e950_l1(void) {
                     ax &= 0xADDR;
                     if (ax != 0xADDR) {
                         if (r14 != qword_ADDR) {
-                            loc_ADDR:
                             r8 = r14;
                             sub_14000da7c(r15, rdi);
                             if (eax != 0) {
@@ -74,7 +72,20 @@ void sub_14000e950_l1(void) {
                                 }
                             } else {
                                 sub_14000d990();
-                                if (al == byte_ADDR) goto loc_ADDR;
+                                if (al != byte_ADDR) {
+                                    sub_14000fe3c(rcx);
+                                }
+                                r8 = r14;
+                                sub_14000da7c(r15, rdi);
+                                if (eax != 0) {
+                                    eax = 0;
+                                } else {
+                                    r9 = r14;
+                                    r8 = rdi;
+                                    edx = ebp;
+                                    rcx = r15;
+                                    DefWindowProcW(rcx, rdx, r8, r9);
+                                }
                             }
                         }
                     } else {
@@ -341,23 +352,31 @@ void sub_14000e950_l1(void) {
                 DestroyWindow(qword_ADDR);
                 DestroyWindow(qword_ADDR);
                 DeleteObject(qword_ADDR);
-                eax = 0;
-                return;
+            } else {
+                rcx = qword_ADDR;
+                if (rcx == 0) {
+                    sub_14000c520();
+                    if (eax != 0) {
+                        sub_140023d18(qword_ADDR);
+                        DestroyWindow(qword_ADDR);
+                        DestroyWindow(qword_ADDR);
+                        DeleteObject(qword_ADDR);
+                        eax = 0;
+                        return;
+                    }
+                } else if (*(u8*)((rcx + 0xADDR)) != sil) {
+                    sub_1400225a4(rcx);
+                    if (al != 0) {
+                        sub_140023d18(qword_ADDR);
+                        DestroyWindow(qword_ADDR);
+                        DestroyWindow(qword_ADDR);
+                        DeleteObject(qword_ADDR);
+                        eax = 0;
+                        return;
+                    }
+                }
             }
-            rcx = qword_ADDR;
-            if (rcx == 0) {
-                sub_14000c520();
-                if (eax == 0) goto loc_ADDR;
-                sub_140023d18(qword_ADDR);
-                DestroyWindow(qword_ADDR);
-                DestroyWindow(qword_ADDR);
-                DeleteObject(qword_ADDR);
-                goto loc_ADDR;
-                sub_14000fe3c(rcx);
-                rdx = qword_ADDR;
-                r9d = 0xADDR;
-                return;
-            }
+            eax = 0;
         } else {
             eax = (edx - 2);
             if (eax == 0) {
@@ -420,10 +439,6 @@ void sub_14000e950_l1(void) {
                         SendMessageW(rcx, rdx, r8, r9);
                         eax = 0;
                         return;
-                    }
-                    default: {
-                        eax -= 0xADDR;
-                        break;
                     }
                 }
             }
