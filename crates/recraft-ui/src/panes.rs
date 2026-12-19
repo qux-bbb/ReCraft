@@ -2707,6 +2707,10 @@ fn ai_message_colors(
             label: palette.muted,
             text: palette.muted,
         },
+        AiRole::Thinking => AiMessageColors {
+            label: palette.muted,
+            text: palette.muted,
+        },
         AiRole::System => AiMessageColors {
             label: palette.danger,
             text: palette.danger,
@@ -2727,7 +2731,9 @@ fn ai_pane(
     let fresh = workspace.clone();
     let attach = workspace.clone();
     let open_settings = workspace.clone();
+    let toggle_thinking = workspace.clone();
     let attach_on = state.attach_selection;
+    let thinking_on = state.thinking;
     let toolbar = div()
         .flex()
         .items_center()
@@ -2784,6 +2790,25 @@ fn ai_pane(
                     });
                 }),
         )
+        .child(
+            div()
+                .id("ai-thinking-toggle")
+                .test_support()
+                .px_1()
+                .cursor_pointer()
+                .text_color(rgb(crate::theme::muted()))
+                .child(if thinking_on {
+                    crate::i18n::pick(lang, "☑ 思考模式", "☑ thinking")
+                } else {
+                    crate::i18n::pick(lang, "☐ 思考模式", "☐ thinking")
+                })
+                .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                    toggle_thinking.update(cx, |workspace, cx| {
+                        workspace.ai.thinking = !workspace.ai.thinking;
+                        cx.notify();
+                    });
+                }),
+        )
         .child(div().flex_1())
         .child(
             div()
@@ -2825,26 +2850,80 @@ fn ai_pane(
         );
     }
     let palette = crate::theme::palette();
-    for message in &state.messages[start..] {
+    for (offset, message) in state.messages[start..].iter().enumerate() {
+        let index = start + offset;
+        if message.role == AiRole::Thinking {
+            let open = message.open;
+            let chars = message.text.chars().count();
+            let header = format!(
+                "{} {} · {} {}",
+                if open { "▾" } else { "▸" },
+                crate::i18n::pick(lang, "思考过程", "Thinking"),
+                chars,
+                crate::i18n::pick(lang, "字", "chars"),
+            );
+            let toggle_ws = workspace.clone();
+            let mut block = div().flex().flex_col().gap_1().child(
+                div()
+                    .id(("ai-thinking-header", index))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .text_size(px(11.0))
+                    .text_color(rgb(crate::theme::muted()))
+                    .cursor_pointer()
+                    .child(header)
+                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                        toggle_ws.update(cx, |workspace, cx| {
+                            workspace.ai_toggle_thinking(index, cx);
+                        });
+                    }),
+            );
+            if open {
+                block = block.child(
+                    div()
+                        .id(("ai-thinking-body", index))
+                        .test_support()
+                        .pl(px(12.0))
+                        .min_w_0()
+                        .text_size(px(10.5))
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(gpui_kit::base::SelectableText::new(
+                            ("ai-thinking-body", index),
+                            message.text.clone(),
+                        )),
+                );
+            }
+            list = list.child(block);
+            continue;
+        }
         let label = match message.role {
             AiRole::User => crate::i18n::pick(lang, "你", "You"),
             AiRole::Assistant => "AI",
             AiRole::Tool => crate::i18n::pick(lang, "工具", "Tool"),
             AiRole::System => crate::i18n::pick(lang, "错误", "Error"),
+            AiRole::Thinking => unreachable!("thinking blocks are rendered above"),
         };
         let colors = ai_message_colors(message.role, palette);
         list = list.child(
             div()
+                .id(("ai-message-row", index))
+                .test_support()
                 .flex()
                 .gap_2()
                 .text_size(px(11.5))
                 .child(div().w(px(34.0)).text_color(rgb(colors.label)).child(label))
                 .child(
                     div()
+                        .id(("ai-message-body", index))
+                        .test_support()
                         .flex_1()
                         .min_w_0()
                         .text_color(rgb(colors.text))
-                        .child(message.text.clone()),
+                        .child(gpui_kit::base::SelectableText::new(
+                            ("ai-message", index),
+                            message.text.clone(),
+                        )),
                 ),
         );
     }
@@ -3299,6 +3378,7 @@ mod tests {
             let user = ai_message_colors(AiRole::User, palette);
             let answer = ai_message_colors(AiRole::Assistant, palette);
             let tool = ai_message_colors(AiRole::Tool, palette);
+            let thinking = ai_message_colors(AiRole::Thinking, palette);
             let error = ai_message_colors(AiRole::System, palette);
 
             assert_eq!(user.label, palette.accent);
@@ -3307,6 +3387,8 @@ mod tests {
             assert_eq!(answer.text, palette.text);
             assert_eq!(tool.label, palette.muted);
             assert_eq!(tool.text, palette.muted);
+            assert_eq!(thinking.label, palette.muted);
+            assert_eq!(thinking.text, palette.muted);
             assert_eq!(error.label, palette.danger);
             assert_eq!(error.text, palette.danger);
 
@@ -3317,7 +3399,7 @@ mod tests {
                         "chat message text {text:#06x} on {background:#06x} is too faint"
                     );
                 }
-                for text in [tool.text, error.text] {
+                for text in [tool.text, thinking.text, error.text] {
                     assert!(
                         contrast_ratio(text, background) >= 4.5,
                         "tool/error text {text:#06x} on {background:#06x} is too faint"
@@ -3330,6 +3412,108 @@ mod tests {
             0xd4d4d4,
             "light AI answers must not reuse the dark listing's pale grey"
         );
+    }
+
+    /// The AI pane shows streamed reasoning in a collapsible block; its toolbar
+    /// switch controls whether the next question asks for the reasoning pass.
+    #[gpui_kit::test]
+    fn ai_thinking_block_toggles_and_the_toolbar_switch_flips(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = crate::workspace::AiStatus::Ready;
+                workspace.ai.messages = vec![
+                    crate::workspace::AiMessage {
+                        role: crate::workspace::AiRole::User,
+                        text: "为什么？".to_owned(),
+                        open: false,
+                    },
+                    crate::workspace::AiMessage {
+                        role: crate::workspace::AiRole::Thinking,
+                        text: "先检查导入表".to_owned(),
+                        open: true,
+                    },
+                    crate::workspace::AiMessage {
+                        role: crate::workspace::AiRole::Assistant,
+                        text: "因为它调用了 CreateFileW。".to_owned(),
+                        open: false,
+                    },
+                ];
+                cx.notify();
+            });
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(workspace.read(cx).ai.thinking, "thinking is on by default");
+            assert!(
+                window.try_find(("ai-thinking-body", 1usize)).is_some(),
+                "an expanded thinking block renders its reasoning"
+            );
+            window.click(("ai-thinking-header", 1usize), cx);
+            window.render_frame(cx);
+            assert!(!workspace.read(cx).ai.messages[1].open);
+            assert!(
+                window.try_find(("ai-thinking-body", 1usize)).is_none(),
+                "clicking the header folds the reasoning away"
+            );
+            window.click("ai-thinking-toggle", cx);
+            assert!(!workspace.read(cx).ai.thinking);
+            window.render_frame(cx);
+            window.click("ai-thinking-toggle", cx);
+            assert!(workspace.read(cx).ai.thinking);
+        })
+        .unwrap();
+    }
+
+    /// The reported bug: AI answers were plain painted divs, so dragging over
+    /// them and pressing Ctrl+C did nothing. The message body is now a window
+    /// text-selection participant backed by the real clipboard.
+    #[gpui_kit::test]
+    fn ai_answer_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = crate::workspace::AiStatus::Ready;
+                workspace.ai.messages = vec![crate::workspace::AiMessage {
+                    role: crate::workspace::AiRole::Assistant,
+                    text: "答案第一行 copy me".to_owned(),
+                    open: false,
+                }];
+                cx.notify();
+            });
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let focus = workspace.read(cx).ai.focus.clone();
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            let body = window.find(("ai-message-body", 0usize)).bounds();
+            let y = body.origin.y + px(8.0);
+            window.drag(
+                gpui_kit::point(body.origin.x + px(1.0), y),
+                gpui_kit::point(body.right() - px(1.0), y),
+                cx,
+            );
+            window.render_frame(cx);
+            let selected = gpui_kit::base::TextSelection::selected_text(window, cx);
+            assert!(
+                selected.contains("copy me"),
+                "dragging over the answer selects its text: {selected:?}"
+            );
+            window.press("ctrl-c", cx);
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert!(
+                copied
+                    .as_deref()
+                    .is_some_and(|text| text.contains("copy me")),
+                "Ctrl+C copies the selected answer: {copied:?}"
+            );
+        })
+        .unwrap();
     }
 
     fn sample_strings() -> Arc<Vec<StringRow>> {

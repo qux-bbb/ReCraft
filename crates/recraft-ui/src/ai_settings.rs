@@ -10,6 +10,7 @@
 //! persisted until one of the Save buttons, and closing the window discards the draft.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::base::ElementExt as _;
@@ -521,43 +522,15 @@ impl AiSettingsPanel {
         self.input_mut(field).end_drag();
     }
 
-    /// Byte index in the prompt text for a click at visual row `row` (after soft
-    /// wrapping at `wrap_cols`), character column `column` (0-based). Rows past the
-    /// end land at the end of the text.
-    fn prompt_byte_index(&self, row: usize, column: usize, wrap_cols: usize) -> usize {
-        let wrap_cols = wrap_cols.max(1);
-        let text = self.prompt.text();
-        let mut visual_start = 0usize;
-        let mut line_start = 0usize;
-        for line in text.split('\n') {
-            let chars = line.chars().count();
-            let segments = if chars == 0 {
-                1
-            } else {
-                chars.div_ceil(wrap_cols)
-            };
-            if row < visual_start + segments {
-                let offset = (row - visual_start) * wrap_cols + column.min(wrap_cols);
-                return line_start + byte_index_at_char(line, offset.min(chars));
-            }
-            visual_start += segments;
-            line_start += line.len() + 1;
-        }
-        text.len()
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn prompt_pointer_down(
         &mut self,
-        row: usize,
-        column: usize,
-        wrap_cols: usize,
+        index: usize,
         shift: bool,
         click_count: usize,
         cx: &mut Context<Self>,
     ) {
         self.focus_field = PROMPT_FIELD;
-        let index = self.prompt_byte_index(row, column, wrap_cols);
         if click_count >= 2 {
             self.prompt.end_drag();
             self.prompt.select_all();
@@ -567,17 +540,10 @@ impl AiSettingsPanel {
         cx.notify();
     }
 
-    fn prompt_pointer_move(
-        &mut self,
-        row: usize,
-        column: usize,
-        wrap_cols: usize,
-        cx: &mut Context<Self>,
-    ) {
+    fn prompt_pointer_move(&mut self, index: usize, cx: &mut Context<Self>) {
         if !self.prompts_open {
             return;
         }
-        let index = self.prompt_byte_index(row, column, wrap_cols);
         if self.prompt.drag_to(index) {
             cx.notify();
         }
@@ -787,6 +753,177 @@ fn char_width(window: &mut Window, size: f32) -> f32 {
     }
 }
 
+#[derive(Clone, Debug)]
+struct PromptHitPiece {
+    /// Byte offset of this piece in the committed prompt text.
+    start: usize,
+    text: String,
+}
+
+/// Where each painted visual row starts in the committed prompt text, and the
+/// pieces it is made of. Built from the same wrapped rows that are painted, so
+/// click translation uses the real glyph advances instead of a nominal column.
+#[derive(Clone, Debug, Default)]
+struct PromptHitLayout {
+    rows: Vec<Vec<PromptHitPiece>>,
+    end: usize,
+}
+
+fn prompt_font() -> gpui_kit::Font {
+    gpui_kit::Font {
+        family: "Consolas".into(),
+        ..Default::default()
+    }
+}
+
+fn prompt_text_run(len: usize) -> gpui_kit::TextRun {
+    gpui_kit::TextRun {
+        len,
+        font: prompt_font(),
+        color: gpui_kit::hsla(0.0, 0.0, 0.0, 1.0),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    }
+}
+
+/// Shaped advance of one character under the prompt font. CJK text falls back
+/// to a wide font, so assuming every character is one `0` width drifted the
+/// caret away from the click.
+fn prompt_char_width(window: &mut Window, ch: char, cache: &mut HashMap<char, f32>) -> f32 {
+    *cache.entry(ch).or_insert_with(|| {
+        let mut buffer = [0u8; 4];
+        let text = ch.encode_utf8(&mut buffer);
+        let run = prompt_text_run(text.len());
+        let width = window
+            .text_system()
+            .layout_line(text, px(PROMPT_FONT_SIZE), std::slice::from_ref(&run), None)
+            .width
+            .as_f32();
+        if width.is_finite() {
+            width.max(0.0)
+        } else {
+            px(PROMPT_FONT_SIZE).as_f32() * 0.55
+        }
+    })
+}
+
+/// The painted rows of the prompt editor, soft-wrapped by real glyph width.
+fn prompt_rows(input: &TextInput, wrap_width: f32, window: &mut Window) -> Vec<Vec<Piece>> {
+    let mut cache: HashMap<char, f32> = HashMap::new();
+    input.rows_wrapped_by(true, wrap_width, |ch| {
+        prompt_char_width(window, ch, &mut cache)
+    })
+}
+
+fn prompt_hit_layout(rows: &[Vec<Piece>], text: &str) -> PromptHitLayout {
+    let mut hit_rows = Vec::with_capacity(rows.len());
+    let mut rows = rows.iter();
+    let mut line_base = 0usize;
+    for line in text.split('\n') {
+        let line_chars = line.chars().count();
+        let empty_line = line_chars == 0;
+        let mut consumed_chars = 0usize;
+        for row in rows.by_ref() {
+            let mut pieces = Vec::with_capacity(row.len());
+            for piece in row {
+                let start = line_base + byte_index_at_char(line, consumed_chars.min(line_chars));
+                pieces.push(PromptHitPiece {
+                    start,
+                    text: piece.text.clone(),
+                });
+                consumed_chars += piece.text.chars().count();
+            }
+            hit_rows.push(pieces);
+            // Each logical line uses at least one visual row; a non-empty line
+            // consumes all its characters across as many rows as wrapping made.
+            if empty_line || consumed_chars >= line_chars {
+                break;
+            }
+        }
+        line_base += line.len() + 1;
+    }
+    PromptHitLayout {
+        rows: hit_rows,
+        end: text.len(),
+    }
+}
+
+/// Byte index in the prompt text under a click at `x` (window coordinates
+/// relative to the text origin) on visual `row`. Rows past the end land at the
+/// end of the text.
+fn prompt_hit_index(layout: &PromptHitLayout, row: usize, x: f32, window: &mut Window) -> usize {
+    let Some(pieces) = layout.rows.get(row) else {
+        return layout.end;
+    };
+    if pieces.is_empty() {
+        return layout.end;
+    }
+    let x = x.max(0.0);
+    let mut left = 0.0f32;
+    for (index, piece) in pieces.iter().enumerate() {
+        let last = index + 1 == pieces.len();
+        if piece.text.is_empty() {
+            if last {
+                return piece.start.min(layout.end);
+            }
+            continue;
+        }
+        let run = prompt_text_run(piece.text.len());
+        let line = window.text_system().layout_line(
+            piece.text.as_str(),
+            px(PROMPT_FONT_SIZE),
+            std::slice::from_ref(&run),
+            None,
+        );
+        let width = line.width.as_f32();
+        if x < left + width || last {
+            let local = (x - left).max(0.0).min(width.max(0.0));
+            let byte = prompt_closest_index(&line, piece.text.len(), local);
+            return (piece.start + byte).min(layout.end);
+        }
+        left += width;
+    }
+    layout.end
+}
+
+/// Byte offset of the caret boundary nearest to `x` within one shaped piece.
+///
+/// `LineLayout::closest_index_for_x` only compares glyph *start* positions, so
+/// past the last glyph's left edge it always jumps to the end of the line: a
+/// click in the left half of the final character would still place the caret
+/// after it. Using every boundary (each glyph start plus the line's right edge)
+/// keeps the last character clickable on both sides, like an ordinary editor.
+fn prompt_closest_index(line: &gpui_kit::LineLayout, text_len: usize, x: f32) -> usize {
+    let mut boundaries: Vec<(f32, usize)> = Vec::new();
+    for run in &line.runs {
+        for glyph in &run.glyphs {
+            boundaries.push((glyph.position.x.as_f32(), glyph.index));
+        }
+    }
+    // One boundary past the final glyph; its index is the whole piece.
+    boundaries.push((line.width.as_f32(), text_len));
+    if boundaries.is_empty() {
+        return 0;
+    }
+    boundaries.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut best = boundaries[0];
+    let mut best_distance = (x - best.0).abs();
+    for &(position, index) in &boundaries[1..] {
+        // Glyphs in one cluster can share a position; the end boundary already
+        // names the full piece, so a duplicate start boundary is redundant.
+        if (position - best.0).abs() < f32::EPSILON && index > best.1 {
+            continue;
+        }
+        let distance = (x - position).abs();
+        if distance + 1e-4 < best_distance {
+            best = (position, index);
+            best_distance = distance;
+        }
+    }
+    best.1.min(text_len)
+}
+
 /// Mask every displayed character (the selection, caret and IME preview positions stay
 /// exactly where the real text has them).
 fn masked_rows(rows: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
@@ -962,19 +1099,34 @@ fn editable_field(
         .into_any_element()
 }
 
-/// The prompt editor: a fixed-height scrollable box of logical lines. Clicking puts
-/// the caret at the nearest character boundary of the clicked line and column.
+/// The prompt editor: a fixed-height scrollable box of soft-wrapped lines. Clicking
+/// puts the caret at the nearest character boundary of the clicked visual row,
+/// measured from the glyphs that are actually painted.
 fn prompt_field(
     input: &TextInput,
     focus: &FocusHandle,
     view: Entity<AiSettingsPanel>,
-    wrap_cols: usize,
+    wrap_width: f32,
+    window: &mut Window,
 ) -> AnyElement {
-    let rows = input.rows_wrapped(true, wrap_cols);
+    let rows = prompt_rows(input, wrap_width, window);
+    // While an IME composition preview is shown the caret drops the preview on
+    // click; translate clicks against the committed text's layout.
+    let hit_layout = if input.marked().is_some_and(|marked| !marked.is_empty()) {
+        let mut plain = input.clone();
+        plain.unmark();
+        let plain_rows = prompt_rows(&plain, wrap_width, window);
+        prompt_hit_layout(&plain_rows, plain.text())
+    } else {
+        prompt_hit_layout(&rows, input.text())
+    };
+    let hit_layout = Rc::new(hit_layout);
     let text_origin: Rc<Cell<Option<(Pixels, Pixels)>>> = Rc::new(Cell::new(None));
     let sink = text_origin.clone();
     let down_origin = text_origin.clone();
     let drag_origin = text_origin;
+    let down_layout = hit_layout.clone();
+    let drag_layout = hit_layout;
     let down_view = view.clone();
     let drag_view = view.clone();
     let up_view = view.clone();
@@ -1000,19 +1152,20 @@ fn prompt_field(
         .overflow_y_scrollbar()
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             window.focus(&down_focus, cx);
-            let width = char_width(window, PROMPT_FONT_SIZE).max(1.0);
+            // `on_prepaint` already includes the scroll container's element offset,
+            // so this origin is where row 0 is painted right now.
             let (left, top) = down_origin
                 .get()
                 .unwrap_or((event.position.x, event.position.y));
-            let x = (event.position.x - left).as_f32().max(0.0);
+            let x = (event.position.x - left).as_f32();
             let y = (event.position.y - top).as_f32().max(0.0);
             let row = (y / line_h).floor() as usize;
-            let column = (x / width).round() as usize;
+            let index = prompt_hit_index(&down_layout, row, x, window);
             let shift = event.modifiers.shift;
             let click_count = event.click_count;
             down_view.update(cx, |panel, cx| {
                 panel.focus_field = PROMPT_FIELD;
-                panel.prompt_pointer_down(row, column, wrap_cols, shift, click_count, cx);
+                panel.prompt_pointer_down(index, shift, click_count, cx);
             });
             cx.stop_propagation();
         })
@@ -1020,17 +1173,14 @@ fn prompt_field(
             if event.pressed_button != Some(MouseButton::Left) {
                 return;
             }
-            let width = char_width(window, PROMPT_FONT_SIZE).max(1.0);
             let (left, top) = drag_origin
                 .get()
                 .unwrap_or((event.position.x, event.position.y));
-            let x = (event.position.x - left).as_f32().max(0.0);
+            let x = (event.position.x - left).as_f32();
             let y = (event.position.y - top).as_f32().max(0.0);
             let row = (y / line_h).floor() as usize;
-            let column = (x / width).round() as usize;
-            drag_view.update(cx, |panel, cx| {
-                panel.prompt_pointer_move(row, column, wrap_cols, cx)
-            });
+            let index = prompt_hit_index(&drag_layout, row, x, window);
+            drag_view.update(cx, |panel, cx| panel.prompt_pointer_move(index, cx));
         })
         .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
             up_view.update(cx, |panel, _cx| panel.prompt_pointer_up());
@@ -1600,12 +1750,11 @@ impl Render for AiSettingsPanel {
             crate::i18n::pick_owned(lang, "当前：内置提示词", "Current: built-in prompt")
         };
         // Soft-wrap the prompt editor to the window width. The scrollbar allowance
-        // keeps the last character off the overlay scrollbar.
-        let available =
+        // keeps the last character off the overlay scrollbar; wrapping measures
+        // real glyph advances so CJK fallback glyphs move to the next row instead
+        // of overflowing the painted box.
+        let wrap_width =
             (window.viewport_size().width.as_f32() - px(84.0).as_f32()).max(px(120.0).as_f32());
-        let wrap_cols = ((available / char_width(window, PROMPT_FONT_SIZE).max(1.0)).floor()
-            as usize)
-            .clamp(24, 400);
 
         let mut body = div()
             .flex()
@@ -1655,7 +1804,8 @@ impl Render for AiSettingsPanel {
                     &self.prompt,
                     &self.focus[PROMPT_FIELD],
                     view.clone(),
-                    wrap_cols,
+                    wrap_width,
+                    window,
                 ))
                 .child(
                     div()
@@ -2120,6 +2270,98 @@ mod tests {
             loaded.prompt_overrides.is_empty(),
             "Restore built-in removes the override instead of storing the shipped text"
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The reported bug: clicking in the prompt editor put the caret somewhere
+    /// else. Mixed ASCII/CJK text has unequal glyph advances, so the hit test
+    /// must use the shaped line rather than a nominal column width.
+    #[gpui_kit::test]
+    fn prompt_clicks_land_on_the_glyph_under_the_pointer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let path = temp_path("prompt-click");
+        let settings = ProviderSettings {
+            endpoint: recraft_ai::DEEPSEEK_ENDPOINT.to_owned(),
+            model: "deepseek-flash".to_owned(),
+            api_key_env: ABSENT_ENV.to_owned(),
+            ..ProviderSettings::default()
+        };
+        let (handle, panel) = open_settings(cx, workspace.clone(), settings, path.clone());
+        let text = "你是测试助手。ABC规则二";
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("ai-prompts-toggle", cx);
+            panel.update(cx, |panel, _| panel.prompt.sync(text));
+            window.render_frame(cx);
+            let inner = crate::metrics::px(9.0);
+            let row_h = crate::metrics::px(PROMPT_LINE_H);
+            let run = prompt_text_run(text.len());
+            let line = window.text_system().layout_line(
+                text,
+                crate::metrics::px(PROMPT_FONT_SIZE),
+                std::slice::from_ref(&run),
+                None,
+            );
+            for (char_ix, (start, ch)) in text.char_indices().enumerate() {
+                let end = start + ch.len_utf8();
+                let left = line.x_for_index(start).as_f32();
+                let right = line.x_for_index(end).as_f32();
+                assert!(right > left, "glyph {char_ix} has a painted advance");
+                for (fraction, expected) in [(0.25, start), (0.75, end)] {
+                    let x = left + (right - left) * fraction;
+                    window.click_at(
+                        "ai-prompt-text",
+                        gpui_kit::point(
+                            inner + gpui_kit::px(x),
+                            inner + gpui_kit::px(row_h.as_f32() / 2.0),
+                        ),
+                        cx,
+                    );
+                    assert_eq!(
+                        panel.read(cx).prompt.selection().caret,
+                        expected,
+                        "click at {fraction} of char {char_ix} ({ch:?}) must land at byte {expected}"
+                    );
+                }
+            }
+            // Clicking the empty area past the end of the text lands at the end.
+            window.click_at(
+                "ai-prompt-text",
+                gpui_kit::point(
+                    inner + gpui_kit::px(line.width.as_f32() + 60.0),
+                    inner + gpui_kit::px(row_h.as_f32() * 8.0),
+                ),
+                cx,
+            );
+            assert_eq!(panel.read(cx).prompt.selection().caret, text.len());
+
+            // After scrolling, the painted rows move with the scroll offset. Click
+            // the middle of the first visible row and expect the row that scrolled
+            // into that spot (80 px = five 16 px rows).
+            let long: String = (0..30).map(|n| format!("行{n:02}\n")).collect();
+            panel.update(cx, |panel, _| panel.prompt.sync(&long));
+            window.render_frame(cx);
+            window.scroll(
+                "ai-prompt-text",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(gpui_kit::px(0.0), gpui_kit::px(-80.0))),
+                cx,
+            );
+            window.render_frame(cx);
+            // Row 5 is "行05"; each row is 3 characters (行 + two digits) plus \n:
+            // 行 is 3 bytes + 2 digits + 1 newline = 6 bytes per row.
+            window.click_at(
+                "ai-prompt-text",
+                gpui_kit::point(inner + gpui_kit::px(1.0), inner + gpui_kit::px(row_h.as_f32() * 0.5)),
+                cx,
+            );
+            assert_eq!(
+                panel.read(cx).prompt.selection().caret,
+                5 * 6,
+                "the click must target row 5 after scrolling down 5 rows"
+            );
+        })
+        .unwrap();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

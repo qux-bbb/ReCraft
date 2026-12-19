@@ -25,6 +25,12 @@ GUI 的 **AI 侧栏**是同一个助手：输入问题 → `分析`；`新对话
 问题前面。答案流式显示，工具调用收在「工具调用 · N」折叠区里作为证据，答案中引用的 `0x…` 地址
 （只保留落在已知函数内、去重后最多 10 个）可点。
 
+侧栏工具栏的「思考模式」开关默认开启：请求会向支持该开关的 provider（DeepSeek、OpenCode
+Go）要求推理过程，模型流式返回的 `reasoning_content` 显示在可折叠的「思考过程 · N 字」块里。
+思考块在推理流式到达时展开，在正文、工具调用或最终答案到来时自动折叠，点击标题可再次展开或
+折叠；思考正文与普通回答一样可以选择并用 `Ctrl+C` 复制。关闭开关后恢复直出（最快首字）。
+不识别该开关的自定义 OpenAI 兼容端点若自行返回 `reasoning_content`，同样会显示。
+
 ## 工具与预算
 
 工具定义与执行器来自 `recraft-query`，与 MCP 服务器**同一份 spec、同一个实现**，只是预算更小
@@ -91,7 +97,9 @@ HTTP 传输：OpenAI-compatible 与 Ollama（`recraft-ai/transport.rs`），GUI 
     `RECRAFT_AI_MODEL=deepseek-flash`（或 `deepseek-v4-pro`），key 为 DeepSeek API key。
     旧的 `deepseek-chat` / `deepseek-reasoner` 已于 2026-07-24 下线；两个现役模型都支持 1M 上下文
     与 Thinking / Non-Thinking 双模式。V4 默认开启 thinking，而 thinking 会让首个正文 token 等上
-    约一分钟，所以请求显式发送 `{"thinking":{"type":"disabled"}}` 直出。
+    约一分钟，所以请求总是显式发送 `{"thinking":{"type":"enabled"|"disabled"}}`：
+    AI 侧栏「思考模式」开启（默认）时请求推理并在「思考过程」块里展示，关闭时发送
+    `disabled` 直出。CLI 的 `ai ask` 仍走直出路径。
   - **OpenCode Go**：`RECRAFT_AI_ENDPOINT=https://opencode.ai/inference/go/openai`，
     model 例如 `deepseek-v4.1-flash` / `deepseek-v4-pro` / `kimi-k3`；key 是 Console 里复制的
     Go API key。DeepSeek 模型需要在 Privacy 里把 Regions 设为 `Global`。请求会带

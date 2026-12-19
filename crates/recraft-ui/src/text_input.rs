@@ -201,11 +201,17 @@ impl TextInput {
         rows
     }
 
-    /// Visual rows after soft-wrapping each logical row at `wrap` characters. A
-    /// single long prompt paragraph is therefore readable inside a narrow editor
-    /// without changing the committed text (no newlines are inserted).
-    pub fn rows_wrapped(&self, editable: bool, wrap: usize) -> Vec<Vec<Piece>> {
-        wrap_rows(self.rows(editable), wrap.max(1))
+    /// Visual rows after soft-wrapping at `max_width` pixels, measuring each
+    /// character with `advance`. It follows the real glyph widths, so wide CJK
+    /// fallback glyphs wrap at the same place the editor paints them. No newlines
+    /// are inserted into the committed text.
+    pub fn rows_wrapped_by(
+        &self,
+        editable: bool,
+        max_width: f32,
+        mut advance: impl FnMut(char) -> f32,
+    ) -> Vec<Vec<Piece>> {
+        wrap_rows_by(self.rows(editable), max_width.max(1.0), &mut advance)
     }
 
     fn push_undo(&mut self) {
@@ -808,44 +814,42 @@ fn line_pieces(
     out
 }
 
-fn wrap_rows(rows: Vec<Vec<Piece>>, wrap: usize) -> Vec<Vec<Piece>> {
+fn wrap_rows_by(
+    rows: Vec<Vec<Piece>>,
+    max_width: f32,
+    advance: &mut dyn FnMut(char) -> f32,
+) -> Vec<Vec<Piece>> {
     let mut out: Vec<Vec<Piece>> = Vec::new();
     for row in rows {
         let mut current: Vec<Piece> = Vec::new();
-        let mut column = 0usize;
+        let mut width = 0.0f32;
         for piece in row {
-            let mut text = piece.text;
-            if text.is_empty() {
-                // Zero-width caret / empty-line placeholders stay on the row.
-                current.push(Piece {
-                    text: String::new(),
-                    selected: piece.selected,
-                    caret: piece.caret,
-                });
+            if piece.text.is_empty() {
+                current.push(piece);
                 continue;
             }
-            while !text.is_empty() {
-                if column == wrap {
+            let mut part = String::new();
+            for ch in piece.text.chars() {
+                let w = advance(ch).max(0.0);
+                if (!current.is_empty() || !part.is_empty()) && width + w > max_width {
+                    if !part.is_empty() {
+                        current.push(Piece {
+                            text: std::mem::take(&mut part),
+                            selected: piece.selected,
+                            caret: false,
+                        });
+                    }
                     out.push(std::mem::take(&mut current));
-                    column = 0;
+                    width = 0.0;
                 }
-                let remaining = wrap - column;
-                let take_chars = text.chars().count().min(remaining);
-                let take_bytes = text
-                    .char_indices()
-                    .nth(take_chars)
-                    .map(|(index, _)| index)
-                    .unwrap_or(text.len());
-                let part = text[..take_bytes].to_owned();
-                text = text[take_bytes..].to_owned();
-                let at_end = text.is_empty();
-                current.push(Piece {
-                    text: part,
-                    selected: piece.selected,
-                    caret: piece.caret && at_end,
-                });
-                column += take_chars;
+                part.push(ch);
+                width += w;
             }
+            current.push(Piece {
+                text: part,
+                selected: piece.selected,
+                caret: piece.caret,
+            });
         }
         if !current.is_empty() {
             out.push(current);
@@ -1033,7 +1037,7 @@ mod tests {
     fn a_long_line_wraps_without_changing_the_text_and_keeps_its_caret() {
         // One logical line, wrapped every 4 characters.
         let input = TextInput::multiline("abcdefghij");
-        let rows = input.rows_wrapped(true, 4);
+        let rows = input.rows_wrapped_by(true, 20.0, |_| 5.0);
         let texts: Vec<String> = rows
             .iter()
             .map(|row| row.iter().map(|piece| piece.text.as_str()).collect())
@@ -1045,7 +1049,7 @@ mod tests {
         // The caret at the end of the second visual chunk stays at that chunk's end.
         let mut input = TextInput::multiline("abcdefghij");
         input.place_caret(8, false, false);
-        let rows = input.rows_wrapped(true, 4);
+        let rows = input.rows_wrapped_by(true, 20.0, |_| 5.0);
         assert!(rows[1].last().is_some_and(|piece| piece.caret));
         assert!(rows[2].last().is_some_and(|piece| !piece.caret));
 
@@ -1055,7 +1059,7 @@ mod tests {
         for _ in 0..8 {
             input.move_right(true, false);
         }
-        let rows = input.rows_wrapped(true, 3);
+        let rows = input.rows_wrapped_by(true, 15.0, |_| 5.0);
         let selected: String = rows
             .iter()
             .flatten()
@@ -1064,5 +1068,36 @@ mod tests {
             .collect();
         assert_eq!(selected, "abcdefgh");
         assert_eq!(rows.len(), 3);
+    }
+
+    /// Pixel wrapping follows real advances: wide CJK glyphs take twice the
+    /// room of ASCII here, and each visual row starts a fresh width budget.
+    #[test]
+    fn pixel_wrapping_uses_glyph_widths_and_preserves_selection() {
+        let mut input = TextInput::multiline("你的AB你的");
+        input.select_all();
+        let rows = input.rows_wrapped_by(true, 25.0, |ch| if ch.is_ascii() { 5.0 } else { 10.0 });
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| row.iter().map(|piece| piece.text.as_str()).collect())
+            .collect();
+        // 你(10) 的(10) fits 20; A(5) would be 25 -> actually fits exactly; B(5) overflows.
+        assert_eq!(texts, ["你的A", "B你的"]);
+        assert!(
+            rows.iter().flatten().all(|piece| piece.selected),
+            "wrapping must keep the selection on every split piece"
+        );
+        assert_eq!(input.text(), "你的AB你的", "wrapping never edits the text");
+    }
+
+    #[test]
+    fn pixel_wrapping_keeps_a_single_oversized_glyph_on_its_own_row() {
+        let input = TextInput::multiline("A你B");
+        let rows = input.rows_wrapped_by(true, 8.0, |ch| if ch.is_ascii() { 5.0 } else { 20.0 });
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|row| row.iter().map(|piece| piece.text.as_str()).collect())
+            .collect();
+        assert_eq!(texts, ["A", "你", "B"]);
     }
 }

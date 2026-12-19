@@ -25,7 +25,7 @@ mod transport;
 
 pub use agent::{
     AGENT_MAX_ROUNDS, AGENT_SYSTEM, AGENT_SYSTEM_ZH, AgentEvent, agent_tools, run_agent,
-    run_agent_with_history, run_agent_with_history_system,
+    run_agent_with_history, run_agent_with_history_system, run_agent_with_history_system_thinking,
 };
 pub use provider::{
     ChatMessage, ChatRole, DEEPSEEK_ENDPOINT, DEEPSEEK_MODELS, OPENCODE_GO_ENDPOINT,

@@ -58,6 +58,9 @@ pub enum AgentEvent {
     Tool { name: String, arguments: String },
     /// A model turn started; content deltas that follow belong to it.
     TurnStart,
+    /// A chain-of-thought delta (`reasoning_content`) of the current turn. Providers
+    /// without a reasoning channel simply never emit these.
+    Reasoning(String),
     /// A content delta of the answer being streamed.
     Delta(String),
     /// The text streamed since [AgentEvent::TurnStart] was narration before tool calls,
@@ -161,6 +164,26 @@ pub fn run_agent_with_history_system(
     max_rounds: usize,
     on_event: &mut dyn FnMut(AgentEvent),
 ) -> Result<String> {
+    run_agent_with_history_system_thinking(
+        session, provider, history, question, system, max_rounds, false, on_event,
+    )
+}
+
+/// [`run_agent_with_history_system`] with the provider's thinking pass under the caller's
+/// control. With `thinking` on, supported providers (DeepSeek, OpenCode Go) request the
+/// reasoning pass; reasoning deltas are forwarded as [`AgentEvent::Reasoning`] whether or
+/// not it was requested, so models that always reason can still be shown.
+#[allow(clippy::too_many_arguments)]
+pub fn run_agent_with_history_system_thinking(
+    session: &mut Session,
+    provider: &mut dyn Provider,
+    history: &mut Vec<ChatMessage>,
+    question: &str,
+    system: &str,
+    max_rounds: usize,
+    thinking: bool,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> Result<String> {
     if question.trim().is_empty() {
         return Err(Error::invalid_argument("the agent needs a question"));
     }
@@ -183,12 +206,7 @@ pub fn run_agent_with_history_system(
                  collected; state explicitly what you could not verify.",
             ));
             on_event(AgentEvent::TurnStart);
-            return match provider.complete_chat_stream(
-                messages.as_slice(),
-                &[],
-                false,
-                &mut |chunk| on_event(AgentEvent::Delta(chunk.to_owned())),
-            )? {
+            return match complete_turn(provider, messages.as_slice(), &[], thinking, on_event)? {
                 ToolReply::Text(text) => {
                     if text.trim().is_empty() {
                         return Err(Error::internal("the model returned an empty answer"));
@@ -203,9 +221,7 @@ pub fn run_agent_with_history_system(
             };
         }
         on_event(AgentEvent::TurnStart);
-        match provider.complete_chat_stream(messages.as_slice(), &tools, false, &mut |chunk| {
-            on_event(AgentEvent::Delta(chunk.to_owned()))
-        })? {
+        match complete_turn(provider, messages.as_slice(), &tools, thinking, on_event)? {
             ToolReply::Text(text) => {
                 if text.trim().is_empty() {
                     return Err(Error::internal("the model returned an empty answer"));
@@ -234,6 +250,25 @@ pub fn run_agent_with_history_system(
         }
     }
     unreachable!("the loop always returns on its last round")
+}
+
+/// One streamed model turn. Both callbacks forward into the caller's single event sink
+/// through a `RefCell` because the provider hands reasoning and content out separately.
+fn complete_turn(
+    provider: &mut dyn Provider,
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    thinking: bool,
+    on_event: &mut dyn FnMut(AgentEvent),
+) -> Result<ToolReply> {
+    let events = std::cell::RefCell::new(&mut *on_event);
+    provider.complete_chat_stream_with_reasoning(
+        messages,
+        tools,
+        thinking,
+        &mut |chunk| (events.borrow_mut())(AgentEvent::Delta(chunk.to_owned())),
+        &mut |reasoning| (events.borrow_mut())(AgentEvent::Reasoning(reasoning.to_owned())),
+    )
 }
 
 /// Execute one tool call and return its JSON result (errors become `{"error": ...}` so the
@@ -602,6 +637,7 @@ mod tests {
         let answer = run_agent_with_provider(&mut session, &mut provider, "q", 4, &mut |event| {
             events.push(match event {
                 AgentEvent::TurnStart => "start".to_owned(),
+                AgentEvent::Reasoning(chunk) => format!("reasoning:{chunk}"),
                 AgentEvent::Delta(chunk) => format!("delta:{chunk}"),
                 AgentEvent::Retract => "retract".to_owned(),
                 AgentEvent::Tool { .. } => "tool".to_owned(),
@@ -618,6 +654,84 @@ mod tests {
                 "retract",
                 "tool",
                 "start",
+                "delta:final",
+                "answer"
+            ]
+        );
+    }
+
+    /// With thinking enabled, the provider is asked for its reasoning pass and the
+    /// streamed chain-of-thought reaches the caller as `Reasoning` before the answer.
+    #[test]
+    fn thinking_turn_forwards_reasoning_before_the_answer() {
+        let Some((mut session, _dir)) = notepad() else {
+            return;
+        };
+        struct Thinking {
+            asked_thinking: Option<bool>,
+        }
+        impl Provider for Thinking {
+            fn name(&self) -> &'static str {
+                "thinking"
+            }
+            fn complete(&mut self, _request: &PromptRequest) -> Result<String> {
+                unreachable!()
+            }
+            fn complete_chat_stream(
+                &mut self,
+                _messages: &[ChatMessage],
+                _tools: &[ToolSpec],
+                _thinking: bool,
+                _on_chunk: &mut dyn FnMut(&str),
+            ) -> Result<ToolReply> {
+                panic!("the reasoning path must be used")
+            }
+            fn complete_chat_stream_with_reasoning(
+                &mut self,
+                _messages: &[ChatMessage],
+                _tools: &[ToolSpec],
+                thinking: bool,
+                on_chunk: &mut dyn FnMut(&str),
+                on_reasoning: &mut dyn FnMut(&str),
+            ) -> Result<ToolReply> {
+                self.asked_thinking = Some(thinking);
+                on_reasoning("check the evidence");
+                on_chunk("final");
+                Ok(ToolReply::Text("final".to_owned()))
+            }
+        }
+        let mut provider = Thinking {
+            asked_thinking: None,
+        };
+        let mut events = Vec::new();
+        let mut history = Vec::new();
+        let answer = run_agent_with_history_system_thinking(
+            &mut session,
+            &mut provider,
+            &mut history,
+            "q",
+            "sys",
+            2,
+            true,
+            &mut |event| {
+                events.push(match event {
+                    AgentEvent::TurnStart => "start".to_owned(),
+                    AgentEvent::Reasoning(chunk) => format!("reasoning:{chunk}"),
+                    AgentEvent::Delta(chunk) => format!("delta:{chunk}"),
+                    AgentEvent::Retract => "retract".to_owned(),
+                    AgentEvent::Tool { .. } => "tool".to_owned(),
+                    AgentEvent::Answer(_) => "answer".to_owned(),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(answer, "final");
+        assert_eq!(provider.asked_thinking, Some(true));
+        assert_eq!(
+            events,
+            vec![
+                "start",
+                "reasoning:check the evidence",
                 "delta:final",
                 "answer"
             ]

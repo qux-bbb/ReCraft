@@ -2018,6 +2018,9 @@ fn cmd_ai_ask(project: &Path, question: &str, as_json: bool, rounds: usize) -> R
                     trace.push(json!({"name": name, "arguments": arguments}));
                 }
                 recraft_ai::AgentEvent::TurnStart => turn_text.clear(),
+                // The CLI asks for the direct-answer path; a custom gateway that still
+                // sends chain-of-thought does not print it into the answer or trace.
+                recraft_ai::AgentEvent::Reasoning(_) => {}
                 recraft_ai::AgentEvent::Delta(chunk) => turn_text.push_str(&chunk),
                 recraft_ai::AgentEvent::Retract => {
                     // Narration before a tool call, not part of the answer: show it as trace

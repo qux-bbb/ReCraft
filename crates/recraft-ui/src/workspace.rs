@@ -135,17 +135,31 @@ pub enum AiRole {
     Assistant,
     Tool,
     System,
+    /// Streamed chain-of-thought (`reasoning_content`) shown as a collapsible block.
+    Thinking,
 }
 
 pub struct AiMessage {
     pub role: AiRole,
     pub text: String,
+    /// A thinking block starts expanded while it streams and folds when the turn moves
+    /// on; clicking its header toggles this flag.
+    pub open: bool,
+}
+
+/// One question handed to the persistent AI worker.
+pub struct AiQuestion {
+    pub text: String,
+    /// Ask the provider for its reasoning pass (the panel's 思考 toggle).
+    pub thinking: bool,
 }
 
 /// One event from the agent worker thread.
 pub enum AiEvent {
     /// A model turn started; deltas that follow belong to a new answer bubble.
     TurnStart,
+    /// A streamed piece of the model's chain-of-thought (`reasoning_content`).
+    Reasoning(String),
     /// A streamed piece of the current answer.
     Delta(String),
     /// Drop the streamed narration: the model is calling tools, not answering yet.
@@ -167,11 +181,13 @@ pub struct AiState {
     pub focus: gpui_kit::FocusHandle,
     events: Option<std::sync::mpsc::Receiver<AiEvent>>,
     /// Question channel to the persistent worker (keeps the history).
-    questions: Option<std::sync::mpsc::Sender<String>>,
+    questions: Option<std::sync::mpsc::Sender<AiQuestion>>,
     /// A streamed assistant bubble is open and still receives deltas.
     streaming: bool,
     /// Prefix every question with the listing cursor row (egui has the same switch).
     pub attach_selection: bool,
+    /// Ask the provider for its reasoning pass and display the streamed thinking.
+    pub thinking: bool,
 }
 /// One Output line. Both languages are kept, so switching language re-renders the
 /// log instead of leaving lines behind in the language they were written in.
@@ -639,6 +655,7 @@ impl Workspace {
                 questions: None,
                 streaming: false,
                 attach_selection: true,
+                thinking: true,
             },
             session: None,
             pending_request: None,
@@ -1120,6 +1137,7 @@ impl Workspace {
         self.ai.messages.push(AiMessage {
             role: AiRole::User,
             text: question.clone(),
+            open: false,
         });
         self.ai.busy = true;
         self.ai.status = AiStatus::Thinking;
@@ -1127,7 +1145,7 @@ impl Workspace {
         let question_tx = match &self.ai.questions {
             Some(tx) => tx.clone(),
             None => {
-                let (question_tx, question_rx) = std::sync::mpsc::channel::<String>();
+                let (question_tx, question_rx) = std::sync::mpsc::channel::<AiQuestion>();
                 let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
                 self.ai.events = Some(rx);
                 crate::workspace::spawn_ai_worker(project.clone(), question_rx, tx, self.lang);
@@ -1135,8 +1153,24 @@ impl Workspace {
                 question_tx
             }
         };
-        let _ = question_tx.send(question);
+        let _ = question_tx.send(AiQuestion {
+            text: question,
+            thinking: self.ai.thinking,
+        });
         cx.notify();
+    }
+
+    /// Expand or fold one thinking block (the panel's header click).
+    pub fn ai_toggle_thinking(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(message) = self
+            .ai
+            .messages
+            .get_mut(index)
+            .filter(|message| message.role == AiRole::Thinking)
+        {
+            message.open = !message.open;
+            cx.notify();
+        }
     }
 
     /// Drain agent events into the message list (called every frame by the shell).
@@ -3499,6 +3533,7 @@ mod tests {
         let mut messages = vec![AiMessage {
             role: AiRole::User,
             text: "你好".to_owned(),
+            open: false,
         }];
         let mut streaming = false;
         let mut finished = false;
@@ -3527,6 +3562,7 @@ mod tests {
         let mut messages = vec![AiMessage {
             role: AiRole::User,
             text: "你好".to_owned(),
+            open: false,
         }];
         let mut streaming = false;
         let finished = apply_ai_event(
@@ -3541,6 +3577,58 @@ mod tests {
         );
     }
 
+    /// Thinking deltas collect into a collapsible block that is open while the
+    /// model reasons and folds as soon as the answer (or a tool round) begins.
+    #[test]
+    fn ai_reasoning_streams_into_a_thinking_block_and_folds() {
+        let mut messages = vec![AiMessage {
+            role: AiRole::User,
+            text: "why?".to_owned(),
+            open: false,
+        }];
+        let mut streaming = false;
+        for event in [
+            AiEvent::TurnStart,
+            AiEvent::Reasoning("check ".to_owned()),
+            AiEvent::Reasoning("imports".to_owned()),
+        ] {
+            assert!(!apply_ai_event(&mut messages, &mut streaming, event));
+        }
+        assert_eq!(
+            ai_roles_and_texts(&messages),
+            vec![(AiRole::User, "why?"), (AiRole::Thinking, "check imports")]
+        );
+        assert!(messages[1].open, "thinking stays expanded while it streams");
+        assert_eq!(messages[1].role, AiRole::Thinking);
+
+        for event in [
+            AiEvent::Tool("list_imports {}".to_owned()),
+            AiEvent::TurnStart,
+            AiEvent::Reasoning("more".to_owned()),
+            AiEvent::Delta("final".to_owned()),
+            AiEvent::Answer("final".to_owned()),
+        ] {
+            apply_ai_event(&mut messages, &mut streaming, event);
+        }
+        assert_eq!(
+            ai_roles_and_texts(&messages),
+            vec![
+                (AiRole::User, "why?"),
+                (AiRole::Thinking, "check imports"),
+                (AiRole::Tool, "list_imports {}"),
+                (AiRole::Thinking, "more"),
+                (AiRole::Assistant, "final"),
+            ]
+        );
+        assert!(
+            messages
+                .iter()
+                .filter(|message| message.role == AiRole::Thinking)
+                .all(|message| !message.open),
+            "finished thinking blocks fold once the answer or tool row arrives"
+        );
+    }
+
     /// Narration streamed before tool calls is not part of the answer: `Retract` drops
     /// it, the tool line stays, and the next round streams into a fresh bubble.
     #[test]
@@ -3548,6 +3636,7 @@ mod tests {
         let mut messages = vec![AiMessage {
             role: AiRole::User,
             text: "哪些函数调用了 CreateFileW".to_owned(),
+            open: false,
         }];
         let mut streaming = false;
         let mut finished = false;
@@ -3582,6 +3671,7 @@ mod tests {
         let mut messages = vec![AiMessage {
             role: AiRole::User,
             text: "第一个问题".to_owned(),
+            open: false,
         }];
         let mut streaming = false;
         let mut finished = false;
@@ -3596,6 +3686,7 @@ mod tests {
         messages.push(AiMessage {
             role: AiRole::User,
             text: "第二个问题".to_owned(),
+            open: false,
         });
         finished = false;
         for event in [
@@ -3629,6 +3720,7 @@ mod tests {
             workspace.ai.messages.push(AiMessage {
                 role: AiRole::User,
                 text: "你好".to_owned(),
+                open: false,
             });
             workspace.ai.events = Some(rx);
             workspace.ai.busy = true;
@@ -3654,6 +3746,7 @@ mod tests {
             workspace.ai.messages.push(AiMessage {
                 role: AiRole::User,
                 text: "第二个问题".to_owned(),
+                open: false,
             });
             workspace.ai.busy = true;
             for event in [
@@ -3879,18 +3972,51 @@ fn sync_pseudo(
     });
 }
 
+/// Fold the still-streaming thinking block (always the last message) so the answer or the
+/// tool row that follows is not pushed below a long reasoning pass.
+fn fold_thinking(messages: &mut [AiMessage]) {
+    if let Some(last) = messages
+        .last_mut()
+        .filter(|message| message.role == AiRole::Thinking)
+    {
+        last.open = false;
+    }
+}
+
 /// Fold one worker event into the visible AI transcript.
 ///
-/// `Delta` builds the streaming answer bubble. `Answer` is the final snapshot of that same
-/// reply, so it replaces the bubble's text instead of adding a second AI message. Returns
-/// true once the turn has ended (`Answer` or `Error`).
+/// `Reasoning` streams into a collapsible thinking block; `Delta` builds the streaming
+/// answer bubble. `Answer` is the final snapshot of that same reply, so it replaces the
+/// bubble's text instead of adding a second AI message. Returns true once the turn has
+/// ended (`Answer` or `Error`).
 fn apply_ai_event(messages: &mut Vec<AiMessage>, streaming: &mut bool, event: AiEvent) -> bool {
     match event {
         AiEvent::TurnStart => {
+            fold_thinking(messages);
             *streaming = false;
             false
         }
+        AiEvent::Reasoning(chunk) => {
+            if chunk.is_empty() {
+                return false;
+            }
+            if let Some(last) = messages
+                .last_mut()
+                .filter(|message| message.role == AiRole::Thinking)
+            {
+                last.text.push_str(&chunk);
+                last.open = true;
+            } else {
+                messages.push(AiMessage {
+                    role: AiRole::Thinking,
+                    text: chunk,
+                    open: true,
+                });
+            }
+            false
+        }
         AiEvent::Delta(chunk) => {
+            fold_thinking(messages);
             if chunk.is_empty() {
                 return false;
             }
@@ -3905,11 +4031,13 @@ fn apply_ai_event(messages: &mut Vec<AiMessage>, streaming: &mut bool, event: Ai
             messages.push(AiMessage {
                 role: AiRole::Assistant,
                 text: chunk,
+                open: false,
             });
             *streaming = true;
             false
         }
         AiEvent::Retract => {
+            fold_thinking(messages);
             if *streaming
                 && messages
                     .last()
@@ -3921,14 +4049,17 @@ fn apply_ai_event(messages: &mut Vec<AiMessage>, streaming: &mut bool, event: Ai
             false
         }
         AiEvent::Tool(line) => {
+            fold_thinking(messages);
             *streaming = false;
             messages.push(AiMessage {
                 role: AiRole::Tool,
                 text: line,
+                open: false,
             });
             false
         }
         AiEvent::Answer(answer) => {
+            fold_thinking(messages);
             if *streaming
                 && let Some(last) = messages
                     .last_mut()
@@ -3942,14 +4073,17 @@ fn apply_ai_event(messages: &mut Vec<AiMessage>, streaming: &mut bool, event: Ai
             messages.push(AiMessage {
                 role: AiRole::Assistant,
                 text: answer,
+                open: false,
             });
             true
         }
         AiEvent::Error(error) => {
+            fold_thinking(messages);
             *streaming = false;
             messages.push(AiMessage {
                 role: AiRole::System,
                 text: error,
+                open: false,
             });
             true
         }
@@ -3959,7 +4093,7 @@ fn apply_ai_event(messages: &mut Vec<AiMessage>, streaming: &mut bool, event: Ai
 /// The AI worker: owns its own `Session` and the running conversation history.
 fn spawn_ai_worker(
     project: std::path::PathBuf,
-    questions: std::sync::mpsc::Receiver<String>,
+    questions: std::sync::mpsc::Receiver<AiQuestion>,
     events: std::sync::mpsc::Sender<AiEvent>,
     lang: Lang,
 ) {
@@ -3976,7 +4110,7 @@ fn spawn_ai_worker(
             }
         };
         let mut history = Vec::new();
-        while let Ok(question) = questions.recv() {
+        while let Ok(AiQuestion { text, thinking }) = questions.recv() {
             // Read the settings for every question: the settings window can save a new
             // provider, key, model or prompt between two questions of the same chat.
             let settings = recraft_ai::ProviderSettings::load();
@@ -3985,6 +4119,7 @@ fn spawn_ai_worker(
             let mut on_event = |event: recraft_ai::AgentEvent| {
                 let mapped = match event {
                     recraft_ai::AgentEvent::TurnStart => AiEvent::TurnStart,
+                    recraft_ai::AgentEvent::Reasoning(text) => AiEvent::Reasoning(text),
                     recraft_ai::AgentEvent::Delta(text) => AiEvent::Delta(text),
                     recraft_ai::AgentEvent::Retract => AiEvent::Retract,
                     recraft_ai::AgentEvent::Tool { name, arguments } => {
@@ -3994,13 +4129,14 @@ fn spawn_ai_worker(
                 };
                 let _ = events.send(mapped);
             };
-            if let Err(error) = recraft_ai::run_agent_with_history_system(
+            if let Err(error) = recraft_ai::run_agent_with_history_system_thinking(
                 &mut session,
                 provider.as_mut(),
                 &mut history,
-                &question,
+                &text,
                 &system,
                 4,
+                thinking,
                 &mut on_event,
             ) {
                 let _ = events.send(AiEvent::Error(format!("{error}")));

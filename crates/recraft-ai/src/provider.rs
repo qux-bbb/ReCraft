@@ -842,6 +842,20 @@ pub trait Provider {
         Ok(reply)
     }
 
+    /// Streaming tool-calling turn that also forwards the model's chain-of-thought
+    /// (`reasoning_content`) when the provider emits it. Providers without a reasoning
+    /// channel simply never call `on_reasoning`.
+    fn complete_chat_stream_with_reasoning(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        thinking: bool,
+        on_chunk: &mut dyn FnMut(&str),
+        _on_reasoning: &mut dyn FnMut(&str),
+    ) -> Result<ToolReply> {
+        self.complete_chat_stream(messages, tools, thinking, on_chunk)
+    }
+
     /// Streaming variant used by the desktop UI. The default preserves providers that
     /// do not implement SSE by delivering the completed answer as one chunk.
     fn complete_stream(
@@ -1120,6 +1134,17 @@ impl Provider for OpenAiCompatibleProvider {
         thinking: bool,
         on_chunk: &mut dyn FnMut(&str),
     ) -> Result<ToolReply> {
+        self.complete_chat_stream_with_reasoning(messages, tools, thinking, on_chunk, &mut |_| {})
+    }
+
+    fn complete_chat_stream_with_reasoning(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        thinking: bool,
+        on_chunk: &mut dyn FnMut(&str),
+        on_reasoning: &mut dyn FnMut(&str),
+    ) -> Result<ToolReply> {
         let url = format!(
             "{}/v1/chat/completions",
             self.settings.endpoint.trim_end_matches('/')
@@ -1131,9 +1156,9 @@ impl Provider for OpenAiCompatibleProvider {
             body: self.chat_body(messages, tools, thinking, true).to_string(),
         };
         let mut decoder = ToolStreamDecoder::default();
-        let response = self
-            .transport
-            .send_stream(&request, &mut |raw| decoder.push(raw, on_chunk))?;
+        let response = self.transport.send_stream(&request, &mut |raw| {
+            decoder.push(raw, on_chunk, on_reasoning)
+        })?;
         if response.status != 200 {
             return Err(Error::internal(format!(
                 "openai HTTP {}: {}",
@@ -1141,7 +1166,7 @@ impl Provider for OpenAiCompatibleProvider {
                 response.body.chars().take(800).collect::<String>()
             )));
         }
-        decoder.finish()
+        decoder.finish(on_chunk, on_reasoning)
     }
 
     fn complete_stream(
@@ -1339,6 +1364,7 @@ struct ToolStreamDecoder {
     pending: String,
     raw: String,
     content: String,
+    reasoning_chars: usize,
     calls: BTreeMap<usize, PartialCall>,
     error: Option<String>,
     saw_data: bool,
@@ -1352,19 +1378,28 @@ struct PartialCall {
 }
 
 impl ToolStreamDecoder {
-    fn push(&mut self, raw: &str, on_chunk: &mut dyn FnMut(&str)) {
+    fn push(
+        &mut self,
+        raw: &str,
+        on_chunk: &mut dyn FnMut(&str),
+        on_reasoning: &mut dyn FnMut(&str),
+    ) {
         self.raw.push_str(raw);
         self.pending.push_str(raw);
         while let Some(position) = self.pending.find('\n') {
             let line: String = self.pending.drain(..=position).collect();
-            self.line(line.trim_end_matches(['\r', '\n']), on_chunk);
+            self.line(line.trim_end_matches(['\r', '\n']), on_chunk, on_reasoning);
         }
     }
 
-    fn finish(mut self) -> Result<ToolReply> {
+    fn finish(
+        mut self,
+        on_chunk: &mut dyn FnMut(&str),
+        on_reasoning: &mut dyn FnMut(&str),
+    ) -> Result<ToolReply> {
         if !self.pending.is_empty() {
             let line = std::mem::take(&mut self.pending);
-            self.line(line.trim_end_matches(['\r', '\n']), &mut |_| {});
+            self.line(line.trim_end_matches(['\r', '\n']), on_chunk, on_reasoning);
         }
         if let Some(error) = self.error.take() {
             return Err(Error::internal(format!("openai stream error: {error}")));
@@ -1393,10 +1428,23 @@ impl ToolStreamDecoder {
                 .collect();
             return Ok(ToolReply::Calls(calls));
         }
+        if self.content.trim().is_empty() && self.reasoning_chars > 0 {
+            return Err(Error::internal(format!(
+                "openai stream returned only reasoning content ({} chars), no assistant text; \
+                 the model used the completion budget before answering. Try a non-reasoning \
+                 model or a larger max_tokens",
+                self.reasoning_chars
+            )));
+        }
         Ok(ToolReply::Text(self.content))
     }
 
-    fn line(&mut self, line: &str, on_chunk: &mut dyn FnMut(&str)) {
+    fn line(
+        &mut self,
+        line: &str,
+        on_chunk: &mut dyn FnMut(&str),
+        on_reasoning: &mut dyn FnMut(&str),
+    ) {
         let Some(data) = line.strip_prefix("data:") else {
             return;
         };
@@ -1418,6 +1466,12 @@ impl ToolStreamDecoder {
         {
             self.content.push_str(content);
             on_chunk(content);
+        }
+        if let Some(reasoning) = delta["reasoning_content"].as_str()
+            && !reasoning.is_empty()
+        {
+            self.reasoning_chars += reasoning.chars().count();
+            on_reasoning(reasoning);
         }
         if let Some(items) = delta["tool_calls"].as_array() {
             for (position, item) in items.iter().enumerate() {
@@ -2317,9 +2371,9 @@ mod tests {
         .iter()
         .map(|line| format!("data: {line}\n"))
         .collect::<String>();
-        decoder.push(&sse, &mut |chunk| text.push_str(chunk));
+        decoder.push(&sse, &mut |chunk| text.push_str(chunk), &mut |_| {});
         assert_eq!(text, "Hello world");
-        match decoder.finish().unwrap() {
+        match decoder.finish(&mut |_| {}, &mut |_| {}).unwrap() {
             ToolReply::Text(answer) => assert_eq!(answer, "Hello world"),
             ToolReply::Calls(calls) => panic!("expected text, got {calls:?}"),
         }
@@ -2344,8 +2398,8 @@ mod tests {
         .iter()
         .map(|line| format!("data: {line}\n"))
         .collect::<String>();
-        decoder.push(&sse, &mut |_| {});
-        match decoder.finish().unwrap() {
+        decoder.push(&sse, &mut |_| {}, &mut |_| {});
+        match decoder.finish(&mut |_| {}, &mut |_| {}).unwrap() {
             ToolReply::Calls(calls) => {
                 assert_eq!(calls.len(), 2);
                 assert_eq!(calls[0].name, "list_functions");
@@ -2360,10 +2414,62 @@ mod tests {
         decoder.push(
             r#"{"choices":[{"message":{"content":"one shot"}}]}"#,
             &mut |_| {},
+            &mut |_| {},
         );
-        match decoder.finish().unwrap() {
+        match decoder.finish(&mut |_| {}, &mut |_| {}).unwrap() {
             ToolReply::Text(text) => assert_eq!(text, "one shot"),
             ToolReply::Calls(_) => panic!("expected text"),
         }
+    }
+
+    /// Tool rounds are where the assistant spends most of its time thinking; reasoning
+    /// deltas must reach the UI alongside content and tool-call fragments.
+    #[test]
+    fn tool_stream_decoder_forwards_reasoning_before_calls() {
+        let mut decoder = ToolStreamDecoder::default();
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"check the \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"imports\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",",
+            "\"function\":{\"name\":\"list_imports\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        decoder.push(sse, &mut |chunk| text.push_str(chunk), &mut |chunk| {
+            reasoning.push_str(chunk)
+        });
+        assert_eq!(reasoning, "check the imports");
+        assert!(text.is_empty());
+        match decoder.finish(&mut |_| {}, &mut |_| {}).unwrap() {
+            ToolReply::Calls(calls) => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "list_imports");
+            }
+            ToolReply::Text(answer) => panic!("expected calls, got {answer:?}"),
+        }
+    }
+
+    /// A reasoning pass that spends the whole completion budget without answering is an
+    /// error the user can act on, not an empty answer.
+    #[test]
+    fn tool_stream_decoder_reports_reasoning_only_rounds() {
+        let mut decoder = ToolStreamDecoder::default();
+        let mut reasoning = String::new();
+        decoder.push(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n\
+             data: [DONE]\n\n",
+            &mut |_| {},
+            &mut |chunk| reasoning.push_str(chunk),
+        );
+        assert_eq!(reasoning, "thinking");
+        let error = decoder
+            .finish(&mut |_| {}, &mut |_| {})
+            .expect_err("reasoning-only");
+        assert!(
+            error.to_string().contains("only reasoning content"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("larger max_tokens"), "{error}");
     }
 }

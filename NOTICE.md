@@ -28,6 +28,11 @@ AGPL-3.0-only (no GPL-2.0-only / GPL-3.0 code is used). Direct dependencies:
 | arboard → clipboard-win / error-code | desktop clipboard | BSL-1.0 (Boost) |
 | tempfile | tests and temporary projects | MIT OR Apache-2.0 |
 
+`vendor/gpui-component` 是 [gpui-component](https://github.com/longbridge/gpui-kit) 0.11.0 的
+本地修订副本（Apache-2.0，许可证见 `vendor/gpui-component/LICENSE-APACHE`），仅增加
+`DockSkin::set_toolbar_menu_visible` 供 ReCraft 关闭面板标题栏多余的 `⋯` 菜单；改动说明
+见 `vendor/gpui-component/README.RECRAFT.md`。
+
 `BSL-1.0`、`CDLA-Permissive-2.0` 与 `0BSD` 都不是互斥型 copyleft，与 AGPL-3.0-only 兼容。
 
 Fonts: the UI renders with the Windows system fonts (code views ask for `Consolas`, the rest

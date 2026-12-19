@@ -44,6 +44,12 @@ rayon = "1.12"
 lto = "thin"
 codegen-units = 1
 
+# Local fork of gpui-component 0.11.0: adds DockSkin::set_toolbar_menu_visible so
+# ReCraft can drop the redundant ellipsis menu at the right edge of pane title bars.
+# See vendor/gpui-component/README.RECRAFT.md for the exact upstream delta.
+[patch.crates-io]
+gpui-component = { path = "vendor/gpui-component" }
+
 [profile.dev]
 # Debug builds of the analysis/decompiler crates are painfully slow; keep some optimization.
 opt-level = 1
