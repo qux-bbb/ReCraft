@@ -144,8 +144,14 @@ pub struct AiMessage {
 
 /// One event from the agent worker thread.
 pub enum AiEvent {
+    /// A model turn started; deltas that follow belong to a new answer bubble.
+    TurnStart,
+    /// A streamed piece of the current answer.
     Delta(String),
+    /// Drop the streamed narration: the model is calling tools, not answering yet.
+    Retract,
     Tool(String),
+    /// The final text of the answer, which supersedes what was streamed.
     Answer(String),
     Error(String),
 }
@@ -162,6 +168,8 @@ pub struct AiState {
     events: Option<std::sync::mpsc::Receiver<AiEvent>>,
     /// Question channel to the persistent worker (keeps the history).
     questions: Option<std::sync::mpsc::Sender<String>>,
+    /// A streamed assistant bubble is open and still receives deltas.
+    streaming: bool,
     /// Prefix every question with the listing cursor row (egui has the same switch).
     pub attach_selection: bool,
 }
@@ -629,6 +637,7 @@ impl Workspace {
                 focus: cx.focus_handle(),
                 events: None,
                 questions: None,
+                streaming: false,
                 attach_selection: true,
             },
             session: None,
@@ -1137,53 +1146,34 @@ impl Workspace {
         };
         let mut finished = false;
         let mut changed = false;
+        let mut connected = true;
         loop {
             match rx.try_recv() {
-                Ok(AiEvent::Delta(chunk)) => {
+                Ok(event) => {
                     changed = true;
-                    match self.ai.messages.last_mut() {
-                        Some(last) if last.role == AiRole::Assistant => last.text.push_str(&chunk),
-                        _ => self.ai.messages.push(AiMessage {
-                            role: AiRole::Assistant,
-                            text: chunk,
-                        }),
+                    if apply_ai_event(&mut self.ai.messages, &mut self.ai.streaming, event) {
+                        finished = true;
                     }
-                }
-                Ok(AiEvent::Tool(line)) => {
-                    changed = true;
-                    self.ai.messages.push(AiMessage {
-                        role: AiRole::Tool,
-                        text: line,
-                    })
-                }
-                Ok(AiEvent::Answer(answer)) => {
-                    changed = true;
-                    self.ai.messages.push(AiMessage {
-                        role: AiRole::Assistant,
-                        text: answer,
-                    });
-                    finished = true;
-                }
-                Ok(AiEvent::Error(error)) => {
-                    changed = true;
-                    self.ai.messages.push(AiMessage {
-                        role: AiRole::System,
-                        text: error,
-                    });
-                    finished = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     finished = true;
+                    connected = false;
+                    self.ai.streaming = false;
+                    // The worker thread is gone; the next question starts a fresh one.
+                    self.ai.questions = None;
                     break;
                 }
             }
         }
+        if connected {
+            // The worker deliberately outlives one answer: keep its event channel open so
+            // follow-up questions still reach the transcript with the history intact.
+            self.ai.events = Some(rx);
+        }
         if finished {
             self.ai.busy = false;
             self.ai.status = AiStatus::Ready;
-        } else {
-            self.ai.events = Some(rx);
         }
         if changed || finished {
             cx.notify();
@@ -1508,6 +1498,7 @@ impl Workspace {
         self.ai.busy = false;
         self.ai.events = None;
         self.ai.questions = None;
+        self.ai.streaming = false;
         cx.notify();
     }
 
@@ -3492,6 +3483,200 @@ mod tests {
         assert_eq!(ai_prompt("为什么", None, true, Lang::Zh), "为什么");
         assert_eq!(ai_prompt("为什么", Some(""), true, Lang::Zh), "为什么");
     }
+
+    fn ai_roles_and_texts(messages: &[AiMessage]) -> Vec<(AiRole, &str)> {
+        messages
+            .iter()
+            .map(|message| (message.role, message.text.as_str()))
+            .collect()
+    }
+
+    /// The reported bug: a plain answer streams as deltas, then the agent sends the full
+    /// text again as `Answer`. The transcript must end with one AI bubble, holding the
+    /// final snapshot rather than the accumulated deltas or a second copy.
+    #[test]
+    fn ai_streamed_answer_is_shown_once() {
+        let mut messages = vec![AiMessage {
+            role: AiRole::User,
+            text: "你好".to_owned(),
+        }];
+        let mut streaming = false;
+        let mut finished = false;
+        for event in [
+            AiEvent::TurnStart,
+            AiEvent::Delta("你好！".to_owned()),
+            AiEvent::Delta("我是 ReCraft".to_owned()),
+            AiEvent::Answer("你好！我是 ReCraft。".to_owned()),
+        ] {
+            finished = apply_ai_event(&mut messages, &mut streaming, event);
+        }
+        assert!(finished);
+        assert!(!streaming);
+        assert_eq!(
+            ai_roles_and_texts(&messages),
+            vec![
+                (AiRole::User, "你好"),
+                (AiRole::Assistant, "你好！我是 ReCraft。"),
+            ]
+        );
+    }
+
+    /// An answer that arrives without any streamed deltas still gets exactly one bubble.
+    #[test]
+    fn ai_answer_without_deltas_is_shown_once() {
+        let mut messages = vec![AiMessage {
+            role: AiRole::User,
+            text: "你好".to_owned(),
+        }];
+        let mut streaming = false;
+        let finished = apply_ai_event(
+            &mut messages,
+            &mut streaming,
+            AiEvent::Answer("直接回答".to_owned()),
+        );
+        assert!(finished);
+        assert_eq!(
+            ai_roles_and_texts(&messages),
+            vec![(AiRole::User, "你好"), (AiRole::Assistant, "直接回答")]
+        );
+    }
+
+    /// Narration streamed before tool calls is not part of the answer: `Retract` drops
+    /// it, the tool line stays, and the next round streams into a fresh bubble.
+    #[test]
+    fn ai_narration_before_tools_is_retracted() {
+        let mut messages = vec![AiMessage {
+            role: AiRole::User,
+            text: "哪些函数调用了 CreateFileW".to_owned(),
+        }];
+        let mut streaming = false;
+        let mut finished = false;
+        for event in [
+            AiEvent::TurnStart,
+            AiEvent::Delta("我先查一下。".to_owned()),
+            AiEvent::Retract,
+            AiEvent::Tool("find_api_callers {\"api\":\"CreateFileW\"}".to_owned()),
+            AiEvent::TurnStart,
+            AiEvent::Delta("找到".to_owned()),
+            AiEvent::Delta("两个函数。".to_owned()),
+            AiEvent::Answer("找到两个函数。".to_owned()),
+        ] {
+            finished = apply_ai_event(&mut messages, &mut streaming, event);
+        }
+        assert!(finished);
+        assert!(!streaming);
+        assert_eq!(
+            ai_roles_and_texts(&messages),
+            vec![
+                (AiRole::User, "哪些函数调用了 CreateFileW"),
+                (AiRole::Tool, "find_api_callers {\"api\":\"CreateFileW\"}"),
+                (AiRole::Assistant, "找到两个函数。"),
+            ]
+        );
+    }
+
+    /// The persistent worker answers a follow-up on the same event stream: its deltas
+    /// must open a new bubble instead of appending to the previous answer.
+    #[test]
+    fn ai_follow_up_gets_its_own_bubble() {
+        let mut messages = vec![AiMessage {
+            role: AiRole::User,
+            text: "第一个问题".to_owned(),
+        }];
+        let mut streaming = false;
+        let mut finished = false;
+        for event in [
+            AiEvent::TurnStart,
+            AiEvent::Delta("第一答".to_owned()),
+            AiEvent::Answer("第一答".to_owned()),
+        ] {
+            finished = apply_ai_event(&mut messages, &mut streaming, event);
+        }
+        assert!(finished);
+        messages.push(AiMessage {
+            role: AiRole::User,
+            text: "第二个问题".to_owned(),
+        });
+        finished = false;
+        for event in [
+            AiEvent::TurnStart,
+            AiEvent::Delta("第二答".to_owned()),
+            AiEvent::Answer("第二答".to_owned()),
+        ] {
+            finished = apply_ai_event(&mut messages, &mut streaming, event);
+        }
+        assert!(finished);
+        assert!(!streaming);
+        assert_eq!(
+            ai_roles_and_texts(&messages),
+            vec![
+                (AiRole::User, "第一个问题"),
+                (AiRole::Assistant, "第一答"),
+                (AiRole::User, "第二个问题"),
+                (AiRole::Assistant, "第二答"),
+            ]
+        );
+    }
+
+    /// `poll_ai` must keep the persistent worker's event channel after a finished answer:
+    /// dropping it made every follow-up question stall on "Thinking".
+    #[gpui_kit::test]
+    fn ai_poll_keeps_the_worker_channel_for_follow_up(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        workspace.update(cx, |workspace, cx| {
+            workspace.ai.messages.push(AiMessage {
+                role: AiRole::User,
+                text: "你好".to_owned(),
+            });
+            workspace.ai.events = Some(rx);
+            workspace.ai.busy = true;
+            workspace.ai.status = AiStatus::Thinking;
+            for event in [
+                AiEvent::TurnStart,
+                AiEvent::Delta("你好！".to_owned()),
+                AiEvent::Answer("你好！".to_owned()),
+            ] {
+                tx.send(event).expect("queue the first answer");
+            }
+            workspace.poll_ai(cx);
+            assert!(!workspace.ai.busy);
+            assert!(
+                workspace.ai.events.is_some(),
+                "the event channel must stay open for follow-up questions"
+            );
+            assert_eq!(
+                ai_roles_and_texts(&workspace.ai.messages),
+                vec![(AiRole::User, "你好"), (AiRole::Assistant, "你好！")]
+            );
+
+            workspace.ai.messages.push(AiMessage {
+                role: AiRole::User,
+                text: "第二个问题".to_owned(),
+            });
+            workspace.ai.busy = true;
+            for event in [
+                AiEvent::TurnStart,
+                AiEvent::Delta("第二答".to_owned()),
+                AiEvent::Answer("第二答".to_owned()),
+            ] {
+                tx.send(event).expect("queue the follow-up answer");
+            }
+            workspace.poll_ai(cx);
+            assert!(!workspace.ai.busy);
+            assert_eq!(
+                ai_roles_and_texts(&workspace.ai.messages),
+                vec![
+                    (AiRole::User, "你好"),
+                    (AiRole::Assistant, "你好！"),
+                    (AiRole::User, "第二个问题"),
+                    (AiRole::Assistant, "第二答"),
+                ]
+            );
+        });
+    }
+
     #[test]
     fn history_records_jumps_and_steps_both_ways() {
         let mut history = Vec::new();
@@ -3694,6 +3879,83 @@ fn sync_pseudo(
     });
 }
 
+/// Fold one worker event into the visible AI transcript.
+///
+/// `Delta` builds the streaming answer bubble. `Answer` is the final snapshot of that same
+/// reply, so it replaces the bubble's text instead of adding a second AI message. Returns
+/// true once the turn has ended (`Answer` or `Error`).
+fn apply_ai_event(messages: &mut Vec<AiMessage>, streaming: &mut bool, event: AiEvent) -> bool {
+    match event {
+        AiEvent::TurnStart => {
+            *streaming = false;
+            false
+        }
+        AiEvent::Delta(chunk) => {
+            if chunk.is_empty() {
+                return false;
+            }
+            if *streaming
+                && let Some(last) = messages
+                    .last_mut()
+                    .filter(|message| message.role == AiRole::Assistant)
+            {
+                last.text.push_str(&chunk);
+                return false;
+            }
+            messages.push(AiMessage {
+                role: AiRole::Assistant,
+                text: chunk,
+            });
+            *streaming = true;
+            false
+        }
+        AiEvent::Retract => {
+            if *streaming
+                && messages
+                    .last()
+                    .is_some_and(|message| message.role == AiRole::Assistant)
+            {
+                messages.pop();
+            }
+            *streaming = false;
+            false
+        }
+        AiEvent::Tool(line) => {
+            *streaming = false;
+            messages.push(AiMessage {
+                role: AiRole::Tool,
+                text: line,
+            });
+            false
+        }
+        AiEvent::Answer(answer) => {
+            if *streaming
+                && let Some(last) = messages
+                    .last_mut()
+                    .filter(|message| message.role == AiRole::Assistant)
+            {
+                last.text = answer;
+                *streaming = false;
+                return true;
+            }
+            *streaming = false;
+            messages.push(AiMessage {
+                role: AiRole::Assistant,
+                text: answer,
+            });
+            true
+        }
+        AiEvent::Error(error) => {
+            *streaming = false;
+            messages.push(AiMessage {
+                role: AiRole::System,
+                text: error,
+            });
+            true
+        }
+    }
+}
+
 /// The AI worker: owns its own `Session` and the running conversation history.
 fn spawn_ai_worker(
     project: std::path::PathBuf,
@@ -3722,12 +3984,13 @@ fn spawn_ai_worker(
             let mut provider = recraft_ai::provider_from_settings(&settings);
             let mut on_event = |event: recraft_ai::AgentEvent| {
                 let mapped = match event {
+                    recraft_ai::AgentEvent::TurnStart => AiEvent::TurnStart,
                     recraft_ai::AgentEvent::Delta(text) => AiEvent::Delta(text),
+                    recraft_ai::AgentEvent::Retract => AiEvent::Retract,
                     recraft_ai::AgentEvent::Tool { name, arguments } => {
                         AiEvent::Tool(format!("{name} {arguments}"))
                     }
                     recraft_ai::AgentEvent::Answer(answer) => AiEvent::Answer(answer),
-                    _ => return,
                 };
                 let _ = events.send(mapped);
             };
