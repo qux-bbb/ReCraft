@@ -34,6 +34,12 @@ const CTX_MENU_ROW_H: f32 = 24.0;
 const CTX_MENU_BORDER: f32 = 2.0;
 /// IDA moves anything that would overrun the comment column to the next line.
 const COMMENT_WRAP: usize = 96;
+/// Fixed column where trailing comments and cross-reference comments start, in
+/// unscaled pixels from the listing text's left edge.
+const COMMENT_COLUMN: f32 = 530.0;
+/// Space kept between the code and its trailing comment when the code itself
+/// reaches or passes the comment column.
+const COMMENT_GAP: f32 = 8.0;
 /// Left inset of the listing text inside the pane. Without it the address column
 /// sits flush against the neighbouring dock's border (the functions window).
 const LISTING_PAD_X: f32 = 8.0;
@@ -94,11 +100,60 @@ fn color_of(tok: Tok) -> u32 {
     }
 }
 
-/// One row of the listing: 1 label line + 1 code line + N comment lines.
+/// Shaped width of `text` in the listing's font, in unscaled pixels (the same
+/// units as the column widths the row's flex children ask for).
+fn listing_text_width(window: &mut Window, text: &str) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let run = gpui_kit::TextRun {
+        len: text.len(),
+        font: gpui_kit::Font {
+            family: "Consolas".into(),
+            ..Default::default()
+        },
+        color: gpui_kit::hsla(0.0, 0.0, 0.0, 1.0),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let width = window
+        .text_system()
+        .layout_line(text, px(12.0), std::slice::from_ref(&run), None)
+        .width
+        .as_f32();
+    width / crate::metrics::scale()
+}
+
+/// Where the code on `item` ends and where its trailing comment starts, both
+/// in unscaled pixels from the listing text's left edge. Like IDA's comment
+/// column, short code keeps the fixed column and long code pushes the comment
+/// right by one gap.
+fn comment_start(window: &mut Window, item: &Item, show_bytes: bool) -> (f32, f32) {
+    let mut end = 130.0 + 70.0 + if show_bytes { 330.0 } else { 0.0 };
+    for (tok, text) in &item.code {
+        if matches!(tok, Tok::Addr | Tok::Bytes | Tok::Mnemonic) {
+            continue;
+        }
+        end += listing_text_width(window, text);
+    }
+    (end, COMMENT_COLUMN.max(end + COMMENT_GAP))
+}
+
+/// One row of the listing: 1 label line + 1 code line (carrying the first
+/// trailing comment when present) + N continuation and cross-reference lines.
 pub struct Item {
     pub addr: Address,
     pub label: Option<String>,
     pub code: Vec<(Tok, String)>,
+    /// First display line of the user's regular comment. It rides on the code
+    /// row at the comment column, the way IDA appends `; note` to the instruction.
+    pub trailing_comment: Option<String>,
+    /// Continuation rows of the user's regular comment (later lines and wrapped
+    /// text); each is drawn below the code row, aligned under `trailing_comment`.
+    pub comment_extra: Vec<String>,
+    /// Cross-reference comment rows. They stay on their own lines at the fixed
+    /// comment column, like IDA's `; CODE XREF:` / `; DATA XREF:` rows.
     pub extra: Vec<String>,
     /// Raw regular-comment text without the listing's `;` prefix or wrapping.
     /// Newlines stay intact so `;` edits the stored text again.
@@ -107,7 +162,7 @@ pub struct Item {
 
 impl Item {
     pub fn lines(&self) -> usize {
-        1 + usize::from(self.label.is_some()) + self.extra.len()
+        1 + usize::from(self.label.is_some()) + self.comment_extra.len() + self.extra.len()
     }
 
     pub fn height(&self) -> f32 {
@@ -123,11 +178,16 @@ impl Item {
             .join(" ")
     }
 
-    /// What Ctrl+C puts on the clipboard for this row, in IDA's order:
-    /// the code line, then its comments on their own lines.
+    /// What Ctrl+C puts on the clipboard for this row, in IDA's order: the code
+    /// line with its first trailing comment, then the continuation and
+    /// cross-reference lines.
     pub fn copy_text(&self) -> String {
         let mut out = format!("{}  {}", addr_hex(self.addr), self.plain_code());
-        for extra in &self.extra {
+        if let Some(trailing) = &self.trailing_comment {
+            out.push_str("  ");
+            out.push_str(trailing);
+        }
+        for extra in self.comment_extra.iter().chain(self.extra.iter()) {
             out.push('\n');
             out.push_str(extra);
         }
@@ -184,20 +244,28 @@ pub fn items_from_lines(lines: &[DisasmLine]) -> Vec<Item> {
             if let Some(literal) = &line.literal {
                 code.push((Tok::Literal, format!("; {literal}")));
             }
-            let mut extra = Vec::new();
+            let mut trailing_comment = None;
+            let mut comment_extra = Vec::new();
             if let Some(comment) = &line.comment {
                 let text = comment.trim();
                 if !text.is_empty() {
+                    let mut rows = Vec::new();
                     for row in text.split('\n') {
                         let text = if row.starts_with(';') {
                             row.to_owned()
                         } else {
                             format!("; {row}")
                         };
-                        extra.extend(wrap(&text));
+                        rows.extend(wrap(&text));
                     }
+                    let mut rows = rows.into_iter();
+                    if let Some(first) = rows.next() {
+                        trailing_comment = Some(first);
+                    }
+                    comment_extra.extend(rows);
                 }
             }
+            let mut extra = Vec::new();
             for xref in &line.xrefs {
                 extra.extend(wrap(&format!("; {xref}")));
             }
@@ -205,6 +273,8 @@ pub fn items_from_lines(lines: &[DisasmLine]) -> Vec<Item> {
                 addr: line.addr,
                 label: line.name.as_ref().map(|name| format!("{name}:")),
                 code,
+                trailing_comment,
+                comment_extra,
                 extra,
                 comment: line.comment.clone(),
             }
@@ -1162,6 +1232,12 @@ impl Render for DisasmView {
                         .child(label.clone()),
                 );
             }
+            // User comments sit at IDA's comment column on the code row; the
+            // continuation rows below share the first comment's exact column.
+            let comment_layout = (item.trailing_comment.is_some()
+                || !item.comment_extra.is_empty())
+            .then(|| comment_start(window, item, show_bytes));
+            let comment_at = comment_layout.map_or(COMMENT_COLUMN, |(_, column)| column);
             let mut code_row = div()
                 .h(px(ROW_H))
                 .w_full()
@@ -1195,15 +1271,47 @@ impl Render for DisasmView {
                 }
                 code_row = code_row.child(cell);
             }
+            if let Some(trailing) = &item.trailing_comment {
+                let gap = comment_layout.map_or(0.0, |(end, column)| (column - end).max(0.0));
+                if gap > 0.0 {
+                    code_row = code_row.child(div().w(px(gap)).flex_none());
+                }
+                code_row = code_row.child(
+                    div()
+                        .id(("disasm-trailing-comment", i))
+                        .test_support()
+                        .h(px(ROW_H))
+                        .flex_none()
+                        .whitespace_nowrap()
+                        .text_color(rgb(comment_color()))
+                        .child(trailing.clone()),
+                );
+            }
             row = row.child(code_row);
+            for (slot, extra) in item.comment_extra.iter().enumerate() {
+                row = row.child(
+                    div()
+                        .h(px(ROW_H))
+                        .w_full()
+                        .whitespace_nowrap()
+                        .pl(px(comment_at))
+                        .text_color(rgb(comment_color()))
+                        .child(
+                            div()
+                                .id(("disasm-comment-extra", i * 1000 + slot))
+                                .test_support()
+                                .child(extra.clone()),
+                        ),
+                );
+            }
             for extra in &item.extra {
                 row = row.child(
                     div()
                         .h(px(ROW_H))
                         .w_full()
                         .whitespace_nowrap()
-                        // IDA's comment column: comments line up after operands.
-                        .pl(px(530.0))
+                        // IDA's comment column: cross-reference rows line up after operands.
+                        .pl(px(COMMENT_COLUMN))
                         .text_color(rgb(comment_color()))
                         .child(extra.clone()),
                 );
@@ -2141,6 +2249,8 @@ mod tests {
                             format!("rax, qword ptr [rip+0x{:X}]", i % 4096),
                         ),
                     ],
+                    trailing_comment: None,
+                    comment_extra: Vec::new(),
                     extra: if i % 7 == 0 {
                         vec![
                             "; 网络回调初始化，保持原寄存器状态".to_owned(),
@@ -2523,7 +2633,8 @@ mod tests {
         }
     }
 
-    /// A regular comment with newlines shows one `;` row per line, and the
+    /// A regular comment starts on the code row (`; first note` rides beside the
+    /// instruction) and only its continuation lines take rows of their own. The
     /// listing remembers the raw text so re-editing gets the line breaks back.
     #[test]
     fn multiline_comment_rows_keep_their_breaks_in_the_listing() {
@@ -2541,16 +2652,64 @@ mod tests {
             flags: recraft_core::Flags::code(),
         };
         let items = items_from_lines(&[line]);
-        assert_eq!(items[0].extra, vec!["; first note", "; second note"]);
+        assert_eq!(items[0].trailing_comment.as_deref(), Some("; first note"));
+        assert_eq!(items[0].comment_extra, vec!["; second note"]);
+        assert!(
+            items[0].extra.is_empty(),
+            "user comments are not cross-reference rows"
+        );
+        assert_eq!(
+            items[0].lines(),
+            2,
+            "only the code row and the one continuation row are drawn"
+        );
         assert_eq!(items[0].comment.as_deref(), Some("first note\nsecond note"));
         assert!(
             items[0]
                 .copy_text()
-                .ends_with("; first note\n; second note"),
-            "copied multiline comments keep both lines"
+                .ends_with("  ; first note\n; second note"),
+            "the first line rides on the code row and the second follows below"
         );
         assert_eq!(wrap("one\ntwo"), vec!["one", "two"]);
         assert_eq!(wrap("one\n"), vec!["one", ""]);
+    }
+
+    /// A single-line comment adds no row at all: it trails the code on the same
+    /// line. Cross-reference comments keep their separate rows below, and copied
+    /// rows keep that same order and spelling.
+    #[test]
+    fn single_line_comment_rides_on_the_code_row_while_xrefs_stay_below() {
+        let line = DisasmLine {
+            addr: Address(0x1400_0000),
+            len: 1,
+            raw: [0x90; 15],
+            mnemonic: "nop".to_owned(),
+            operands: String::new(),
+            name: Some("start".to_owned()),
+            comment: Some("inline note".to_owned()),
+            literal: None,
+            segment: ".text".to_owned(),
+            xrefs: vec!["CODE XREF: main+4↑j".to_owned()],
+            flags: recraft_core::Flags::code(),
+        };
+        let items = items_from_lines(&[line]);
+        let item = &items[0];
+        assert_eq!(item.trailing_comment.as_deref(), Some("; inline note"));
+        assert!(item.comment_extra.is_empty());
+        assert_eq!(item.extra, vec!["; CODE XREF: main+4↑j"]);
+        assert_eq!(
+            item.lines(),
+            3,
+            "label, code row with comment, one xref row"
+        );
+        let copied = item.copy_text();
+        let mut lines = copied.lines();
+        let code = lines.next().expect("code line");
+        assert!(
+            code.ends_with("  ; inline note"),
+            "the comment is copied on the instruction's line: {copied:?}"
+        );
+        assert_eq!(lines.next(), Some("; CODE XREF: main+4↑j"));
     }
 
     #[gpui_kit::test]
@@ -2760,6 +2919,92 @@ mod tests {
                 row.size.width,
                 px(900.0),
                 "the inset must not widen the row past the listing view"
+            );
+        })
+        .unwrap();
+    }
+    /// The user's comment is painted on the instruction's own row at IDA's
+    /// comment column; continuation lines start on the following rows, aligned
+    /// under the first `;`. With opcode bytes shown the code reaches past the
+    /// fixed column, so the comment and its continuation rows move right with it.
+    #[gpui_kit::test]
+    fn trailing_comment_shares_the_code_row_and_continuations_align(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                let mut items = sample_items();
+                items[2].trailing_comment = Some("; first note".to_owned());
+                items[2].comment_extra =
+                    vec!["; second note".to_owned(), "; third note".to_owned()];
+                view.replace(items, "demo".to_owned());
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let row = window.find(("disasm-row", 2usize)).bounds();
+            let trailing = window
+                .find(("disasm-trailing-comment", 2usize))
+                .bounds();
+            let second = window
+                .find(("disasm-comment-extra", 2usize * 1000))
+                .bounds();
+            let third = window
+                .find(("disasm-comment-extra", 2usize * 1000 + 1))
+                .bounds();
+            let row_top = row.origin.y.as_f32();
+            let row_left = row.origin.x.as_f32();
+            let row_h = px(ROW_H).as_f32();
+            let fixed = row_left + px(LISTING_PAD_X + COMMENT_COLUMN).as_f32();
+            assert!(
+                trailing.origin.y.as_f32() >= row_top
+                    && trailing.origin.y.as_f32() + row_h <= row_top + row_h + 0.01,
+                "the comment must sit on the code row: row={row:?} trailing={trailing:?}"
+            );
+            assert!(
+                (trailing.origin.x.as_f32() - fixed).abs() < 0.01,
+                "a short instruction leaves its comment at the fixed column: {trailing:?} vs {fixed}"
+            );
+            assert!(
+                (second.origin.x.as_f32() - trailing.origin.x.as_f32()).abs() < 0.01
+                    && (third.origin.x.as_f32() - trailing.origin.x.as_f32()).abs() < 0.01,
+                "continuation rows align under the first comment: {trailing:?} {second:?} {third:?}"
+            );
+            assert!(
+                second.origin.y.as_f32() >= row_top + row_h - 0.01
+                    && second.origin.y.as_f32() < row_top + 2.0 * row_h,
+                "the second comment line is the row below the code: row={row:?} second={second:?}"
+            );
+            assert!(
+                third.origin.y.as_f32() >= row_top + 2.0 * row_h - 0.01,
+                "the third comment line follows it: row={row:?} third={third:?}"
+            );
+
+            // With the opcode bytes column shown the code reaches beyond the
+            // fixed comment column, like IDA when an operand overruns it.
+            view.update(cx, |view, cx| {
+                view.show_bytes = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let trailing = window
+                .find(("disasm-trailing-comment", 2usize))
+                .bounds();
+            let second = window
+                .find(("disasm-comment-extra", 2usize * 1000))
+                .bounds();
+            assert!(
+                trailing.origin.x.as_f32() > fixed + px(50.0).as_f32(),
+                "long code pushes the comment right of the fixed column: {trailing:?} vs {fixed}"
+            );
+            assert!(
+                (second.origin.x.as_f32() - trailing.origin.x.as_f32()).abs() < 0.01,
+                "continuations still align under the pushed comment: {trailing:?} {second:?}"
+            );
+            assert!(
+                trailing.origin.y.as_f32() >= row_top
+                    && trailing.origin.y.as_f32() < row_top + row_h,
+                "the pushed comment stays on the code row: row={row:?} trailing={trailing:?}"
             );
         })
         .unwrap();
