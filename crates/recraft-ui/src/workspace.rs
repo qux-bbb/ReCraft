@@ -162,9 +162,6 @@ pub struct AiState {
     events: Option<std::sync::mpsc::Receiver<AiEvent>>,
     /// Question channel to the persistent worker (keeps the history).
     questions: Option<std::sync::mpsc::Sender<String>>,
-    /// Open AI setup form (draft) and which field is focused.
-    pub draft: Option<AiSettingsDraft>,
-    pub focus_field: usize,
     /// Prefix every question with the listing cursor row (egui has the same switch).
     pub attach_selection: bool,
 }
@@ -204,9 +201,6 @@ pub enum AiStatus {
     NoProject,
     /// Saved, but the endpoint or key is still incomplete.
     SavedIncomplete,
-    /// Path of `ai-settings.json` shown while the form is open.
-    SettingsPath(String),
-    SaveFailed(String),
 }
 
 impl AiStatus {
@@ -214,8 +208,8 @@ impl AiStatus {
         match self {
             AiStatus::Disabled => pick_owned(
                 lang,
-                "AI：设置 RECRAFT_AI_* 或 ai-settings.json 后可用",
-                "AI: set RECRAFT_AI_* or ai-settings.json to enable",
+                "AI：点击此处打开设置，配置模型与密钥",
+                "AI: click here to open settings and configure a model and key",
             ),
             AiStatus::Empty => String::new(),
             AiStatus::Ready => pick_owned(lang, "就绪", "Ready"),
@@ -225,16 +219,6 @@ impl AiStatus {
                 lang,
                 "已保存，但端点或密钥仍不完整",
                 "Saved, but the endpoint or key is still incomplete",
-            ),
-            AiStatus::SettingsPath(path) => pick_owned(
-                lang,
-                format!("设置文件：{path}"),
-                format!("Settings file: {path}"),
-            ),
-            AiStatus::SaveFailed(error) => pick_owned(
-                lang,
-                format!("保存失败：{error}"),
-                format!("Save failed: {error}"),
             ),
         }
     }
@@ -455,6 +439,8 @@ pub struct Workspace {
     pub settings_dirty: bool,
     /// The MCP launcher pane asked the shell to open the panel's window.
     pub request_mcp_window: bool,
+    /// The AI pane's gear / status line asked the shell to open the settings window.
+    pub request_ai_window: bool,
     /// AI sidebar (S8).
     pub ai: AiState,
     session: Option<Session>,
@@ -634,6 +620,7 @@ impl Workspace {
             mcp: McpState::new(cx, saved.mcp.clone().unwrap_or_default()),
             settings_dirty: false,
             request_mcp_window: false,
+            request_ai_window: false,
             ai: AiState {
                 messages: Vec::new(),
                 input: String::new(),
@@ -642,8 +629,6 @@ impl Workspace {
                 focus: cx.focus_handle(),
                 events: None,
                 questions: None,
-                draft: None,
-                focus_field: 0,
                 attach_selection: true,
             },
             session: None,
@@ -745,10 +730,6 @@ impl Workspace {
             draft.field_name = "next".to_owned();
             let _ = draft.push_field(workspace.lang);
             workspace.struct_draft = Some(draft);
-        }
-        // Screenshot hook: open the AI setup form.
-        if std::env::var("RECRAFT_GPUI_AI_SETTINGS").is_ok() {
-            workspace.open_ai_settings(cx);
         }
         // Screenshot hook: prefill the strings filter to show the bar in action.
         if let Ok(filter) = std::env::var("RECRAFT_GPUI_FILTER") {
@@ -1590,46 +1571,6 @@ impl Workspace {
     fn selection_for_ai(&self, cx: &Context<Self>) -> Option<String> {
         let view = self.disasm.read(cx).cursor_row_text();
         if view.is_empty() { None } else { Some(view) }
-    }
-    /// Open the AI setup form, prefilled from `ai-settings.json`.
-    pub fn open_ai_settings(&mut self, cx: &mut Context<Self>) {
-        let settings = recraft_ai::ProviderSettings::load();
-        self.ai.draft = Some(AiSettingsDraft::from_settings(&settings));
-        self.ai.focus_field = 0;
-        self.ai.status = AiStatus::SettingsPath(
-            recraft_ai::ProviderSettings::settings_path()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "（无路径）".to_owned()),
-        );
-        cx.notify();
-    }
-
-    /// Write the draft into `ai-settings.json` and close the form.
-    pub fn save_ai_settings(&mut self, cx: &mut Context<Self>) {
-        let Some(draft) = self.ai.draft.take() else {
-            return;
-        };
-        let mut settings = recraft_ai::ProviderSettings::load();
-        draft.apply_to(&mut settings);
-        match settings.save() {
-            Ok(()) => {
-                self.push_log("AI 设置已保存".to_owned(), "AI settings saved".to_owned());
-                self.ai.status = if settings.enabled {
-                    AiStatus::Ready
-                } else {
-                    AiStatus::SavedIncomplete
-                };
-            }
-            Err(error) => {
-                self.push_log(
-                    format!("AI 设置保存失败：{error}"),
-                    format!("Failed to save AI settings: {error}"),
-                );
-                self.ai.status = AiStatus::SaveFailed(error.to_string());
-            }
-        }
-        self.ai.focus_field = 0;
-        cx.notify();
     }
     /// Save the struct form into the session (`Command::DefineStruct`).
     pub fn save_struct_form(&mut self, cx: &mut Context<Self>) {
@@ -3552,44 +3493,6 @@ mod tests {
         assert_eq!(ai_prompt("为什么", Some(""), true, Lang::Zh), "为什么");
     }
     #[test]
-    fn draft_field_editing_appends_and_backspaces() {
-        let mut draft = AiSettingsDraft::default();
-        edit_draft_field(&mut draft, 0, Some("https://x"), false);
-        edit_draft_field(&mut draft, 0, Some("y"), false);
-        assert_eq!(draft.endpoint, "https://xy");
-        edit_draft_field(&mut draft, 0, None, true);
-        assert_eq!(draft.endpoint, "https://x");
-        edit_draft_field(&mut draft, 1, Some("gpt"), false);
-        assert_eq!(draft.model, "gpt");
-        // The last slot is the API key.
-        edit_draft_field(&mut draft, 3, Some("sk-1"), false);
-        assert_eq!(draft.api_key, "sk-1");
-    }
-    #[test]
-    fn ai_settings_draft_round_trips_through_the_file() {
-        let mut settings = recraft_ai::ProviderSettings {
-            endpoint: "https://example.invalid/v1".to_owned(),
-            model: "test-model".to_owned(),
-            ..recraft_ai::ProviderSettings::default()
-        };
-        let draft = AiSettingsDraft::from_settings(&settings);
-        assert_eq!(draft.endpoint, "https://example.invalid/v1");
-        assert_eq!(draft.model, "test-model");
-        // Editing the draft and applying it must survive a save/load round trip.
-        let mut edited = draft.clone();
-        edited.model = "edited-model".to_owned();
-        edited.apply_to(&mut settings);
-        assert_eq!(settings.model, "edited-model");
-        let dir = std::env::temp_dir().join(format!("recraft-ai-settings-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("ai-settings.json");
-        settings.save_to(&path).expect("save");
-        let loaded = recraft_ai::ProviderSettings::load_from(&path).expect("load");
-        assert_eq!(loaded.model, "edited-model");
-        assert_eq!(loaded.endpoint, "https://example.invalid/v1");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
     fn history_records_jumps_and_steps_both_ways() {
         let mut history = Vec::new();
         let mut ix = 0usize;
@@ -3810,9 +3713,12 @@ fn spawn_ai_worker(
                 return;
             }
         };
-        let settings = recraft_ai::ProviderSettings::load();
         let mut history = Vec::new();
         while let Ok(question) = questions.recv() {
+            // Read the settings for every question: the settings window can save a new
+            // provider, key, model or prompt between two questions of the same chat.
+            let settings = recraft_ai::ProviderSettings::load();
+            let system = recraft_ai::system_prompt(&settings, recraft_ai::PromptKind::Agent);
             let mut provider = recraft_ai::provider_from_settings(&settings);
             let mut on_event = |event: recraft_ai::AgentEvent| {
                 let mapped = match event {
@@ -3825,11 +3731,12 @@ fn spawn_ai_worker(
                 };
                 let _ = events.send(mapped);
             };
-            if let Err(error) = recraft_ai::run_agent_with_history(
+            if let Err(error) = recraft_ai::run_agent_with_history_system(
                 &mut session,
                 provider.as_mut(),
                 &mut history,
                 &question,
+                &system,
                 4,
                 &mut on_event,
             ) {
@@ -3837,61 +3744,6 @@ fn spawn_ai_worker(
             }
         }
     });
-}
-
-/// Editable copy of the provider settings shown in the AI pane's setup form.
-#[derive(Clone, Debug, Default)]
-pub struct AiSettingsDraft {
-    pub endpoint: String,
-    pub model: String,
-    pub api_key: String,
-    pub api_key_env: String,
-}
-
-impl AiSettingsDraft {
-    /// Load the current settings into an editable draft.
-    pub fn from_settings(settings: &recraft_ai::ProviderSettings) -> Self {
-        Self {
-            endpoint: settings.endpoint.clone(),
-            model: settings.model.clone(),
-            api_key: settings.api_key.clone().unwrap_or_default(),
-            api_key_env: settings.api_key_env.clone(),
-        }
-    }
-
-    /// Apply the draft onto `settings` (empty API key keeps the stored one).
-    pub fn apply_to(&self, settings: &mut recraft_ai::ProviderSettings) {
-        settings.endpoint = self.endpoint.trim().to_owned();
-        settings.model = self.model.trim().to_owned();
-        if !self.api_key_env.trim().is_empty() {
-            settings.api_key_env = self.api_key_env.trim().to_owned();
-        }
-        if !self.api_key.trim().is_empty() {
-            settings.api_key = Some(self.api_key.trim().to_owned());
-        }
-        settings.refresh_enabled();
-    }
-}
-
-#[allow(dead_code)] // UI wiring lands next round; the helper is tested below.
-/// Edit one field of the draft: `char` appends, `backspace` removes, `tab` moves on.
-pub fn edit_draft_field(
-    draft: &mut AiSettingsDraft,
-    field: usize,
-    typed: Option<&str>,
-    backspace: bool,
-) {
-    let slot = match field {
-        0 => &mut draft.endpoint,
-        1 => &mut draft.model,
-        2 => &mut draft.api_key_env,
-        _ => &mut draft.api_key,
-    };
-    if backspace {
-        slot.pop();
-    } else if let Some(text) = typed {
-        slot.push_str(text);
-    }
 }
 
 /// Editable struct being created in the Structs pane.

@@ -185,8 +185,9 @@ $ recraft-cli ai ask demo.rcraft "哪些函数在操作注册表？"
    反汇编里 **`Ctrl+J`** 打开的「引用出去」窗口同样每行写 `当前`（那些行就是光标这条指令发出的引用）。
 5. 左侧 **AI** 侧栏只有一个入口：**分析助手**。直接提问（例如“哪些函数在操作注册表？”），
    模型自己调只读工具取证后作答，工具调用轨迹可展开核对；选中伪代码/字节后还可以「附带
-   选中内容」追问。右上角 **⚙ Provider settings** 可配
-   endpoint/model/密钥（保存在 `%LOCALAPPDATA%\ReCraft\ai-settings.json`）。
+   选中内容」追问。工具栏「设置」、状态行或 **选项 → AI 设置…** 打开独立的 AI 设置窗口：
+   可选 DeepSeek / OpenCode Go / 自定义端点，配模型、密钥（显示/隐藏、复制、清除）和最大
+   token，也可编辑中英文系统提示词（保存在 `%LOCALAPPDATA%\ReCraft\ai-settings.json`）。
    助手只读：它给出的改名建议是正文里的文字，要改库仍按 `N`（或走 MCP 写工具）。
 6. **Strings/Imports** 页签与 **`X`** 交叉引用对话框展示引用与 API 分类；**Exports** 页签在导出表之后
    列出模块自身的入口点——EXE 读作 `start`、DLL 读作 `DllEntryPoint`（和 IDA 的 entry points

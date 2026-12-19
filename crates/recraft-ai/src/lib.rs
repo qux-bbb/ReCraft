@@ -30,9 +30,9 @@ pub use agent::{
 pub use provider::{
     ChatMessage, ChatRole, DEEPSEEK_ENDPOINT, DEEPSEEK_MODELS, OPENCODE_GO_ENDPOINT,
     OPENCODE_GO_MODELS, OllamaProvider, OpenAiCompatibleProvider, PROMPT_TEMPLATE_VERSION,
-    PromptKind, PromptLanguage, PromptRequest, Provider, ProviderKind, ProviderPreset,
-    ProviderSettings, TokenBudget, ToolCall, ToolReply, ToolSpec, UnavailableProvider,
-    parse_tool_reply, prompt_key, provider_from_settings, system_prompt,
+    PromptKind, PromptLanguage, PromptRequest, Provider, ProviderKind, ProviderMode,
+    ProviderPreset, ProviderSettings, TokenBudget, ToolCall, ToolReply, ToolSpec,
+    UnavailableProvider, parse_tool_reply, prompt_key, provider_from_settings, system_prompt,
 };
 pub use transport::{
     HttpRequest, HttpResponse, MockTransport, TcpHttpTransport, Transport, TransportKind,

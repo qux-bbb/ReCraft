@@ -108,6 +108,49 @@ impl ProviderPreset {
     }
 }
 
+/// The provider choices the desktop settings window offers. `Custom` keeps an
+/// arbitrary OpenAI-compatible endpoint; the presets pin the endpoint and offer
+/// their known models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderMode {
+    DeepSeek,
+    OpenCodeGo,
+    Custom,
+}
+
+impl ProviderMode {
+    /// Every choice, in the settings window's order.
+    pub const ALL: [ProviderMode; 3] = [Self::DeepSeek, Self::OpenCodeGo, Self::Custom];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ProviderMode::DeepSeek => "DeepSeek",
+            ProviderMode::OpenCodeGo => "OpenCode Go",
+            ProviderMode::Custom => "Custom OpenAI-compatible",
+        }
+    }
+
+    pub fn preset(self) -> Option<ProviderPreset> {
+        match self {
+            ProviderMode::DeepSeek => Some(ProviderPreset::DeepSeek),
+            ProviderMode::OpenCodeGo => Some(ProviderPreset::OpenCodeGo),
+            ProviderMode::Custom => None,
+        }
+    }
+
+    /// Which mode a loaded settings file is in, recognised by its endpoint (the
+    /// settings file does not store the mode separately).
+    pub fn from_settings(settings: &ProviderSettings) -> Self {
+        if settings.endpoint.contains("api.deepseek.com") {
+            Self::DeepSeek
+        } else if settings.endpoint.contains("opencode.ai") {
+            Self::OpenCodeGo
+        } else {
+            Self::Custom
+        }
+    }
+}
+
 /// Provider configuration. A provider must be configured before AI features can run.
 #[derive(Clone)]
 pub struct ProviderSettings {
@@ -355,6 +398,73 @@ impl ProviderSettings {
     /// Recompute `enabled` from the current environment after the user edits settings.
     pub fn refresh_enabled(&mut self) {
         self.enabled = !self.endpoint.is_empty() && self.api_key_present();
+    }
+
+    /// Switch provider mode without ever carrying the previous provider's key to the new
+    /// endpoint. The key currently in `api_key` is remembered under the provider that is
+    /// being left; the new provider gets the key remembered for its own identity, if any.
+    /// Switching to `Custom` resets a preset's endpoint/model to the OpenAI defaults.
+    pub fn switch_mode(&mut self, mode: ProviderMode) {
+        if ProviderMode::from_settings(self) == mode {
+            return;
+        }
+        // An unconfigured provider (no endpoint yet) has not sent anything anywhere, so the
+        // key typed before the first mode pick belongs to the provider the user picks now.
+        // For every real provider the key stays with that provider's identity.
+        let initial_key = (self.provider_key_id() == "unconfigured")
+            .then(|| self.api_key.clone())
+            .flatten();
+        self.remember_current_key();
+        match mode.preset() {
+            Some(preset) => preset.apply(self),
+            None => {
+                self.kind = ProviderKind::OpenAiCompatible;
+                self.endpoint = "https://api.openai.com".to_owned();
+                self.model = ProviderSettings::default().model;
+            }
+        }
+        self.api_key_env = ProviderSettings::default().api_key_env;
+        self.restore_remembered_key();
+        if self.api_key.is_none() && mode.preset().is_some() {
+            self.api_key = initial_key;
+            self.remember_current_key();
+        }
+        // Nothing was ever sent under the empty-endpoint placeholder: do not leave a
+        // stale "unconfigured" key behind in the settings file.
+        self.saved_api_keys.remove("unconfigured");
+        self.refresh_enabled();
+    }
+
+    /// Change a custom endpoint as one unit: the key entered so far stays remembered under
+    /// the old endpoint's identity, and the new identity gets only its own remembered key.
+    /// Typing an endpoint one character at a time should update the text first and call
+    /// this once when the edit is committed.
+    pub fn set_endpoint(&mut self, endpoint: &str) {
+        let endpoint = endpoint.trim();
+        if endpoint == self.endpoint {
+            return;
+        }
+        self.remember_current_key();
+        self.endpoint = endpoint.to_owned();
+        self.restore_remembered_key();
+        self.refresh_enabled();
+    }
+
+    /// Forget the session key and the remembered copy for the current provider. A key
+    /// that comes from the configured environment variable is unaffected.
+    pub fn clear_api_key(&mut self) {
+        self.api_key = None;
+        self.saved_api_keys.remove(&self.provider_key_id());
+        self.refresh_enabled();
+    }
+
+    /// The key this provider identity already remembers, if any.
+    pub fn remembered_key(&self) -> Option<String> {
+        self.saved_api_keys.get(&self.provider_key_id()).cloned()
+    }
+
+    fn restore_remembered_key(&mut self) {
+        self.api_key = self.remembered_key();
     }
 
     /// Store (`Some`) or clear (`None`) the user's text for the current prompt language.
@@ -1906,6 +2016,123 @@ mod tests {
             loaded.saved_api_keys.get("opencode-go").map(String::as_str),
             Some("opencode-secret")
         );
+    }
+
+    #[test]
+    fn switching_modes_keeps_each_key_with_its_own_provider() {
+        let mut settings = ProviderSettings::default();
+        assert_eq!(ProviderMode::from_settings(&settings), ProviderMode::Custom);
+        // The first pick: there is no endpoint yet, so the typed key is not tied to a
+        // provider that could have received it. It follows the user's choice.
+        settings.api_key = Some("deepseek-secret".to_owned());
+        settings.switch_mode(ProviderMode::DeepSeek);
+        assert_eq!(settings.endpoint, DEEPSEEK_ENDPOINT);
+        assert_eq!(settings.model, "deepseek-flash");
+        assert_eq!(settings.api_key.as_deref(), Some("deepseek-secret"));
+        assert_eq!(
+            settings.remembered_key().as_deref(),
+            Some("deepseek-secret")
+        );
+
+        // Moving to another provider must not carry DeepSeek's key to its endpoint.
+        settings.switch_mode(ProviderMode::OpenCodeGo);
+        assert_eq!(settings.endpoint, OPENCODE_GO_ENDPOINT);
+        assert_eq!(settings.api_key, None);
+        assert_eq!(settings.remembered_key(), None);
+        assert_eq!(
+            settings.saved_api_keys.get("deepseek").map(String::as_str),
+            Some("deepseek-secret")
+        );
+
+        // A key entered for OpenCode Go stays there, and switching back restores the
+        // remembered key of the provider being returned to.
+        settings.api_key = Some("opencode-secret".to_owned());
+        settings.switch_mode(ProviderMode::DeepSeek);
+        assert_eq!(settings.api_key.as_deref(), Some("deepseek-secret"));
+        assert_eq!(
+            settings
+                .saved_api_keys
+                .get("opencode-go")
+                .map(String::as_str),
+            Some("opencode-secret")
+        );
+        settings.switch_mode(ProviderMode::OpenCodeGo);
+        assert_eq!(settings.api_key.as_deref(), Some("opencode-secret"));
+    }
+
+    #[test]
+    fn switching_to_custom_resets_the_preset_endpoint_and_model() {
+        let mut settings = ProviderSettings {
+            api_key: Some("ds-key".to_owned()),
+            ..ProviderSettings::default()
+        };
+        settings.switch_mode(ProviderMode::DeepSeek);
+        settings.switch_mode(ProviderMode::Custom);
+        assert_eq!(settings.endpoint, "https://api.openai.com");
+        assert_eq!(settings.model, "gpt-4o-mini");
+        assert_eq!(settings.kind, ProviderKind::OpenAiCompatible);
+        assert_eq!(
+            settings.api_key, None,
+            "DeepSeek's key is not sent to OpenAI"
+        );
+
+        // Switching back restores the preset's own remembered key.
+        settings.switch_mode(ProviderMode::DeepSeek);
+        assert_eq!(settings.api_key.as_deref(), Some("ds-key"));
+    }
+
+    #[test]
+    fn editing_a_custom_endpoint_switches_key_identity_as_one_unit() {
+        let mut settings = ProviderSettings {
+            endpoint: "https://a.example".to_owned(),
+            model: "a-model".to_owned(),
+            api_key: Some("a-secret".to_owned()),
+            ..ProviderSettings::default()
+        };
+        settings.remember_current_key();
+        settings
+            .saved_api_keys
+            .insert("custom:https://b.example".to_owned(), "b-secret".to_owned());
+
+        settings.set_endpoint("https://b.example");
+        assert_eq!(
+            settings.api_key.as_deref(),
+            Some("b-secret"),
+            "the key remembered for the new endpoint is restored"
+        );
+        assert_eq!(
+            settings
+                .saved_api_keys
+                .get("custom:https://a.example")
+                .map(String::as_str),
+            Some("a-secret"),
+            "the old endpoint keeps the key it was given"
+        );
+
+        settings.set_endpoint("https://c.example");
+        assert_eq!(settings.api_key, None);
+        assert_eq!(settings.remembered_key(), None);
+        assert!(
+            settings
+                .saved_api_keys
+                .keys()
+                .all(|id| !id.contains("c.example")),
+            "the old key must never be remembered under the new endpoint"
+        );
+    }
+
+    #[test]
+    fn clearing_the_api_key_forgets_the_remembered_copy() {
+        let mut settings = ProviderSettings {
+            api_key: Some("secret".to_owned()),
+            ..ProviderSettings::default()
+        };
+        settings.switch_mode(ProviderMode::DeepSeek);
+        assert!(settings.remembered_key().is_some());
+        settings.clear_api_key();
+        assert_eq!(settings.api_key, None);
+        assert_eq!(settings.remembered_key(), None);
+        assert_eq!(settings.saved_api_keys.get("deepseek"), None);
     }
 
     #[test]

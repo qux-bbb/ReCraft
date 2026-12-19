@@ -351,8 +351,11 @@ cargo run -p recraft-cli -- ai ask notepad.rcraft "谁解析命令行？" --json
 cargo run -p recraft-cli -- ai provider        # 解析后的 provider 配置（不含密钥）
 ```
 
-先在侧栏 ⚙（或环境变量）配置 provider：endpoint / model / API-key，存到
-`%LOCALAPPDATA%\ReCraft\ai-settings.json`。助手只读，不改库；改名/注释仍走手工或 MCP 写工具。
+在 AI 面板工具栏点「设置」，或菜单「选项 → AI 设置…」，在独立窗口里配置 provider：内置
+DeepSeek / OpenCode Go 或自定义 OpenAI 兼容端点、模型、API 密钥（可显示/隐藏、复制、清除；
+按当前用户加密保存并按 provider 分别记住）和最大 token，也可以编辑系统提示词。保存后写入
+`%LOCALAPPDATA%\ReCraft\ai-settings.json`；CLI 也读取这份设置（文件优先，无文件时回退
+`RECRAFT_AI_*` 环境变量）。助手只读，不改库；改名/注释仍走手工或 MCP 写工具。
 
 ## 贡献
 

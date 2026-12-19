@@ -133,7 +133,6 @@ enum PaneEdit {
     Filter,
     StringEdit,
     AiInput,
-    AiField(usize),
     Struct(usize),
 }
 
@@ -205,10 +204,7 @@ impl PaneView {
     fn ime_target(&self, window: &Window, cx: &App) -> Option<PaneEdit> {
         let workspace = self.workspace.read(cx);
         match self.kind {
-            Pane::Ai if workspace.ai.focus.is_focused(window) => Some(match workspace.ai.draft {
-                Some(_) => PaneEdit::AiField(workspace.ai.focus_field),
-                None => PaneEdit::AiInput,
-            }),
+            Pane::Ai if workspace.ai.focus.is_focused(window) => Some(PaneEdit::AiInput),
             Pane::Structs if workspace.struct_draft.is_some() && self.focus.is_focused(window) => {
                 Some(PaneEdit::Struct(
                     workspace
@@ -241,17 +237,6 @@ impl PaneView {
                 .map(|draft| draft.text.clone())
                 .unwrap_or_default(),
             PaneEdit::AiInput => workspace.ai.input.clone(),
-            PaneEdit::AiField(field) => workspace
-                .ai
-                .draft
-                .as_ref()
-                .map(|draft| match field {
-                    0 => draft.endpoint.clone(),
-                    1 => draft.model.clone(),
-                    2 => draft.api_key_env.clone(),
-                    _ => draft.api_key.clone(),
-                })
-                .unwrap_or_default(),
             PaneEdit::Struct(field) => workspace
                 .struct_draft
                 .as_ref()
@@ -279,16 +264,6 @@ impl PaneView {
                     }
                 }
                 PaneEdit::AiInput => workspace.ai.input = text,
-                PaneEdit::AiField(field) => {
-                    if let Some(draft) = workspace.ai.draft.as_mut() {
-                        *match field {
-                            0 => &mut draft.endpoint,
-                            1 => &mut draft.model,
-                            2 => &mut draft.api_key_env,
-                            _ => &mut draft.api_key,
-                        } = text;
-                    }
-                }
                 PaneEdit::Struct(field) => {
                     if let Some(draft) = workspace.struct_draft.as_mut() {
                         *match field {
@@ -1386,20 +1361,13 @@ impl Render for PaneView {
                         .into_any_element()
                 }
             }
-            Pane::Ai => {
-                let edit = if workspace.ai.draft.is_some() {
-                    PaneEdit::AiField(workspace.ai.focus_field)
-                } else {
-                    PaneEdit::AiInput
-                };
-                ai_pane(
-                    &workspace.ai,
-                    lang,
-                    self.workspace.clone(),
-                    self.ime_preview(edit),
-                    view.clone(),
-                )
-            }
+            Pane::Ai => ai_pane(
+                &workspace.ai,
+                lang,
+                self.workspace.clone(),
+                self.ime_preview(PaneEdit::AiInput),
+                view.clone(),
+            ),
             Pane::GraphOverview => crate::graph::pane(
                 &workspace.graph,
                 &workspace.graph_view,
@@ -2720,20 +2688,10 @@ fn ai_pane(
     view: Entity<PaneView>,
 ) -> AnyElement {
     use crate::workspace::AiRole;
-    if let Some(draft) = state.draft.clone() {
-        return ai_settings_pane(
-            &draft,
-            state.focus_field,
-            state.focus.clone(),
-            lang,
-            workspace,
-            marked,
-            view,
-        );
-    }
     let analyze = workspace.clone();
     let fresh = workspace.clone();
     let attach = workspace.clone();
+    let open_settings = workspace.clone();
     let attach_on = state.attach_selection;
     let toolbar = div()
         .flex()
@@ -2790,6 +2748,26 @@ fn ai_pane(
                         cx.notify();
                     });
                 }),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("ai-settings-open")
+                .test_support()
+                .px_2()
+                .h(px(20.0))
+                .flex()
+                .items_center()
+                .rounded_sm()
+                .bg(rgb(crate::theme::surface_2()))
+                .cursor_pointer()
+                .child(crate::i18n::pick(lang, "设置", "Settings"))
+                .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                    open_settings.update(cx, |workspace, cx| {
+                        workspace.request_ai_window = true;
+                        cx.notify();
+                    });
+                }),
         );
     let mut list = div()
         .flex_1()
@@ -2838,6 +2816,7 @@ fn ai_pane(
     let ime_focus = state.focus.clone();
     let input_ws = workspace.clone();
     let key_ws = workspace.clone();
+    let status_ws = workspace.clone();
     let busy = state.busy;
     div()
         .size_full()
@@ -2850,8 +2829,18 @@ fn ai_pane(
         .text_size(px(11.5))
         .child(
             div()
+                .id("ai-status")
+                .test_support()
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(crate::theme::surface_2())))
                 .text_color(rgb(crate::theme::muted()))
-                .child(state.status.text(lang)),
+                .child(state.status.text(lang))
+                .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                    status_ws.update(cx, |workspace, cx| {
+                        workspace.request_ai_window = true;
+                        cx.notify();
+                    });
+                }),
         )
         .child(toolbar)
         .child(list)
@@ -2934,197 +2923,6 @@ fn ai_pane(
 /// Read the shared language cell (0 = zh, 1 = en).
 fn lang_of(cell: &std::sync::Arc<std::sync::atomic::AtomicU8>) -> crate::i18n::Lang {
     crate::i18n::Lang::from_u8(cell.load(std::sync::atomic::Ordering::Relaxed))
-}
-
-/// The AI setup form: endpoint / model / key env / key, plus save and cancel.
-fn ai_settings_pane(
-    draft: &crate::workspace::AiSettingsDraft,
-    focus_index: usize,
-    focus: gpui_kit::FocusHandle,
-    lang: crate::i18n::Lang,
-    workspace: Entity<Workspace>,
-    marked: Option<&str>,
-    view: Entity<PaneView>,
-) -> AnyElement {
-    let rows = [
-        (
-            crate::i18n::pick(lang, "端点", "Endpoint"),
-            draft.endpoint.clone(),
-        ),
-        (
-            crate::i18n::pick(lang, "模型", "Model"),
-            draft.model.clone(),
-        ),
-        (
-            crate::i18n::pick(lang, "密钥变量", "Key variable"),
-            draft.api_key_env.clone(),
-        ),
-        (
-            crate::i18n::pick(lang, "密钥", "API key"),
-            if draft.api_key.is_empty() {
-                crate::i18n::pick_owned(lang, "（未设置）".to_owned(), "(not set)".to_owned())
-            } else {
-                "********".to_owned()
-            },
-        ),
-    ];
-    let keys = workspace.clone();
-    let mut body = div()
-        .size_full()
-        .min_w_0()
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .text_size(px(11.5))
-        .bg(rgb(crate::theme::surface_1()))
-        .track_focus(&focus)
-        .on_mouse_down(gpui_kit::MouseButton::Left, {
-            let focus = focus.clone();
-            move |_event, window, cx| window.focus(&focus, cx)
-        })
-        .on_key_down(
-            move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut gpui_kit::App| match event
-                .keystroke
-                .key
-                .as_str()
-            {
-                "escape" => {
-                    keys.update(cx, |workspace, cx| {
-                        workspace.ai.draft = None;
-                        cx.notify();
-                    });
-                }
-                "enter" => {
-                    keys.update(cx, |workspace, cx| workspace.save_ai_settings(cx));
-                }
-                "tab" => {
-                    keys.update(cx, |workspace, cx| {
-                        workspace.ai.focus_field = (workspace.ai.focus_field + 1) % 4;
-                        cx.notify();
-                    });
-                }
-                "backspace" => {
-                    keys.update(cx, |workspace, cx| {
-                        let field = workspace.ai.focus_field;
-                        if let Some(draft) = workspace.ai.draft.as_mut() {
-                            crate::workspace::edit_draft_field(draft, field, None, true);
-                        }
-                        cx.notify();
-                    });
-                }
-                // Printable text arrives through the IME/input handler.
-                _ => {}
-            },
-        );
-    body = body.child(
-        div()
-            .text_color(rgb(crate::theme::muted()))
-            .child(crate::i18n::pick(
-                lang,
-                "AI 设置（写入 ai-settings.json）",
-                "AI settings (written to ai-settings.json)",
-            )),
-    );
-    for (index, (label, value)) in rows.iter().enumerate() {
-        let active = index == focus_index;
-        let value = if active {
-            format!("{value}{}", marked.unwrap_or(""))
-        } else {
-            value.clone()
-        };
-        body = body.child(
-            div()
-                .id(("ai-field", index))
-                .test_support()
-                .h(px(22.0))
-                .px_2()
-                .flex()
-                .items_center()
-                .gap_2()
-                .bg(rgb(if active {
-                    crate::theme::surface_2()
-                } else {
-                    crate::theme::surface_1()
-                }))
-                .text_color(rgb(if active {
-                    crate::theme::accent()
-                } else {
-                    crate::theme::text()
-                }))
-                .cursor_pointer()
-                .child(div().w(px(64.0)).child(*label))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_nowrap()
-                        .when(active, |cell| {
-                            cell.relative()
-                                .child(crate::ime::input_overlay(vec![focus.clone()], view.clone()))
-                        })
-                        .child(value),
-                ),
-        );
-    }
-    let save = workspace.clone();
-    let cancel = workspace.clone();
-    let focus_ws = workspace.clone();
-    body = body
-        .child(
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    div()
-                        .id("ai-settings-save")
-                        .test_support()
-                        .px_3()
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .rounded_sm()
-                        .bg(rgb(crate::theme::accent()))
-                        .text_color(rgb(crate::theme::surface_1()))
-                        .cursor_pointer()
-                        .child(crate::i18n::pick(lang, "保存", "Save"))
-                        .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
-                            save.update(cx, |workspace, cx| workspace.save_ai_settings(cx));
-                        }),
-                )
-                .child(
-                    div()
-                        .id("ai-settings-cancel")
-                        .test_support()
-                        .px_3()
-                        .h(px(24.0))
-                        .flex()
-                        .items_center()
-                        .rounded_sm()
-                        .bg(rgb(crate::theme::surface_2()))
-                        .text_color(rgb(crate::theme::muted()))
-                        .cursor_pointer()
-                        .child(crate::i18n::pick(lang, "取消", "Cancel"))
-                        .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
-                            cancel.update(cx, |workspace, cx| {
-                                workspace.ai.draft = None;
-                                cx.notify();
-                            });
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(rgb(crate::theme::muted()))
-                .child(crate::i18n::pick(
-                    lang,
-                    "Tab 切换字段 · 直接键入修改 · Esc 取消",
-                    "Tab moves between fields · type to edit · Esc cancels",
-                )),
-        );
-    let _ = focus_ws;
-    body.into_any_element()
 }
 
 /// The struct-creation form (name, size, then fields one at a time).
@@ -3888,7 +3686,7 @@ mod tests {
         })
         .unwrap();
 
-        // AI prompt and its setup form.
+        // AI prompt.
         let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
         let ai_focus = cx.update(|cx| workspace.read(cx).ai.focus.clone());
         cx.update_window(handle.into(), |_, window, cx| {
@@ -3899,26 +3697,6 @@ mod tests {
             assert_eq!(workspace.read(cx).ai.input, "请解释");
         })
         .unwrap();
-        cx.update(|cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.ai.draft = Some(crate::workspace::AiSettingsDraft::default());
-                workspace.ai.focus_field = 1;
-                cx.notify();
-            });
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.input("模型", cx);
-            let model = workspace
-                .read(cx)
-                .ai
-                .draft
-                .as_ref()
-                .map(|draft| draft.model.clone());
-            assert_eq!(model.as_deref(), Some("模型"));
-        })
-        .unwrap();
-
         // Struct creation form (its focus is the PaneView's own handle).
         cx.update(|cx| {
             workspace.update(cx, |workspace, cx| {
@@ -3939,6 +3717,35 @@ mod tests {
                 .as_ref()
                 .map(|draft| draft.name.clone());
             assert_eq!(name.as_deref(), Some("测试"));
+        })
+        .unwrap();
+    }
+
+    /// The AI pane keeps showing the conversation; its gear and status line only ask
+    /// the shell to open the settings window.
+    #[gpui_kit::test]
+    fn the_ai_pane_gear_and_status_line_ask_for_the_settings_window(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("ai-settings-open").is_some());
+            assert!(window.try_find("ai-input").is_some());
+            window.click("ai-settings-open", cx);
+            assert!(workspace.read(cx).request_ai_window);
+            workspace.update(cx, |workspace, cx| {
+                workspace.request_ai_window = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("ai-status", cx);
+            assert!(
+                workspace.read(cx).request_ai_window,
+                "the status line is a second way into the settings"
+            );
+            // The pane still renders the chat input, not a settings form inside the dock.
+            assert!(window.try_find("ai-input").is_some());
         })
         .unwrap();
     }

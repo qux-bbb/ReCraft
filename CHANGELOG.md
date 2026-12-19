@@ -13,6 +13,22 @@
 
 ### 新增
 
+- **AI 助手恢复可点击的设置入口与完整的独立设置窗口。** AI 面板工具栏新增「设置」，状态行
+  可点击，「选项」菜单新增「AI 设置…」；三处都打开独立的「AI 设置」窗口（已打开时提升原窗口，
+  关闭丢弃未保存的草稿），不再像之前那样把聊天面板整块换成没有入口的四字段表单。窗口内可选
+  DeepSeek / OpenCode Go / 自定义 OpenAI 兼容模式：预设端点只读、模型用下拉；自定义可编辑
+  端点、模型与密钥变量名。API 密钥默认掩码，可显示/隐藏、复制或「清除密钥」；切换模式或改
+  自定义端点时旧密钥留在旧端点，新端点只恢复自己记住的 key，不会把旧 key 发到新地址。最大
+  token 可改（1024–65536）。「系统提示词」区默认折叠，支持中/英提示词切换、按窗口宽度软换行
+  的多行编辑、保存与恢复内置；提示词改动在新对话中生效。所有设置文本框都有光标、选区、剪贴板、
+  撤销和中文输入法候选窗；保存后下一次提问即读取新设置。切换与密钥记忆逻辑下沉到 `recraft-ai`
+  （`ProviderMode::from_settings`、`ProviderSettings::switch_mode` / `set_endpoint` /
+  `clear_api_key`），并补了切换不串 key、清除只影响当前 provider 的单测；`recraft ai ask` /
+  `ai provider` 改为读取 `ai-settings.json`（文件优先，无文件时回退环境变量）。新增 UI 测试
+  `ai_settings::tests::*`、`text_input::tests::*`、`options_menu_offers_ai_settings_and_the_window_opens_once`、
+  `the_ai_pane_gear_and_status_line_ask_for_the_settings_window`；README、README.en、
+  `docs/AI.md`、`docs/DEMO.md` 与 ADR-017/018 已同步。
+
 - **反汇编窗口的行尾注释现在与指令同行显示，续行仍接着排在下面。** 对照 IDA 8.3 的列表：普通
   `; 注释` 的首行跟在指令的代码（含字面量）之后，落在固定注释列；代码过长越过该列时注释整体右移
   并留出间隔，不再单独占下一行。多行注释与 96 字折行产生的续行从下一行开始，并与首行的 `;` 对齐。

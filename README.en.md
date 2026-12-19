@@ -378,9 +378,13 @@ cargo run -p recraft-cli -- ai ask notepad.rcraft "who parses the command line?"
 cargo run -p recraft-cli -- ai provider        # resolved provider settings, never secrets
 ```
 
-Configure a provider once in the sidebar's ⚙ (endpoint / model / API-key, persisted to
-`%LOCALAPPDATA%\ReCraft\ai-settings.json`). The agent is read-only; renames/comments still go
-through manual edits or the MCP write tools.
+Open the AI pane's Settings button, or Options → AI settings…, for a separate window: choose the
+built-in DeepSeek / OpenCode Go provider or a custom OpenAI-compatible endpoint, edit the model,
+API key (show/hide, copy, clear; sealed for the current user and remembered per provider) and max
+tokens, and edit the system prompt. Save writes `%LOCALAPPDATA%\ReCraft\ai-settings.json`; the CLI
+reads the same settings (file first, falling back to `RECRAFT_AI_*` environment variables when no
+file exists). The agent is read-only; renames/comments still go through manual edits or the MCP
+write tools.
 
 ## Contributing
 

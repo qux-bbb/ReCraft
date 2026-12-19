@@ -11,6 +11,7 @@ use gpui_kit::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, rgb, size,
 };
 
+use crate::ai_settings::AiSettingsPanel;
 use crate::mcp_panel::McpPanel;
 use crate::metrics::px;
 use crate::panes::{Pane, PaneView};
@@ -80,6 +81,8 @@ pub struct Shell {
     /// The panel view inside that window. Weak, because closing the window drops the view;
     /// a failed upgrade is how the shell notices it can open a fresh window.
     mcp_panel: Option<WeakEntity<McpPanel>>,
+    /// The AI settings window (AI pane 设置 / 选项 → AI 设置…); `None` while closed.
+    ai_window: Option<AnyWindowHandle>,
     /// Keeps the layout subscription alive for the shell's lifetime.
     _dock_subscription: gpui_kit::Subscription,
     /// Follows the workspace currently shown; replaced when `load_project` swaps it.
@@ -319,6 +322,9 @@ impl Shell {
                 if let Ok(Some(handle)) = shell.read_with(&*cx, |shell, _| shell.mcp_window) {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 }
+                if let Ok(Some(handle)) = shell.read_with(&*cx, |shell, _| shell.ai_window) {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
                 true
             });
         }
@@ -347,6 +353,7 @@ impl Shell {
             persisted: (0.0, 0.0),
             mcp_window: None,
             mcp_panel: None,
+            ai_window: None,
             _dock_subscription: dock_subscription,
             _workspace_subscription: workspace_subscription,
         }
@@ -456,6 +463,7 @@ impl Shell {
                 self.focus_pane_search(kind, window, cx);
             }
             MenuAction::McpWindow => self.open_mcp_window(window, cx),
+            MenuAction::AiSettings => self.open_ai_window(window, cx),
             MenuAction::McpStart => self
                 .workspace
                 .update(cx, |workspace, cx| workspace.mcp_start(cx)),
@@ -955,6 +963,54 @@ impl Shell {
         }
     }
 
+    /// Open the AI settings window, or raise the one that is already open. Closing the
+    /// window discards its draft; the AI pane stays on screen the whole time.
+    fn open_ai_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.ai_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let lang = workspace.read(cx).lang;
+        let settings_size = size(px(720.0), px(680.0));
+        let centre = window.bounds().center();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: gpui_kit::point(
+                    centre.x - settings_size.width / 2.0,
+                    centre.y - settings_size.height / 2.0,
+                ),
+                size: settings_size,
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some(AiSettingsPanel::title(lang).into()),
+                ..Default::default()
+            }),
+            is_resizable: true,
+            window_min_size: Some(size(px(560.0), px(480.0))),
+            ..Default::default()
+        };
+        match gpui_kit::open_window(options, cx, move |_window, cx| {
+            cx.new(|cx| AiSettingsPanel::new(workspace.clone(), cx))
+        }) {
+            Ok((handle, _panel)) => {
+                self.ai_window = Some(handle);
+            }
+            Err(error) => {
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.push_log(
+                        format!("AI 设置窗口打开失败：{error}"),
+                        format!("Failed to open the AI settings window: {error}"),
+                    );
+                    cx.notify();
+                });
+            }
+        }
+    }
+
     /// Write window size, graph zoom, language, last project and the dock tree.
     ///
     /// Skipped for the first frames: the dock measures its slots during the first
@@ -1041,6 +1097,16 @@ impl Render for Shell {
                     .ok();
             });
         }
+        // Screenshot hook: open the AI settings window on the first frame
+        // (`RECRAFT_GPUI_AI_SETTINGS=1`; pair it with `RECRAFT_GPUI_AI_SETTINGS_SHOT`).
+        if self.frames == 1 && std::env::var("RECRAFT_GPUI_AI_SETTINGS").is_ok() {
+            let shell = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.open_ai_window(window, cx))
+                    .ok();
+            });
+        }
         // The old "MCP" dock tab (kept as a launcher for saved layouts) asks for the same
         // window. Deferred: opening a window from inside a frame would re-enter the renderer.
         if self.workspace.read(cx).request_mcp_window {
@@ -1050,6 +1116,18 @@ impl Render for Shell {
             window.defer(cx, move |window, cx| {
                 shell
                     .update(cx, |shell, cx| shell.open_mcp_window(window, cx))
+                    .ok();
+            });
+        }
+        // The AI pane's gear and status line ask for the settings window. Deferred for
+        // the same reason as the MCP launcher: never open a window inside a frame.
+        if self.workspace.read(cx).request_ai_window {
+            self.workspace
+                .update(cx, |workspace, _| workspace.request_ai_window = false);
+            let shell = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                shell
+                    .update(cx, |shell, cx| shell.open_ai_window(window, cx))
                     .ok();
             });
         }
@@ -1227,6 +1305,27 @@ impl Render for Shell {
                         }
                         Ok(Err(error)) => println!("mcp shot failed: {error:#}"),
                         Err(error) => println!("mcp shot failed: {error:#}"),
+                    }
+                }
+                std::process::exit(0);
+            }
+            window.request_animation_frame();
+        }
+        // Same hook for the AI settings window (`RECRAFT_GPUI_AI_SETTINGS_SHOT=<png>`).
+        if let Ok(path) = std::env::var("RECRAFT_GPUI_AI_SETTINGS_SHOT") {
+            if self.frames >= 6 {
+                if let Some(handle) = self.ai_window {
+                    match handle.update(cx, |_, window, _| window.render_to_image()) {
+                        Ok(Ok(img)) => {
+                            println!(
+                                "ai settings shot: {}x{} -> {path}",
+                                img.width(),
+                                img.height()
+                            );
+                            let _ = img.save(&path);
+                        }
+                        Ok(Err(error)) => println!("ai settings shot failed: {error:#}"),
+                        Err(error) => println!("ai settings shot failed: {error:#}"),
                     }
                 }
                 std::process::exit(0);
@@ -2891,7 +2990,7 @@ mod tests {
             // The AI status is a value, so it renders in the new language too.
             assert_eq!(
                 workspace.ai.status.text(en),
-                "AI: set RECRAFT_AI_* or ai-settings.json to enable"
+                "AI: click here to open settings and configure a model and key"
             );
             // The log is stored per language: old lines follow the switch as well.
             assert_eq!(workspace.log_rows(en).len(), workspace.log_rows(zh).len());
@@ -3023,6 +3122,37 @@ mod tests {
         // The menu entry raises the window that is already open instead of stacking another.
         cx.update_window(handle, |_, window, cx| {
             shell.update(cx, |shell, cx| shell.open_mcp_window(window, cx));
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| cx.windows().len()), opened);
+    }
+
+    #[gpui_kit::test]
+    fn options_menu_offers_ai_settings_and_the_window_opens_once(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let handle: gpui_kit::AnyWindowHandle = handle.into();
+        let items = menu_items(5, crate::i18n::Lang::Zh);
+        assert!(
+            items
+                .iter()
+                .any(|(_, action)| *action == MenuAction::AiSettings),
+            "Options has an AI settings entry: {items:?}"
+        );
+        let before = cx.update(|cx| cx.windows().len());
+        cx.update_window(handle, |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.run_menu_action(MenuAction::AiSettings, window, cx)
+            });
+        })
+        .unwrap();
+        let opened = cx.update(|cx| cx.windows().len());
+        assert_eq!(opened, before + 1, "AI settings open in their own window");
+        assert!(cx.update(|cx| shell.read(cx).ai_window.is_some()));
+        // The gear / menu entry raises the window that is already open instead of
+        // stacking another one.
+        cx.update_window(handle, |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.open_ai_window(window, cx));
         })
         .unwrap();
         assert_eq!(cx.update(|cx| cx.windows().len()), opened);
@@ -3724,6 +3854,8 @@ pub enum MenuAction {
     Forward,
     Filter(Pane),
     McpWindow,
+    /// Options → AI 设置…: the provider / prompt settings window.
+    AiSettings,
     McpStart,
     McpStop,
     /// 选项 → 重新分析 / 取消分析 (the menu shows one of the two).
@@ -3875,6 +4007,10 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
             (
                 pick(lang, "浅色 / 深色", "Light / dark").to_owned(),
                 MenuAction::Theme,
+            ),
+            (
+                pick(lang, "AI 设置…", "AI settings…").to_owned(),
+                MenuAction::AiSettings,
             ),
             (
                 pick(lang, "语言", "Language").to_owned(),

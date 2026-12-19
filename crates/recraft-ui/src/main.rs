@@ -8,6 +8,7 @@
 
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod ai_settings;
 mod disasm;
 mod graph;
 mod i18n;
@@ -21,6 +22,7 @@ mod port_input;
 mod pseudo;
 mod shell;
 mod syntax;
+mod text_input;
 mod theme;
 mod workspace;
 

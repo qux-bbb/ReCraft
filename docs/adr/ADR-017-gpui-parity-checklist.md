@@ -64,7 +64,7 @@
 
 | # | 项 | egui 版 | gpui 版 | 验收方式 |
 |---|---|---|---|---|
-| F1 | AI 设置对话框（端点/模型/密钥） | ✅ | ✅ | AI 面板「设置」打开表单：四字段可点选、Tab 切换、键入改值、Backspace、Enter 保存、Esc 取消；保存写 `ai-settings.json`。测试 `ai_settings_draft_round_trips_through_the_file`、`draft_field_editing_appends_and_backspaces`；截图 `spike/gpui-aisettings.png`（读到本机真实的端点/模型/密钥变量） |
+| F1 | AI 设置对话框（模式/端点/模型/密钥/最大 token/系统提示词） | ✅ | ✅ | AI 面板工具栏「设置」、状态行或 选项 → AI 设置… 打开**独立窗口**（再次触发提升已开窗口；关闭丢弃草稿），聊天面板保持显示。DeepSeek / OpenCode Go / 自定义模式；预设端点只读 + 模型下拉，自定义可编辑端点/模型/密钥变量；密钥掩码、显示/隐藏、复制、清除（按 provider 身份记忆，切换不串 key）；最大 token；「系统提示词」区（中/英、软换行多行编辑、保存/恢复内置）。文本字段有光标、选区、剪贴板、撤销与 IME（`text_input.rs`）。逻辑在 `recraft-ai`（`ProviderMode`、`switch_mode`、`set_endpoint`、`clear_api_key`）；CLI 也读 `ai-settings.json`。测试 `ai_settings::tests::*`（3 项）、`options_menu_offers_ai_settings_and_the_window_opens_once`、`the_ai_pane_gear_and_status_line_ask_for_the_settings_window`、`text_input::tests::*`；截图 `.tmp/ai-settings-shot.png`（`RECRAFT_GPUI_AI_SETTINGS=1` + `RECRAFT_GPUI_AI_SETTINGS_SHOT=<png>`） |
 | F2 | AI 多轮历史 | ✅ | 🟡 已实现、缺端到端验证 | 改成常驻 worker：一个线程持有 `Session` 与 `history`，问题经通道送入，连续提问会带上下文（`run_agent_with_history`）。本机无 provider 凭据，**未能做两问端到端验证**，只验证了编译与既有测试不回归 |
 | F3 | MCP 面板 | ✅ | ✅ | 面板是**独立窗口**（菜单 MCP → MCP 服务器…，760×620、可缩放，居中于主窗口；再点菜单会提升已开的那扇，关窗口不停服务器，主窗口关闭时一并关闭）。面板按 egui 对齐：服务器（启停、端口、标准端口锁定、随 ReCraft 启动）、令牌（展示/复制/轮换，运行中换令牌提示重启）、写工具开关（下次启动生效）、OpenCode 配置（HTTP/stdio 二选一、条目与 `opencode mcp add` 命令的复制、`保存…` 写文件、端点提示）、工具清单（`recraft_mcp::catalog_localized`，随写工具开关增减；描述随界面语言显示中文译文，`tools/list` 仍为英文）。设置与令牌存 `gpui-state.json` 的 `mcp` 键；启动时按 `auto_start` 自启，accept 线程意外退出会回落到「服务器意外停止」，切换工程时面板状态与正在监听的服务器随新 `Workspace` 一起搬走（不停止监听）；早先布局里的 MCP dock 标签页变成「打开 MCP 窗口」入口。测试 `the_mcp_window_offers_the_server_entry_and_edits_its_settings`（含滚轮滚到条目区）、`the_mcp_window_opens_once_and_raises_the_same_window`、`switching_projects_carries_the_mcp_panel_state`、`mcp_settings_round_trip_and_an_old_file_still_loads`、`mcp::tests` 7 项；运行验证：持久化的自定义端口 8899 + 自动启动，`GET /health` 200、无令牌 `POST /mcp` 401、`tools/list` 18 个只读工具（无 `rename`）；截图 `spike/gpui-mcp-window.png` |
 
@@ -123,7 +123,7 @@
 | E1 外部改动重载 | 测试 `external_writes_are_noticed`（ignore，本地通过） |
 | E2 字符串设置 | 截图 `spike/gpui-strings.png` |
 | E3 打开/关闭工程 | 测试 `closing_the_project_falls_back_to_the_demo_workspace`；截图 `spike/gpui-open.png` |
-| F1 AI 设置 | 测试 `ai_settings_draft_round_trips_through_the_file`、`draft_field_editing_appends_and_backspaces`；截图 `spike/gpui-aisettings.png` |
+| F1 AI 设置 | 测试 `ai_settings::tests::the_settings_window_edits_the_provider_and_saves_the_key`、`custom_endpoint_edits_keep_each_key_with_its_own_endpoint`、`the_prompt_editor_saves_overrides_and_restores_the_builtin_prompt`、`options_menu_offers_ai_settings_and_the_window_opens_once`、`the_ai_pane_gear_and_status_line_ask_for_the_settings_window`、`text_input::tests::*`；截图 `.tmp/ai-settings-shot.png` / `.tmp/ai-settings-prompts-shot.png` |
 | F3 MCP 面板 | 测试 `the_mcp_window_offers_the_server_entry_and_edits_its_settings`（含滚轮滚到条目区）、`the_mcp_window_opens_once_and_raises_the_same_window`、`switching_projects_carries_the_mcp_panel_state`、`mcp_settings_round_trip_and_an_old_file_still_loads`、`mcp::tests`；端口探测 True + 错误令牌 401 + `tools/list` 18 项（ADR-016 S8）；截图 `spike/gpui-mcp-window.png` |
 
 `cargo test --manifest-path crates/recraft-ui-gpui/Cargo.toml`：**77 项通过、6 项本地夹具测试

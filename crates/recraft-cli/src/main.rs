@@ -1977,7 +1977,9 @@ fn cmd_ai(command: AiCommand) -> Result<()> {
             rounds,
         } => cmd_ai_ask(&project, &question, json, rounds),
         AiCommand::Provider => {
-            let settings = recraft_ai::ProviderSettings::from_env();
+            // Same settings the GUI's AI settings window writes: the file first, then
+            // the RECRAFT_AI_* environment variables when no file is present.
+            let settings = recraft_ai::ProviderSettings::load();
             println!("{}", settings.describe());
             Ok(())
         }
@@ -1985,11 +1987,12 @@ fn cmd_ai(command: AiCommand) -> Result<()> {
 }
 
 fn require_ai_provider(operation: &str) -> Result<recraft_ai::ProviderSettings> {
-    let settings = recraft_ai::ProviderSettings::from_env();
+    let settings = recraft_ai::ProviderSettings::load();
     if !settings.enabled {
         return Err(recraft_common::Error::unsupported(format!(
-            "{operation} needs an LLM provider; set RECRAFT_AI_PROVIDER, \
-             RECRAFT_AI_ENDPOINT and the API key env var (see `recraft ai provider`)"
+            "{operation} needs an LLM provider; configure it in the ReCraft AI settings \
+             window (ai-settings.json) or set RECRAFT_AI_PROVIDER, RECRAFT_AI_ENDPOINT \
+             and the API key env var (see `recraft ai provider`)"
         )));
     }
     Ok(settings)

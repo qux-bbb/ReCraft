@@ -64,16 +64,27 @@ HTTP 传输：OpenAI-compatible 与 Ollama（`recraft-ai/transport.rs`），GUI 
   `RECRAFT_AI_API_KEY`（变量名可配）非空，否则 `enabled=false`。UI 设置与文件配置同样遵守，
   未配置时 GUI 与 CLI 都提示先配置（`ai ask` 直接报错，不会假装回答）。
 - **持久化**：`ProviderSettings::save()` 写入 `%LOCALAPPDATA%\ReCraft\ai-settings.json`；
-  `load()` 优先读该文件，缺省回退环境变量，并按当前环境重算 `enabled`。
-- **配置项**：`RECRAFT_AI_PROVIDER`、`RECRAFT_AI_ENDPOINT`、`RECRAFT_AI_MODEL`、
-  `RECRAFT_AI_API_KEY_ENV`、`RECRAFT_AI_MAX_TOKENS`。
-- **桌面端内置模式**（AI 面板 → ⚙ Provider settings）：`DeepSeek`、`OpenCode Go`、
-  `Custom OpenAI-compatible`。选内模式会自动填 endpoint 和模型列表；`API key` 输入框会**按
-  当前用户加密保存**（Windows DPAPI，写入 `ai-settings.json` 的 `api_key_sealed`；其他平台用
-  `plain:` 前缀的 base64 仅作混淆），点 **Save** 后下次启动自动加载；旁边的 **Show/Hide**
-  可查看明文，**Copy** 可复制。环境变量方式仍可用。
-
-  ![AI provider modes](images/ai-modes.png)
+  `load()` 优先读该文件，缺省回退环境变量，并按当前环境重算 `enabled`。GUI 设置窗口与 CLI
+  （`ai ask` / `ai provider`）都走 `load()`，保存一次两边都生效；文件存在时以文件为准
+  （`api_key_env` 指定的变量仍可提供密钥）。
+- **环境变量（无设置文件时的回退）**：`RECRAFT_AI_PROVIDER`、`RECRAFT_AI_ENDPOINT`、
+  `RECRAFT_AI_MODEL`、`RECRAFT_AI_API_KEY_ENV`、`RECRAFT_AI_MAX_TOKENS`。
+- **桌面端设置窗口**（AI 面板工具栏「设置」、点击状态行，或 选项 → AI 设置…）：独立窗口，
+  聊天面板保持显示；已经打开时再次触发会提升原窗口。关闭窗口丢弃未保存的草稿。
+  - **模式**：`DeepSeek`、`OpenCode Go`、`自定义 OpenAI 兼容`。预设模式显示只读端点与模型
+    下拉（DeepSeek：`deepseek-flash` / `deepseek-v4-pro`；OpenCode Go 的列表见
+    `OPENCODE_GO_MODELS`）；选预设时最大 token 至少提到 65536。自定义模式可编辑端点、模型
+    和密钥环境变量名。
+  - **API 密钥**：默认掩码显示，可**显示/隐藏**、**复制**或**清除密钥**。输入的密钥按当前
+    用户加密保存（Windows DPAPI，写入 `ai-settings.json` 的 `api_key_sealed`；其他平台用
+    `plain:` 前缀的 base64 仅作混淆），保存后下次启动自动加载；留空则使用 `api_key_env`
+    指定的环境变量。密钥按 provider 身份（端点）分别记在 `saved_api_keys`：切换模式或改动
+    自定义端点时，旧密钥留在旧端点，新端点只恢复它自己的密钥，不会把旧 key 发给新地址。
+    「清除密钥」只删已保存的密钥，不影响环境变量。
+  - **最大 token**：1024–65536。保存后**下一次提问**即用新设置（常驻的对话线程每问重新读取
+    设置），不用重启 ReCraft。
+  - **保存 / 关闭**：窗口底部的「保存」写文件并更新 AI 面板状态；「关闭」或系统标题栏关闭
+    按钮丢弃未保存的修改。
 - **已验证的兼容端点**（都是 OpenAI-compatible，`RECRAFT_AI_PROVIDER=openai`；endpoint
   填 base，不要带 `/v1`）：
   - **DeepSeek 官方**：`RECRAFT_AI_ENDPOINT=https://api.deepseek.com`，
@@ -101,9 +112,13 @@ HTTP 传输：OpenAI-compatible 与 Ollama（`recraft-ai/transport.rs`），GUI 
 
 - 助手的系统提示词有中英两个内置版本（`AGENT_SYSTEM` / `AGENT_SYSTEM_ZH`），由
   `PromptLanguage` 选择（与界面语言无关，默认英文）。
-- 设置窗口的「系统提示词」区可以按语言查看、编辑、保存与恢复内置：编辑值存进
+- 设置窗口的「系统提示词」区（默认折叠）可以按语言查看、编辑、保存与恢复内置：编辑值存进
   `ai-settings.json` 的 `prompts`（键为 `"<lang>:agent"`），空文本等于恢复内置；
-  `system_prompt` 优先返回覆盖值，`run_agent` 走它。
+  `system_prompt` 优先返回覆盖值，`run_agent` 走它。编辑框按窗口宽度软换行（不会向提示词
+  插入换行），Enter 插入换行；多行文本里的换行会原样保存。
+- 提示词改动在下一次「新对话」的第一问生效：已有对话历史里的系统消息不会被替换，面板里的
+  提示词语言按钮也独立于界面语言、保存后才写盘。GUI 的常驻对话线程每问重新计算
+  `system_prompt`。
 - 想改提示词又不确定效果时，先 `ai ask` 跑一个问题看工具轨迹与答案，再决定改哪一句。
 
 ## 限制与后续
