@@ -2679,6 +2679,41 @@ pub(crate) fn mcp_panel_body(
         .into_any_element()
 }
 
+/// Colours for one AI sidebar message: a role label and the message body. The
+/// chat used to paint both with hard-coded dark-theme greys, cyan and red
+/// (the assistant's answer was #d4d4d4), which nearly vanished on the default
+/// light theme. Both now come from the active palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AiMessageColors {
+    label: u32,
+    text: u32,
+}
+
+fn ai_message_colors(
+    role: crate::workspace::AiRole,
+    palette: crate::theme::Palette,
+) -> AiMessageColors {
+    use crate::workspace::AiRole;
+    match role {
+        AiRole::User => AiMessageColors {
+            label: palette.accent,
+            text: palette.text,
+        },
+        AiRole::Assistant => AiMessageColors {
+            label: palette.text,
+            text: palette.text,
+        },
+        AiRole::Tool => AiMessageColors {
+            label: palette.muted,
+            text: palette.muted,
+        },
+        AiRole::System => AiMessageColors {
+            label: palette.danger,
+            text: palette.danger,
+        },
+    }
+}
+
 /// The AI sidebar: message list, input bar, status line.
 fn ai_pane(
     state: &crate::workspace::AiState,
@@ -2789,24 +2824,26 @@ fn ai_pane(
                 )),
         );
     }
+    let palette = crate::theme::palette();
     for message in &state.messages[start..] {
-        let (label, color) = match message.role {
-            AiRole::User => (crate::i18n::pick(lang, "你", "You"), 0x40cde0),
-            AiRole::Assistant => ("AI", 0xd4d4d4),
-            AiRole::Tool => (crate::i18n::pick(lang, "工具", "Tool"), 0x98a2b3),
-            AiRole::System => (crate::i18n::pick(lang, "错误", "Error"), 0xf87171),
+        let label = match message.role {
+            AiRole::User => crate::i18n::pick(lang, "你", "You"),
+            AiRole::Assistant => "AI",
+            AiRole::Tool => crate::i18n::pick(lang, "工具", "Tool"),
+            AiRole::System => crate::i18n::pick(lang, "错误", "Error"),
         };
+        let colors = ai_message_colors(message.role, palette);
         list = list.child(
             div()
                 .flex()
                 .gap_2()
                 .text_size(px(11.5))
-                .child(div().w(px(34.0)).text_color(rgb(color)).child(label))
+                .child(div().w(px(34.0)).text_color(rgb(colors.label)).child(label))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_color(rgb(color))
+                        .text_color(rgb(colors.text))
                         .child(message.text.clone()),
                 ),
         );
@@ -3133,6 +3170,26 @@ mod tests {
     use gpui_kit::test::TestWindowExt;
     use std::sync::atomic::Ordering;
 
+    /// WCAG 2.x relative luminance and contrast ratio for sRGB hex colours.
+    fn relative_luminance(color: u32) -> f32 {
+        fn channel(value: u32) -> f32 {
+            let value = value as f32 / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel((color >> 16) & 0xff)
+            + 0.7152 * channel((color >> 8) & 0xff)
+            + 0.0722 * channel(color & 0xff)
+    }
+
+    fn contrast_ratio(a: u32, b: u32) -> f32 {
+        let (a, b) = (relative_luminance(a), relative_luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     #[gpui_kit::test]
     fn pane_label_follows_the_language_cell(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3200,36 +3257,18 @@ mod tests {
     /// default light theme; both colours now follow the active palette.
     #[test]
     fn plain_row_colors_follow_the_active_palette() {
-        fn channel(value: u32) -> f32 {
-            let value = value as f32 / 255.0;
-            if value <= 0.03928 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        }
-        fn luminance(color: u32) -> f32 {
-            0.2126 * channel((color >> 16) & 0xff)
-                + 0.7152 * channel((color >> 8) & 0xff)
-                + 0.0722 * channel(color & 0xff)
-        }
-        fn contrast(a: u32, b: u32) -> f32 {
-            let (a, b) = (luminance(a), luminance(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        }
-
         for palette in [crate::theme::LIGHT, crate::theme::DARK] {
             let colors = row_colors(palette);
             assert_eq!(colors.text, palette.text);
             assert_eq!(colors.addr, palette.muted);
             for background in [palette.surface_0, palette.surface_2] {
                 assert!(
-                    contrast(colors.text, background) >= 7.0,
+                    contrast_ratio(colors.text, background) >= 7.0,
                     "row text {:#06x} on {background:#06x} is too faint",
                     colors.text
                 );
                 assert!(
-                    contrast(colors.addr, background) >= 4.5,
+                    contrast_ratio(colors.addr, background) >= 4.5,
                     "row address {:#06x} on {background:#06x} is too faint",
                     colors.addr
                 );
@@ -3244,6 +3283,52 @@ mod tests {
             row_colors(crate::theme::LIGHT).addr,
             0x7f7f7f,
             "light addresses must not reuse the dark listing's mid grey"
+        );
+    }
+
+    /// The AI sidebar used to hard-code the dark listing's colours (the
+    /// assistant's answer was #d4d4d4), so answers nearly vanished on the
+    /// default light theme. Message colours must follow the active palette
+    /// and keep enough contrast for the 11.5px chat text on the dock surfaces.
+    #[test]
+    fn ai_message_colors_follow_the_active_palette() {
+        use crate::theme::{DARK, LIGHT};
+        use crate::workspace::AiRole;
+
+        for palette in [LIGHT, DARK] {
+            let user = ai_message_colors(AiRole::User, palette);
+            let answer = ai_message_colors(AiRole::Assistant, palette);
+            let tool = ai_message_colors(AiRole::Tool, palette);
+            let error = ai_message_colors(AiRole::System, palette);
+
+            assert_eq!(user.label, palette.accent);
+            assert_eq!(user.text, palette.text);
+            assert_eq!(answer.label, palette.text);
+            assert_eq!(answer.text, palette.text);
+            assert_eq!(tool.label, palette.muted);
+            assert_eq!(tool.text, palette.muted);
+            assert_eq!(error.label, palette.danger);
+            assert_eq!(error.text, palette.danger);
+
+            for background in [palette.surface_0, palette.surface_1, palette.surface_2] {
+                for text in [user.text, answer.text] {
+                    assert!(
+                        contrast_ratio(text, background) >= 7.0,
+                        "chat message text {text:#06x} on {background:#06x} is too faint"
+                    );
+                }
+                for text in [tool.text, error.text] {
+                    assert!(
+                        contrast_ratio(text, background) >= 4.5,
+                        "tool/error text {text:#06x} on {background:#06x} is too faint"
+                    );
+                }
+            }
+        }
+        assert_ne!(
+            ai_message_colors(AiRole::Assistant, LIGHT).text,
+            0xd4d4d4,
+            "light AI answers must not reuse the dark listing's pale grey"
         );
     }
 
