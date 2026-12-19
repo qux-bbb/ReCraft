@@ -18,6 +18,8 @@ use crate::workspace::{AnalysisNotice, Workspace};
 
 use crate::theme::{accent, border, muted, surface_0, surface_1, text};
 
+gpui_kit::actions!(recraft, [AboutTrapTab]);
+
 /// The submenu attached to the open menu-bar dropdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuSubmenu {
@@ -44,6 +46,11 @@ pub struct Shell {
     persisted: (f32, f32),
     /// Focus handle for shell-level shortcuts (F2/F3/…/F9).
     focus: gpui_kit::FocusHandle,
+    /// Focus handle of the About card: opening it moves keyboard focus off the
+    /// pane underneath so the modal, not the listing, owns the keys.
+    about_focus: gpui_kit::FocusHandle,
+    /// Who had focus before About opened; closing hands it back.
+    about_return_focus: Option<gpui_kit::FocusHandle>,
     /// Last pane a shortcut asked for (tests and debugging).
     pub last_focused: Option<Pane>,
     /// Submenu attached to the open menu-bar dropdown.
@@ -148,6 +155,12 @@ impl Shell {
             crate::pseudo::ToggleListing,
             Some("recraft-pseudo"),
         )]);
+        // Tab belongs to the About card while it is open: it must not walk out
+        // to the panes dimmed behind the modal.
+        cx.bind_keys([
+            gpui_kit::KeyBinding::new("tab", AboutTrapTab, Some("recraft-about")),
+            gpui_kit::KeyBinding::new("shift-tab", AboutTrapTab, Some("recraft-about")),
+        ]);
         let (area, skin) = DockSkin::dock_area("recraft-workspace", None, window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
         // ADR-018 P8: IDA shows a × on every tab; the dock hides those by default.
@@ -317,6 +330,8 @@ impl Shell {
             frames: 0,
             saved: (0.0, 0.0),
             focus: cx.focus_handle(),
+            about_focus: cx.focus_handle(),
+            about_return_focus: None,
             last_focused: None,
             submenu: None,
             open_menu,
@@ -474,7 +489,7 @@ impl Shell {
             }
             MenuAction::Focus(kind) => self.focus_pane(kind, window, cx),
             MenuAction::About => {
-                self.about_open = true;
+                self.open_about(window, cx);
                 self.workspace.update(cx, |workspace, cx| {
                     workspace.push_log(
                         format!("ReCraft {} · gpui-kit 界面", env!("CARGO_PKG_VERSION")),
@@ -483,6 +498,37 @@ impl Shell {
                     cx.notify();
                 });
             }
+        }
+        cx.notify();
+    }
+
+    /// 帮助 → 关于. The card is an in-window modal: give it keyboard focus and
+    /// remember the control underneath so closing can restore it.
+    fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.about_open {
+            return;
+        }
+        self.about_return_focus = window.focused(cx);
+        self.about_open = true;
+        window.focus(&self.about_focus, cx);
+        cx.notify();
+    }
+
+    /// Close About and hand focus back to whoever had it before it opened.
+    fn close_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.about_open {
+            return;
+        }
+        self.about_open = false;
+        // The control may have gone away while the modal was up; in that case
+        // fall back to the shell so its shortcuts stay reachable.
+        let restore = self
+            .about_return_focus
+            .take()
+            .filter(|handle| handle.is_rendered(window));
+        match restore {
+            Some(handle) => window.focus(&handle, cx),
+            None => window.focus(&self.focus, cx),
         }
         cx.notify();
     }
@@ -1110,7 +1156,7 @@ impl Render for Shell {
 
         // Screenshot hook: open the About card on the first frame.
         if self.frames == 1 && std::env::var("RECRAFT_GPUI_ABOUT").is_ok() {
-            self.about_open = true;
+            self.open_about(window, cx);
         }
 
         // Benchmark hook: time cold and warm jumps in the real window. The exe is a
@@ -1662,10 +1708,29 @@ impl Shell {
             .justify_center()
             // 0xRRGGBBAA: black at 45% so the card stays fully opaque.
             .bg(gpui_kit::rgba(0x00000073))
+            // The modal owns the pointer too: no click or wheel may reach the
+            // panes painted underneath the dim layer.
+            .occlude()
             .child(
                 div()
                     .id("about-card")
                     .test_support()
+                    .track_focus(&self.about_focus)
+                    .key_context("recraft-about")
+                    // Swallow Tab/Shift+Tab in the dialog instead of letting
+                    // Root's tab traversal carry focus to the panes below.
+                    .on_action(cx.listener(|_, _: &AboutTrapTab, _, _| {}))
+                    // The modal owns every key while it is open. Escape and
+                    // Enter close it; anything else is swallowed so shell
+                    // shortcuts (F2/F5/F9, zoom, …) cannot drive the panes.
+                    .on_key_down(
+                        cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                            if matches!(event.keystroke.key.as_str(), "escape" | "enter") {
+                                this.close_about(window, cx);
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
                     .w(px(360.0))
                     .p_5()
                     .flex()
@@ -1746,9 +1811,8 @@ impl Shell {
                                 .text_color(rgb(surface_0()))
                                 .cursor_pointer()
                                 .child(crate::i18n::pick(lang, "关闭", "Close"))
-                                .on_click(cx.listener(|this, _e, _w, cx| {
-                                    this.about_open = false;
-                                    cx.notify();
+                                .on_click(cx.listener(|this, _e, window, cx| {
+                                    this.close_about(window, cx);
                                 })),
                         ),
                     ),
@@ -3578,6 +3642,67 @@ mod tests {
             env!("CARGO_PKG_REPOSITORY"),
             "https://github.com/qux-bbb/ReCraft"
         );
+    }
+
+    /// 关于 is an in-window modal: opening it takes keyboard focus away from
+    /// the panes underneath, and closing gives focus back.
+    #[gpui_kit::test]
+    fn about_card_takes_keyboard_focus_and_gives_it_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let shell_focus = cx.update(|cx| shell.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&shell_focus, cx);
+            window.render_frame(cx);
+            assert_eq!(window.focused(cx), Some(shell_focus.clone()));
+
+            shell.update(cx, |shell, cx| {
+                shell.run_menu_action(MenuAction::About, window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("about-card").focused(),
+                Some(true),
+                "About must own keyboard focus once it opens"
+            );
+            assert_ne!(
+                window.focused(cx),
+                Some(shell_focus.clone()),
+                "focus must leave the window underneath"
+            );
+
+            // Shell shortcuts must not reach the panes while the modal is up.
+            window.press("f9", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                shell.read(cx).last_focused,
+                Some(Pane::View),
+                "F9 must not drive the listing behind About"
+            );
+            // Tab must stay in the dialog rather than walk to panes underneath.
+            window.press("tab", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("about-card").focused(),
+                Some(true),
+                "Tab must not escape the About card"
+            );
+
+            // Escape closes About and returns focus to where it was before.
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(!shell.read(cx).about_open, "Escape should close About");
+            assert!(
+                window.try_find("about-card").is_none(),
+                "the card must be gone after closing"
+            );
+            assert_eq!(
+                window.focused(cx),
+                Some(shell_focus),
+                "closing About should return focus to the control that opened it"
+            );
+        })
+        .unwrap();
     }
 }
 
