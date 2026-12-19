@@ -15,9 +15,9 @@ use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Bounds, ClipboardItem, Context, EntityInputHandler, FocusHandle, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Render, ScrollDelta, ScrollEvent, TestSupportExt,
-    UTF16Selection, Window, div, rgb,
+    AnyElement, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Render, ScrollDelta, ScrollEvent,
+    TestSupportExt, UTF16Selection, Window, div, rgb,
 };
 use recraft_common::Address;
 use recraft_core::DisasmLine;
@@ -1039,7 +1039,6 @@ impl Render for DisasmView {
         let ime_entity = cx.entity();
         let ime_focus = self.focus.clone();
         let ime_marked = self.ime_marked.clone();
-        let ime_editing = self.prompt.is_some() || self.palette.is_some();
         let viewport_h = window.viewport_size().height.as_f32();
         self.last_viewport_h = viewport_h;
         let total = *self.prefix.last().unwrap_or(&0.0);
@@ -1517,21 +1516,31 @@ impl Render for DisasmView {
             .children(
                 self.prompt
                     .as_ref()
-                    .map(|prompt| prompt_panel(prompt, lang, ime_marked.as_deref())),
+                    .map(|prompt| {
+                        prompt_panel(
+                            prompt,
+                            lang,
+                            ime_marked.as_deref(),
+                            ime_focus.clone(),
+                            ime_entity.clone(),
+                        )
+                    }),
             )
             // Command palette (Ctrl+P).
             .children(self.menu.map(|menu| menu_panel(menu, lang, cx)))
             .children(
                 self.palette
                     .as_ref()
-                    .map(|palette| palette_panel(palette, lang, ime_marked.as_deref())),
+                    .map(|palette| {
+                        palette_panel(
+                            palette,
+                            lang,
+                            ime_marked.as_deref(),
+                            ime_focus.clone(),
+                            ime_entity.clone(),
+                        )
+                    }),
             )
-            .when(ime_editing, |root| {
-                root.child(crate::ime::input_overlay(
-                    vec![ime_focus.clone()],
-                    ime_entity.clone(),
-                ))
-            })
     }
 }
 
@@ -1766,7 +1775,13 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
 }
 
 /// The quick-input bar: a small dialog anchored above the status line.
-fn prompt_panel(prompt: &Prompt, lang: Lang, ime_marked: Option<&str>) -> AnyElement {
+fn prompt_panel(
+    prompt: &Prompt,
+    lang: Lang,
+    ime_marked: Option<&str>,
+    ime_focus: FocusHandle,
+    view: Entity<DisasmView>,
+) -> AnyElement {
     div()
         .absolute()
         .left_0()
@@ -1796,9 +1811,11 @@ fn prompt_panel(prompt: &Prompt, lang: Lang, ime_marked: Option<&str>) -> AnyEle
                 .child(
                     div()
                         .flex_1()
+                        .relative()
                         .whitespace_nowrap()
                         .text_color(rgb(crate::theme::text()))
-                        .child(format!("{}{}▌", prompt.text, ime_marked.unwrap_or(""))),
+                        .child(format!("{}{}▌", prompt.text, ime_marked.unwrap_or("")))
+                        .child(crate::ime::input_overlay(vec![ime_focus], view)),
                 )
                 .child(div().text_color(rgb(crate::theme::muted())).child(pick(
                     lang,
@@ -1810,7 +1827,13 @@ fn prompt_panel(prompt: &Prompt, lang: Lang, ime_marked: Option<&str>) -> AnyEle
 }
 
 /// The command palette overlay (`Ctrl+P`).
-fn palette_panel(palette: &Palette, lang: Lang, ime_marked: Option<&str>) -> AnyElement {
+fn palette_panel(
+    palette: &Palette,
+    lang: Lang,
+    ime_marked: Option<&str>,
+    ime_focus: FocusHandle,
+    view: Entity<DisasmView>,
+) -> AnyElement {
     let matches = palette.matches(lang);
     let colors = crate::theme::palette();
     let shown = format!("{}{}", palette.filter, ime_marked.unwrap_or(""));
@@ -1842,9 +1865,11 @@ fn palette_panel(palette: &Palette, lang: Lang, ime_marked: Option<&str>) -> Any
                 .child(
                     div()
                         .flex_1()
+                        .relative()
                         .whitespace_nowrap()
                         .text_color(rgb(crate::theme::text()))
-                        .child(filter),
+                        .child(filter)
+                        .child(crate::ime::input_overlay(vec![ime_focus], view)),
                 ),
         );
     for (row, ix) in matches.iter().enumerate() {

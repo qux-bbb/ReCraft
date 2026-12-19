@@ -10,8 +10,8 @@
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render, TestSupportExt, Window,
-    div, rgb,
+    App, Bounds, Context, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Pixels,
+    Render, TestSupportExt, UTF16Selection, Window, div, rgb,
 };
 
 use crate::metrics::px;
@@ -21,6 +21,8 @@ use crate::workspace::Workspace;
 /// The MCP server panel, hosted by a second OS window owned by the shell.
 pub struct McpPanel {
     workspace: Entity<Workspace>,
+    /// Uncommitted IME composition shown in the editable port field.
+    ime_marked: Option<String>,
 }
 
 impl McpPanel {
@@ -28,7 +30,10 @@ impl McpPanel {
         // The workspace owns every value the panel shows (server state, port text, token);
         // repaint the window whenever one of them changes.
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
-        Self { workspace }
+        Self {
+            workspace,
+            ime_marked: None,
+        }
     }
 
     /// The window title, in the active UI language.
@@ -44,12 +49,55 @@ impl McpPanel {
         }
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
         self.workspace = workspace;
+        self.ime_marked = None;
+        cx.notify();
+    }
+
+    fn ime_base(&self, cx: &App) -> Option<String> {
+        let workspace = self.workspace.read(cx);
+        (!workspace.mcp.settings.standard_port).then(|| workspace.mcp.port_text.clone())
+    }
+
+    fn ime_text(&self, cx: &App) -> Option<String> {
+        let base = self.ime_base(cx)?;
+        Some(crate::ime::combined(&base, self.ime_marked.as_deref()))
+    }
+
+    fn ime_target(&self, window: &Window, cx: &App) -> bool {
+        let workspace = self.workspace.read(cx);
+        !workspace.mcp.settings.standard_port && workspace.mcp.port_focus.is_focused(window)
+    }
+
+    fn ime_replace(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        composing: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(base) = self.ime_base(cx) else {
+            self.ime_marked = None;
+            return;
+        };
+        let mut marked = self.ime_marked.take();
+        let new_base = crate::ime::apply(&base, &mut marked, range, text, composing);
+        self.ime_marked = marked;
+        if new_base != base {
+            let workspace = self.workspace.clone();
+            workspace.update(cx, |workspace, cx| {
+                workspace.mcp_set_port_text(&new_base, cx);
+            });
+        }
         cx.notify();
     }
 }
 
 impl Render for McpPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.ime_marked.is_some() && !self.ime_target(window, cx) {
+            self.ime_marked = None;
+        }
+        let view = cx.entity();
         let workspace = self.workspace.read(cx);
         div()
             .size_full()
@@ -62,7 +110,95 @@ impl Render for McpPanel {
                 workspace.mcp_opencode_command(),
                 workspace.lang,
                 self.workspace.clone(),
+                view,
+                self.ime_marked.as_deref(),
             ))
+    }
+}
+
+impl EntityInputHandler for McpPanel {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.ime_text(cx)?;
+        crate::ime::text_for_range(&text, range, adjusted_range)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let text = self.ime_text(cx)?;
+        Some(crate::ime::selection_at_end(&text, None))
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let base = self.ime_base(cx)?;
+        crate::ime::marked_range(&base, self.ime_marked.as_deref())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.ime_marked.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_replace(range, text, false, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ime_replace(range, new_text, true, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui_kit::Point<Pixels>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.ime_text(cx)?.encode_utf16().count())
+    }
+
+    fn accepts_text_input(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.ime_target(window, cx)
+    }
+
+    fn text_length_utf16(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Option<usize> {
+        Some(self.ime_text(cx)?.encode_utf16().count())
     }
 }
 
@@ -252,6 +388,60 @@ mod tests {
                 after.origin.y < before.origin.y,
                 "the panel scrolls: {before:?} -> {after:?}"
             );
+        })
+        .unwrap();
+    }
+
+    /// The unpinned port field takes committed text through the IME handler,
+    /// rejects non-digits while keeping a separate composition preview, and
+    /// installs its handler from the field's own box.
+    #[gpui_kit::test]
+    fn the_mcp_port_field_uses_the_ime_handler(cx: &mut TestAppContext) {
+        use gpui_kit::test::TestInput;
+
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (handle, panel) = open_panel(cx, workspace.clone());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("mcp-standard-port", cx);
+            workspace.update(cx, |workspace, cx| {
+                workspace.mcp.port_text.clear();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("mcp-port", cx);
+            assert!(
+                workspace.read(cx).mcp.port_focus.is_focused(window),
+                "clicking the unpinned port focuses its field"
+            );
+            window.input("9002", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "9002");
+            assert_eq!(workspace.read(cx).mcp.settings.port, 9002);
+
+            workspace.update(cx, |workspace, cx| {
+                workspace.mcp.port_text.clear();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let bounds = window.find("mcp-port").bounds();
+            let mut input = TestInput::new(
+                gpui_kit::ElementInputHandler::new(bounds, panel.clone()),
+                window,
+            );
+            input.compose_text(None, "zhong", None, cx);
+            assert_eq!(panel.read(cx).ime_marked.as_deref(), Some("zhong"));
+            assert_eq!(workspace.read(cx).mcp.port_text, "");
+            input.commit_text("中文", cx);
+            assert_eq!(panel.read(cx).ime_marked, None);
+            assert_eq!(
+                workspace.read(cx).mcp.port_text,
+                "",
+                "a non-digit commit leaves the numeric port field empty"
+            );
+            input.commit_text("9002", cx);
+            assert_eq!(workspace.read(cx).mcp.port_text, "9002");
+            assert_eq!(workspace.read(cx).mcp.settings.port, 9002);
         })
         .unwrap();
     }

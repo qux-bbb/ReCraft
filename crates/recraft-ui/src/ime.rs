@@ -129,8 +129,13 @@ pub fn apply(
 }
 
 /// Registers `view` as the IME input handler for whichever of `focuses` owns
-/// keyboard focus this frame. Put the returned element inside the view's
-/// `relative` root; it paints nothing and does not take pointer input.
+/// keyboard focus.
+///
+/// Put the returned element inside the `relative` input box it belongs to. The
+/// canvas takes that box's own bounds, so `bounds_for_range` hands native text
+/// services the caret-side rectangle of the field being edited instead of the
+/// whole view. The candidate window is placed from those bounds. The canvas
+/// paints nothing and does not take pointer input.
 pub fn input_overlay<V: EntityInputHandler + 'static>(
     focuses: Vec<FocusHandle>,
     view: Entity<V>,
@@ -155,6 +160,15 @@ pub fn input_overlay<V: EntityInputHandler + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::base::Root;
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{
+        AppContext, Bounds, Context, FocusHandle, IntoElement, Pixels, Point, Render,
+        TestAppContext, TestSupportExt, Window, WindowBounds, WindowHandle, WindowOptions, div,
+        point, px, rgb, size,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     #[test]
     fn composing_then_committing_replaces_the_preview() {
@@ -204,5 +218,186 @@ mod tests {
         let base = apply(&base, &mut marked, None, "!", false);
         assert_eq!(base, "hio!");
         assert_eq!(base.encode_utf16().count(), utf16_len(&base, None));
+    }
+
+    type SeenBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
+
+    struct ProbeView {
+        first_focus: FocusHandle,
+        second_focus: FocusHandle,
+        seen: SeenBounds,
+    }
+
+    impl Render for ProbeView {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .p_4()
+                .flex()
+                .gap_4()
+                .bg(rgb(0x202020))
+                .child(
+                    div()
+                        .id("first-input")
+                        .test_support()
+                        .relative()
+                        .w(px(180.0))
+                        .h(px(24.0))
+                        .track_focus(&self.first_focus)
+                        .child("first")
+                        .child(input_overlay(vec![self.first_focus.clone()], cx.entity())),
+                )
+                .child(
+                    div()
+                        .id("second-input")
+                        .test_support()
+                        .relative()
+                        .w(px(120.0))
+                        .h(px(20.0))
+                        .track_focus(&self.second_focus)
+                        .child("second")
+                        .child(input_overlay(vec![self.second_focus.clone()], cx.entity())),
+                )
+        }
+    }
+
+    impl EntityInputHandler for ProbeView {
+        fn text_for_range(
+            &mut self,
+            _range: Range<usize>,
+            _adjusted_range: &mut Option<Range<usize>>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<String> {
+            None
+        }
+
+        fn selected_text_range(
+            &mut self,
+            _ignore_disabled_input: bool,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<UTF16Selection> {
+            Some(UTF16Selection {
+                range: 0..0,
+                reversed: false,
+            })
+        }
+
+        fn marked_text_range(
+            &self,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<Range<usize>> {
+            None
+        }
+
+        fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+        fn replace_text_in_range(
+            &mut self,
+            _range: Option<Range<usize>>,
+            _text: &str,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+
+        fn replace_and_mark_text_in_range(
+            &mut self,
+            _range: Option<Range<usize>>,
+            _new_text: &str,
+            _new_selected_range: Option<Range<usize>>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) {
+        }
+
+        fn bounds_for_range(
+            &mut self,
+            _range_utf16: Range<usize>,
+            element_bounds: Bounds<Pixels>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<Bounds<Pixels>> {
+            self.seen.set(Some(element_bounds));
+            Some(element_bounds)
+        }
+
+        fn character_index_for_point(
+            &mut self,
+            _point: Point<Pixels>,
+            _window: &mut Window,
+            _cx: &mut Context<Self>,
+        ) -> Option<usize> {
+            None
+        }
+    }
+
+    fn open_probe(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<ProbeView>, SeenBounds) {
+        let seen = Rc::new(Cell::new(None));
+        let seen_for_view = seen.clone();
+        let (handle, view) = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(520.0), px(300.0)),
+            };
+            let (window, view) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                move |_window, cx| {
+                    cx.new(|cx| ProbeView {
+                        first_focus: cx.focus_handle(),
+                        second_focus: cx.focus_handle(),
+                        seen: seen_for_view,
+                    })
+                },
+            )
+            .expect("open probe window");
+            (window.downcast::<Root>().expect("Root"), view)
+        });
+        (handle, view, seen)
+    }
+
+    /// Candidate bounds come from the focused input box, not the full view:
+    /// each overlay passes its own field's rectangle to the installed handler.
+    #[gpui_kit::test]
+    fn candidate_bounds_follow_the_focused_input_box(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view, seen) = open_probe(cx);
+        let first_focus = cx.update(|cx| view.read(cx).first_focus.clone());
+        let second_focus = cx.update(|cx| view.read(cx).second_focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&first_focus, cx);
+            window.render_frame(cx);
+            let first_bounds = window.find("first-input").bounds();
+            window.invalidate_character_coordinates();
+            assert_eq!(window.simulate_next_frame(cx), 1);
+            assert_eq!(
+                seen.get(),
+                Some(first_bounds),
+                "the first field's box anchors the candidate window"
+            );
+            assert_ne!(
+                first_bounds.origin,
+                point(px(0.0), px(0.0)),
+                "the probe field is inset from the view, so the view box is different"
+            );
+
+            window.focus(&second_focus, cx);
+            window.render_frame(cx);
+            let second_bounds = window.find("second-input").bounds();
+            window.invalidate_character_coordinates();
+            assert_eq!(window.simulate_next_frame(cx), 1);
+            assert_eq!(
+                seen.get(),
+                Some(second_bounds),
+                "moving focus moves the candidate anchor to the second field"
+            );
+        })
+        .unwrap();
     }
 }

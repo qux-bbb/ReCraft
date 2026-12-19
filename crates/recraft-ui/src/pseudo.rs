@@ -1173,7 +1173,17 @@ impl Render for PseudoView {
                         .text_size(px(11.5))
                         .text_color(rgb(crate::theme::text()))
                         .child(label)
-                        .child(div().flex_1().min_w_0().child(format!("{text}{preview}|")))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .relative()
+                                .child(format!("{text}{preview}|"))
+                                .child(crate::ime::input_overlay(
+                                    vec![self.focus.clone()],
+                                    cx.entity(),
+                                )),
+                        )
                         .child(div().text_color(rgb(crate::theme::muted())).child(
                             crate::i18n::pick(
                                 lang,
@@ -1184,7 +1194,7 @@ impl Render for PseudoView {
                 );
         }
 
-        let mut body = body.child(
+        let body = body.child(
             div()
                 .flex_1()
                 .min_h_0()
@@ -1192,13 +1202,6 @@ impl Render for PseudoView {
                 .overflow_hidden()
                 .child(list.size_full()),
         );
-        if self.prompt.is_some() {
-            // Route IME text to this view while the prompt's field is focused.
-            body = body.child(crate::ime::input_overlay(
-                vec![self.focus.clone()],
-                cx.entity(),
-            ));
-        }
         // IDA's pseudocode context menu: one declarations entry, whose wording
         // follows the current state (Collapse vs Uncollapse declarations).
         if self.declarations.is_some() {

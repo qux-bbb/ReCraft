@@ -1022,14 +1022,29 @@ impl Workspace {
         if self.mcp.settings.standard_port {
             return;
         }
+        let mut text = self.mcp.port_text.clone();
         if backspace {
-            self.mcp.port_text.pop();
+            text.pop();
         } else if let Some(ch) = typed
             && ch.is_ascii_digit()
-            && self.mcp.port_text.len() < 5
+            && text.len() < 5
         {
-            self.mcp.port_text.push(ch);
+            text.push(ch);
         }
+        self.mcp_set_port_text(&text, cx);
+    }
+
+    /// Replace the port field with committed text: digits only, five at most, and the
+    /// value applies at once. IME commits land here from the MCP window's text handler.
+    pub fn mcp_set_port_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.mcp.settings.standard_port {
+            return;
+        }
+        self.mcp.port_text = text
+            .chars()
+            .filter(|ch| ch.is_ascii_digit())
+            .take(5)
+            .collect();
         // egui's `DragValue::range(1..=65535)` clamps a typed value; 0 stays "the default".
         let value = self.mcp.port_text.trim().parse::<u32>().unwrap_or(0);
         let port = u16::try_from(value).unwrap_or(u16::MAX);
