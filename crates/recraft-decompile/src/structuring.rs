@@ -1010,6 +1010,16 @@ fn structure_once(
             break;
         }
     }
+    // Loop continuations that the early tail passes leave as labels. They are the loop's
+    // `break` destination until the loop folds; only these deferred tails are copied after.
+    let deferred_loop_exits: BTreeSet<u64> = if cfg.blocks.len() <= 512 {
+        pending_loop_continuations(&lines)
+            .into_iter()
+            .map(|(_, _, continuation)| continuation)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     for _ in 0..3 {
         let mut changed = fold_backward_gotos_into_loops(&mut lines);
         changed += split_shared_tail_into_branches(&mut lines);
@@ -1019,6 +1029,12 @@ fn structure_once(
         if changed == 0 {
             break;
         }
+    }
+    // Loop exits are resolved now (`break`, or a single jump after the loop). Copy only
+    // the continuation tails the early passes deliberately left alone, then drop the
+    // originals left unreachable behind the copied returns.
+    if fold_return_tail_labels_filtered(&mut lines, Some(&deferred_loop_exits)) > 0 {
+        drop_unreachable_tails(&mut lines);
     }
     fill_cross_block_arguments(&mut lines); // A function whose every exit is a bare `return;` returns nothing, so the signature says
     // `void` instead of keeping the register-width type the ABI would suggest. A body that
@@ -7104,7 +7120,12 @@ fn indent(level: usize) -> String {
 fn drop_unreachable_tails(lines: &mut Vec<PseudoLine>) {
     let mut index = 0;
     while index < lines.len() {
-        if lines[index].text.trim() != "return;" {
+        let trimmed = lines[index].text.trim();
+        let returns = trimmed == "return;"
+            || (trimmed.starts_with("return ")
+                && !trimmed.starts_with("return sub_")
+                && trimmed.ends_with(';'));
+        if !returns {
             index += 1;
             continue;
         }
@@ -7880,28 +7901,57 @@ fn fold_loop_exit_gotos_to_break(lines: &mut [PseudoLine]) -> usize {
             index += 1;
             continue;
         }
-        // The label immediately after the loop is its continuation.
+        // The continuation after the loop is either a label right there, or a single
+        // unconditional jump that the loop-false path takes over other (already returning)
+        // blocks to the real exit label.
         let mut next = close + 1;
         while next < lines.len() && lines[next].text.trim().is_empty() {
             next += 1;
         }
-        let Some(label) = lines.get(next).and_then(|line| {
-            line.text
-                .trim()
-                .strip_suffix(':')
-                .and_then(|label| label.strip_prefix("loc_"))
-                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
-        }) else {
+        let Some(next_line) = lines.get(next) else {
             index += 1;
             continue;
         };
-        let mut nested = false;
+        let label = if let Some(label) = next_line
+            .text
+            .trim()
+            .strip_suffix(':')
+            .and_then(|label| label.strip_prefix("loc_"))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        {
+            Some(label)
+        } else if next_line.text.trim().starts_with("goto loc_") {
+            goto_target(&next_line.text)
+        } else {
+            None
+        };
+        let Some(label) = label else {
+            index += 1;
+            continue;
+        };
         let mut replacements: Vec<(usize, String)> = Vec::new();
-        for (offset, line) in lines.iter().enumerate().take(close).skip(index + 1) {
+        let mut skip_until = index;
+        for offset in index + 1..close {
+            if offset <= skip_until {
+                continue;
+            }
+            let line = &lines[offset];
             let text = line.text.trim();
             if text == "do {" || text.starts_with("while (") || text.starts_with("for (") {
-                nested = true;
-                break;
+                // A `break` in a nested loop would bind to that loop, so only skip the
+                // nested loop's own range and keep looking at the outer body's statements.
+                let mut depth = 0isize;
+                let mut nested_close = close;
+                for (inner, nested_line) in lines.iter().enumerate().skip(offset) {
+                    depth += nested_line.text.matches('{').count() as isize;
+                    depth -= nested_line.text.matches('}').count() as isize;
+                    if inner > offset && depth <= 0 {
+                        nested_close = inner;
+                        break;
+                    }
+                }
+                skip_until = nested_close;
+                continue;
             }
             if let Some((condition, target)) = conditional_goto(text)
                 && target == label
@@ -7909,10 +7959,6 @@ fn fold_loop_exit_gotos_to_break(lines: &mut [PseudoLine]) -> usize {
                 let indent = " ".repeat(leading_spaces(&line.text));
                 replacements.push((offset, format!("{indent}if ({condition}) break;")));
             }
-        }
-        if nested {
-            index += 1;
-            continue;
         }
         for (offset, text) in replacements {
             lines[offset].text = text;
@@ -8045,10 +8091,67 @@ fn fold_sibling_tail_gotos(lines: &mut Vec<PseudoLine>) {
     }
 }
 
+/// Flat loops still waiting for `fold_backward_gotos_into_loops`: `(header line, latch
+/// line, continuation label)` for a backward conditional branch whose fallthrough is an
+/// unconditional jump to the loop's continuation. Tail-copying passes must not copy that
+/// continuation into a branch inside the loop; it is the `break` destination.
+fn pending_loop_continuations(lines: &[PseudoLine]) -> Vec<(usize, usize, u64)> {
+    let mut labels: HashMap<u64, usize> = HashMap::new();
+    for (index, line) in lines.iter().enumerate() {
+        let text = line.text.trim();
+        if let Some(hex) = text
+            .strip_suffix(':')
+            .and_then(|label| label.strip_prefix("loc_"))
+            && let Ok(address) = u64::from_str_radix(hex, 16)
+        {
+            labels.entry(address).or_insert(index);
+        }
+    }
+    let mut loops = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let Some((_condition, header)) = conditional_goto(&line.text) else {
+            continue;
+        };
+        let Some(&header_index) = labels.get(&header) else {
+            continue;
+        };
+        if header_index >= index {
+            continue;
+        }
+        let mut next = index + 1;
+        while next < lines.len() && lines[next].text.trim().is_empty() {
+            next += 1;
+        }
+        let Some(next_line) = lines.get(next) else {
+            continue;
+        };
+        if !next_line.text.trim().starts_with("goto loc_") {
+            continue;
+        }
+        if let Some(continuation) = goto_target(&next_line.text) {
+            loops.push((header_index, index, continuation));
+        }
+    }
+    loops
+}
+
+fn is_pending_loop_continuation(loops: &[(usize, usize, u64)], target: u64) -> bool {
+    loops
+        .iter()
+        .any(|&(_, _, continuation)| continuation == target)
+}
+
 /// Replace jumps to a label whose straight-line tail ends in `return;` with a copy of
 /// that tail. Unlike the last-label pass this works for any label and needs no epilogue:
 /// the return is part of the copied block.
 fn fold_return_tail_labels(lines: &mut Vec<PseudoLine>) {
+    let _ = fold_return_tail_labels_filtered(lines, None);
+}
+
+fn fold_return_tail_labels_filtered(
+    lines: &mut Vec<PseudoLine>,
+    only: Option<&BTreeSet<u64>>,
+) -> usize {
     // A label that some jump names is a second entry point into the region: the tail cannot
     // run past it, because the copied text would then include a block another jump already
     // targets (the copy would silently duplicate it).
@@ -8105,7 +8208,8 @@ fn fold_return_tail_labels(lines: &mut Vec<PseudoLine>) {
                     .count()
                     .saturating_sub(usize::from(text.starts_with('}'))),
             );
-            let terminates = depth == 0 && (text == "return;" || text.ends_with(" return;"));
+            let terminates = depth == 0
+                && (text == "return;" || text.starts_with("return ") || text.ends_with(" return;"));
             tail.push((line.addr, text.to_owned()));
             // A return ends the straight-line tail; anything after it is unreachable from
             // this label and belongs to the next block.
@@ -8131,15 +8235,25 @@ fn fold_return_tail_labels(lines: &mut Vec<PseudoLine>) {
         }
     }
     if tails.is_empty() {
-        return;
+        return 0;
     }
+    let loop_exits = pending_loop_continuations(lines);
     let mut output = Vec::with_capacity(lines.len());
+    let mut replaced = 0usize;
     for line in lines.drain(..) {
         let text = line.text.trim();
         let Some(target) = goto_target(&line.text) else {
             output.push(line);
             continue;
         };
+        if only.is_some_and(|targets| !targets.contains(&target)) {
+            output.push(line);
+            continue;
+        }
+        if is_pending_loop_continuation(&loop_exits, target) {
+            output.push(line);
+            continue;
+        }
         let Some(tail) = tails.get(&format!("loc_{target:x}")) else {
             output.push(line);
             continue;
@@ -8161,8 +8275,10 @@ fn fold_return_tail_labels(lines: &mut Vec<PseudoLine>) {
         } else {
             append_indented_tail(&mut output, &indent, tail.as_slice());
         }
+        replaced += 1;
     }
     *lines = output;
+    replaced
 }
 
 /// Fold `x = (x + y);` into `x += y;`. Compiler-generated pseudo-code spells every
@@ -10141,6 +10257,7 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
         tail.extend(epilogue);
     }
     let needs_return = false;
+    let loop_exits = pending_loop_continuations(lines);
     let mut output = Vec::with_capacity(lines.len());
     for line in lines.drain(..) {
         let text = line.text.trim();
@@ -10148,6 +10265,10 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
             output.push(line);
             continue;
         };
+        if is_pending_loop_continuation(&loop_exits, jump) {
+            output.push(line);
+            continue;
+        }
         if jump != target {
             output.push(line);
             continue;
@@ -14973,5 +15094,56 @@ mod tests {
         huge.extend(std::iter::repeat_n("    x = 1;", 40));
         huge.push("}");
         assert!(!cloned_listing_is_better(&baseline, &listing(&huge)));
+    }
+
+    #[test]
+    fn flat_loop_exit_tail_is_not_copied_into_the_loop() {
+        let mut lines = vec![
+            test_line("    loc_10:"),
+            test_line("    x = 1;"),
+            test_line("    if (a == 0) goto loc_30;"),
+            test_line("    goto loc_20;"),
+            test_line("    loc_20:"),
+            test_line("    if (b) goto loc_10;"),
+            test_line("    goto loc_30;"),
+            test_line("    loc_30:"),
+            test_line("    puts(\"hint\");"),
+            test_line("    return;"),
+        ];
+        let loops = pending_loop_continuations(&lines);
+        assert!(
+            loops
+                .iter()
+                .any(|&(_, _, continuation)| continuation == 0x30)
+        );
+        fold_return_tail_labels(&mut lines);
+        let text = joined(&lines);
+        assert_eq!(text.matches("puts(\"hint\");").count(), 1, "{text}");
+        assert!(text.contains("if (a == 0) goto loc_30;"), "{text}");
+    }
+
+    #[test]
+    fn nested_loop_does_not_hide_an_outer_break_after_the_loop_folds() {
+        let mut lines = vec![
+            test_line("    do {"),
+            test_line("        if (a == 0) goto loc_30;"),
+            test_line("        do {"),
+            test_line("            if (b == 0) goto loc_30;"),
+            test_line("        } while (c);"),
+            test_line("        if (d == 0) goto loc_30;"),
+            test_line("    } while (e);"),
+            test_line("    goto loc_30;"),
+            test_line("    loc_30:"),
+            test_line("    return;"),
+        ];
+        assert_eq!(fold_loop_exit_gotos_to_break(&mut lines), 2);
+        let joined = joined(&lines);
+        assert_eq!(joined.matches("if (a == 0) break;").count(), 1, "{joined}");
+        assert_eq!(joined.matches("if (d == 0) break;").count(), 1, "{joined}");
+        assert_eq!(
+            joined.matches("if (b == 0) goto loc_30;").count(),
+            1,
+            "{joined}"
+        );
     }
 }

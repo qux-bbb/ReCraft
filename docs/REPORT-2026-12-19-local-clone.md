@@ -9,10 +9,10 @@
 | 样本 | 基线（结构化 / 回退 / 标签） | 落地后 | golden 变化 |
 |---|---|---|---|
 | notepad（`tests/golden/notepad`，506 函数） | 495/506（97.8%）/ 11 / 254 | **498/506（98.4%）/ 8 / 245** | 3 个函数（见 §4） |
-| crackme（160 快照） | 462/495（93.3%）/ 33 / 185 | 与基线一致 | 0 |
+| crackme（160 快照） | 462/495（93.3%）/ 33 / 185 | 与基线一致 | 0（§6 修复后 main/strpbrk 2 张，见 §6） |
 | corpus | 31/31（100%） | 与基线一致 | 0 |
 | corpus86 | 32/32（100%） | 与基线一致 | 0 |
-| Go（3261 函数，`--max-functions 0`） | 2994/3261（91.8%）/ 267 | **2997/3261（91.9%）/ 264** | 60 张快照 0 变化 |
+| Go（3261 函数，`--max-functions 0`） | 2994/3261（91.8%）/ 267 | **2998/3261（91.9%）/ 263**（§6 后） | 60 张快照 0 变化 |
 
 notepad 的 8 个剩余回退函数：`sub_140013150`（371 goto，保持原安全降级）、
 `sub_140010f48`（9）、`sub_140011af8`（9）、`sub_140021474`（8）、
@@ -87,3 +87,33 @@ notepad 的 8 个剩余回退函数：`sub_140013150`（371 goto，保持原安�
 - 巨型 `sub_140013150` 维持 `goto` 降级。
 - 克隆区域跨越多出口返回（`Flow::Return` 尾部）的情形未在本轮放宽预算中触发，
   若要扩展预算需要先用单元测试覆盖。
+
+## 6. 同轮待办 bug 修复（2026-12-19）
+
+1. **`puts("[?] Hint…")` 重复（crackme `main`）**：扁平回退文本里
+   `if (fgets(…) == NULL)` 跳到循环退出标签；早期 `fold_return_tail_labels` /
+   `fold_last_label_tails` 把该出口的 return 尾复制进循环体，随后循环折叠又保留
+   了循环后的出口，导致同一条 `puts` 出现两次且提前 `return`。
+   修法（`structuring.rs`）：
+   - 新增 `pending_loop_continuations`：在扁平回退文本中识别「头标签—回边—回边
+     后紧跟的无条件跳转」三元组，即尚未折叠的 do-while 及其出口标签；
+   - 早期两个尾复制 pass 跳过循环出口标签，把「出口是不是 `break`」留给
+     `fold_loop_exit_gotos_to_break`；该 pass 现在按嵌套循环区间跳过（而不是整段
+     放弃）并支持出口写成「循环后单条 `goto loc_X`」的形状；
+   - 循环折叠完成后用 `fold_return_tail_labels_filtered` 只补回被延后的出口尾，
+     并清理复制 return 后不可达的原出口；
+   - `drop_unreachable_tails` 识别带值的 `return <value>;`（不改变原有 `return;`
+     与尾调用 `return sub_…()` 的行为）。
+
+   结果：crackme `main` 现在输出 `if (v6 == 0) break;`，`puts("[?] Hint…")` 只出现
+   一次（循环之后），成功分支 `puts("[+] Correct…"); return 0;` 留在循环体内；
+   L1/L2 均如此。crackme `strpbrk` 的末尾 `goto loc_…` 顺带被内联为尾调用并删除
+   多余标签（快照一并刷新）。notepad、corpus、corpus86、Go 的 golden 均零变化，
+   巨型 `sub_140013154` golden 不变。
+
+2. **反汇编视图双击字符串地址无法跟随**（`workspace.rs::operand_target`）：
+   旧实现只检查「直接/RIP 相对内存操作数」和分支目标，遗漏了立即数形式的地址
+   （如 x86 的 `push offset aHint` / `mov [...], offset asc_…`）与索引表基址。
+   现改用解码层已有的 `data_operand_addresses()`（直接/RIP 内存、索引表基址、
+   地址宽度立即数），再要求目标落在映射段内；普通 `lea rcx, asc_…` 行为不变，
+   原有跟随测试 `following_a_lea_operand_opens_the_string_data` 通过。

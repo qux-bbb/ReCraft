@@ -10,7 +10,8 @@
 > 总块数 ≤50%、无重复标签/零 goto 验收护栏，不满足即保持基线。notepad 结构化
 > **495→498/506（98.4%）**、回退 11→8（`sub_140004f4c`/`sub_14000e950`/
 > `sub_1400206b4` 全结构化，巨型 `sub_140013150` 保持 371 goto），crackme 不变，
-> Go 结构化 2994→2997/3261；L1+L2 lint 六套 0 findings；golden 仅 notepad 3 张刷新。
+> Go 结构化 2994→2998/3261；L1+L2 lint 六套 0 findings；golden notepad 3 张 +
+> crackme 2 张（`main` 的重复 `puts` 修复、`strpbrk` 尾内联）刷新。
 > 详见 `docs/REPORT-2026-12-19-local-clone.md`。下一步若要放宽到 16 块预算，需先
 > 处理多臂汇合/共享出口（`sub_1400225a4`/`sub_1400229e8` 等仍在等待）。
 

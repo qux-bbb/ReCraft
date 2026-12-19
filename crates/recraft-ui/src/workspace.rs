@@ -4033,9 +4033,13 @@ fn operand_target(session: &Session, addr: Address) -> Address {
     let Ok(Some(insn)) = session.insn_at(addr) else {
         return addr;
     };
-    if insn.memory_is_direct() {
-        let target = Address::new(insn.memory_displacement64());
-        if target.get() != 0 && session.segment_containing(target).is_some() {
+    // Everything the instruction's operands name as data: direct/RIP-relative memory,
+    // an indexed table base, and address-wide immediates (`push offset aHint` on x86, or
+    // `mov qword ptr [rsp+…], offset asc_…`). The decoder already filters the operand
+    // kinds; only addresses inside the mapped image count.
+    for value in insn.data_operand_addresses() {
+        let target = Address::new(value);
+        if target.get() != 0 && target != addr && session.segment_containing(target).is_some() {
             return target;
         }
     }

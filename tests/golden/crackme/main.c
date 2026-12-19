@@ -13,11 +13,7 @@ void main_l1(void) {
         ecx = 0;
         __acrt_iob_func(0);
         fgets(&var_20, 0xADDR, rax);
-        if (rax == 0) {
-            puts("[?] Hint: it is shuffled, xored, and shifted.");
-            eax = 1;
-            return;
-        }
+        if (rax == 0) break;
         strpbrk(&var_20, "\r\n");
         if (rax != 0) {
             *(u8*)(rax) = 0;
