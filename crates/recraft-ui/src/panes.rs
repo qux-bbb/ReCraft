@@ -490,6 +490,7 @@ impl PaneView {
         lang: crate::i18n::Lang,
         filter: String,
         search_active: bool,
+        view: Entity<PaneView>,
     ) -> AnyElement {
         let content = div()
             .size_full()
@@ -497,7 +498,7 @@ impl PaneView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .child(self.filter_bar(key, id, rows.len(), total, &filter, search_active))
+            .child(self.filter_bar(key, id, rows.len(), total, &filter, search_active, view))
             .child(div().flex_1().min_h_0().child(list_pane(
                 id,
                 empty,
@@ -565,6 +566,7 @@ impl PaneView {
     /// clickable search box (IDA's filter line stays out of the keyboard's way);
     /// after Ctrl+F or a click it becomes the focused live filter with the
     /// `M / N` count and the Esc hint.
+    #[allow(clippy::too_many_arguments)]
     fn filter_bar(
         &self,
         key: &'static str,
@@ -573,6 +575,7 @@ impl PaneView {
         total: usize,
         filter: &str,
         active: bool,
+        view: Entity<PaneView>,
     ) -> AnyElement {
         let ws = self.workspace.clone();
         let focus = self.search_focus.clone();
@@ -689,6 +692,7 @@ impl PaneView {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .relative()
                     .h(px(18.0))
                     .px_2()
                     .flex()
@@ -708,7 +712,8 @@ impl PaneView {
                     } else {
                         crate::theme::muted()
                     }))
-                    .child(shown_text),
+                    .child(shown_text)
+                    .child(crate::ime::input_overlay(vec![focus], view)),
             )
             .when(active || has_filter, |bar| {
                 bar.child(
@@ -734,7 +739,12 @@ impl PaneView {
     }
 
     /// Inline editor for one string: `Enter` writes it back, `Esc` closes it.
-    fn string_edit_bar(&self, draft: &StringEditDraft, focus: FocusHandle) -> AnyElement {
+    fn string_edit_bar(
+        &self,
+        draft: &StringEditDraft,
+        focus: FocusHandle,
+        view: Entity<PaneView>,
+    ) -> AnyElement {
         let lang = lang_of(&self.lang_cell);
         let ws = self.workspace.clone();
         let text = draft.text.clone();
@@ -802,11 +812,13 @@ impl PaneView {
                 div()
                     .flex_1()
                     .min_w_0()
+                    .relative()
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .font_family("Consolas")
                     .text_size(px(12.0))
-                    .child(format!("{text}{preview}|")),
+                    .child(format!("{text}{preview}|"))
+                    .child(crate::ime::input_overlay(vec![focus], view)),
             )
             .child(
                 div()
@@ -836,6 +848,7 @@ impl PaneView {
         search_active: bool,
         hide_header: bool,
         edit: Option<(StringEditDraft, FocusHandle)>,
+        view: Entity<PaneView>,
     ) -> AnyElement {
         let lang = lang_of(&self.lang_cell);
         // The draft and its focus handle travel together; keep the pane's own handle
@@ -862,10 +875,11 @@ impl PaneView {
             rows.len(),
             &filter,
             search_active,
+            view.clone(),
         );
         let edit_bar = edit_draft
             .as_ref()
-            .map(|draft| self.string_edit_bar(draft, edit_focus.clone()));
+            .map(|draft| self.string_edit_bar(draft, edit_focus.clone(), view));
         if rows.is_empty() {
             return self.searchable(
                 "pane_strings",
@@ -1228,6 +1242,7 @@ impl Render for PaneView {
             self.ime_marked = None;
             self.ime_owner = None;
         }
+        let view = cx.entity();
         let workspace = self.workspace.read(cx);
         let lang = workspace.lang;
         let search_active = self.search_focus.is_focused(window);
@@ -1277,6 +1292,7 @@ impl Render for PaneView {
                 workspace.lang,
                 workspace.filter_of("pane_functions").to_owned(),
                 search_active,
+                view.clone(),
             ),
             Pane::Xrefs => self.filtered_list(
                 "pane_xrefs",
@@ -1288,6 +1304,7 @@ impl Render for PaneView {
                 workspace.lang,
                 workspace.filter_of("pane_xrefs").to_owned(),
                 search_active,
+                view.clone(),
             ),
             Pane::Names => self.filtered_list(
                 "pane_names",
@@ -1299,6 +1316,7 @@ impl Render for PaneView {
                 workspace.lang,
                 workspace.filter_of("pane_names").to_owned(),
                 search_active,
+                view.clone(),
             ),
             Pane::Strings => self.strings_pane(
                 workspace.strings_rows.clone(),
@@ -1311,6 +1329,7 @@ impl Render for PaneView {
                     .string_edit
                     .clone()
                     .map(|draft| (draft, workspace.string_edit_focus.clone())),
+                view.clone(),
             ),
             Pane::Structs => {
                 if let Some(draft) = workspace.struct_draft.clone() {
@@ -1320,6 +1339,7 @@ impl Render for PaneView {
                         lang,
                         self.workspace.clone(),
                         self.ime_preview(PaneEdit::Struct(draft.focus)),
+                        view.clone(),
                     )
                 } else {
                     let ws = self.workspace.clone();
@@ -1374,6 +1394,7 @@ impl Render for PaneView {
                     lang,
                     self.workspace.clone(),
                     self.ime_preview(edit),
+                    view.clone(),
                 )
             }
             Pane::GraphOverview => crate::graph::pane(
@@ -1392,6 +1413,7 @@ impl Render for PaneView {
                 workspace.lang,
                 workspace.filter_of("pane_imports").to_owned(),
                 search_active,
+                view.clone(),
             ),
             Pane::Exports => self.filtered_list(
                 "pane_exports",
@@ -1403,6 +1425,7 @@ impl Render for PaneView {
                 workspace.lang,
                 workspace.filter_of("pane_exports").to_owned(),
                 search_active,
+                view.clone(),
             ),
             Pane::Output => text_pane(
                 "pane-output-lines",
@@ -1421,6 +1444,7 @@ impl Render for PaneView {
                 workspace.lang,
                 workspace.filter_of("pane_segments").to_owned(),
                 search_active,
+                view.clone(),
             ),
             Pane::Pseudo => workspace.pseudo_view.clone().into_any_element(),
             Pane::Hex => text_pane(
@@ -1431,29 +1455,7 @@ impl Render for PaneView {
                 self.workspace.clone(),
             ),
         };
-        // The dock caches panel views; install the IME handler on the editors
-        // this pane owns while one of their focus handles is focused. The
-        // transparent overlay paints nothing and takes no pointer input.
-        let focuses = match self.kind {
-            Pane::Ai => vec![workspace.ai.focus.clone()],
-            Pane::Structs if workspace.struct_draft.is_some() => vec![self.focus.clone()],
-            Pane::Strings => vec![
-                self.search_focus.clone(),
-                workspace.string_edit_focus.clone(),
-            ],
-            kind if Self::has_list_filter(kind) => vec![self.search_focus.clone()],
-            _ => Vec::new(),
-        };
-        if focuses.is_empty() {
-            content
-        } else {
-            div()
-                .relative()
-                .size_full()
-                .child(content)
-                .child(crate::ime::input_overlay(focuses, cx.entity()))
-                .into_any_element()
-        }
+        content
     }
 }
 
@@ -2068,8 +2070,11 @@ fn mcp_port_field(
     value: String,
     editable: bool,
     workspace: Entity<Workspace>,
+    view: Entity<crate::mcp_panel::McpPanel>,
+    marked: Option<&str>,
 ) -> AnyElement {
     let keys = workspace.clone();
+    let ime_focus = focus.clone();
     div()
         .id("mcp-port")
         .test_support()
@@ -2099,37 +2104,23 @@ fn mcp_port_field(
         .track_focus(&focus)
         .when(editable, move |this| {
             this.cursor_text()
+                .relative()
                 .on_mouse_down(gpui_kit::MouseButton::Left, move |_e, window, cx| {
                     window.focus(&focus, cx);
                 })
                 .on_key_down(
-                    move |event: &gpui_kit::KeyDownEvent, _w, cx: &mut gpui_kit::App| match event
-                        .keystroke
-                        .key
-                        .as_str()
-                    {
-                        "backspace" => {
+                    move |event: &gpui_kit::KeyDownEvent, _w, cx: &mut gpui_kit::App| {
+                        if event.keystroke.key == "backspace" {
                             keys.update(cx, |workspace, cx| {
                                 workspace.mcp_edit_port(None, true, cx);
                             });
                         }
-                        "enter" | "escape" | "tab" => {}
-                        _ => {
-                            let typed = event
-                                .keystroke
-                                .key_char
-                                .as_deref()
-                                .and_then(|text| text.chars().next());
-                            if let Some(ch) = typed {
-                                keys.update(cx, |workspace, cx| {
-                                    workspace.mcp_edit_port(Some(ch), false, cx);
-                                });
-                            }
-                        }
+                        // Printable text arrives through the IME/input handler.
                     },
                 )
+                .child(crate::ime::input_overlay(vec![ime_focus], view))
         })
-        .child(value)
+        .child(format!("{value}{}", marked.unwrap_or("")))
         .into_any_element()
 }
 
@@ -2142,6 +2133,8 @@ pub(crate) fn mcp_panel_body(
     command: String,
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
+    view: Entity<crate::mcp_panel::McpPanel>,
+    marked: Option<&str>,
 ) -> AnyElement {
     use crate::mcp::Transport;
 
@@ -2232,6 +2225,8 @@ pub(crate) fn mcp_panel_body(
             port_value,
             !pinned,
             workspace.clone(),
+            view,
+            marked,
         ))
         .child(standard_toggle)
         .child(auto_toggle);
@@ -2608,6 +2603,7 @@ fn ai_pane(
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
     marked: Option<&str>,
+    view: Entity<PaneView>,
 ) -> AnyElement {
     use crate::workspace::AiRole;
     if let Some(draft) = state.draft.clone() {
@@ -2618,6 +2614,7 @@ fn ai_pane(
             lang,
             workspace,
             marked,
+            view,
         );
     }
     let analyze = workspace.clone();
@@ -2724,6 +2721,7 @@ fn ai_pane(
     }
 
     let focus = state.focus.clone();
+    let ime_focus = state.focus.clone();
     let input_ws = workspace.clone();
     let key_ws = workspace.clone();
     let busy = state.busy;
@@ -2790,6 +2788,7 @@ fn ai_pane(
                 .child(
                     div()
                         .flex_1()
+                        .relative()
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .child(format!(
@@ -2797,7 +2796,8 @@ fn ai_pane(
                             state.input,
                             marked.unwrap_or(""),
                             if busy { "" } else { "|" }
-                        )),
+                        ))
+                        .child(crate::ime::input_overlay(vec![ime_focus], view)),
                 )
                 .child(
                     div()
@@ -2830,6 +2830,7 @@ fn ai_settings_pane(
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
     marked: Option<&str>,
+    view: Entity<PaneView>,
 ) -> AnyElement {
     let rows = [
         (
@@ -2939,7 +2940,17 @@ fn ai_settings_pane(
                 }))
                 .cursor_pointer()
                 .child(div().w(px(64.0)).child(*label))
-                .child(div().flex_1().min_w_0().whitespace_nowrap().child(value)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .when(active, |cell| {
+                            cell.relative()
+                                .child(crate::ime::input_overlay(vec![focus.clone()], view.clone()))
+                        })
+                        .child(value),
+                ),
         );
     }
     let save = workspace.clone();
@@ -3009,6 +3020,7 @@ fn struct_form(
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
     marked: Option<&str>,
+    view: Entity<PaneView>,
 ) -> AnyElement {
     let slots = [
         (crate::i18n::pick(lang, "名字", "Name"), draft.name.clone()),
@@ -3112,7 +3124,17 @@ fn struct_form(
                     crate::theme::text()
                 }))
                 .child(div().w(px(56.0)).child(*label))
-                .child(div().flex_1().min_w_0().whitespace_nowrap().child(value)),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .when(active, |cell| {
+                            cell.relative()
+                                .child(crate::ime::input_overlay(vec![focus.clone()], view.clone()))
+                        })
+                        .child(value),
+                ),
         );
     }
     for field in &draft.fields {
