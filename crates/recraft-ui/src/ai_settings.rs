@@ -12,13 +12,15 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
-    MouseButton, Pixels, Render, TestSupportExt, UTF16Selection, Window, div, rgb,
+    MouseButton, Pixels, Render, Subscription, Task, TestSupportExt, UTF16Selection, Window, div,
+    rgb,
 };
 use recraft_ai::{PromptKind, PromptLanguage, ProviderMode, ProviderSettings};
 
@@ -32,6 +34,9 @@ const PROMPT_FONT_SIZE: f32 = 10.5;
 const PROMPT_LINE_H: f32 = 16.0;
 /// Height of the prompt editing box (14 lines).
 const PROMPT_BOX_H: f32 = 224.0;
+/// Half of a caret's blink cycle (visible phase, then hidden phase), matching the
+/// caret cadence of the stock GPUI text inputs.
+const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
 // Field indices in `AiSettingsPanel::inputs` (the prompt editor is `PROMPT_FIELD`).
 const ENDPOINT_FIELD: usize = 0;
@@ -61,6 +66,16 @@ pub struct AiSettingsPanel {
     /// Focus handle per field; index 5 is the prompt editor.
     focus: [FocusHandle; 6],
     focus_field: usize,
+    /// Whether the focused field's caret is in its visible blink phase. A click,
+    /// key or edit turns it back on and restarts the cycle.
+    caret_visible: bool,
+    /// The running blink loop; replacing it cancels the previous one.
+    caret_task: Task<()>,
+    /// Identifies the latest blink loop so a tick queued before a restart is ignored.
+    caret_epoch: u64,
+    /// Stops the caret while the window is inactive and resumes it when the window
+    /// is active again.
+    _caret_subscriptions: Vec<Subscription>,
     show_key: bool,
     model_menu_open: bool,
     prompts_open: bool,
@@ -75,15 +90,16 @@ pub struct AiSettingsPanel {
 }
 
 impl AiSettingsPanel {
-    pub fn new(workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+    pub fn new(workspace: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = ProviderSettings::load();
-        Self::with_settings(workspace, settings, None, cx)
+        Self::with_settings(workspace, settings, None, window, cx)
     }
 
     fn with_settings(
         workspace: Entity<Workspace>,
         mut settings: ProviderSettings,
         save_path: Option<std::path::PathBuf>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
@@ -112,6 +128,25 @@ impl AiSettingsPanel {
             cx.focus_handle(),
             cx.focus_handle(),
         ];
+        let mut subscriptions: Vec<Subscription> = Vec::new();
+        for (index, handle) in focus.iter().enumerate() {
+            subscriptions.push(cx.on_focus(handle, window, move |panel, window, cx| {
+                panel.focus_field = index;
+                panel.wake_caret(window, cx);
+            }));
+            // Repaint without the caret as soon as focus leaves this field; the
+            // blink loop then stops itself, or the newly focused field restarts it.
+            subscriptions.push(cx.on_blur(handle, window, |_panel, _window, cx| {
+                cx.notify();
+            }));
+        }
+        subscriptions.push(cx.observe_window_activation(window, |panel, window, cx| {
+            if !window.is_window_active() {
+                panel.reset_caret(cx);
+            } else if panel.focused_editable_field(window).is_some() {
+                panel.wake_caret(window, cx);
+            }
+        }));
         Self {
             workspace,
             settings,
@@ -120,6 +155,10 @@ impl AiSettingsPanel {
             prompt: TextInput::multiline(&prompt_text),
             focus,
             focus_field: 0,
+            caret_visible: true,
+            caret_task: Task::ready(()),
+            caret_epoch: 0,
+            _caret_subscriptions: subscriptions,
             show_key: false,
             model_menu_open: false,
             prompts_open: false,
@@ -159,6 +198,21 @@ impl AiSettingsPanel {
             PROMPT_FIELD => self.prompts_open,
             _ => false,
         }
+    }
+
+    /// The editable field that currently owns keyboard focus in `window`, if any.
+    fn focused_editable_field(&self, window: &Window) -> Option<usize> {
+        (0..=PROMPT_FIELD)
+            .find(|field| self.field_editable(*field) && self.focus[*field].is_focused(window))
+    }
+
+    /// The field whose caret is painted this frame: only the focused editable field,
+    /// and only while its window is active and the blink is in its visible phase.
+    fn caret_field(&self, window: &Window) -> Option<usize> {
+        if !self.caret_visible || !window.is_window_active() {
+            return None;
+        }
+        self.focused_editable_field(window)
     }
 
     fn set_message(&mut self, zh: impl Into<String>, en: impl Into<String>, error: bool) {
@@ -489,12 +543,58 @@ impl AiSettingsPanel {
 
     // -------------------------------------------------------------- input state
 
+    /// Show the caret at once and restart its half-second blink cycle. Called when
+    /// a field gains focus and whenever it receives a click, key or IME edit.
+    fn wake_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.caret_epoch = self.caret_epoch.wrapping_add(1);
+        let epoch = self.caret_epoch;
+        self.caret_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
+                let keep_blinking = this
+                    .update_in(cx, |panel, window, cx| panel.tick_caret(epoch, window, cx))
+                    .unwrap_or(false);
+                if !keep_blinking {
+                    break;
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// Stop the blink loop and leave the caret in its visible phase so the next
+    /// focus starts with a lit caret.
+    fn reset_caret(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.caret_epoch = self.caret_epoch.wrapping_add(1);
+        self.caret_task = Task::ready(());
+        cx.notify();
+    }
+
+    /// One caret timer tick: flip the phase while an editable field is focused in
+    /// an active window; otherwise stop and leave the caret ready to be woken again.
+    fn tick_caret(&mut self, epoch: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if epoch != self.caret_epoch {
+            return false;
+        }
+        if !window.is_window_active() || self.focused_editable_field(window).is_none() {
+            self.caret_visible = true;
+            cx.notify();
+            return false;
+        }
+        self.caret_visible = !self.caret_visible;
+        cx.notify();
+        true
+    }
+
     fn field_pointer_down(
         &mut self,
         field: usize,
         column: usize,
         shift: bool,
         click_count: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.focus_field = field;
@@ -507,6 +607,7 @@ impl AiSettingsPanel {
         } else {
             input.place_caret(index, shift, true);
         }
+        self.wake_caret(window, cx);
         cx.notify();
     }
 
@@ -531,6 +632,7 @@ impl AiSettingsPanel {
         index: usize,
         shift: bool,
         click_count: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.focus_field = PROMPT_FIELD;
@@ -540,6 +642,7 @@ impl AiSettingsPanel {
         } else {
             self.prompt.place_caret(index, shift, true);
         }
+        self.wake_caret(window, cx);
         cx.notify();
     }
 
@@ -583,6 +686,7 @@ impl AiSettingsPanel {
         self.focus_field = next;
         let handle = self.focus[next].clone();
         window.focus(&handle, cx);
+        self.wake_caret(window, cx);
         cx.notify();
     }
 
@@ -600,6 +704,7 @@ impl AiSettingsPanel {
             return false;
         }
         self.focus_field = field;
+        self.wake_caret(window, cx);
         let keystroke = &event.keystroke;
         let command = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
@@ -704,6 +809,7 @@ impl AiSettingsPanel {
         range: Option<std::ops::Range<usize>>,
         text: &str,
         composing: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let field = self.focus_field;
@@ -719,6 +825,7 @@ impl AiSettingsPanel {
             if field == API_KEY_FIELD && self.inputs[API_KEY_FIELD].text() != before {
                 self.key_touched = true;
             }
+            self.wake_caret(window, cx);
             cx.notify();
         }
     }
@@ -990,6 +1097,8 @@ pub(crate) fn piece_span(piece: &Piece) -> AnyElement {
     if piece.caret {
         span = span.child(
             div()
+                .id("text-caret")
+                .test_support()
                 .absolute()
                 .top(px(1.0))
                 .bottom(px(1.0))
@@ -1049,14 +1158,20 @@ fn editable_field(
     masked: bool,
     focus: &FocusHandle,
     field: usize,
+    show_caret: bool,
     view: Entity<AiSettingsPanel>,
 ) -> AnyElement {
     let chars_len = input.text().chars().count();
-    let pieces = {
+    let mut pieces = {
         let rows = input.rows(true);
         let masked_rows = if masked { masked_rows(rows) } else { rows };
         masked_rows.into_iter().next().unwrap_or_default()
     };
+    if !show_caret {
+        for piece in &mut pieces {
+            piece.caret = false;
+        }
+    }
     let text_left: Rc<Cell<Option<Pixels>>> = Rc::new(Cell::new(None));
     let sink = text_left.clone();
     let down_left = text_left.clone();
@@ -1095,8 +1210,7 @@ fn editable_field(
             let shift = event.modifiers.shift;
             let click_count = event.click_count;
             down_view.update(cx, |panel, cx| {
-                panel.focus_field = field;
-                panel.field_pointer_down(field, column, shift, click_count, cx);
+                panel.field_pointer_down(field, column, shift, click_count, window, cx);
             });
             cx.stop_propagation();
         })
@@ -1142,9 +1256,17 @@ fn prompt_field(
     focus: &FocusHandle,
     view: Entity<AiSettingsPanel>,
     wrap_width: f32,
+    show_caret: bool,
     window: &mut Window,
 ) -> AnyElement {
-    let rows = prompt_rows(input, wrap_width, PROMPT_FONT_SIZE, window);
+    let mut rows = prompt_rows(input, wrap_width, PROMPT_FONT_SIZE, window);
+    if !show_caret {
+        for row in &mut rows {
+            for piece in row {
+                piece.caret = false;
+            }
+        }
+    }
     // While an IME composition preview is shown the caret drops the preview on
     // click; translate clicks against the committed text's layout.
     let hit_layout = if input.marked().is_some_and(|marked| !marked.is_empty()) {
@@ -1199,8 +1321,7 @@ fn prompt_field(
             let shift = event.modifiers.shift;
             let click_count = event.click_count;
             down_view.update(cx, |panel, cx| {
-                panel.focus_field = PROMPT_FIELD;
-                panel.prompt_pointer_down(index, shift, click_count, cx);
+                panel.prompt_pointer_down(index, shift, click_count, window, cx);
             });
             cx.stop_propagation();
         })
@@ -1324,10 +1445,10 @@ impl EntityInputHandler for AiSettingsPanel {
         &mut self,
         range: Option<std::ops::Range<usize>>,
         text: &str,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.replace_field_text(range, text, false, cx);
+        self.replace_field_text(range, text, false, window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1335,10 +1456,10 @@ impl EntityInputHandler for AiSettingsPanel {
         range: Option<std::ops::Range<usize>>,
         new_text: &str,
         _new_selected_range: Option<std::ops::Range<usize>>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.replace_field_text(range, new_text, true, cx);
+        self.replace_field_text(range, new_text, true, window, cx);
     }
 
     fn bounds_for_range(
@@ -1387,6 +1508,9 @@ impl EntityInputHandler for AiSettingsPanel {
 impl Render for AiSettingsPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = self.workspace.read(cx).lang;
+        // Only the focused editable field paints a caret, and only while its
+        // window is active and the blink is in the visible phase.
+        let caret_field = self.caret_field(window);
         // A collapsed prompt editor (or a field that just disappeared) must not keep a
         // composition preview alive.
         if (self.focus_field != PROMPT_FIELD || !self.field_editable(PROMPT_FIELD))
@@ -1485,6 +1609,7 @@ impl Render for AiSettingsPanel {
                 false,
                 &self.focus[ENDPOINT_FIELD],
                 ENDPOINT_FIELD,
+                caret_field == Some(ENDPOINT_FIELD),
                 view.clone(),
             )
         } else {
@@ -1518,6 +1643,7 @@ impl Render for AiSettingsPanel {
                 false,
                 &self.focus[MODEL_FIELD],
                 MODEL_FIELD,
+                caret_field == Some(MODEL_FIELD),
                 view.clone(),
             )
         } else {
@@ -1609,6 +1735,7 @@ impl Render for AiSettingsPanel {
                     false,
                     &self.focus[KEY_ENV_FIELD],
                     KEY_ENV_FIELD,
+                    caret_field == Some(KEY_ENV_FIELD),
                     view.clone(),
                 ),
             )
@@ -1629,6 +1756,7 @@ impl Render for AiSettingsPanel {
                     !self.show_key,
                     &self.focus[API_KEY_FIELD],
                     API_KEY_FIELD,
+                    caret_field == Some(API_KEY_FIELD),
                     view.clone(),
                 )))
                 .child(settings_button(
@@ -1683,6 +1811,7 @@ impl Render for AiSettingsPanel {
                     false,
                     &self.focus[TOKENS_FIELD],
                     TOKENS_FIELD,
+                    caret_field == Some(TOKENS_FIELD),
                     view.clone(),
                 )))
                 .child(hint(
@@ -1840,6 +1969,7 @@ impl Render for AiSettingsPanel {
                     &self.focus[PROMPT_FIELD],
                     view.clone(),
                     wrap_width,
+                    caret_field == Some(PROMPT_FIELD),
                     window,
                 ))
                 .child(
@@ -1969,12 +2099,13 @@ mod tests {
                     ..Default::default()
                 },
                 cx,
-                move |_window, cx| {
+                move |window, cx| {
                     cx.new(|cx| {
                         AiSettingsPanel::with_settings(
                             workspace.clone(),
                             settings.clone(),
                             Some(path.clone()),
+                            window,
                             cx,
                         )
                     })
@@ -1995,6 +2126,35 @@ mod tests {
             prompt_language: PromptLanguage::En,
             ..ProviderSettings::default()
         }
+    }
+
+    /// Number of caret bars in the last completed frame.
+    fn caret_count(window: &Window) -> usize {
+        window.find_all("text-caret").len()
+    }
+
+    /// The only caret in the last completed frame must sit inside `field_id`.
+    fn assert_single_caret_in(window: &Window, field_id: &'static str) {
+        let carets = window.find_all("text-caret");
+        assert_eq!(carets.len(), 1, "expected one caret, inside {field_id}");
+        let caret = carets[0].bounds();
+        let field = window.find(field_id).bounds();
+        let inside_x = caret.origin.x >= field.origin.x
+            && caret.origin.x + caret.size.width <= field.origin.x + field.size.width;
+        let inside_y = caret.origin.y >= field.origin.y
+            && caret.origin.y + caret.size.height <= field.origin.y + field.size.height;
+        assert!(
+            inside_x && inside_y,
+            "caret {caret:?} must be painted inside {field_id} {field:?}"
+        );
+    }
+
+    /// Let queued foreground work run, move the executor clock forward and let the
+    /// timers that became due wake the view.
+    fn advance(cx: &mut TestAppContext, duration: Duration) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(duration);
+        cx.run_until_parked();
     }
 
     #[gpui_kit::test]
@@ -2451,6 +2611,121 @@ mod tests {
             loaded.saved_api_keys.get("deepseek").map(String::as_str),
             Some("first-key")
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Issue #1: the AI settings window painted a caret in every text box at
+    /// once. Only the focused, editable field may show a caret, and that caret
+    /// has to blink: a visible half-period followed by a hidden one.
+    #[gpui_kit::test]
+    fn only_the_focused_field_shows_a_blinking_caret(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let path = temp_path("caret");
+        let settings = ProviderSettings {
+            endpoint: "https://a.example".to_owned(),
+            model: "model-a".to_owned(),
+            api_key_env: ABSENT_ENV.to_owned(),
+            api_key: Some("a-secret".to_owned()),
+            saved_api_keys: BTreeMap::from([(
+                "custom:https://a.example".to_owned(),
+                "a-secret".to_owned(),
+            )]),
+            max_tokens: 4096,
+            ..ProviderSettings::default()
+        };
+        let (handle, panel) = open_settings(cx, workspace.clone(), settings, path.clone());
+        // Headless windows start inactive and an inactive window must not paint a
+        // caret; activate this one the way the real settings window is.
+        cx.update_window(handle, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.is_window_active());
+            assert_eq!(
+                caret_count(window),
+                0,
+                "no field has focus yet, so none may paint a caret"
+            );
+
+            // Clicking a field focuses only that field: the one caret belongs to it.
+            window.click("ai-endpoint", cx);
+            assert!(panel.read(cx).focus[ENDPOINT_FIELD].is_focused(window));
+            assert_eq!(panel.read(cx).caret_field(window), Some(ENDPOINT_FIELD));
+            assert_single_caret_in(window, "ai-endpoint");
+
+            // The caret follows keyboard focus: clicking another field moves the
+            // single caret there and leaves the first field without one.
+            window.click("ai-model", cx);
+            assert!(!panel.read(cx).focus[ENDPOINT_FIELD].is_focused(window));
+            assert_eq!(panel.read(cx).caret_field(window), Some(MODEL_FIELD));
+            assert_single_caret_in(window, "ai-model");
+        })
+        .unwrap();
+
+        // One half-period later the focused caret is in its hidden phase, and the
+        // next half-period brings it back.
+        advance(cx, CARET_BLINK_INTERVAL);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                caret_count(window),
+                0,
+                "the focused caret must blink off after its visible half-period"
+            );
+        })
+        .unwrap();
+        advance(cx, CARET_BLINK_INTERVAL);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_single_caret_in(window, "ai-model");
+        })
+        .unwrap();
+
+        // Typing restarts the blink: the caret is visible again on the next frame.
+        advance(cx, CARET_BLINK_INTERVAL);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(caret_count(window), 0);
+            window.input("x", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                panel.read(cx).inputs[MODEL_FIELD].text(),
+                "model-ax",
+                "the key reached the focused field"
+            );
+            assert_single_caret_in(window, "ai-model");
+        })
+        .unwrap();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // Moving keyboard focus to another field moves the caret with it.
+            window.click("ai-key-env", cx);
+            assert_eq!(panel.read(cx).caret_field(window), Some(KEY_ENV_FIELD));
+            assert_single_caret_in(window, "ai-key-env");
+
+            // Opening the prompt editor and clicking into it moves the caret into
+            // that editor; collapsing it again leaves no focusable field for it.
+            window.click("ai-prompts-toggle", cx);
+            window.render_frame(cx);
+            assert_single_caret_in(window, "ai-key-env");
+            window.click("ai-prompt-text", cx);
+            assert_eq!(panel.read(cx).caret_field(window), Some(PROMPT_FIELD));
+            assert_single_caret_in(window, "ai-prompt-text");
+            window.click("ai-prompts-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(panel.read(cx).caret_field(window), None);
+            assert_eq!(caret_count(window), 0);
+
+            window.click("ai-tokens", cx);
+            assert_eq!(panel.read(cx).caret_field(window), Some(TOKENS_FIELD));
+            assert_single_caret_in(window, "ai-tokens");
+        })
+        .unwrap();
+
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 }

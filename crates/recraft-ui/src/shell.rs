@@ -1126,8 +1126,8 @@ impl Shell {
             window_min_size: Some(size(px(560.0), px(480.0))),
             ..Default::default()
         };
-        match gpui_kit::open_window(options, cx, move |_window, cx| {
-            cx.new(|cx| AiSettingsPanel::new(workspace.clone(), cx))
+        match gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| AiSettingsPanel::new(workspace.clone(), window, cx))
         }) {
             Ok((handle, _panel)) => {
                 self.ai_window = Some(handle);
