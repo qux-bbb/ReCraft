@@ -4,9 +4,10 @@
 //! At-rest API-key sealing.
 //!
 //! Windows uses DPAPI (`CryptProtectData`) bound to the current user; the ciphertext is
-//! stored base64-encoded in `ai-settings.json`. Other platforms fall back to an
-//! obfuscated (base64) value with a `plain:` prefix, because the desktop product targets
-//! Windows; callers should treat that as convenience, not strong encryption.
+//! stored base64-encoded in `ai-settings.json`. Other platforms have no secure at-rest
+//! store, so sealing a new API key is refused: use the `api_key_env` environment
+//! variable there instead of writing a base64-obfuscated secret to disk. Legacy
+//! `plain:` values written by older builds are still readable but never created.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -28,7 +29,10 @@ pub fn seal(plain: &str) -> Result<String> {
     }
     #[cfg(not(windows))]
     {
-        Ok(format!("{PLAIN_PREFIX}{}", STANDARD.encode(plain)))
+        let _ = plain;
+        Err(Error::unsupported(
+            "secure API-key storage is unavailable on this platform; set the key in the environment variable named by api_key_env instead of saving it",
+        ))
     }
 }
 
@@ -124,11 +128,30 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
     fn sealed_key_roundtrips_and_does_not_contain_plaintext() {
         let key = "sk-test-secret-123";
         let sealed = seal(key).unwrap();
         assert!(!sealed.contains(key));
         assert_eq!(open(&sealed).as_deref(), Some(key));
         assert!(open("garbage").is_none());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn new_keys_are_not_persisted_on_platforms_without_dpapi() {
+        let error = seal("sk-test-secret-123").unwrap_err();
+        assert!(
+            error.to_string().contains("secure API-key storage"),
+            "{error}"
+        );
+        // Files written by older builds remain readable so users can clear/migrate them.
+        assert_eq!(open("plain:c2stc2VjcmV0").as_deref(), Some("sk-secret"));
+    }
+
+    #[test]
+    fn corrupt_or_unknown_sealed_values_are_rejected() {
+        assert!(open("garbage").is_none());
+        assert!(open("plain:%%%").is_none());
     }
 }

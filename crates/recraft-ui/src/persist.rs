@@ -59,11 +59,31 @@ fn default_zoom() -> f32 {
     1.0
 }
 
-pub fn path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("ReCraft").join("gpui-state.json")
+/// Per-user state folder: `%LOCALAPPDATA%\ReCraft` on Windows, the XDG state
+/// directory (or `~/.local/state/recraft`) elsewhere. Never falls back to the
+/// current working directory, which may be an untrusted location.
+fn state_dir() -> Option<PathBuf> {
+    if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(base).join("ReCraft"));
+    }
+    if cfg!(unix) {
+        if let Some(base) = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(base).join("recraft"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            return Some(
+                PathBuf::from(home)
+                    .join(".local")
+                    .join("state")
+                    .join("recraft"),
+            );
+        }
+    }
+    None
+}
+
+pub fn path() -> Option<PathBuf> {
+    state_dir().map(|dir| dir.join("gpui-state.json"))
 }
 
 pub fn load() -> AppState {
@@ -72,12 +92,33 @@ pub fn load() -> AppState {
     if cfg!(test) && std::env::var("RECRAFT_STATE_READ").is_err() {
         return AppState::default();
     }
-    std::fs::read_to_string(path())
-        .ok()
+    path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
         // Editors and PowerShell's `Out-File` add a UTF-8 BOM; serde would trip.
         .map(|text| text.trim_start_matches('\u{feff}').to_owned())
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` only applies on creation; tighten a state file from an older run too.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(text.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)
 }
 
 pub fn save(state: &AppState) {
@@ -85,12 +126,14 @@ pub fn save(state: &AppState) {
     if cfg!(test) && std::env::var("RECRAFT_STATE_WRITE").is_err() {
         return;
     }
-    let path = path();
+    let Some(path) = path() else {
+        return;
+    };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Ok(text) = serde_json::to_string_pretty(state) {
-        let _ = std::fs::write(path, text);
+        let _ = write_private(&path, &text);
     }
 }
 
