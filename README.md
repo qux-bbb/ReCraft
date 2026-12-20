@@ -330,10 +330,11 @@ egui 的测量数据见 [`docs/adr/ADR-002-ui-framework.md`](docs/adr/ADR-002-ui
 `define_struct`/`batch`/`undo`（写工具支持 `expected_previous` 乐观并发检查）。
 服务器不绑定单个项目：`open_program` 现场导入 PE/ELF（数据库默认落在
 `%LOCALAPPDATA%\ReCraft\projects`）、`list_instances`/`use_instance` 在多个已打开样本间
-切换、`save_project` 把项目文件另存一份。一次配置即可打开任意程序：
+切换、`save_project` 把项目文件另存一份。实例工具只能访问允许目录（默认用户项目目录与启动时
+预打开项目所在目录，其他目录用 `--allow-dir DIR` 显式加入），导入上限 1 GiB：
 
 ```powershell
-cargo run -p recraft-cli -- serve-mcp                  # 空注册表，由 open_program 打开（推荐）
+cargo run -p recraft-cli -- serve-mcp --allow-dir C:\samples  # 空注册表，允许 samples 目录（推荐）
 cargo run -p recraft-cli -- serve-mcp --write          # 另加写工具
 cargo run -p recraft-cli -- serve-mcp notepad.rcraft   # 可选：预开一个项目
 # newline-delimited JSON-RPC 2.0 on stdin/stdout; see docs/MCP.md
