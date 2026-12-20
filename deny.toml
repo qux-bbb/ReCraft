@@ -9,6 +9,16 @@ targets = [{ triple = "x86_64-pc-windows-msvc" }]
 
 [advisories]
 yanked = "warn"
+# These unmaintained notices are all in gpui-kit 0.11's transitive GUI stack
+# (chrono, instant, paste, rustybuzz, ttf-parser). None has a safe in-tree
+# upgrade; vulnerability advisories stay enforced. Revisit when gpui-kit updates.
+ignore = [
+    "RUSTSEC-2026-0543", # chrono
+    "RUSTSEC-2024-0384", # instant
+    "RUSTSEC-2024-0436", # paste
+    "RUSTSEC-2026-0206", # rustybuzz
+    "RUSTSEC-2026-0192", # ttf-parser
+]
 
 [licenses]
 confidence-threshold = 0.9

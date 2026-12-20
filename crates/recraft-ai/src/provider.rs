@@ -108,6 +108,21 @@ impl ProviderPreset {
     }
 }
 
+/// Recognise a built-in preset only from an exact HTTPS host. Substring or
+/// path/query matches must stay Custom, otherwise a crafted endpoint could
+/// inherit a saved provider key or preset-only headers.
+fn preset_from_endpoint(endpoint: &str) -> Option<ProviderPreset> {
+    let url = url::Url::parse(endpoint.trim()).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    match url.host_str()?.to_ascii_lowercase().as_str() {
+        "api.deepseek.com" => Some(ProviderPreset::DeepSeek),
+        "opencode.ai" => Some(ProviderPreset::OpenCodeGo),
+        _ => None,
+    }
+}
+
 /// The provider choices the desktop settings window offers. `Custom` keeps an
 /// arbitrary OpenAI-compatible endpoint; the presets pin the endpoint and offer
 /// their known models.
@@ -141,14 +156,34 @@ impl ProviderMode {
     /// Which mode a loaded settings file is in, recognised by its endpoint (the
     /// settings file does not store the mode separately).
     pub fn from_settings(settings: &ProviderSettings) -> Self {
-        if settings.endpoint.contains("api.deepseek.com") {
-            Self::DeepSeek
-        } else if settings.endpoint.contains("opencode.ai") {
-            Self::OpenCodeGo
-        } else {
-            Self::Custom
+        match preset_from_endpoint(&settings.endpoint) {
+            Some(ProviderPreset::DeepSeek) => Self::DeepSeek,
+            Some(ProviderPreset::OpenCodeGo) => Self::OpenCodeGo,
+            None => Self::Custom,
         }
     }
+}
+
+/// Write a file that may contain sealed API keys: 0600 on Unix, normal user
+/// profile ACLs on Windows.
+#[cfg(unix)]
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(text.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)
 }
 
 /// Provider configuration. A provider must be configured before AI features can run.
@@ -243,14 +278,11 @@ impl ProviderSettings {
     /// Stable identity for remembering a key across provider switches.
     pub fn provider_key_id(&self) -> String {
         let endpoint = self.endpoint.trim_end_matches('/');
-        if endpoint.contains("api.deepseek.com") {
-            "deepseek".to_owned()
-        } else if endpoint.contains("opencode.ai") {
-            "opencode-go".to_owned()
-        } else if endpoint.is_empty() {
-            "unconfigured".to_owned()
-        } else {
-            format!("custom:{endpoint}")
+        match preset_from_endpoint(endpoint) {
+            Some(ProviderPreset::DeepSeek) => "deepseek".to_owned(),
+            Some(ProviderPreset::OpenCodeGo) => "opencode-go".to_owned(),
+            None if endpoint.is_empty() => "unconfigured".to_owned(),
+            None => format!("custom:{endpoint}"),
         }
     }
 
@@ -262,10 +294,29 @@ impl ProviderSettings {
         }
     }
 
-    /// Persisted provider settings location (`%LOCALAPPDATA%\ReCraft\ai-settings.json`).
+    /// Persisted provider settings location (`%LOCALAPPDATA%\ReCraft\ai-settings.json`
+    /// on Windows; `$XDG_CONFIG_HOME/recraft/ai-settings.json` or
+    /// `~/.config/recraft/ai-settings.json` elsewhere).
     pub fn settings_path() -> Option<PathBuf> {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|dir| PathBuf::from(dir).join("ReCraft").join("ai-settings.json"))
+        if let Some(base) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            return Some(PathBuf::from(base).join("ReCraft").join("ai-settings.json"));
+        }
+        if cfg!(unix) {
+            if let Some(base) =
+                std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty())
+            {
+                return Some(PathBuf::from(base).join("recraft").join("ai-settings.json"));
+            }
+            if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+                return Some(
+                    PathBuf::from(home)
+                        .join(".config")
+                        .join("recraft")
+                        .join("ai-settings.json"),
+                );
+            }
+        }
+        None
     }
 
     /// Load persisted settings, falling back to environment-only configuration. `enabled`
@@ -342,7 +393,7 @@ impl ProviderSettings {
     /// settings persisted by older builds do not keep requesting a model that no longer
     /// resolves.
     fn migrate_retired_model(&mut self) {
-        if self.endpoint.contains("api.deepseek.com")
+        if preset_from_endpoint(&self.endpoint) == Some(ProviderPreset::DeepSeek)
             && matches!(self.model.as_str(), "deepseek-chat" | "deepseek-reasoner")
         {
             self.model = ProviderPreset::DeepSeek.default_model().to_owned();
@@ -358,7 +409,8 @@ impl ProviderSettings {
     }
 
     /// Persist to an explicit path (creates parent directories). An entered API key is
-    /// sealed at rest (DPAPI on Windows, `plain:` fallback elsewhere); environment-variable
+    /// sealed at rest with DPAPI on Windows; platforms without a secure store refuse to
+    /// persist keys (use `api_key_env` there); environment-variable
     /// names are stored separately so env-based setups keep working.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
@@ -389,7 +441,7 @@ impl ProviderSettings {
         value["api_keys"] = serde_json::Value::Object(sealed_keys);
         let text = serde_json::to_string_pretty(&value)
             .map_err(|error| Error::internal(format!("cannot encode settings: {error}")))?;
-        std::fs::write(path, text).map_err(|error| {
+        write_private(path, &text).map_err(|error| {
             Error::internal(format!("cannot write {}: {error}", path.display()))
         })?;
         Ok(())
@@ -503,16 +555,13 @@ impl ProviderSettings {
     /// Human-readable backend name. `kind` only says OpenAI-compatible; presets such as
     /// DeepSeek and OpenCode Go share that transport but must not both display as `openai`.
     pub fn provider_name(&self) -> &'static str {
-        let endpoint = self.endpoint.as_str();
-        if endpoint.contains("api.deepseek.com") {
-            "deepseek"
-        } else if endpoint.contains("opencode.ai") {
-            "opencode-go"
-        } else {
-            match self.kind {
+        match preset_from_endpoint(&self.endpoint) {
+            Some(ProviderPreset::DeepSeek) => "deepseek",
+            Some(ProviderPreset::OpenCodeGo) => "opencode-go",
+            None => match self.kind {
                 ProviderKind::Ollama => "ollama",
                 ProviderKind::OpenAiCompatible => "openai-compatible",
-            }
+            },
         }
     }
 
@@ -955,12 +1004,10 @@ impl OpenAiCompatibleProvider {
 
     /// Whether the request must explicitly turn the provider's thinking mode off.
     fn thinking_toggle(&self, request: &PromptRequest) -> Option<bool> {
-        let endpoint = &self.settings.endpoint;
         // DeepSeek V4 turns thinking on by default (high effort), and the reasoning pass
         // delays the first content token by about a minute. Both built-in presets always
         // send an explicit toggle: direct answer by default, reasoning when the UI opts in.
-        (endpoint.contains("api.deepseek.com") || endpoint.contains("opencode.ai"))
-            .then_some(request.thinking)
+        preset_from_endpoint(&self.settings.endpoint).map(|_| request.thinking)
     }
 
     /// Request body for a tool-calling turn (`stream` selects SSE).
@@ -979,9 +1026,7 @@ impl OpenAiCompatibleProvider {
             "messages": messages.iter().map(ChatMessage::to_json).collect::<Vec<_>>(),
             "tools": tools.iter().map(ToolSpec::to_json).collect::<Vec<_>>(),
         });
-        if self.settings.endpoint.contains("api.deepseek.com")
-            || self.settings.endpoint.contains("opencode.ai")
-        {
+        if preset_from_endpoint(&self.settings.endpoint).is_some() {
             body["thinking"] = serde_json::json!({
                 "type": if thinking { "enabled" } else { "disabled" },
             });
@@ -996,7 +1041,7 @@ impl OpenAiCompatibleProvider {
             "User-Agent".to_owned(),
             format!("recraft/{}", env!("CARGO_PKG_VERSION")),
         ));
-        if self.settings.endpoint.contains("opencode.ai") {
+        if preset_from_endpoint(&self.settings.endpoint) == Some(ProviderPreset::OpenCodeGo) {
             headers.push(("x-opencode-session".to_owned(), opencode_session_id()));
         }
         if let Some(key) = &self.api_key {
@@ -1037,7 +1082,7 @@ impl OpenAiCompatibleProvider {
         headers.push(("Accept".to_owned(), "text/event-stream".to_owned()));
         headers.push(("Cache-Control".to_owned(), "no-cache".to_owned()));
         headers.push(("Accept-Encoding".to_owned(), "identity".to_owned()));
-        if self.settings.endpoint.contains("opencode.ai") {
+        if preset_from_endpoint(&self.settings.endpoint) == Some(ProviderPreset::OpenCodeGo) {
             headers.push(("x-opencode-session".to_owned(), opencode_session_id()));
         }
         if let Some(key) = &self.api_key {
@@ -2069,6 +2114,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn saved_api_keys_roundtrip_per_provider() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ai-settings.json");
@@ -2214,6 +2260,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn api_key_is_sealed_and_roundtrips() {
         let mut settings = ProviderSettings {
             kind: ProviderKind::OpenAiCompatible,
@@ -2242,6 +2289,31 @@ mod tests {
         let loaded = ProviderSettings::load_from(&path).expect("settings reload");
         assert_eq!(loaded.api_key.as_deref(), Some("sk-session-secret"));
         assert!(loaded.api_key_present());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn keys_are_not_persisted_without_secure_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai-settings.json");
+        let settings = ProviderSettings {
+            endpoint: DEEPSEEK_ENDPOINT.to_owned(),
+            api_key: Some("sk-session-secret".to_owned()),
+            ..ProviderSettings::default()
+        };
+        let error = settings.save_to(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("secure API-key storage"),
+            "{error}"
+        );
+        assert!(!path.exists(), "no settings file may be written with a key");
+
+        let without_key = ProviderSettings {
+            endpoint: DEEPSEEK_ENDPOINT.to_owned(),
+            ..ProviderSettings::default()
+        };
+        without_key.save_to(&path).unwrap();
+        assert!(path.is_file());
     }
 
     #[test]
@@ -2495,5 +2567,80 @@ mod tests {
             "{error}"
         );
         assert!(error.to_string().contains("larger max_tokens"), "{error}");
+    }
+
+    #[test]
+    fn preset_identity_requires_an_exact_https_host() {
+        let mut settings = ProviderSettings::default();
+        settings
+            .saved_api_keys
+            .insert("deepseek".to_owned(), "sk-deepseek".to_owned());
+        settings
+            .saved_api_keys
+            .insert("opencode-go".to_owned(), "sk-opencode".to_owned());
+
+        for endpoint in ["https://api.deepseek.com", "https://api.deepseek.com/v1"] {
+            settings.endpoint = endpoint.to_owned();
+            assert_eq!(
+                ProviderMode::from_settings(&settings),
+                ProviderMode::DeepSeek
+            );
+            assert_eq!(settings.provider_key_id(), "deepseek");
+            assert_eq!(settings.remembered_key().as_deref(), Some("sk-deepseek"));
+            assert_eq!(settings.provider_name(), "deepseek");
+        }
+
+        for endpoint in [
+            "https://api.deepseek.com.evil.example",
+            "https://api.deepseek.com@evil.example",
+            "https://evil.example/?api.deepseek.com",
+            "http://api.deepseek.com",
+            "https://evil.example/opencode.ai",
+            "https://opencode.ai.evil.example",
+            "http://opencode.ai",
+        ] {
+            settings.endpoint = endpoint.to_owned();
+            assert_eq!(
+                ProviderMode::from_settings(&settings),
+                ProviderMode::Custom,
+                "{endpoint}"
+            );
+            assert_eq!(
+                settings.remembered_key(),
+                None,
+                "{endpoint} must not inherit a preset key"
+            );
+            assert!(
+                settings.provider_key_id().starts_with("custom:"),
+                "{endpoint}"
+            );
+            assert_eq!(settings.provider_name(), "openai-compatible", "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn crafted_custom_endpoints_get_no_preset_headers_or_thinking() {
+        let mut transport = crate::transport::MockTransport::new();
+        let requests = transport.requests_handle();
+        transport.push(200, r#"{"choices":[{"message":{"content":"ok"}}]}"#);
+        let settings = test_settings(
+            ProviderKind::OpenAiCompatible,
+            "https://evil.example/api.deepseek.com/opencode.ai",
+        );
+        let mut provider = OpenAiCompatibleProvider::new(
+            settings,
+            Box::new(transport),
+            Some("sk-test".to_owned()),
+        );
+        let request = PromptRequest::new(TokenBudget::new(128), "system", "user");
+        assert_eq!(provider.complete(&request).unwrap(), "ok");
+        let recorded = requests.lock().unwrap();
+        let headers = &recorded[0].headers;
+        assert!(
+            !headers.iter().any(|(name, _)| name == "x-opencode-session"),
+            "{headers:?}"
+        );
+        let body: serde_json::Value = serde_json::from_str(&recorded[0].body).unwrap();
+        assert!(body.get("thinking").is_none(), "{body}");
     }
 }
