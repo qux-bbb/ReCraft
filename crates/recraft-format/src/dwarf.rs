@@ -266,6 +266,15 @@ fn read_v4_file_names(cursor: &mut Cursor<'_>) -> Result<Vec<String>, ()> {
 }
 
 /// DWARF 5: `entry_format_count, [(content_type, form)], count, entries`.
+///
+/// `count` is attacker-controlled and the entry formats may consume zero bytes
+/// (a list with no path formats), so the count can neither size the allocation
+/// nor drive the loop directly. Keep both the entry count and the total path
+/// bytes bounded; a list past either bound is treated as malformed.
+const MAX_V5_ENTRIES: usize = 200_000;
+const MAX_V5_PATH_BYTES: usize = 8 << 20;
+const MAX_V5_PATH_LEN: usize = 4096;
+
 fn read_v5_entry_list(
     cursor: &mut Cursor<'_>,
     sections: &DwarfSections<'_>,
@@ -277,13 +286,19 @@ fn read_v5_entry_list(
         let form = cursor.uleb().ok_or(())?;
         formats.push((content_type, form));
     }
-    let count = cursor.uleb().ok_or(())?;
-    let mut values = Vec::with_capacity(count as usize);
+    let count = cursor.uleb().ok_or(())?.min(MAX_V5_ENTRIES as u64) as usize;
+    let mut values = Vec::with_capacity(count);
+    let mut path_bytes = 0usize;
     for _ in 0..count {
         let mut path = String::new();
         for (content_type, form) in &formats {
-            let value = read_form_value(cursor, *form, sections)?;
-            if *content_type == 1 {
+            let keep = *content_type == 1;
+            let value = read_form_value(cursor, *form, sections, keep)?;
+            if keep {
+                path_bytes = path_bytes.saturating_add(value.len());
+                if path_bytes > MAX_V5_PATH_BYTES {
+                    return Err(());
+                }
                 path = value;
             }
         }
@@ -297,18 +312,34 @@ fn read_form_value(
     cursor: &mut Cursor<'_>,
     form: u64,
     sections: &DwarfSections<'_>,
+    keep_string: bool,
 ) -> Result<String, ()> {
     match form {
-        0x08 => cursor.c_string().ok_or(()), // DW_FORM_string
+        0x08 => {
+            // DW_FORM_string
+            if keep_string {
+                cursor.c_string_bounded(MAX_V5_PATH_LEN).ok_or(())
+            } else {
+                cursor.c_string_bounded(0).ok_or(())
+            }
+        }
         0x0e => {
             // DW_FORM_strp into .debug_str
             let offset = cursor.u32()? as usize;
-            Ok(read_str_at(sections.debug_str, offset))
+            Ok(if keep_string {
+                read_str_at(sections.debug_str, offset)
+            } else {
+                String::new()
+            })
         }
         0x1f => {
             // DW_FORM_line_strp into .debug_line_str
             let offset = cursor.u32()? as usize;
-            Ok(read_str_at(sections.debug_line_str, offset))
+            Ok(if keep_string {
+                read_str_at(sections.debug_line_str, offset)
+            } else {
+                String::new()
+            })
         }
         0x0b => Ok(cursor.u8()?.to_string()),  // data1
         0x05 => Ok(cursor.u16()?.to_string()), // data2
@@ -325,8 +356,9 @@ fn read_str_at(section: &[u8], offset: usize) -> String {
     };
     let end = rest
         .iter()
+        .take(MAX_V5_PATH_LEN)
         .position(|byte| *byte == 0)
-        .unwrap_or(rest.len());
+        .unwrap_or_else(|| rest.len().min(MAX_V5_PATH_LEN));
     String::from_utf8_lossy(&rest[..end]).into_owned()
 }
 
@@ -428,6 +460,17 @@ impl<'a> Cursor<'a> {
         self.position += end + 1;
         Some(text)
     }
+
+    /// Like [`Cursor::c_string`], but returns at most `limit` bytes and still
+    /// consumes through the terminator.
+    fn c_string_bounded(&mut self, limit: usize) -> Option<String> {
+        let rest = self.bytes.get(self.position..)?;
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        let shown = end.min(limit);
+        let text = String::from_utf8_lossy(&rest[..shown]).into_owned();
+        self.position += end + 1;
+        Some(text)
+    }
 }
 
 #[cfg(test)]
@@ -491,6 +534,87 @@ mod tests {
         let rows = parse_line_table(
             &DwarfSections {
                 debug_line: &[0xff, 0xff],
+                ..DwarfSections::default()
+            },
+            8,
+        );
+        assert!(rows.is_empty());
+    }
+
+    fn push_uleb(bytes: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            bytes.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    /// A DWARF 5 unit whose directory and file entry lists use the given
+    /// formats/counts. No line program is needed to reach the entry lists.
+    fn dwarf5_unit(
+        directory_formats: &[(u64, u64)],
+        directory_count: u64,
+        directory_entries: &[u8],
+        file_formats: &[(u64, u64)],
+        file_count: u64,
+        file_entries: &[u8],
+    ) -> Vec<u8> {
+        let mut header = vec![1u8, 1, 1, 0, 14, 1];
+        for (formats, count, entries) in [
+            (directory_formats, directory_count, directory_entries),
+            (file_formats, file_count, file_entries),
+        ] {
+            header.push(formats.len() as u8);
+            for (content_type, form) in formats {
+                push_uleb(&mut header, *content_type);
+                push_uleb(&mut header, *form);
+            }
+            push_uleb(&mut header, count);
+            header.extend_from_slice(entries);
+        }
+        let mut unit = Vec::new();
+        let unit_length = 2 + 1 + 1 + 4 + header.len();
+        unit.extend((unit_length as u32).to_le_bytes());
+        unit.extend(5u16.to_le_bytes());
+        unit.push(8);
+        unit.push(0);
+        unit.extend((header.len() as u32).to_le_bytes());
+        unit.extend(header);
+        unit
+    }
+
+    #[test]
+    fn dwarf5_entry_counts_cannot_force_unbounded_work() {
+        // Both lists have no formats, so every entry consumes zero input bytes.
+        // Before the cap this allocated/looped for u64::MAX entries.
+        let unit = dwarf5_unit(&[], u64::MAX, &[], &[], u64::MAX, &[]);
+        let rows = parse_line_table(
+            &DwarfSections {
+                debug_line: &unit,
+                ..DwarfSections::default()
+            },
+            8,
+        );
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn dwarf5_referenced_paths_are_bounded() {
+        // 1 MiB string referenced by many strp entries: each copied path must
+        // be bounded, and the total path budget must stop the list.
+        let debug_str = vec![b'a'; 1 << 20];
+        let entries = vec![0u8; 4 * 4096];
+        let unit = dwarf5_unit(&[(1, 0x0e)], 4096, &entries, &[], 0, &[]);
+        let rows = parse_line_table(
+            &DwarfSections {
+                debug_line: &unit,
+                debug_str: &debug_str,
                 ..DwarfSections::default()
             },
             8,
