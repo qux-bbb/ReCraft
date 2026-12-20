@@ -56,10 +56,10 @@ ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
 1. **打开 [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)**，进最新一版
    （当前 `v0.4.0`）的 Assets 列表。
 2. **按用途下载**（GUI 与命令行 `recraft-cli.exe` 两个包都含，没有单独的 exe 附件）：
-   - `recraft-v0.4.0-windows-x64-setup.exe`（约 16 MiB）——Inno Setup 安装程序，装到
+   - `recraft-v0.4.0-windows-x64-setup.exe`（约 16.4 MiB）——Inno Setup 安装程序，装到
      `%ProgramFiles%\ReCraft`；一个安装包同时带简体中文与英文向导，安装时可选择目录、
      PATH/桌面快捷方式/右键菜单；
-   - `recraft-v0.4.0-windows-x64.zip`（约 21 MiB）——解压即用，不写注册表、不需要管理员；
+   - `recraft-v0.4.0-windows-x64.zip`（约 21.4 MiB）——解压即用，不写注册表、不需要管理员；
    - `SHA256SUMS.txt`——上面两个包的 SHA-256，运行前先校验。
 3. **校验下载**：
    ```powershell

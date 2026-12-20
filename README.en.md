@@ -62,10 +62,10 @@ MSI; uninstall that first before installing the setup.exe described here.)
    version (currently `v0.4.0`) from the Assets list.
 2. **Download what you need** (both packages contain the GUI and `recraft-cli.exe`; there is no
    standalone exe asset):
-   - `recraft-v0.4.0-windows-x64-setup.exe` (~16 MiB) — Inno Setup installer for
+   - `recraft-v0.4.0-windows-x64-setup.exe` (~16.4 MiB) — Inno Setup installer for
      `%ProgramFiles%\ReCraft`; one setup carries both the Simplified Chinese and English wizards and
      lets you choose the install folder, PATH, desktop shortcut and context-menu entry;
-   - `recraft-v0.4.0-windows-x64.zip` (~21 MiB) — unzip and run; no registry writes, no admin;
+   - `recraft-v0.4.0-windows-x64.zip` (~21.4 MiB) — unzip and run; no registry writes, no admin;
    - `SHA256SUMS.txt` — SHA-256 for both packages; verify before running anything.
 3. **Verify the download**:
    ```powershell

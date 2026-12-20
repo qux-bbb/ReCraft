@@ -9,6 +9,8 @@
 开发记录（每条修复、每次指标变化、每个负结果）归档在
 [docs/CHANGELOG-0.1.0.md](docs/CHANGELOG-0.1.0.md)。
 
+## [Unreleased]
+
 ## [0.4.0] - 2026-12-20
 
 这一版把 gpui 版扶正为 ReCraft 的唯一界面，并按 IDA 的交互补齐反汇编、反编译与 AI 助手；

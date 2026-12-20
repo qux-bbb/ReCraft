@@ -1,9 +1,10 @@
 # 路线图（DESIGN §14 摘要）
 
-> 状态更新于 2026-11-14：M0–M4 的功能、产物与安装器验证完成，**0.1.0（技术预览）已发布**
-> （zip + MSI + SHA256SUMS 在 GitHub Releases）。安装器已于 2026-12-09 从 WiX MSI 改为
-> Inno Setup（下一次打包起为 zip + setup.exe）。发布后的待补项：代码签名已于 2026-11-14
-> 废弃，干净 VM 复验已完成。详细设计见 [DESIGN.md](DESIGN.md)，里程碑验收记录见 [M4.md](M4.md)。
+> 状态更新于 2026-12-20：M0–M4 的功能、产物与安装器验证完成，**0.4.0（技术预览）已发布**
+> （zip 21.4 MiB + Inno Setup `setup.exe` 16.4 MiB + `SHA256SUMS.txt`，在 GitHub Releases）。
+> 从 0.4.0 起 Windows 安装包为 zip + setup.exe；0.3.0 及更早是 WiX MSI，升级前先卸载旧 MSI。
+> 代码签名已于 2026-11-14 废弃；安装/卸载由 `verify-setup.ps1` 与 CI installer job 复验。
+> 详细设计见 [DESIGN.md](DESIGN.md)，里程碑验收记录见 [M4.md](M4.md)。
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
@@ -11,16 +12,16 @@
 | M1 | 函数发现 + 字符串/xref/API 标签、CLI/UI 基线、undo/redo | ✅ 完成 |
 | M2 | IR/lifter 语义覆盖、L1 结构化、L2 签名/ABI/类型、MCP 只读工具 | ✅ 完成（M2 验收时：corpus 覆盖 97.4%、结构化 100%；notepad 覆盖 99.4%、结构化 86.1%） |
 | M3 | 质量门禁/golden、AI（解释/命名/摘要/UI propose-apply/http(s) provider/prompt 评测/缓存审计）、1 GiB 性能门禁、打包 | ✅ 完成 |
-| M4 | 覆盖率冲刺、安装包验证、文档/演示、公开技术预览 | ✅ 完成并已发布 **0.1.0**（zip + MSI + SHA256SUMS 在 GitHub Releases，结构与载荷脚本化验证）；干净 VM 复验已完成，代码签名已废弃（2026-11-14） |
+| M4 | 覆盖率冲刺、安装包验证、文档/演示、公开技术预览 | ✅ 完成并已发布至 **0.4.0**（2026-12-20，zip + setup.exe + SHA256SUMS 在 GitHub Releases，CI 复验安装/卸载）；代码签名已废弃（2026-11-14） |
 | M5+（预览后） | 动态调试、ARM64、插件/脚本 API、团队协作 | 规划中 |
 
 ## DESIGN 差距清单（v0.1 预览前）
 
 已达成（可验证）：
 
-- 反编译质量门禁：corpus 覆盖率 97.4% / 结构化 100%，真实样本 notepad 覆盖率 99.6% /
-  结构化 97.6%（494/506），crackme 92.9%（460/495），Go 二进制 91.9%（2998/3261，覆盖率
-  98.8%）；阈值 95% / 70%，golden **789** 份快照（notepad 全部 506 个函数）+ CI 回环。
+- 反编译质量门禁：corpus 覆盖率 97.4% / 结构化 100%，真实样本 notepad 覆盖率 99.7% /
+  结构化 98.4%（498/506），crackme 93.3%（462/495），Go 二进制 91.9%（2998/3261，覆盖率
+  99.0%）；阈值 95% / 70%，golden **919** 份快照（notepad 全部 506 个函数）+ CI 回环。
 - 调用参数与类型：x64/x86 实参、栈参数恢复、原型覆盖与指针 cast、间接调用/IAT 尾调用。
 - AI（DESIGN §9.2 全部条目）：函数解释、命名建议、样本摘要、**自然语言查询**、**伪代码
   润色**（LLM 建议、不写回），provider 抽象/缓存/审计/prompt 评测齐备；命名准确率基准
@@ -29,7 +30,7 @@
 - MCP：stdio + HTTP（bearer token），只读工具/资源，单测 + E2E 真实服务断言。
 - CLI：import/analyze/disasm/decompile/strings/imports/funcs/xrefs/cfg/search/callgraph/
   metrics/golden/batch/serve-mcp/ai 全部可用并带 `--json`。
-- 发布：绿色 zip（上次打包 13.9 MiB / 51 条目）+ Inno Setup `setup.exe` + SHA256SUMS，
+- 发布：绿色 zip（0.4.0 为 21.4 MiB）+ Inno Setup `setup.exe`（16.4 MiB）+ SHA256SUMS，
   `verify-package.ps1` 自动校验，`demo.ps1` 在 release 产物上 PASS，包内 exe 复现源码指标。
 
 仍存在的外部/已知差距（不阻塞代码完成）：
@@ -138,6 +139,13 @@
   内容为 0.2.0 之后的 40 个提交：列表/图形/数据区按 IDA 重做、行构建下沉 `recraft-core`、
   `C`/`D`/`U`/`A` 的 item 语义、局部变量位置注释、导出窗格入口点、安装包右键动词与
   桌面快捷方式修复。
+- **0.4.0 已打包并发布（2026-12-20）**：`recraft-v0.4.0-windows-x64.zip` 21.4 MiB、
+  `recraft-v0.4.0-windows-x64-setup.exe` 16.4 MiB、`SHA256SUMS.txt`；
+  `package.ps1 -RequireInstaller` / `verify-package.ps1` / `verify-setup.ps1`（中英文三种
+  静默安装→CLI→卸载）/ `smoke-ui.ps1` / `demo.ps1` 全 PASS（CI main run 50612028206、
+  Release run 50613001645 与发布 run 50615393951）；tag 与 GitHub Release 为 `v0.4.0`。
+  内容为 gpui 成为唯一界面、反汇编/反编译/交叉引用与 AI 助手按 IDA 收口、有界无环局部节点
+  复制 Phase 1，以及 Windows 安装包从 WiX MSI 换成 Inno Setup。
 - 六波全部收口（2026-11-14）：W1–W6 全部并入 0.2.0 发布；开发中期按波次打的 0.3.x/0.4.x
   标签与产物在发布前作废。P 线的 DecBench 见上，签名已废弃。
 
