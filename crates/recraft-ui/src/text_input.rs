@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ReCraft contributors
 
-//! Editing state behind the hand-drawn text fields (AI settings, and the prompt editor).
+//! Editing state behind the hand-drawn text fields (AI settings, the system-prompt
+//! editor and the AI sidebar's multiline chat prompt).
 //!
 //! There is no gpui text-widget state behind these fields, so this module keeps what a
 //! normal editor needs: a caret and selection in byte offsets that always sit on character

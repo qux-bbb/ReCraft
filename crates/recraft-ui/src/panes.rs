@@ -123,6 +123,12 @@ pub struct PaneView {
     /// committed prompt stays in `Workspace::ai.input`; edits are written back so
     /// asking, the Analyze button and tests see the same text the field paints.
     ai_input: TextInput,
+    /// Width of the prompt's text column as last painted. The column is sized by
+    /// the dock, not the window, so soft wrapping reads it back from prepaint.
+    /// Zero until the first paint, when the fallback width is used.
+    ai_wrap_width: f32,
+    /// Vertical scroll of the prompt rows once they outgrow [`AI_INPUT_MAX_ROWS`].
+    ai_input_scroll: gpui_kit::ScrollHandle,
     /// Shared language cell: the dock label follows a language switch live.
     lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// Uncommitted IME composition (pinyin and the like) shown at the caret.
@@ -161,7 +167,9 @@ impl PaneView {
             workspace,
             focus: cx.focus_handle(),
             search_focus: cx.focus_handle(),
-            ai_input: TextInput::single_line(&prompt),
+            ai_input: TextInput::multiline(&prompt),
+            ai_wrap_width: 0.0,
+            ai_input_scroll: gpui_kit::ScrollHandle::new(),
             lang_cell,
             ime_marked: None,
             ime_owner: None,
@@ -306,7 +314,7 @@ impl PaneView {
     fn ime_current_text(&self, window: &Window, cx: &App) -> Option<String> {
         let target = self.ime_target(window, cx)?;
         if target == PaneEdit::AiInput {
-            // The prompt is a real single-line editor: it owns the composition
+            // The prompt is a real multiline editor: it owns the composition
             // preview in its `TextInput`, so the pane-level preview is unused.
             return Some(self.ai_input.view_text());
         }
@@ -338,24 +346,82 @@ impl PaneView {
         });
     }
 
+    /// Width available to the prompt's text after reserving the overlay scrollbar.
+    /// Before the first prepaint the measured width is unknown, so a conservative
+    /// fallback keeps rows and hit testing deterministic for that one frame.
+    fn ai_text_width(&self) -> f32 {
+        if self.ai_wrap_width > 1.0 {
+            let allowance = gpui_kit::base::Scrollbar::width().as_f32() + 2.0;
+            (self.ai_wrap_width - allowance).max(48.0)
+        } else {
+            AI_INPUT_FALLBACK_WRAP_WIDTH
+        }
+    }
+
+    /// Keep the caret's visual row inside the prompt viewport. The box grows with
+    /// its content up to [`AI_INPUT_MAX_ROWS`]; past that, the rows scroll under the
+    /// fixed viewport and typing, arrow keys and IME composition move the offset
+    /// only as far as needed to reveal the caret again.
+    fn ai_reveal_caret(&mut self, window: &mut Window) {
+        if self.kind != Pane::Ai {
+            return;
+        }
+        let wrap_width = self.ai_text_width();
+        let view_text = self.ai_input.view_text();
+        let rows =
+            crate::ai_settings::prompt_rows(&self.ai_input, wrap_width, AI_INPUT_FONT_SIZE, window);
+        let layout = crate::ai_settings::prompt_hit_layout(&rows, &view_text);
+        let caret_row = layout.row_of(self.ai_input.caret_in_view());
+        let total = rows.len().max(1);
+        let visible = total.min(AI_INPUT_MAX_ROWS);
+        let max_top = total.saturating_sub(visible) as f32;
+        let scroll = &self.ai_input_scroll;
+        let mut top = (-scroll.offset().y.as_f32() / AI_INPUT_LINE_H).round();
+        top = top.clamp(0.0, max_top);
+        let caret_row = caret_row as f32;
+        if caret_row < top {
+            top = caret_row;
+        } else if caret_row >= top + visible as f32 {
+            top = caret_row + 1.0 - visible as f32;
+        }
+        let top = top.clamp(0.0, max_top);
+        scroll.set_offset(gpui_kit::point(px(0.0), px(-top * AI_INPUT_LINE_H)));
+    }
+
     /// Keyboard handling for the AI prompt field. Printable text arrives through
     /// the IME/input handler; this covers caret movement, selection, deletion,
-    /// clipboard, undo and Enter/Esc. Returns whether the chord was consumed.
-    fn ai_key_down(&mut self, event: &gpui_kit::KeyDownEvent, cx: &mut Context<Self>) -> bool {
+    /// clipboard, undo and Enter/Esc. Enter inserts a line break; Ctrl+Enter
+    /// (with or without Shift) asks. Returns whether the chord was consumed.
+    fn ai_key_down(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         self.sync_ai_input(cx);
         let keystroke = &event.keystroke;
         let command = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
         let alt = keystroke.modifiers.alt;
-        if keystroke.key == "enter" && !command && !alt {
-            self.workspace
-                .update(cx, |workspace, cx| workspace.ai_ask(cx));
-            cx.notify();
+        if keystroke.key == "enter" && !alt {
+            if command {
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.ai_ask(cx));
+                cx.notify();
+                return true;
+            }
+            let changed = self.ai_input.insert("\n");
+            if changed {
+                self.write_ai_input(cx);
+                self.ai_reveal_caret(window);
+                cx.notify();
+            }
             return true;
         }
         if keystroke.key == "escape" && !command && !alt {
             self.ai_input.sync("");
             self.write_ai_input(cx);
+            self.ai_reveal_caret(window);
             cx.notify();
             return true;
         }
@@ -375,6 +441,14 @@ impl PaneView {
             }
             "end" => {
                 self.ai_input.move_end(shift);
+                true
+            }
+            "up" => {
+                self.ai_input.move_vertical(true, shift);
+                true
+            }
+            "down" => {
+                self.ai_input.move_vertical(false, shift);
                 true
             }
             "backspace" => {
@@ -425,6 +499,7 @@ impl PaneView {
             if self.ai_input.text() != before {
                 self.write_ai_input(cx);
             }
+            self.ai_reveal_caret(window);
             cx.notify();
         }
         handled
@@ -506,6 +581,7 @@ impl PaneView {
                 self.write_ai_input(cx);
             }
             if changed {
+                self.ai_reveal_caret(window);
                 cx.notify();
             }
             return;
@@ -1590,6 +1666,9 @@ impl Render for PaneView {
                 lang,
                 self.workspace.clone(),
                 view.clone(),
+                window,
+                self.ai_text_width(),
+                &self.ai_input_scroll,
             ),
             Pane::GraphOverview => crate::graph::pane(
                 &workspace.graph,
@@ -2941,53 +3020,28 @@ fn ai_message_colors(
     }
 }
 
-/// Byte offset of the character boundary nearest to `x` pixels from the left edge
-/// of the AI prompt text. The line is shaped with the font and size the field
-/// paints (Consolas at 11.5 px with CJK fallback), so clicks inside a glyph land
-/// on whichever of its two boundaries is closer. A click past the end lands at
-/// the end; a click left of the first glyph lands at the start.
-fn ai_prompt_index_at_x(text: &str, x: f32, window: &mut Window) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    let font = gpui_kit::Font {
-        family: "Consolas".into(),
-        ..Default::default()
-    };
-    let run = gpui_kit::TextRun {
-        len: text.len(),
-        font,
-        color: gpui_kit::hsla(0.0, 0.0, 1.0, 1.0),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window
-        .text_system()
-        .layout_line(text, px(11.5), std::slice::from_ref(&run), None);
-    let mut best = 0usize;
-    let mut best_distance = f32::INFINITY;
-    for byte in text
-        .char_indices()
-        .map(|(byte, _)| byte)
-        .chain(std::iter::once(text.len()))
-    {
-        let distance = (x - line.x_for_index(byte).as_f32()).abs();
-        if distance < best_distance {
-            best_distance = distance;
-            best = byte;
-        }
-    }
-    best
-}
+/// Font size of the AI prompt text, matching the pane's body text.
+const AI_INPUT_FONT_SIZE: f32 = 11.5;
+/// Height of one painted prompt row.
+const AI_INPUT_LINE_H: f32 = 16.0;
+/// The prompt box grows with its rows up to this many, then scrolls under a
+/// fixed viewport with the caret's row kept visible.
+const AI_INPUT_MAX_ROWS: usize = 6;
+/// Soft-wrap width used for the first frame, before the text column has been
+/// measured during prepaint.
+const AI_INPUT_FALLBACK_WRAP_WIDTH: f32 = 280.0;
 
 /// The AI sidebar: message list, input bar, status line.
+#[allow(clippy::too_many_arguments)]
 fn ai_pane(
     state: &crate::workspace::AiState,
     input: &TextInput,
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
     view: Entity<PaneView>,
+    window: &mut Window,
+    wrap_width: f32,
+    input_scroll: &gpui_kit::ScrollHandle,
 ) -> AnyElement {
     use crate::workspace::AiRole;
     let chat_scroll = &state.chat_scroll;
@@ -3203,34 +3257,151 @@ fn ai_pane(
     let ime_focus = state.focus.clone();
     let status_ws = workspace.clone();
     let busy = state.busy;
-    let pieces: Vec<_> = input
-        .rows(true)
+    // Painted rows are logical lines soft-wrapped at the column width that was
+    // measured during the last prepaint. No newline is inserted by wrapping.
+    let rows = crate::ai_settings::prompt_rows(input, wrap_width, AI_INPUT_FONT_SIZE, window);
+    // The layout used to translate clicks. While an IME preview is shown a click
+    // drops that preview, so translate against the committed text's rows instead.
+    let hit_layout = if input.marked().is_some_and(|marked| !marked.is_empty()) {
+        let mut plain = input.clone();
+        plain.unmark();
+        let plain_rows =
+            crate::ai_settings::prompt_rows(&plain, wrap_width, AI_INPUT_FONT_SIZE, window);
+        crate::ai_settings::prompt_hit_layout(&plain_rows, plain.text())
+    } else {
+        crate::ai_settings::prompt_hit_layout(&rows, input.text())
+    };
+    let hit_layout = Rc::new(hit_layout);
+    let total_rows = rows.len().max(1);
+    let visible_rows = total_rows.min(AI_INPUT_MAX_ROWS);
+    let viewport_h = px(visible_rows as f32 * AI_INPUT_LINE_H);
+    // Once the text fits again (sent, cleared) the viewport starts at the top.
+    if total_rows <= AI_INPUT_MAX_ROWS && input_scroll.offset().y.as_f32() != 0.0 {
+        input_scroll.set_offset(gpui_kit::point(px(0.0), px(0.0)));
+    }
+    let rows: Vec<Vec<_>> = rows
         .into_iter()
-        .next()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|mut piece| {
-            // The busy state hides the caret just as the old painted "|" did.
-            if busy {
-                piece.caret = false;
-            }
-            piece
+        .map(|row| {
+            row.into_iter()
+                .map(|mut piece| {
+                    // The busy state hides the caret just as the old painted "|" did.
+                    if busy {
+                        piece.caret = false;
+                    }
+                    piece
+                })
+                .collect()
         })
         .collect();
-    let hit_text = input.text().to_owned();
-    let text_left: Rc<Cell<Option<Pixels>>> = Rc::new(Cell::new(None));
-    let prepaint_left = text_left.clone();
-    let down_left = text_left.clone();
-    let drag_left = text_left;
+    let text_origin: Rc<Cell<Option<(Pixels, Pixels)>>> = Rc::new(Cell::new(None));
+    let sink = text_origin.clone();
+    let down_origin = text_origin.clone();
+    let drag_origin = text_origin;
+    let down_layout = hit_layout.clone();
+    let drag_layout = hit_layout;
     let down_view = view.clone();
     let drag_view = view.clone();
     let up_view = view.clone();
     let key_view = view.clone();
-    let overlay_view = view;
+    let overlay_view = view.clone();
+    let measure_view = view;
     let down_focus = focus.clone();
     let outer_focus = focus.clone();
-    let down_hit_text = hit_text.clone();
-    let drag_hit_text = hit_text;
+    let line_h = px(AI_INPUT_LINE_H).as_f32().max(1.0);
+    let text_rows = div()
+        .id("ai-input-text")
+        .test_support()
+        .relative()
+        .flex()
+        .flex_col()
+        .on_prepaint(move |bounds, _, _| {
+            sink.set(Some((bounds.origin.x, bounds.origin.y)));
+        })
+        .children(rows.into_iter().map(|row| {
+            div()
+                .h(px(AI_INPUT_LINE_H))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
+                .children(row.iter().map(crate::ai_settings::piece_span))
+        }));
+    let input_view = div()
+        .id("ai-input-viewport")
+        .test_support()
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .h(viewport_h)
+        .on_prepaint(move |bounds, _, cx| {
+            // The dock, not the window, decides how wide the prompt column is.
+            // Read the resolved width back so the next frame wraps at the same
+            // place the glyphs are painted.
+            let width = bounds.size.width.as_f32();
+            measure_view.update(cx, |pane, cx| {
+                if (pane.ai_wrap_width - width).abs() > 0.5 {
+                    pane.ai_wrap_width = width;
+                    cx.notify();
+                }
+            });
+        })
+        .on_mouse_down(gpui_kit::MouseButton::Left, move |event, window, cx| {
+            window.focus(&down_focus, cx);
+            let (left, top) = down_origin
+                .get()
+                .unwrap_or((event.position.x, event.position.y));
+            let x = (event.position.x - left).as_f32();
+            let y = (event.position.y - top).as_f32().max(0.0);
+            let row = (y / line_h).floor() as usize;
+            let index = crate::ai_settings::prompt_hit_index(
+                &down_layout,
+                row,
+                x,
+                AI_INPUT_FONT_SIZE,
+                window,
+            );
+            let shift = event.modifiers.shift;
+            let click_count = event.click_count;
+            down_view.update(cx, |pane, cx| {
+                pane.ai_pointer_down(index, shift, click_count, cx);
+            });
+            cx.stop_propagation();
+        })
+        .on_mouse_move(move |event, window, cx| {
+            if event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            let (left, top) = drag_origin
+                .get()
+                .unwrap_or((event.position.x, event.position.y));
+            let x = (event.position.x - left).as_f32();
+            let y = (event.position.y - top).as_f32().max(0.0);
+            let row = (y / line_h).floor() as usize;
+            let index = crate::ai_settings::prompt_hit_index(
+                &drag_layout,
+                row,
+                x,
+                AI_INPUT_FONT_SIZE,
+                window,
+            );
+            drag_view.update(cx, |pane, cx| pane.ai_pointer_move(index, cx));
+        })
+        .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+            up_view.update(cx, |pane, cx| pane.ai_pointer_up(cx));
+        })
+        .child(
+            div()
+                .id("ai-input-scroll")
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_start()
+                .overflow_y_scroll()
+                .track_scroll(input_scroll)
+                .child(text_rows),
+        )
+        // Overlay scrollbar follows the same handle that reveals the caret row.
+        .child(gpui_kit::base::Scrollbar::vertical(input_scroll).viewport_from_layout())
+        .child(crate::ime::input_overlay(vec![ime_focus], overlay_view));
     div()
         .size_full()
         .min_w_0()
@@ -3274,85 +3445,56 @@ fn ai_pane(
                 .id("ai-input")
                 .test_support()
                 .track_focus(&focus)
-                .h(px(26.0))
+                .w_full()
+                .min_w_0()
                 .px_2()
+                .py_1()
                 .flex()
-                .items_center()
-                .gap_2()
+                .flex_col()
+                .items_start()
+                .gap_1()
                 .bg(rgb(crate::theme::surface_1()))
                 .border_1()
                 .border_color(rgb(crate::theme::border_strong()))
                 .rounded_sm()
                 .font_family("Consolas")
+                .text_size(px(AI_INPUT_FONT_SIZE))
                 .text_color(rgb(crate::theme::text()))
                 .cursor_text()
                 .on_mouse_down(gpui_kit::MouseButton::Left, move |_e, window, cx| {
                     window.focus(&outer_focus, cx);
                 })
                 .on_key_down(
-                    move |event: &gpui_kit::KeyDownEvent, _window, cx: &mut gpui_kit::App| {
-                        let handled = key_view.update(cx, |pane, cx| pane.ai_key_down(event, cx));
+                    move |event: &gpui_kit::KeyDownEvent, window, cx: &mut gpui_kit::App| {
+                        let handled =
+                            key_view.update(cx, |pane, cx| pane.ai_key_down(event, window, cx));
                         if handled {
                             cx.stop_propagation();
                         }
                     },
                 )
-                .child(div().text_color(rgb(crate::theme::muted())).child(">"))
                 .child(
                     div()
-                        .flex_1()
+                        .w_full()
                         .min_w_0()
-                        .h_full()
-                        .relative()
                         .flex()
-                        .items_center()
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .on_mouse_down(gpui_kit::MouseButton::Left, move |event, window, cx| {
-                            window.focus(&down_focus, cx);
-                            let left = down_left.get().unwrap_or(event.position.x);
-                            let x = (event.position.x - left).as_f32().max(0.0);
-                            let index = ai_prompt_index_at_x(&down_hit_text, x, window);
-                            let shift = event.modifiers.shift;
-                            let click_count = event.click_count;
-                            down_view.update(cx, |pane, cx| {
-                                pane.ai_pointer_down(index, shift, click_count, cx);
-                            });
-                            cx.stop_propagation();
-                        })
-                        .on_mouse_move(move |event, window, cx| {
-                            if event.pressed_button != Some(MouseButton::Left) {
-                                return;
-                            }
-                            let left = drag_left.get().unwrap_or(event.position.x);
-                            let x = (event.position.x - left).as_f32().max(0.0);
-                            let index = ai_prompt_index_at_x(&drag_hit_text, x, window);
-                            drag_view.update(cx, |pane, cx| pane.ai_pointer_move(index, cx));
-                        })
-                        .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
-                            up_view.update(cx, |pane, cx| pane.ai_pointer_up(cx));
-                        })
+                        .items_start()
+                        .gap_2()
                         .child(
                             div()
-                                .id("ai-input-text")
-                                .test_support()
-                                .relative()
+                                .text_color(rgb(crate::theme::muted()))
+                                .h(px(AI_INPUT_LINE_H))
                                 .flex()
                                 .items_center()
-                                .whitespace_nowrap()
-                                .on_prepaint(move |bounds, _, _| {
-                                    prepaint_left.set(Some(bounds.origin.x))
-                                })
-                                .children(
-                                    pieces
-                                        .into_iter()
-                                        .map(|piece| crate::ai_settings::piece_span(&piece)),
-                                ),
+                                .child(">"),
                         )
-                        .child(crate::ime::input_overlay(vec![ime_focus], overlay_view)),
+                        .child(input_view),
                 )
                 .child(
                     div()
+                        .w_full()
+                        .flex()
+                        .justify_end()
                         .text_size(px(10.5))
                         .text_color(rgb(crate::theme::muted()))
                         .child(if busy {
@@ -3360,8 +3502,8 @@ fn ai_pane(
                         } else {
                             crate::i18n::pick(
                                 lang,
-                                "Enter 提问 · Esc 清空",
-                                "Enter asks · Esc clears",
+                                "Enter 换行 · Ctrl+Enter 提问 · Esc 清空",
+                                "Enter newline · Ctrl+Enter asks · Esc clears",
                             )
                         }),
                 ),
@@ -4475,12 +4617,11 @@ mod tests {
         .unwrap();
     }
 
-    /// The reported bug: the AI prompt was an append-only painted string whose
-    /// key handler ignored Ctrl+V. It is now a single-line editor: paste inserts
-    /// at the caret (replacing a selection), folds line breaks, and undo/redo
-    /// covers the insert.
+    /// The AI prompt is a multiline editor: pasted newlines and tabs survive,
+    /// editing happens at the caret, undo/redo covers an insert as one edit, and
+    /// Esc clears the field.
     #[gpui_kit::test]
-    fn ai_prompt_pastes_at_the_caret_with_normal_single_line_editing(cx: &mut TestAppContext) {
+    fn ai_prompt_pastes_multiline_text_and_edits_at_the_caret(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let workspace = cx.update(|cx| cx.new(Workspace::empty));
         let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Ai);
@@ -4490,39 +4631,43 @@ mod tests {
             window.render_frame(cx);
             assert!(workspace.read(cx).ai.focus.is_focused(window));
 
-            cx.write_to_clipboard(ClipboardItem::new_string("请解释\n这个\t函数".to_owned()));
+            cx.write_to_clipboard(ClipboardItem::new_string("请解释\r\n这个\t函数".to_owned()));
             window.press("ctrl-v", cx);
-            assert_eq!(workspace.read(cx).ai.input, "请解释 这个 函数");
+            assert_eq!(workspace.read(cx).ai.input, "请解释\n这个\t函数");
             assert_eq!(
                 pane.read(cx).ai_input.selection(),
-                crate::text_input::Selection::collapsed("请解释 这个 函数".len()),
+                crate::text_input::Selection::collapsed("请解释\n这个\t函数".len()),
                 "pasting puts the caret after the inserted text"
             );
 
-            // Caret movement and typing insert at the caret, not only at the tail.
+            // Home goes to the start of the caret's logical line, not the field's.
             window.press("home", cx);
+            assert_eq!(
+                pane.read(cx).ai_input.selection(),
+                crate::text_input::Selection::collapsed("请解释\n".len())
+            );
             window.press("right", cx);
             window.input("一下", cx);
-            assert_eq!(workspace.read(cx).ai.input, "请一下解释 这个 函数");
+            assert_eq!(workspace.read(cx).ai.input, "请解释\n这一下个\t函数");
 
             // Ctrl+A selects the whole prompt; pasting replaces that selection.
             window.press("ctrl-a", cx);
             cx.write_to_clipboard(ClipboardItem::new_string("新的问题\n第二行".to_owned()));
             window.press("ctrl-v", cx);
-            assert_eq!(workspace.read(cx).ai.input, "新的问题 第二行");
+            assert_eq!(workspace.read(cx).ai.input, "新的问题\n第二行");
 
             // Undo/redo cover the paste as one edit; Ctrl+C copies the selection.
             window.press("ctrl-z", cx);
-            assert_eq!(workspace.read(cx).ai.input, "请一下解释 这个 函数");
+            assert_eq!(workspace.read(cx).ai.input, "请解释\n这一下个\t函数");
             window.press("ctrl-y", cx);
-            assert_eq!(workspace.read(cx).ai.input, "新的问题 第二行");
+            assert_eq!(workspace.read(cx).ai.input, "新的问题\n第二行");
             window.press("ctrl-a", cx);
             window.press("ctrl-c", cx);
             assert_eq!(
                 cx.read_from_clipboard()
                     .and_then(|item| item.text())
                     .as_deref(),
-                Some("新的问题 第二行")
+                Some("新的问题\n第二行")
             );
 
             // Esc clears the field, and a workspace change is adopted by the editor.
@@ -4536,6 +4681,171 @@ mod tests {
             window.press("end", cx);
             window.press("backspace", cx);
             assert_eq!(workspace.read(cx).ai.input, "外部填");
+        })
+        .unwrap();
+    }
+
+    /// Enter inserts a line break instead of asking; Ctrl+Enter sends the whole
+    /// multiline question. Up/Down move across logical lines.
+    #[gpui_kit::test]
+    fn ai_prompt_enter_inserts_a_line_break_and_ctrl_enter_asks(cx: &mut TestAppContext) {
+        use crate::workspace::AiStatus;
+
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("ai-input", cx);
+
+            window.input("第一行", cx);
+            window.press("enter", cx);
+            window.input("第二行", cx);
+            window.press("shift-enter", cx);
+            window.input("第三行", cx);
+            assert_eq!(workspace.read(cx).ai.input, "第一行\n第二行\n第三行");
+            assert_eq!(
+                workspace.read(cx).ai.status,
+                AiStatus::Disabled,
+                "Enter only edits the prompt; it must not ask"
+            );
+            assert!(workspace.read(cx).ai.messages.is_empty());
+
+            // Up moves to the same column on the previous logical line.
+            window.press("up", cx);
+            assert_eq!(
+                pane.read(cx).ai_input.selection(),
+                crate::text_input::Selection::collapsed("第一行\n第二行".len())
+            );
+            window.press("up", cx);
+            assert_eq!(
+                pane.read(cx).ai_input.selection(),
+                crate::text_input::Selection::collapsed("第一行".len())
+            );
+            window.press("down", cx);
+            window.press("home", cx);
+            assert_eq!(
+                pane.read(cx).ai_input.selection(),
+                crate::text_input::Selection::collapsed("第一行\n".len())
+            );
+
+            // Ctrl+Enter asks the whole text as one question. With no project open
+            // the ask is refused, which is the observable send attempt here.
+            window.press("ctrl-enter", cx);
+            assert_eq!(workspace.read(cx).ai.status, AiStatus::NoProject);
+            assert_eq!(
+                workspace.read(cx).ai.input,
+                "第一行\n第二行\n第三行",
+                "a refused ask keeps the draft"
+            );
+            assert!(workspace.read(cx).ai.messages.is_empty());
+        })
+        .unwrap();
+    }
+
+    /// The prompt box grows with its rows up to the cap, then keeps a fixed
+    /// viewport and scrolls with the caret. Soft-wrapped long lines count as rows.
+    #[gpui_kit::test]
+    fn ai_prompt_grows_then_scrolls_to_keep_the_caret_visible(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            // First frame measures the column; the second wraps at that width.
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let single = window.find("ai-input").bounds().size.height;
+            assert!(
+                pane.read(cx).ai_wrap_width > 1.0,
+                "prepaint captured the text column's real width"
+            );
+
+            cx.write_to_clipboard(ClipboardItem::new_string("一\n二\n三".to_owned()));
+            window.click("ai-input", cx);
+            window.press("ctrl-v", cx);
+            window.render_frame(cx);
+            let three = window.find("ai-input").bounds().size.height;
+            assert_eq!(
+                three.as_f32(),
+                single.as_f32() + 2.0 * AI_INPUT_LINE_H,
+                "each new logical line adds one {AI_INPUT_LINE_H}px row"
+            );
+
+            // Ten rows: the viewport stops growing at the six-row cap.
+            let long: String = (0..10)
+                .map(|row| format!("第{row}行"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.input = long.clone();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let capped = window.find("ai-input").bounds().size.height;
+            assert_eq!(
+                capped.as_f32(),
+                single.as_f32() + (AI_INPUT_MAX_ROWS - 1) as f32 * AI_INPUT_LINE_H,
+                "the box grows only up to {AI_INPUT_MAX_ROWS} rows"
+            );
+            let viewport = window.find("ai-input-viewport").bounds();
+            assert_eq!(
+                viewport.size.height.as_f32(),
+                AI_INPUT_MAX_ROWS as f32 * AI_INPUT_LINE_H
+            );
+            let scroll = pane.read(cx).ai_input_scroll.clone();
+            assert_eq!(
+                scroll.offset().y.as_f32(),
+                0.0,
+                "a fresh draft starts at the top"
+            );
+
+            // Caret is at the end (row 9). The first Up lands on row 8, below the
+            // six visible rows, so the viewport scrolls just enough to reveal it;
+            // the second Up lands on row 7, which that viewport already shows.
+            window.press("up", cx);
+            window.press("up", cx);
+            let offset = scroll.offset().y.as_f32();
+            assert_eq!(
+                offset,
+                -3.0 * AI_INPUT_LINE_H,
+                "rows 3..8 are visible so the caret on row 7 stays in view"
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("ai-input").bounds().size.height.as_f32(),
+                capped.as_f32(),
+                "scrolling moves the rows, not the box height"
+            );
+
+            // Walking back up to the first row returns the viewport to the top.
+            for _ in 0..8 {
+                window.press("up", cx);
+            }
+            assert_eq!(scroll.offset().y.as_f32(), 0.0);
+            // Deleting the long draft (Esc clears) shrinks the box back to one row.
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("ai-input").bounds().size.height.as_f32(),
+                single.as_f32()
+            );
+
+            // A single long line soft-wraps at the column width and grows the box.
+            let wrapped_text = "长".repeat(400);
+            cx.write_to_clipboard(ClipboardItem::new_string(wrapped_text));
+            window.click("ai-input", cx);
+            window.press("ctrl-v", cx);
+            window.render_frame(cx);
+            let wrapped = window.find("ai-input").bounds().size.height;
+            assert!(
+                wrapped.as_f32() > single.as_f32(),
+                "a wrapped line occupies more than one row: {single:?} -> {wrapped:?}"
+            );
+            assert!(
+                wrapped.as_f32() <= capped.as_f32(),
+                "wrapped rows obey the same cap: {wrapped:?} <= {capped:?}"
+            );
         })
         .unwrap();
     }
@@ -4666,6 +4976,63 @@ mod tests {
             assert_eq!(
                 pane.read(cx).ai_input.selection(),
                 crate::text_input::Selection::collapsed(3)
+            );
+
+            // Two logical rows: a click on the second row lands on its glyphs,
+            // and a drag from the first row into the second selects across the
+            // newline. Coordinates come from the painted text extents.
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.input = "abcd\nefgh".to_owned();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let text = window.find("ai-input-text").bounds();
+            assert_eq!(
+                text.size.height.as_f32(),
+                2.0 * AI_INPUT_LINE_H,
+                "two logical rows are painted for the two-line draft"
+            );
+            let advance = text.size.width.as_f32() / 4.0;
+            window.click_at(
+                "ai-input-text",
+                gpui_kit::point(px(advance * 2.25), px(AI_INPUT_LINE_H * 1.5)),
+                cx,
+            );
+            assert_eq!(
+                pane.read(cx).ai_input.selection(),
+                crate::text_input::Selection::collapsed("abcd\nef".len()),
+                "clicking between the second and third glyph of row 2 puts the caret after 'ef'"
+            );
+
+            window.drag(
+                gpui_kit::point(
+                    text.origin.x + px(advance * 0.75),
+                    text.origin.y + px(AI_INPUT_LINE_H * 0.5),
+                ),
+                gpui_kit::point(
+                    text.origin.x + px(advance * 1.75),
+                    text.origin.y + px(AI_INPUT_LINE_H * 1.5),
+                ),
+                cx,
+            );
+            assert_eq!(
+                pane.read(cx).ai_input.selection(),
+                crate::text_input::Selection {
+                    anchor: 1,
+                    caret: "abcd\nef".len()
+                },
+                "dragging into the second row extends the selection across the newline"
+            );
+
+            window.double_click("ai-input-text", cx);
+            assert_eq!(
+                pane.read(cx).ai_input.selection(),
+                crate::text_input::Selection {
+                    anchor: 0,
+                    caret: "abcd\nefgh".len()
+                },
+                "double click selects the whole multiline draft"
             );
         })
         .unwrap();

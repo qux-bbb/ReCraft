@@ -754,7 +754,7 @@ fn char_width(window: &mut Window, size: f32) -> f32 {
 }
 
 #[derive(Clone, Debug)]
-struct PromptHitPiece {
+pub(crate) struct PromptHitPiece {
     /// Byte offset of this piece in the committed prompt text.
     start: usize,
     text: String,
@@ -764,9 +764,25 @@ struct PromptHitPiece {
 /// pieces it is made of. Built from the same wrapped rows that are painted, so
 /// click translation uses the real glyph advances instead of a nominal column.
 #[derive(Clone, Debug, Default)]
-struct PromptHitLayout {
+pub(crate) struct PromptHitLayout {
     rows: Vec<Vec<PromptHitPiece>>,
     end: usize,
+}
+
+impl PromptHitLayout {
+    /// Index of the first visual row whose painted text reaches `byte` (a byte
+    /// offset in the text the layout was built from). A caret at a soft-wrap
+    /// boundary belongs to the row it ends, which is where its bar is painted.
+    pub(crate) fn row_of(&self, byte: usize) -> usize {
+        for (index, pieces) in self.rows.iter().enumerate() {
+            let row_end = pieces.last().map(|piece| piece.start + piece.text.len());
+            match row_end {
+                Some(end) if byte > end => continue,
+                _ => return index,
+            }
+        }
+        self.rows.len().saturating_sub(1)
+    }
 }
 
 fn prompt_font() -> gpui_kit::Font {
@@ -790,33 +806,43 @@ fn prompt_text_run(len: usize) -> gpui_kit::TextRun {
 /// Shaped advance of one character under the prompt font. CJK text falls back
 /// to a wide font, so assuming every character is one `0` width drifted the
 /// caret away from the click.
-fn prompt_char_width(window: &mut Window, ch: char, cache: &mut HashMap<char, f32>) -> f32 {
+fn prompt_char_width(
+    window: &mut Window,
+    ch: char,
+    font_size: f32,
+    cache: &mut HashMap<char, f32>,
+) -> f32 {
     *cache.entry(ch).or_insert_with(|| {
         let mut buffer = [0u8; 4];
         let text = ch.encode_utf8(&mut buffer);
         let run = prompt_text_run(text.len());
         let width = window
             .text_system()
-            .layout_line(text, px(PROMPT_FONT_SIZE), std::slice::from_ref(&run), None)
+            .layout_line(text, px(font_size), std::slice::from_ref(&run), None)
             .width
             .as_f32();
         if width.is_finite() {
             width.max(0.0)
         } else {
-            px(PROMPT_FONT_SIZE).as_f32() * 0.55
+            px(font_size).as_f32() * 0.55
         }
     })
 }
 
 /// The painted rows of the prompt editor, soft-wrapped by real glyph width.
-fn prompt_rows(input: &TextInput, wrap_width: f32, window: &mut Window) -> Vec<Vec<Piece>> {
+pub(crate) fn prompt_rows(
+    input: &TextInput,
+    wrap_width: f32,
+    font_size: f32,
+    window: &mut Window,
+) -> Vec<Vec<Piece>> {
     let mut cache: HashMap<char, f32> = HashMap::new();
     input.rows_wrapped_by(true, wrap_width, |ch| {
-        prompt_char_width(window, ch, &mut cache)
+        prompt_char_width(window, ch, font_size, &mut cache)
     })
 }
 
-fn prompt_hit_layout(rows: &[Vec<Piece>], text: &str) -> PromptHitLayout {
+pub(crate) fn prompt_hit_layout(rows: &[Vec<Piece>], text: &str) -> PromptHitLayout {
     let mut hit_rows = Vec::with_capacity(rows.len());
     let mut rows = rows.iter();
     let mut line_base = 0usize;
@@ -852,7 +878,13 @@ fn prompt_hit_layout(rows: &[Vec<Piece>], text: &str) -> PromptHitLayout {
 /// Byte index in the prompt text under a click at `x` (window coordinates
 /// relative to the text origin) on visual `row`. Rows past the end land at the
 /// end of the text.
-fn prompt_hit_index(layout: &PromptHitLayout, row: usize, x: f32, window: &mut Window) -> usize {
+pub(crate) fn prompt_hit_index(
+    layout: &PromptHitLayout,
+    row: usize,
+    x: f32,
+    font_size: f32,
+    window: &mut Window,
+) -> usize {
     let Some(pieces) = layout.rows.get(row) else {
         return layout.end;
     };
@@ -872,7 +904,7 @@ fn prompt_hit_index(layout: &PromptHitLayout, row: usize, x: f32, window: &mut W
         let run = prompt_text_run(piece.text.len());
         let line = window.text_system().layout_line(
             piece.text.as_str(),
-            px(PROMPT_FONT_SIZE),
+            px(font_size),
             std::slice::from_ref(&run),
             None,
         );
@@ -1109,13 +1141,13 @@ fn prompt_field(
     wrap_width: f32,
     window: &mut Window,
 ) -> AnyElement {
-    let rows = prompt_rows(input, wrap_width, window);
+    let rows = prompt_rows(input, wrap_width, PROMPT_FONT_SIZE, window);
     // While an IME composition preview is shown the caret drops the preview on
     // click; translate clicks against the committed text's layout.
     let hit_layout = if input.marked().is_some_and(|marked| !marked.is_empty()) {
         let mut plain = input.clone();
         plain.unmark();
-        let plain_rows = prompt_rows(&plain, wrap_width, window);
+        let plain_rows = prompt_rows(&plain, wrap_width, PROMPT_FONT_SIZE, window);
         prompt_hit_layout(&plain_rows, plain.text())
     } else {
         prompt_hit_layout(&rows, input.text())
@@ -1160,7 +1192,7 @@ fn prompt_field(
             let x = (event.position.x - left).as_f32();
             let y = (event.position.y - top).as_f32().max(0.0);
             let row = (y / line_h).floor() as usize;
-            let index = prompt_hit_index(&down_layout, row, x, window);
+            let index = prompt_hit_index(&down_layout, row, x, PROMPT_FONT_SIZE, window);
             let shift = event.modifiers.shift;
             let click_count = event.click_count;
             down_view.update(cx, |panel, cx| {
@@ -1179,7 +1211,7 @@ fn prompt_field(
             let x = (event.position.x - left).as_f32();
             let y = (event.position.y - top).as_f32().max(0.0);
             let row = (y / line_h).floor() as usize;
-            let index = prompt_hit_index(&drag_layout, row, x, window);
+            let index = prompt_hit_index(&drag_layout, row, x, PROMPT_FONT_SIZE, window);
             drag_view.update(cx, |panel, cx| panel.prompt_pointer_move(index, cx));
         })
         .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
