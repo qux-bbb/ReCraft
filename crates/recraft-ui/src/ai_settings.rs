@@ -941,7 +941,7 @@ fn masked_rows(rows: Vec<Vec<Piece>>) -> Vec<Vec<Piece>> {
 
 /// One painted span: the text, an optional selection wash, and a caret bar at its
 /// right edge.
-fn piece_span(piece: &Piece) -> AnyElement {
+pub(crate) fn piece_span(piece: &Piece) -> AnyElement {
     let mut span = div()
         .relative()
         .h(px(16.0))
