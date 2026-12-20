@@ -1,4 +1,4 @@
-﻿# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-License-Identifier: AGPL-3.0-only
 # Copyright (c) 2026 ReCraft contributors
 #
 # Verifies the Inno Setup installer built by scripts/package.ps1 (DESIGN section 13).
@@ -263,7 +263,7 @@ try {
     Assert-Condition (-not (Test-PathEntry $machinePath.Value $firstTarget)) 'addtopath off still added the install folder to the machine PATH'
     Assert-Condition (Test-Path -LiteralPath $contextMenuKey) 'contextmenu on did not add the Explorer verb'
     $contextMenu = Get-ItemProperty -LiteralPath $contextMenuKey -ErrorAction SilentlyContinue
-    Assert-Condition ($contextMenu.MUIVerb) 'the Explorer context-menu verb has no MUIVerb'
+    Assert-Condition (-not [string]::IsNullOrEmpty($contextMenu.MUIVerb)) 'the Explorer context-menu verb has no MUIVerb'
     $contextMenuCommand = (Get-Item -LiteralPath "$contextMenuKey\command" -ErrorAction SilentlyContinue)
     $contextMenuCommand = if ($contextMenuCommand) { $contextMenuCommand.GetValue('') } else { $null }
     Assert-Condition ($contextMenuCommand -eq ('"{0}" "%1"' -f (Join-Path $firstTarget 'recraft.exe'))) "unexpected context-menu command: $contextMenuCommand"
