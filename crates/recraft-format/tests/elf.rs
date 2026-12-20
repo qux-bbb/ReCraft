@@ -183,6 +183,71 @@ fn build_elf() -> Vec<u8> {
     file
 }
 
+/// Add a `.debug_line` section to the synthetic ELF. The section header table
+/// is grown in place (there is room after the existing five headers) and the
+/// existing `.shstrtab` is extended into the zero padding before `SHOFF`.
+fn build_elf_with_debug_line(debug_line: &[u8]) -> Vec<u8> {
+    let mut file = build_elf();
+    let debug_offset = SHOFF + 6 * 64; // after the fifth old + new header
+    file.resize(debug_offset, 0);
+    file.extend_from_slice(debug_line);
+    put_u16(&mut file, 60, 6); // e_shnum
+
+    let extra_name = b".debug_line\0";
+    file[SHSTRTAB_OFFSET + SHSTRTAB_SIZE..SHSTRTAB_OFFSET + SHSTRTAB_SIZE + extra_name.len()]
+        .copy_from_slice(extra_name);
+    put_u64(
+        &mut file,
+        SHOFF + 4 * 64 + 32, // .shstrtab.sh_size
+        (SHSTRTAB_SIZE + extra_name.len()) as u64,
+    );
+    write_section(
+        &mut file,
+        SHOFF + 5 * 64,
+        SHSTRTAB_SIZE as u32,
+        1, // SHT_PROGBITS
+        0,
+        0,
+        debug_offset as u64,
+        debug_line.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+    file
+}
+
+/// A DWARF 5 line-table unit whose empty entry lists claim `u64::MAX` entries.
+fn hostile_dwarf5_line_unit() -> Vec<u8> {
+    let mut header = vec![1u8, 1, 1, 0, 14, 1]; // fixed line header, opcode_base=1
+    for _ in 0..2 {
+        header.push(0); // entry_format_count = 0 -> every entry consumes 0 bytes
+        header.extend([0xff; 9]); // ULEB128 u64::MAX
+        header.push(0x01);
+    }
+    let mut unit = Vec::new();
+    let unit_length = 2 + 1 + 1 + 4 + header.len();
+    unit.extend((unit_length as u32).to_le_bytes());
+    unit.extend(5u16.to_le_bytes()); // version
+    unit.extend([8, 0]); // address_size, segment_selector_size
+    unit.extend((header.len() as u32).to_le_bytes());
+    unit.extend(header);
+    unit
+}
+
+#[test]
+fn malformed_dwarf5_entry_lists_stop_at_a_fixed_bound() {
+    let unit = hostile_dwarf5_line_unit();
+    let bytes = build_elf_with_debug_line(&unit);
+    let loaded = recraft_format::load(&bytes).expect("a bad line table must not fail the ELF");
+    assert_eq!(loaded.format, Format::Elf);
+    assert!(
+        loaded.image.debug_lines.is_empty(),
+        "the hostile unit has no line program, so it produces no rows"
+    );
+}
+
 #[test]
 fn a_elf64_executable_yields_sections_exports_and_functions() {
     let bytes = build_elf();
