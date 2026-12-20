@@ -1179,6 +1179,17 @@ impl Render for Shell {
 
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_ai(cx));
+        // The agent worker cannot wake GPUI, and a notification issued while this
+        // frame is drawn does not schedule another one. Keep frames coming while a
+        // question is in flight so streamed reasoning and content deltas are painted
+        // as they arrive instead of waiting for the next mouse or keyboard event.
+        // `busy` clears on Answer/Error, which ends the chain on the final frame.
+        // Refresh the window explicitly: `request_animation_frame` only re-notifies
+        // the current view and did not repaint this window while the real agent was
+        // running; `refresh` also bypasses the cached view.
+        if self.workspace.read(cx).ai.busy {
+            window.on_next_frame(|window, _cx| window.refresh());
+        }
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_strings_job(cx));
         let analysis_finished = self
@@ -2361,6 +2372,157 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         panic!("the analysis should finish within 10 seconds");
+    }
+
+    /// The agent runs on its own thread and its events arrive while the UI is idle.
+    /// `poll_ai` drains the channel during a draw, where `cx.notify` alone cannot
+    /// schedule another frame; while a question is in flight each painted frame must
+    /// therefore schedule the next one, or streamed text only appears when the user
+    /// moves the mouse or types.
+    #[gpui_kit::test]
+    fn ai_streaming_requests_follow_up_frames(cx: &mut TestAppContext) {
+        use crate::workspace::{AiEvent, AiMessage, AiRole, AiStatus};
+
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let workspace = cx.update(|cx| shell.read(cx).workspace.clone());
+        // Use the window once first, so Shell's cached view exists when the
+        // question starts (the real app has been open for a while at that point).
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .expect("render the idle shell");
+        let mut settle = usize::MAX;
+        for _ in 0..8 {
+            settle = cx
+                .update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx)
+                })
+                .expect("settle the idle shell");
+            if settle == 0 {
+                break;
+            }
+        }
+        assert_eq!(settle, 0, "the idle shell should settle before the test");
+
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.messages.push(AiMessage {
+                    role: AiRole::User,
+                    text: "你好".to_owned(),
+                    open: false,
+                });
+                workspace.ai.events = Some(rx);
+                workspace.ai.busy = true;
+                workspace.ai.status = AiStatus::Thinking;
+                cx.notify();
+            });
+        });
+
+        // Draw the scheduled frames directly instead of using the test helper
+        // `render_frame`, which calls `window.refresh()` and would hide whether the
+        // previous frame really woke the view for another pass. Only the workspace was
+        // notified above, the same way `ai_ask` does it.
+        tx.send(AiEvent::TurnStart).expect("queue turn start");
+        tx.send(AiEvent::Delta("你好".to_owned()))
+            .expect("queue first delta");
+
+        // First frame: the first streamed chunk lands in the transcript and a
+        // follow-up frame is requested.
+        let (first_text, follow_up) = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let workspace = workspace.read(cx);
+                let text = workspace
+                    .ai
+                    .messages
+                    .last()
+                    .map(|message| message.text.clone())
+                    .unwrap_or_default();
+                (text, window.simulate_next_frame(cx))
+            })
+            .expect("render the first streamed delta");
+        assert_eq!(first_text, "你好");
+        assert!(
+            follow_up > 0,
+            "a frame rendered while the assistant is busy must request another one"
+        );
+
+        // A frame can also run before the next token arrives. It has nothing to
+        // drain yet, but must still keep the chain alive while the question is busy.
+        let follow_up = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx)
+            })
+            .expect("render a frame while waiting for the next delta");
+        assert!(
+            follow_up > 0,
+            "an idle frame between streamed deltas must keep polling while busy"
+        );
+
+        // The next delta arrives between frames. Rendering on the platform's
+        // scheduled follow-up frame must show it without any user input.
+        tx.send(AiEvent::Delta("，世界".to_owned()))
+            .expect("queue second delta");
+        let (second_text, follow_up) = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let workspace = workspace.read(cx);
+                let text = workspace
+                    .ai
+                    .messages
+                    .last()
+                    .map(|message| message.text.clone())
+                    .unwrap_or_default();
+                (text, window.simulate_next_frame(cx))
+            })
+            .expect("render the second streamed delta");
+        assert_eq!(second_text, "你好，世界");
+        assert!(
+            follow_up > 0,
+            "the final answer has not arrived yet, so keep requesting frames"
+        );
+
+        // The final snapshot replaces the streamed bubble and ends the run: there is
+        // no longer any reason to keep drawing without new input.
+        tx.send(AiEvent::Answer("你好，世界！".to_owned()))
+            .expect("queue final answer");
+        let (final_text, busy) = cx
+            .update_window(handle.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let workspace = workspace.read(cx);
+                let text = workspace
+                    .ai
+                    .messages
+                    .last()
+                    .map(|message| message.text.clone())
+                    .unwrap_or_default();
+                let busy = workspace.ai.busy;
+                (text, busy)
+            })
+            .expect("render the final answer");
+        assert_eq!(final_text, "你好，世界！");
+        assert!(!busy, "the final answer ends the in-flight question");
+
+        // A layout-affecting final frame may legitimately schedule one settling
+        // frame; after that, no further frames are requested.
+        let mut settled = false;
+        for _ in 0..3 {
+            let follow_up = cx
+                .update_window(handle.into(), |_, window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx)
+                })
+                .expect("settle the finished transcript");
+            if follow_up == 0 {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "frames stop once the assistant has answered");
     }
 
     /// IDA's auto-analysis: importing a binary fills the Functions pane on its own.

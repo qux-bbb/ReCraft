@@ -182,7 +182,9 @@ pub struct AiState {
     pub busy: bool,
     pub status: AiStatus,
     pub focus: gpui_kit::FocusHandle,
-    events: Option<std::sync::mpsc::Receiver<AiEvent>>,
+    /// Events from the agent worker, drained by the shell's render loop. Visible to
+    /// the shell tests that drive the platform's frame loop with a scripted worker.
+    pub(crate) events: Option<std::sync::mpsc::Receiver<AiEvent>>,
     /// Question channel to the persistent worker (keeps the history).
     questions: Option<std::sync::mpsc::Sender<AiQuestion>>,
     /// A streamed assistant bubble is open and still receives deltas.
