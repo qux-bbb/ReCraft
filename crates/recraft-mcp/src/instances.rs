@@ -73,15 +73,32 @@ impl McpServer {
             );
         };
         let source = PathBuf::from(raw);
+        if !path_allowed(&source, &self.allowed_roots) {
+            return Err(outside_allowed_dirs(&source));
+        }
         if !source.is_file() {
             return Err(format!("no such file: {}", source.display()));
         }
         let is_project = looks_like_project(&source);
+        if !is_project {
+            let len = std::fs::metadata(&source)
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            if len > MAX_PROGRAM_BYTES {
+                return Err(format!(
+                    "program is too large to import: {} bytes (limit {MAX_PROGRAM_BYTES})",
+                    len
+                ));
+            }
+        }
         let project = match arguments.get("project").and_then(Value::as_str) {
             Some(path) => PathBuf::from(path),
             None if is_project => source.clone(),
             None => default_project_path(&source, self.projects_dir()),
         };
+        if !path_allowed(&project, &self.allowed_roots) {
+            return Err(outside_allowed_dirs(&project));
+        }
         if let Some(index) = self
             .instances
             .iter()
@@ -150,6 +167,9 @@ impl McpServer {
                 .projects_dir()
                 .join(current.file_name().unwrap_or_default()),
         };
+        if !path_allowed(&target, &self.allowed_roots) {
+            return Err(outside_allowed_dirs(&target));
+        }
         let session = &self.instances[index].session;
         session
             .project()
@@ -244,10 +264,63 @@ impl McpServer {
 
 /// Import `source` into a new project at `project` and run the analysis pass.
 fn import(source: &Path, project: &Path) -> Result<Session> {
-    let bytes = std::fs::read(source).map_err(|error| {
+    let mut file = std::fs::File::open(source).map_err(|error| {
         Error::invalid_argument(format!("cannot read {}: {error}", source.display()))
     })?;
+    let mut bytes = Vec::new();
+    file.by_ref()
+        .take(MAX_PROGRAM_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            Error::invalid_argument(format!("cannot read {}: {error}", source.display()))
+        })?;
+    if bytes.len() as u64 > MAX_PROGRAM_BYTES {
+        return Err(Error::invalid_argument(format!(
+            "program is too large to import: {source_display} (limit {MAX_PROGRAM_BYTES} bytes)",
+            source_display = source.display()
+        )));
+    }
     Session::create(project, &bytes, &mut |_, _| {}, &|| false)
+}
+
+/// Largest executable `open_program` will read into memory. The metadata is
+/// checked before allocating and the actual read is capped as well, so a file
+/// that grows between the two checks still cannot exceed the ceiling.
+const MAX_PROGRAM_BYTES: u64 = 1 << 30;
+
+/// Resolve symlinks for the existing part of `path`, and append missing tail
+/// components. Relative paths are resolved against the current directory.
+pub(crate) fn normalize_candidate(path: &Path) -> Option<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut missing = Vec::new();
+    let mut current = absolute.as_path();
+    loop {
+        if let Ok(mut canonical) = std::fs::canonicalize(current) {
+            for component in missing.iter().rev() {
+                canonical.push(component);
+            }
+            return Some(canonical);
+        }
+        missing.push(current.file_name()?.to_os_string());
+        current = current.parent()?;
+    }
+}
+
+/// Whether `path` resolves inside one of the configured roots.
+fn path_allowed(path: &Path, roots: &[PathBuf]) -> bool {
+    normalize_candidate(path)
+        .is_some_and(|candidate| roots.iter().any(|root| candidate.starts_with(root)))
+}
+
+fn outside_allowed_dirs(path: &Path) -> String {
+    format!(
+        "path is outside the MCP server's allowed directories: {} (configure --allow-dir or the MCP panel to allow it)",
+        path.display()
+    )
 }
 
 /// Function discovery, xrefs and strings — the same one-shot pass `recraft-cli analyze` runs.
@@ -294,10 +367,38 @@ pub(crate) fn user_project_dir() -> PathBuf {
             .join("share")
             .join("recraft")
     } else {
-        // No home directory to speak of (a service account): stay writable.
-        std::env::temp_dir().join("ReCraft")
+        // No home directory to speak of (a service account): use a fresh
+        // private directory, never the predictable shared `temp/ReCraft` path.
+        private_temp_base()
     };
     base.join("projects")
+}
+
+/// A per-process random directory under the system temp folder, created with
+/// owner-only permissions on Unix. Concurrent callers cannot share it.
+fn private_temp_base() -> PathBuf {
+    loop {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).expect("operating system random source unavailable");
+        let mut name = String::from("recraft-");
+        for byte in nonce {
+            use std::fmt::Write as _;
+            let _ = write!(name, "{byte:02x}");
+        }
+        let dir = std::env::temp_dir().join(name);
+        #[cfg(unix)]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir)
+        };
+        #[cfg(not(unix))]
+        let created = std::fs::create_dir(&dir);
+        match created {
+            Ok(()) => return dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return dir,
+        }
+    }
 }
 
 /// Keep the stem file-system friendly on every platform.

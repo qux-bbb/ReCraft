@@ -955,6 +955,12 @@ impl Workspace {
         };
         let token = settings.token.trim().to_owned();
         let write = settings.write;
+        let allowed_dirs: Vec<std::path::PathBuf> = settings
+            .allow_dirs
+            .iter()
+            .filter(|dir| !dir.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .collect();
         let endpoint = settings.endpoint();
         let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.mcp.shutdown = Some(shutdown.clone());
@@ -962,9 +968,14 @@ impl Workspace {
             // Everything the pane could report lives in the window; if this thread dies with
             // an error there is nobody left to read it, so leave the same stderr breadcrumb
             // the CLI prints.
-            if let Err(error) =
-                recraft_mcp::serve_http_listener_until(listener, None, &token, write, shutdown)
-            {
+            if let Err(error) = recraft_mcp::serve_http_listener_until_with_dirs(
+                listener,
+                None,
+                &token,
+                write,
+                &allowed_dirs,
+                shutdown,
+            ) {
                 eprintln!("[mcp] {error}");
             }
         }));
@@ -1087,6 +1098,34 @@ impl Workspace {
         self.push_log(
             "MCP 写工具开关已更新（下次启动生效）".to_owned(),
             "MCP write-tool switch updated (applies on the next start)".to_owned(),
+        );
+        self.mark_settings_dirty(cx);
+    }
+
+    /// Add one directory the running/next MCP server may access through
+    /// `open_program` / `save_project`. Takes effect on the next start.
+    pub fn mcp_add_allowed_dir(&mut self, dir: std::path::PathBuf, cx: &mut Context<Self>) {
+        let text = dir.to_string_lossy().into_owned();
+        if text.trim().is_empty() || self.mcp.settings.allow_dirs.contains(&text) {
+            return;
+        }
+        self.mcp.settings.allow_dirs.push(text);
+        self.push_log(
+            "MCP 允许目录已更新（下次启动生效）".to_owned(),
+            "MCP allowed directory updated (applies on the next start)".to_owned(),
+        );
+        self.mark_settings_dirty(cx);
+    }
+
+    /// Remove every extra directory from the MCP allow-list.
+    pub fn mcp_clear_allowed_dirs(&mut self, cx: &mut Context<Self>) {
+        if self.mcp.settings.allow_dirs.is_empty() {
+            return;
+        }
+        self.mcp.settings.allow_dirs.clear();
+        self.push_log(
+            "MCP 允许目录已清空（下次启动生效）".to_owned(),
+            "MCP allowed directories cleared (applies on the next start)".to_owned(),
         );
         self.mark_settings_dirty(cx);
     }

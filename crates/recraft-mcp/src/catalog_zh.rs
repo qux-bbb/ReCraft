@@ -96,11 +96,12 @@ pub fn description_zh(name: &str) -> Option<&'static str> {
         }
         "find_api_callers" => "调用某个导入 API 的函数（名字子串，例如 'CreateFileW'）。",
         "open_program" => {
-            "把一个 PE/ELF 二进制导入新工程，或打开已有的 .rcraft 工程，并把它设为活动实例。新导入会跑\
-             函数发现、交叉引用与字符串提取。不传 `project` 时数据库落在按用户的 ReCraft 目录\
-             （Windows 上是 `%LOCALAPPDATA%\\ReCraft\\projects`），以二进制名命名，所以再次打开同一\
-             程序会复用用户改过的名字与注释。`analyze: true` 会对已存在于磁盘上的工程重跑发现。对已打开\
-             的工程再调用一次只是切换到那个实例。"
+            "把一个 PE/ELF 二进制（上限 1 GiB）导入新工程，或打开已有的 .rcraft 工程，并把它设为活动\
+             实例。新导入会跑函数发现、交叉引用与字符串提取。不传 `project` 时数据库落在按用户的 ReCraft\
+             目录（Windows 上是 `%LOCALAPPDATA%\\ReCraft\\projects`），以二进制名命名，所以再次打开同一\
+             程序会复用用户改过的名字与注释。`path` 与 `project` 都必须位于服务器允许的目录内：用户项目\
+             目录、启动时预打开项目所在目录，以及 `--allow-dir` 或 MCP 面板显式配置的目录。\
+             `analyze: true` 会对已存在于磁盘上的工程重跑发现。对已打开的工程再调用一次只是切换到那个实例。"
         }
         "list_instances" => {
             "列出已打开的工程：id、数据库路径、格式/架构、入口点、函数与字符串数量，以及哪个是活动\
@@ -111,8 +112,8 @@ pub fn description_zh(name: &str) -> Option<&'static str> {
         }
         "save_project" => {
             "对工程数据库做检查点（flush WAL）；当 `path` 指向另一个文件时，在那里写一份一致的副本\
-             （SQLite VACUUM INTO）。默认写到按用户的 ReCraft 目录。目标路径必须尚不存在，副本不会修改\
-             已打开的工程。"
+             （SQLite VACUUM INTO）。默认写到按用户的 ReCraft 目录。`path` 必须在服务器允许的目录内且\
+             尚不存在，副本不会修改已打开的工程。"
         }
         "close_instance" => {
             "关闭一个已打开的工程并释放它的数据库句柄。工程文件保留在磁盘上，之后 open_program 可以\

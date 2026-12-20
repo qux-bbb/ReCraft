@@ -534,12 +534,12 @@ mod tests {
             window.click("mcp-auto-start", cx);
             assert!(workspace.read(cx).mcp.settings.auto_start);
 
-            // A rotated token is a fresh 40-hex one, the length the CLI prints.
+            // A rotated token is a fresh 64-hex one, the length the CLI prints.
             let before = workspace.read(cx).mcp.settings.token.clone();
             window.click("mcp-new-token", cx);
             let after = workspace.read(cx).mcp.settings.token.clone();
             assert_ne!(before, after);
-            assert_eq!(after.len(), 40);
+            assert_eq!(after.len(), 64);
 
             // The panel is taller than the window; the wheel moves the rest into view.
             let before = window.find("mcp-copy-command").bounds();

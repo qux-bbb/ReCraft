@@ -43,12 +43,12 @@ fn instance_tools() -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "open_program",
-            "description": "Import a PE/ELF binary into a new project, or open an existing .rcraft project, and make it the active instance. A fresh import runs function discovery, xrefs and string extraction. Without `project`, the database goes to the per-user ReCraft folder (`%LOCALAPPDATA%\\ReCraft\\projects` on Windows), named after the binary so reopening the same program reuses the user's names and comments. `analyze: true` re-runs discovery on a project that is already open on disk. Calling it again for an already-open project just switches to that instance.",
+            "description": "Import a PE/ELF binary (up to 1 GiB) into a new project, or open an existing .rcraft project, and make it the active instance. A fresh import runs function discovery, xrefs and string extraction. Without `project`, the database goes to the per-user ReCraft folder (`%LOCALAPPDATA%\\ReCraft\\projects` on Windows), named after the binary so reopening the same program reuses the user's names and comments. Both `path` and `project` must be inside the server's allowed folders: the per-user projects folder, the seed project's folder, and any directories passed with `--allow-dir` / configured in the MCP panel. `analyze: true` re-runs discovery on a project that is already open on disk. Calling it again for an already-open project just switches to that instance.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Executable to import, or an existing .rcraft project."},
-                    "project": {"type": "string", "description": "Database path to import into (must not exist); defaults to the per-user ReCraft folder."},
+                    "project": {"type": "string", "description": "Database path to import into (must not exist and must be inside an allowed folder); defaults to the per-user ReCraft folder."},
                     "analyze": {"type": "boolean", "description": "Re-run discovery when opening an existing project (default: only fresh imports are analysed)."},
                 },
                 "required": ["path"],
@@ -72,7 +72,7 @@ fn instance_tools() -> Vec<Value> {
         }),
         json!({
             "name": "save_project",
-            "description": "Checkpoint the project database (flush the WAL) and, when `path` names a different file, write a consistent copy of the project there (SQLite VACUUM INTO). Defaults to the per-user ReCraft folder. The path must not already exist, and the open project is never modified by the copy.",
+            "description": "Checkpoint the project database (flush the WAL) and, when `path` names a different file, write a consistent copy of the project there (SQLite VACUUM INTO). Defaults to the per-user ReCraft folder. `path` must be inside an allowed folder and must not already exist; the open project is never modified by the copy.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
