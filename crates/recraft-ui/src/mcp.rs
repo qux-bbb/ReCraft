@@ -12,8 +12,6 @@
 //! three can never disagree.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The port the pane calls standard: the CLI's default and the one clients expect.
 pub const STANDARD_PORT: u16 = 8765;
@@ -55,6 +53,10 @@ pub struct Settings {
     /// Register the journaled write tools (`rename`, `set_comment`, …) as well.
     #[serde(default)]
     pub write: bool,
+    /// Extra directories the instance tools may read/write (empty: only the
+    /// per-user projects folder and the seed project's folder).
+    #[serde(default)]
+    pub allow_dirs: Vec<String>,
     #[serde(default)]
     pub token: String,
 }
@@ -67,6 +69,7 @@ impl Default for Settings {
             standard_port: true,
             auto_start: false,
             write: false,
+            allow_dirs: Vec::new(),
             token: new_token(),
         }
     }
@@ -171,17 +174,9 @@ impl Settings {
     }
 }
 
-/// A fresh bearer token: 32 hex digits of clock/pid/counter mix plus the process id. That is
-/// plenty for a loopback port, and it needs no extra dependency.
+/// A fresh bearer token from the operating system CSPRNG (64 hex digits).
 pub fn new_token() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mixed = nanos ^ (u128::from(std::process::id()) << 64) ^ (u128::from(count) << 96);
-    format!("{mixed:032x}{:08x}", std::process::id())
+    recraft_mcp::generate_token()
 }
 
 /// A JSON string literal for `value` (quotes, backslashes and control characters escaped),
@@ -321,7 +316,7 @@ mod tests {
         let second = new_token();
         assert_ne!(first, second);
         assert!(first.chars().all(|ch| ch.is_ascii_hexdigit()), "{first}");
-        assert_eq!(first.len(), 40);
+        assert_eq!(first.len(), 64);
     }
 
     #[test]
@@ -333,12 +328,14 @@ mod tests {
             port: 9001,
             auto_start: true,
             write: true,
+            allow_dirs: vec!["C:\\samples".to_owned()],
             ..Settings::default()
         };
         let json = serde_json::to_string(&settings).expect("serialize");
         let loaded: Settings = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(loaded.effective_port(), 9001);
         assert!(loaded.auto_start && loaded.write);
+        assert_eq!(loaded.allow_dirs, ["C:\\samples"]);
         assert_eq!(loaded.token, settings.token);
         let empty: Settings = serde_json::from_str("{}").expect("defaults");
         assert!(empty.standard_port);

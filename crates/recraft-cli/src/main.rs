@@ -87,6 +87,11 @@ enum Commands {
         /// apply_type, define_function, undo).
         #[arg(long)]
         write: bool,
+        /// Extra directory the instance tools may read samples from / write
+        /// projects into (repeatable). Defaults to the per-user projects folder
+        /// and the seed project's folder.
+        #[arg(long = "allow-dir", value_name = "DIR")]
+        allow_dir: Vec<PathBuf>,
     },
     /// Execute a JSON batch script of edit commands.
     Batch {
@@ -559,6 +564,7 @@ fn run(cli: Cli) -> Result<()> {
             bind,
             token,
             write,
+            allow_dir,
         } => {
             if http {
                 // Without a project the server starts empty; each MCP session calls
@@ -568,25 +574,29 @@ fn run(cli: Cli) -> Result<()> {
                     return Err(recraft_common::Error::internal("empty MCP token"));
                 }
                 eprintln!("[mcp] token: {token}");
-                if write {
-                    recraft_mcp::serve_http_writable(project.as_deref(), &bind, &token)
-                } else {
-                    recraft_mcp::serve_http(project.as_deref(), &bind, &token)
-                }
+                recraft_mcp::serve_http_with_allowed_dirs(
+                    project.as_deref(),
+                    &bind,
+                    &token,
+                    write,
+                    &allow_dir,
+                )
             } else {
                 // Without a project the client opens programs with the open_program tool.
-                match project {
-                    Some(project) if write => {
-                        recraft_mcp::McpServer::open_writable(&project)?.serve_stdio()
-                    }
-                    Some(project) => recraft_mcp::McpServer::open(&project)?.serve_stdio(),
+                let mut server = match project {
+                    Some(project) if write => recraft_mcp::McpServer::open_writable(&project)?,
+                    Some(project) => recraft_mcp::McpServer::open(&project)?,
                     None => {
                         eprintln!(
                             "[mcp] no project open; the client can add one with the open_program tool"
                         );
-                        recraft_mcp::McpServer::empty(write).serve_stdio()
+                        recraft_mcp::McpServer::empty(write)
                     }
+                };
+                for dir in allow_dir {
+                    server = server.allow_dir(dir);
                 }
+                server.serve_stdio()
             }
         }
         Commands::Batch {
@@ -2440,11 +2450,7 @@ fn cmd_batch(project: &Path, script: &Path, dry_run: bool, as_json: bool) -> Res
 }
 
 fn generate_mcp_token() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or_default();
-    format!("{:032x}{:08x}", nanos, std::process::id())
+    recraft_mcp::generate_token()
 }
 
 fn cmd_xrefs(

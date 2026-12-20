@@ -6138,6 +6138,7 @@ dependencies = [
 name = "recraft-mcp"
 version = "0.4.0"
 dependencies = [
+ "getrandom 0.4.3",
  "recraft-analysis",
  "recraft-common",
  "recraft-core",

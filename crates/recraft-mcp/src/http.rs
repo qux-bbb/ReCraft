@@ -33,26 +33,49 @@ use crate::{McpServer, SUPPORTED_PROTOCOL_VERSIONS, bearer_matches};
 /// Without `project` the server starts with no open project; the client calls
 /// `open_program` to add one.
 pub fn serve_http(project: Option<&Path>, bind: &str, token: &str) -> Result<()> {
-    serve_http_mode(project, bind, token, false)
+    serve_http_mode(project, bind, token, false, &[])
 }
 
 /// Same as [`serve_http`], with `--write` enabling the journaled write tools.
 pub fn serve_http_writable(project: Option<&Path>, bind: &str, token: &str) -> Result<()> {
-    serve_http_mode(project, bind, token, true)
+    serve_http_mode(project, bind, token, true, &[])
 }
 
-fn serve_http_mode(project: Option<&Path>, bind: &str, token: &str, write: bool) -> Result<()> {
+/// HTTP server with explicit extra directories instance tools may access.
+pub fn serve_http_with_allowed_dirs(
+    project: Option<&Path>,
+    bind: &str,
+    token: &str,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+) -> Result<()> {
+    serve_http_mode(project, bind, token, write, allowed_dirs)
+}
+
+fn serve_http_mode(
+    project: Option<&Path>,
+    bind: &str,
+    token: &str,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+) -> Result<()> {
     let listener = TcpListener::bind(bind).map_err(Error::from)?;
     let local = listener.local_addr().map_err(Error::from)?;
+    if !local.ip().is_loopback() {
+        eprintln!(
+            "[mcp] warning: listening on non-loopback {local}; the bearer token is the only access control, keep it secret"
+        );
+    }
     let mode = if write { "write" } else { "read-only" };
     eprintln!(
         "[mcp] http listening on http://{local}/mcp ({mode}, stateful sessions, bearer token required)"
     );
-    serve_http_listener_mode(
+    serve_http_listener_mode_with_dirs(
         listener,
         project.map(Path::to_path_buf),
         token.to_owned(),
         write,
+        allowed_dirs,
     )
 }
 
@@ -69,7 +92,19 @@ pub fn serve_http_listener_until(
     write: bool,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
-    let state = http_state(project, token, write)?;
+    serve_http_listener_until_with_dirs(listener, project, token, write, &[], shutdown)
+}
+
+/// Hosted listener with explicit extra directories allowed for instance tools.
+pub fn serve_http_listener_until_with_dirs(
+    listener: TcpListener,
+    project: Option<&Path>,
+    token: &str,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    let state = http_state(project, token, write, allowed_dirs)?;
     listener.set_nonblocking(true).map_err(Error::from)?;
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -77,8 +112,14 @@ pub fn serve_http_listener_until(
                 // A socket accepted from a non-blocking listener may inherit that mode, and
                 // the connection handler expects to block while it reads one request.
                 let _ = stream.set_nonblocking(false);
+                let Some(slot) = ConnectionSlot::acquire() else {
+                    // Refuse before spawning: a stalled or idle peer must hold a slot too.
+                    drop(stream);
+                    continue;
+                };
                 let state = Arc::clone(&state);
                 std::thread::spawn(move || {
+                    let _slot = slot;
                     let mut stream = stream;
                     let _ = handle_http_connection(&mut stream, &state);
                 });
@@ -97,7 +138,8 @@ pub fn serve_http_listener_until(
 /// How long the stoppable accept loop sleeps between polls.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(25);
 
-/// Maximum number of requests handled at the same time; each one owns a `Session`.
+/// Maximum number of accepted connections handled at the same time (including
+/// peers that have not sent a request yet).
 const MAX_HTTP_CONNECTIONS: usize = 32;
 static HTTP_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -157,14 +199,19 @@ struct HttpState {
     seed: Option<PathBuf>,
     token: String,
     write: bool,
+    allowed_dirs: Vec<PathBuf>,
 }
 
 impl HttpState {
     fn new_server(&self) -> Result<McpServer> {
-        match &self.seed {
+        let mut server = match &self.seed {
             Some(path) => McpServer::open_http(path, self.write),
             None => Ok(McpServer::empty_http(self.write)),
+        }?;
+        for dir in &self.allowed_dirs {
+            server = server.allow_dir(dir.clone());
         }
+        Ok(server)
     }
 
     /// Drop sessions that have not been used recently.
@@ -207,20 +254,28 @@ impl HttpState {
         Ok(session)
     }
 
-    fn create(&self, id: &str) -> std::result::Result<Arc<HttpSession>, String> {
+    /// Create a fresh server under a server-generated session id. Existing
+    /// sessions are never replaced.
+    fn create_new(&self) -> std::result::Result<(String, Arc<HttpSession>), String> {
         let mut sessions = self
             .sessions
             .lock()
             .map_err(|_| "session registry poisoned".to_owned())?;
-        if !sessions.contains_key(id) && sessions.len() >= MAX_HTTP_SESSIONS {
+        if sessions.len() >= MAX_HTTP_SESSIONS {
             return Err("too many MCP sessions; retry after an idle session expires".to_owned());
         }
         let server = self
             .new_server()
             .map_err(|error| format!("cannot open project: {error}"))?;
+        let id = loop {
+            let candidate = crate::generate_token();
+            if !sessions.contains_key(&candidate) {
+                break candidate;
+            }
+        };
         let session = Arc::new(HttpSession::new(server));
-        sessions.insert(id.to_owned(), Arc::clone(&session));
-        Ok(session)
+        sessions.insert(id.clone(), Arc::clone(&session));
+        Ok((id, session))
     }
 
     fn remove(&self, id: &str) -> bool {
@@ -231,20 +286,38 @@ impl HttpState {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn serve_http_listener_mode(
     listener: TcpListener,
     project: Option<PathBuf>,
     token: String,
     write: bool,
 ) -> Result<()> {
-    let state = http_state_owned(project, token, write)?;
+    serve_http_listener_mode_with_dirs(listener, project, token, write, &[])
+}
+
+/// Test/CLI listener with explicit extra directories allowed for instance tools.
+pub(crate) fn serve_http_listener_mode_with_dirs(
+    listener: TcpListener,
+    project: Option<PathBuf>,
+    token: String,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+) -> Result<()> {
+    let state = http_state_owned(project, token, write, allowed_dirs)?;
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             continue;
         };
+        let Some(slot) = ConnectionSlot::acquire() else {
+            drop(stream);
+            continue;
+        };
         let state = Arc::clone(&state);
-        // One thread per connection; sessions serialise their own tool calls.
+        // One thread per accepted connection (bounded by ConnectionSlot); sessions
+        // serialise their own tool calls.
         std::thread::spawn(move || {
+            let _slot = slot;
             let mut stream = stream;
             let _ = handle_http_connection(&mut stream, &state);
         });
@@ -254,14 +327,25 @@ pub(crate) fn serve_http_listener_mode(
 
 /// Build the shared state, failing fast when a seeded project cannot be opened at all
 /// instead of answering 500 on every `initialize`.
-fn http_state(project: Option<&Path>, token: &str, write: bool) -> Result<Arc<HttpState>> {
-    http_state_owned(project.map(Path::to_path_buf), token.to_owned(), write)
+fn http_state(
+    project: Option<&Path>,
+    token: &str,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+) -> Result<Arc<HttpState>> {
+    http_state_owned(
+        project.map(Path::to_path_buf),
+        token.to_owned(),
+        write,
+        allowed_dirs,
+    )
 }
 
 fn http_state_owned(
     project: Option<PathBuf>,
     token: String,
     write: bool,
+    allowed_dirs: &[PathBuf],
 ) -> Result<Arc<HttpState>> {
     if let Some(project) = &project {
         drop(McpServer::open_http(project, write)?);
@@ -271,6 +355,7 @@ fn http_state_owned(
         seed: project,
         token,
         write,
+        allowed_dirs: allowed_dirs.to_vec(),
     }))
 }
 
@@ -318,6 +403,12 @@ fn handle_http_connection(stream: &mut TcpStream, state: &Arc<HttpState>) -> Res
         HttpResponse::new(200, r#"{"status":"ok"}"#)
     } else if request.path != "/mcp" {
         HttpResponse::new(404, r#"{"error":"not found"}"#)
+    } else if request
+        .session_id
+        .as_deref()
+        .is_some_and(|id| !valid_session_id(id))
+    {
+        HttpResponse::new(400, r#"{"error":"invalid Mcp-Session-Id"}"#)
     } else if request.method == "GET" {
         // No SSE stream in this transport; MCP clients fall back to POST responses.
         HttpResponse::new(405, r#"{"error":"method not allowed"}"#)
@@ -341,15 +432,8 @@ fn handle_http_connection(stream: &mut TcpStream, state: &Arc<HttpState>) -> Res
     } else if request.method != "POST" {
         HttpResponse::new(405, r#"{"error":"method not allowed"}"#)
     } else {
-        match ConnectionSlot::acquire() {
-            None => HttpResponse::new(503, r#"{"error":"too many concurrent requests"}"#),
-            Some(slot) => {
-                state.prune();
-                let response = handle_rpc(state, request.session_id.as_deref(), &request.body);
-                drop(slot);
-                response
-            }
-        }
+        state.prune();
+        handle_rpc(state, request.session_id.as_deref(), &request.body)
     };
     write_http_response(
         stream,
@@ -374,12 +458,16 @@ fn handle_rpc(state: &HttpState, requested_session: Option<&str>, body: &str) ->
         .and_then(Value::as_str)
         .unwrap_or_default();
     if method == "initialize" {
-        // Headerless clients all live in the default session; clients that understand
-        // `Mcp-Session-Id` name their own. Re-initializing a session gives it a fresh
-        // registry (and drops the old one when the last request finishes).
-        let id = requested_session.unwrap_or(DEFAULT_SESSION).to_owned();
-        let session = match state.create(&id) {
-            Ok(session) => session,
+        // The server assigns a fresh random id; initialize must not target an
+        // existing session (that would replace another client's registry).
+        if requested_session.is_some() {
+            return HttpResponse::new(
+                400,
+                r#"{"error":"initialize must not send Mcp-Session-Id"}"#,
+            );
+        }
+        let (id, session) = match state.create_new() {
+            Ok(created) => created,
             Err(error) => return HttpResponse::new(500, json!({"error": error}).to_string()),
         };
         let mut response = respond(&session, &message);
@@ -399,6 +487,17 @@ fn handle_rpc(state: &HttpState, requested_session: Option<&str>, body: &str) ->
         },
     };
     respond(&session, &message)
+}
+
+/// Session ids carried in requests are restricted to a safe, bounded charset.
+/// Server-generated ids are 64 lowercase hex digits; the default compatibility
+/// session uses `default`.
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 fn respond(session: &Arc<HttpSession>, message: &Value) -> HttpResponse {
@@ -445,21 +544,37 @@ fn origin_allowed(origin: Option<&str>) -> bool {
 
 fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>> {
     let mut reader = std::io::BufReader::new(stream.try_clone().map_err(Error::from)?);
-    let mut head = String::new();
+    // Read the header incrementally through the buffered reader so one huge
+    // line without CRLF cannot grow a String past the header budget.
+    let mut head = Vec::new();
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).map_err(Error::from)?;
-        if read == 0 {
-            return Ok(None);
+        let available = reader.fill_buf().map_err(Error::from)?;
+        if available.is_empty() {
+            return if head.is_empty() {
+                Ok(None)
+            } else {
+                Err(Error::internal("incomplete HTTP request headers"))
+            };
         }
-        head.push_str(&line);
-        if head.ends_with("\r\n\r\n") {
+        let mut consumed = 0usize;
+        let mut complete = false;
+        for &byte in available {
+            if head.len() >= 64 * 1024 {
+                return Err(Error::internal("HTTP request headers too large"));
+            }
+            head.push(byte);
+            consumed += 1;
+            if byte == b'\n' && head.ends_with(b"\r\n\r\n") {
+                complete = true;
+                break;
+            }
+        }
+        reader.consume(consumed);
+        if complete {
             break;
         }
-        if head.len() > 64 * 1024 {
-            return Err(Error::internal("HTTP request headers too large"));
-        }
     }
+    let head = String::from_utf8_lossy(&head).into_owned();
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
