@@ -175,6 +175,9 @@ pub enum AiEvent {
 /// shareable across threads.
 pub struct AiState {
     pub messages: Vec<AiMessage>,
+    /// Vertical position of the chat transcript. Asking or analyzing returns it to
+    /// the bottom; while the user reads older history, arriving text leaves it alone.
+    pub chat_scroll: gpui_kit::ScrollHandle,
     pub input: String,
     pub busy: bool,
     pub status: AiStatus,
@@ -647,6 +650,7 @@ impl Workspace {
             request_ai_window: false,
             ai: AiState {
                 messages: Vec::new(),
+                chat_scroll: gpui_kit::ScrollHandle::new(),
                 input: String::new(),
                 busy: false,
                 status: AiStatus::Disabled,
@@ -1139,6 +1143,9 @@ impl Workspace {
             text: question.clone(),
             open: false,
         });
+        // A question the user just sent is always brought into view, even when
+        // they had scrolled up to read older history first.
+        self.ai.chat_scroll.scroll_to_bottom();
         self.ai.busy = true;
         self.ai.status = AiStatus::Thinking;
         // A persistent worker keeps the conversation history across questions.
@@ -1528,6 +1535,7 @@ impl Workspace {
     /// egui's "新对话": drop the transcript and restart the worker (fresh history).
     pub fn ai_new_chat(&mut self, cx: &mut Context<Self>) {
         self.ai.messages.clear();
+        self.ai.chat_scroll.scroll_to_bottom();
         self.ai.status = AiStatus::Empty;
         self.ai.busy = false;
         self.ai.events = None;

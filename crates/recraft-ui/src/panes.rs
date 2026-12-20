@@ -2990,6 +2990,7 @@ fn ai_pane(
     view: Entity<PaneView>,
 ) -> AnyElement {
     use crate::workspace::AiRole;
+    let chat_scroll = &state.chat_scroll;
     let analyze = workspace.clone();
     let fresh = workspace.clone();
     let attach = workspace.clone();
@@ -3092,14 +3093,21 @@ fn ai_pane(
                     });
                 }),
         );
+    // Keep the newest message in view while the transcript is pinned to the bottom.
+    // Once the user wheels up to read history, the pin is released so arriving
+    // tokens do not pull the view away from what they are reading.
+    if chat_scroll.offset().y + chat_scroll.max_offset().y <= px(1.0) {
+        chat_scroll.scroll_to_bottom();
+    }
     let mut list = div()
-        .flex_1()
-        .min_h_0()
-        .overflow_hidden()
+        .id("ai-messages")
+        .test_support()
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(chat_scroll)
         .flex()
         .flex_col()
         .gap_1();
-    let start = state.messages.len().saturating_sub(14);
     if state.messages.is_empty() {
         list = list.child(
             div()
@@ -3113,8 +3121,7 @@ fn ai_pane(
         );
     }
     let palette = crate::theme::palette();
-    for (offset, message) in state.messages[start..].iter().enumerate() {
-        let index = start + offset;
+    for (index, message) in state.messages.iter().enumerate() {
         if message.role == AiRole::Thinking {
             let open = message.open;
             let chars = message.text.chars().count();
@@ -3126,7 +3133,7 @@ fn ai_pane(
                 crate::i18n::pick(lang, "字", "chars"),
             );
             let toggle_ws = workspace.clone();
-            let mut block = div().flex().flex_col().gap_1().child(
+            let mut block = div().flex().flex_col().flex_shrink_0().gap_1().child(
                 div()
                     .id(("ai-thinking-header", index))
                     .test_support()
@@ -3173,6 +3180,7 @@ fn ai_pane(
                 .id(("ai-message-row", index))
                 .test_support()
                 .flex()
+                .flex_shrink_0()
                 .gap_2()
                 .text_size(px(11.5))
                 .child(div().w(px(34.0)).text_color(rgb(colors.label)).child(label))
@@ -3248,7 +3256,19 @@ fn ai_pane(
                 }),
         )
         .child(toolbar)
-        .child(list)
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(list)
+                // The component library's overlay scrollbar follows our handle, so a
+                // wheel scroll, thumb drag and programmatic pin share one position.
+                .child(gpui_kit::base::Scrollbar::vertical(chat_scroll).viewport_from_layout()),
+        )
         .child(
             div()
                 .id("ai-input")
@@ -3824,6 +3844,129 @@ mod tests {
                     .as_deref()
                     .is_some_and(|text| text.contains("copy me")),
                 "Ctrl+C copies the selected answer: {copied:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    /// The transcript used to render only the last 14 messages inside a clipped,
+    /// non-scrollable column. Every message now takes part in a vertical scroll
+    /// area: the newest one is in view first, the wheel reaches older history,
+    /// streaming leaves a reader alone, and reaching the bottom pins it again.
+    #[gpui_kit::test]
+    fn ai_transcript_scrolls_history_and_follows_new_messages(cx: &mut TestAppContext) {
+        use crate::workspace::{AiMessage, AiRole, AiStatus};
+
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = AiStatus::Ready;
+                workspace.ai.messages = (0..40)
+                    .map(|index| AiMessage {
+                        role: if index % 2 == 0 {
+                            AiRole::User
+                        } else {
+                            AiRole::Assistant
+                        },
+                        text: format!("聊天记录 {index:02}"),
+                        open: false,
+                    })
+                    .collect();
+                cx.notify();
+            });
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let scroll = workspace.read(cx).ai.chat_scroll.clone();
+            let max = scroll.max_offset().y;
+            assert!(max > px(0.0), "40 messages overflow the pane: {max:?}");
+            assert!(
+                (scroll.offset().y + max).as_f32().abs() <= 1.0,
+                "the newest message starts in view: offset {:?}, max {max:?}",
+                scroll.offset().y
+            );
+            // The old 14-message slice dropped everything before message 26.
+            for index in [0usize, 13, 26, 39] {
+                assert!(
+                    window.try_find(("ai-message-row", index)).is_some(),
+                    "message {index} is rendered instead of truncating the transcript"
+                );
+            }
+            let oldest_before = window.find(("ai-message-row", 0usize)).bounds();
+
+            // Wheel up: earlier history enters the viewport.
+            window.scroll(
+                "ai-messages",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(180.0))),
+                cx,
+            );
+            window.render_frame(cx);
+            let reading_offset = scroll.offset().y;
+            assert!(
+                reading_offset + max > px(1.0),
+                "the wheel releases the bottom pin: offset {reading_offset:?}, max {max:?}"
+            );
+            let oldest_after = window.find(("ai-message-row", 0usize)).bounds();
+            assert!(
+                oldest_after.origin.y > oldest_before.origin.y,
+                "scrolling up reveals older history: {oldest_before:?} -> {oldest_after:?}"
+            );
+
+            // A streamed token grows the transcript while the reader is above the
+            // bottom; their reading position must not be pulled back down.
+            workspace.update(cx, |workspace, cx| {
+                let newest = workspace.ai.messages.last_mut().unwrap();
+                newest.text.push_str("，流式补充");
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(
+                (scroll.offset().y - reading_offset).as_f32().abs() <= 1.0,
+                "streaming keeps the reading offset: {:?} -> {:?}",
+                reading_offset,
+                scroll.offset().y
+            );
+
+            // Wheel back to the newest message, then append a final answer: the
+            // bottom pin resumes and the new answer stays visible above the input.
+            window.scroll(
+                "ai-messages",
+                gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-5000.0))),
+                cx,
+            );
+            window.render_frame(cx);
+            let max_before_new = scroll.max_offset().y;
+            assert!(
+                (scroll.offset().y + max_before_new).as_f32().abs() <= 1.0,
+                "wheel down reaches the bottom again: offset {:?}, max {max_before_new:?}",
+                scroll.offset().y
+            );
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.messages.push(AiMessage {
+                    role: AiRole::Assistant,
+                    text: "新的最终回答".to_owned(),
+                    open: false,
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let max_after_new = scroll.max_offset().y;
+            assert!(
+                max_after_new > max_before_new,
+                "the appended answer makes the transcript taller: {max_before_new:?} -> {max_after_new:?}"
+            );
+            assert!(
+                (scroll.offset().y + max_after_new).as_f32().abs() <= 1.0,
+                "a pinned transcript follows new messages: offset {:?}, max {max_after_new:?}",
+                scroll.offset().y
+            );
+            let newest = window.find(("ai-message-row", 40usize)).bounds();
+            let input = window.find("ai-input").bounds();
+            assert!(
+                newest.bottom() <= input.top(),
+                "the new answer is visible above the prompt: {newest:?} vs {input:?}"
             );
         })
         .unwrap();
