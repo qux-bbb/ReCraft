@@ -4533,8 +4533,8 @@ mod tests {
     #[gpui_kit::test]
     fn functions_pane_shows_analysis_progress_without_rows(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let project = std::env::temp_dir().join(format!(
             "recraft-pane-analysing-{}.rcraft",
@@ -4665,8 +4665,8 @@ mod tests {
         cx.update(gpui_kit::init);
         // The Functions pane only shows the list when a session is mounted,
         // unlike Names/Strings whose rows are plain snapshots.
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let project = std::env::temp_dir().join(format!(
             "recraft-functions-narrow-{}.rcraft",
@@ -5027,8 +5027,8 @@ mod tests {
     #[gpui_kit::test]
     fn ai_pane_with_project_open_hides_the_open_file_or_project_prompt(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let project = std::env::temp_dir().join(format!(
             "recraft-ai-open-prompt-{}.rcraft",

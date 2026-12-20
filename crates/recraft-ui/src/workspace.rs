@@ -3027,8 +3027,8 @@ mod tests {
     #[gpui_kit::test]
     fn reanalysis_refreshes_the_function_list(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let project =
             std::env::temp_dir().join(format!("recraft-analysis-{}.rcraft", std::process::id()));
@@ -3092,13 +3092,19 @@ mod tests {
     fn decompile_comment_written_from_the_pane_shows_and_undo_removes_it(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/aarch64/tiny-arm64.rcraft");
+            .join("../../corpus/build/x64/corpus.exe");
+        let bytes =
+            std::fs::read(&fixture).expect("corpus.exe fixture (run corpus/build.ps1 first)");
         let project = std::env::temp_dir().join(format!(
             "recraft-pseudo-comments-{}.rcraft",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&project);
-        std::fs::copy(&fixture, &project).expect("copy the analysed project fixture");
+        let mut session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let result = recraft_analysis::analyze(&mut session).expect("analyze corpus fixture");
+        recraft_analysis::persist(&mut session, &result).expect("persist analysis");
+        drop(session);
         let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
         let addr = cx.update(|cx| {
             workspace

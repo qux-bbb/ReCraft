@@ -2409,8 +2409,8 @@ mod tests {
     }
 
     fn make_test_project(tag: &str) -> std::path::PathBuf {
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let project = std::env::temp_dir().join(format!(
             "recraft-recent-{tag}-{}.rcraft",
@@ -2419,6 +2419,25 @@ mod tests {
         let _ = std::fs::remove_file(&project);
         recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
             .expect("create project from binary");
+        project
+    }
+
+    /// An analysed copy of the CI-built corpus.exe for tests that need real rows.
+    fn make_analyzed_test_project(tag: &str) -> std::path::PathBuf {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
+        let bytes =
+            std::fs::read(&fixture).expect("corpus.exe fixture (run corpus/build.ps1 first)");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-analyzed-{tag}-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        let mut session =
+            recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+                .expect("create project from binary");
+        let result = recraft_analysis::analyze(&mut session).expect("analyze corpus fixture");
+        recraft_analysis::persist(&mut session, &result).expect("persist analysis");
         project
     }
 
@@ -2439,8 +2458,8 @@ mod tests {
     #[gpui_kit::test]
     fn dropping_a_project_opens_it_and_shows_the_hint(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let project =
             std::env::temp_dir().join(format!("recraft-drop-{}.rcraft", std::process::id()));
@@ -2487,8 +2506,8 @@ mod tests {
     #[gpui_kit::test]
     fn importing_a_binary_creates_a_project_that_opens(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let target =
             std::env::temp_dir().join(format!("recraft-import-{}.rcraft", std::process::id()));
@@ -2720,8 +2739,8 @@ mod tests {
     #[gpui_kit::test]
     fn importing_a_binary_starts_analysis(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let source =
             std::env::temp_dir().join(format!("recraft-import-auto-{}.exe", std::process::id()));
         let project = source.with_extension("rcraft");
@@ -2851,8 +2870,8 @@ mod tests {
     #[gpui_kit::test]
     fn reopening_a_binary_fills_its_unanalysed_sibling_project(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let source =
             std::env::temp_dir().join(format!("recraft-import-stale-{}.exe", std::process::id()));
@@ -2914,8 +2933,8 @@ mod tests {
     #[gpui_kit::test]
     fn status_bar_mirrors_the_listing_cursor(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let project =
             std::env::temp_dir().join(format!("recraft-status-{}.rcraft", std::process::id()));
@@ -3071,8 +3090,7 @@ mod tests {
     #[gpui_kit::test]
     fn clicking_a_function_row_jumps_to_it(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/w3-notepad.rcraft");
+        let fixture = make_analyzed_test_project("rows");
         let (handle, shell) = open_shell_with(cx, Some(fixture));
         cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
             .unwrap();
@@ -3518,8 +3536,7 @@ mod tests {
     #[gpui_kit::test]
     fn the_jump_menu_xrefs_items_query_the_cursor_address(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let path =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/w3-notepad.rcraft");
+        let path = make_analyzed_test_project("jump-xrefs");
         let (handle, shell) = open_shell_with(cx, Some(path));
         cx.update(|cx| cx.background_executor().run_until_parked());
         cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
@@ -4052,8 +4069,8 @@ mod tests {
     #[gpui_kit::test]
     fn tab_in_the_listing_opens_the_decompile_tab(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let project =
             std::env::temp_dir().join(format!("recraft-tab-{}.rcraft", std::process::id()));
@@ -4297,8 +4314,8 @@ mod tests {
     #[gpui_kit::test]
     fn status_bar_indicator_starts_reanalysis(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let fixture =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
         let bytes = std::fs::read(&fixture).expect("fixture binary");
         let project = std::env::temp_dir().join(format!(
             "recraft-shell-analysis-{}.rcraft",
