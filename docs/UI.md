@@ -51,7 +51,23 @@
 - 选中：强调色 18% 填充 + 1px `accent` 描边；不再用"整行反色"。
 - 焦点：`border_strong` 1px，键盘可达区域必须有。
 
-## 6. 现状
+## 6. 视图与窗口
+
+这两个词沿用 IDA 的菜单分工，不是两种控件：
+
+- **视图（View）= 能打开的面板种类**：反汇编、反编译、十六进制、函数、字符串、本地类型……
+  对应代码里的 `Pane`。`视图` 菜单是这份种类目录（相当于 IDA 的 View → Open subviews），
+  另含缩放项。
+- **窗口（Windows）= 当前真实打开的具体实例**：某个视图被停靠进 dock 后就是一个窗口，来自
+  dock 的实时布局树。`窗口` 菜单列出这些打开项，当前项前打 ✓、点击切换；分隔线后是
+  `重置布局` 与 `关闭当前面板`（关闭打 ✓ 的那个）。
+- IDA 官方把这类面板统称为 subview，windows / widgets / views 基本是同义词；`IDA View` 是
+  反汇编窗口的专名。反汇编里的 Graph / Text 是同一视图的两种模式，不是两个视图
+  （见 [Subviews — Hex-Rays Docs](https://docs.hex-rays.com/core/user-interface/concepts/subviews)）。
+- 目前每种视图只有一个常驻实例（还没有 IDA 的 `IDA View-A/B`、多桌面与独立浮动窗口）；
+  AI 助手是 ReCraft 自有面板。MCP 服务器、AI 设置是独立 OS 窗口，不属于 dock 窗口。
+
+## 7. 现状
 
 1. **主题令牌**：`theme.rs` 有 `DARK` / `LIGHT` 两套调色板（外壳 + 反汇编底色/隔行/光标/
    选区/地址/字节/助记符/操作数/字面量/注释/标号 + 导航条色），菜单/选项 → 主题 即时切换并

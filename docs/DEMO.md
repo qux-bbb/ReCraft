@@ -85,9 +85,11 @@ $ recraft-cli ai ask demo.rcraft "哪些函数在操作注册表？"
    选择随布局一起保存。
    ![Default light theme](images/ida-layout.png)
    ![Dark theme](images/ida-layout-dark.png)
-   布局可拖动分屏/合并，自动保存到 `%LOCALAPPDATA%\ReCraft\layout.json`，Views 菜单可聚焦
-   pane、开关 AI 侧栏或 Reset layout，Windows 菜单列出当前打开的窗口（勾选的是当前窗口，
-   点一下切过去）。快捷键：`F5` 反编译光标所在函数（IDA 同款，切到 Decompile 页签并把
+   布局可拖动分屏/合并，自动保存到 `%LOCALAPPDATA%\ReCraft\gpui-state.json` 的 dock 树；
+   「视图」菜单按种类打开/聚焦面板并带缩放项；「窗口」菜单动态列出当前真实打开的 dock 标签
+   （当前窗口前打 ✓，点一下切过去），下面以分隔线接「重置布局」与「关闭当前面板」。
+   两个词的分工见 [UI 设计基线 §6「视图与窗口」](UI.md)。
+   快捷键：`F5` 反编译光标所在函数（IDA 同款，切到 Decompile 页签并把
    当前行居中）、**`Tab` 在反汇编与伪代码之间来回切换**（同 IDA：反汇编里按 `Tab` 等于 `F5`；
    伪代码里按 `Tab` 回到光标行对应的反汇编地址并保留该行高亮；切换不写导航历史，再按一次
    `Tab` 回到同一行且不会重新反编译）、`F2` Functions、`F3` Names、`F6` Imports、

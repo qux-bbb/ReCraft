@@ -29,6 +29,11 @@ use crate::metrics::px;
 use crate::text_input::TextInput;
 use crate::workspace::{StringEditDraft, StringRow, Workspace};
 
+/// A kind of view the dock can host — not an open window instance.
+///
+/// Every kind owns one long-lived `PaneView` entity. Which kinds are open right
+/// now is whatever the dock's live layout tree holds (`Shell::open_panes`): the
+/// View menu is this catalogue of kinds, the Window menu lists the instances.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Pane {
     View,

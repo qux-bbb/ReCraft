@@ -13,6 +13,16 @@
 
 ### 新增
 
+- **「窗口」菜单恢复 IDA 的语义：动态列出当前真实打开的 dock 标签。** 列表取自 dock 的实时布局树
+  而不是 Pane 种类表：关闭的面板立刻消失，重新聚焦/添回后再次出现；当前窗口前带 ✓ 并标记为
+  选中，点击任一条即切到对应面板并交出焦点。列表后以分隔线接「重置布局」与「关闭当前面板」，
+  其中关闭的是菜单里打勾的那个窗口。视图菜单仍只是“可打开的种类”目录。新增
+  `window_menu_lists_only_the_open_dock_tabs`、
+  `window_menu_checks_the_current_window_and_click_switches`、
+  `window_menu_marks_a_mouse_picked_tab`、
+  `window_menu_closes_the_current_window_and_keeps_reset` 四项 UI 测试；`docs/DEMO.md` 同步；
+  `docs/UI.md` 新增「视图与窗口」一节作为术语定义（README 索引、FAQ 与 `Pane` 的代码注释同步）。
+
 - **AI 助手恢复可点击的设置入口与完整的独立设置窗口。** AI 面板工具栏新增「设置」，状态行
   可点击，「选项」菜单新增「AI 设置…」；三处都打开独立的「AI 设置」窗口（已打开时提升原窗口，
   关闭丢弃未保存的草稿），不再像之前那样把聊天面板整块换成没有入口的四字段表单。窗口内可选

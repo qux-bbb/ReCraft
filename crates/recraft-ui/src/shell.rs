@@ -3,12 +3,15 @@
 
 //! Application shell: menu bar, dock workspace, status bar (ADR-016).
 
-use gpui_kit::component::dock::{DockArea, DockLayout, DockSkin, PanelStyle};
+use gpui_kit::component::dock::{
+    DockArea, DockLayout, DockPlacement, DockSkin, PaneRef, PanelId, PanelStyle,
+};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, Bounds, Context, Entity, Font, IntoElement, Render, TestSupportExt, TextRun,
-    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, rgb, size,
+    AnyWindowHandle, App, Bounds, Context, Entity, Focusable as _, Font, IntoElement, Render,
+    TestSupportExt, TextRun, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div,
+    rgb, size,
 };
 
 use crate::ai_settings::AiSettingsPanel;
@@ -54,6 +57,13 @@ pub struct Shell {
     about_return_focus: Option<gpui_kit::FocusHandle>,
     /// Last pane a shortcut asked for (tests and debugging).
     pub last_focused: Option<Pane>,
+    /// Last pane that actually held keyboard focus, sampled at frame start.
+    /// Opening a menu moves focus to the shell, so the Window menu needs this
+    /// to keep marking the window the user was in.
+    last_pane_focus: Option<Pane>,
+    /// The window marked current in the open Window menu; "Close current panel"
+    /// closes this pane even if the click itself moved focus underneath the menu.
+    window_menu_current: Option<Pane>,
     /// Submenu attached to the open menu-bar dropdown.
     submenu: Option<MenuSubmenu>,
     /// Panel-navigation menu open (View menu).
@@ -339,6 +349,8 @@ impl Shell {
             about_focus: cx.focus_handle(),
             about_return_focus: None,
             last_focused: None,
+            last_pane_focus: None,
+            window_menu_current: None,
             submenu: None,
             open_menu,
             bench_done: false,
@@ -485,14 +497,21 @@ impl Shell {
             MenuAction::SetLang(lang) => self.set_language(lang, cx),
             // The dropdown handles these entries by opening their submenu; they
             // never run as regular leaf actions.
-            MenuAction::Recent | MenuAction::LanguageSubmenu => {}
+            MenuAction::Recent | MenuAction::LanguageSubmenu | MenuAction::Separator => {}
             MenuAction::Bytes => {
                 let disasm = self.workspace.read(cx).disasm.clone();
                 disasm.update(cx, |view, cx| view.run_palette(10, cx));
             }
             MenuAction::ResetLayout => self.reset_layout(window, cx),
             MenuAction::ClosePane => {
-                let kind = self.last_focused.unwrap_or(Pane::View);
+                // Close the window the Window menu marks as current, not a stale
+                // shortcut target: a pane picked by clicking its tab never went
+                // through `focus_pane`. The pane shown as checked when the menu
+                // was drawn wins over whatever the mouse-down focused underneath.
+                let kind = self
+                    .window_menu_current
+                    .or_else(|| self.current_pane(window, cx))
+                    .unwrap_or(Pane::View);
                 self.close_pane(kind, window, cx);
             }
             MenuAction::Focus(kind) => self.focus_pane(kind, window, cx),
@@ -651,6 +670,120 @@ impl Shell {
         window.refresh();
         self.last_focused = Some(kind);
         cx.notify();
+    }
+
+    /// Panes whose tabs are currently in the dock: the live layout trees, not
+    /// the registry of kinds. A closed pane is gone from the tree, so the
+    /// Window menu lists only what is actually open. A collapsed side dock is
+    /// off screen and does not count.
+    fn open_panes(&self, cx: &App) -> Vec<Pane> {
+        self.panes_by_region(cx, |tree, open| {
+            for id in tree.panels() {
+                if let Some((kind, _)) = self
+                    .panes
+                    .iter()
+                    .find(|(_, pane)| PanelId::from(pane.entity_id()) == id)
+                    && !open.contains(kind)
+                {
+                    open.push(*kind);
+                }
+            }
+        })
+    }
+
+    /// The tab currently displayed by every tab group, in layout order. Used
+    /// as the Window menu's fallback when keyboard focus is not inside a pane
+    /// (a fresh window or a restored desktop).
+    fn displayed_panes(&self, cx: &App) -> Vec<Pane> {
+        self.panes_by_region(cx, |tree, shown| {
+            tree.root().walk(&mut |node| {
+                let PaneRef::Tabs { panels, active_ix } = node.kind() else {
+                    return;
+                };
+                let Some(id) = panels.get(active_ix) else {
+                    return;
+                };
+                if let Some((kind, _)) = self
+                    .panes
+                    .iter()
+                    .find(|(_, pane)| PanelId::from(pane.entity_id()) == *id)
+                {
+                    shown.push(*kind);
+                }
+            });
+        })
+    }
+
+    /// Walk the dock's open layout trees in a stable region order.
+    fn panes_by_region(
+        &self,
+        cx: &App,
+        mut visit: impl FnMut(&gpui_kit::component::dock::PaneTree, &mut Vec<Pane>),
+    ) -> Vec<Pane> {
+        let area = self.area.read(cx);
+        let mut panes = Vec::new();
+        for placement in [
+            DockPlacement::Center,
+            DockPlacement::Left,
+            DockPlacement::Right,
+            DockPlacement::Bottom,
+        ] {
+            if placement != DockPlacement::Center && !area.is_dock_open(placement) {
+                continue;
+            }
+            if let Some(tree) = area.layout(placement) {
+                visit(tree, &mut panes);
+            }
+        }
+        panes
+    }
+
+    /// The dock pane that contains the focused element right now.
+    fn focused_pane(&self, window: &Window, cx: &App) -> Option<Pane> {
+        // A tab click focuses the panel handle itself before the next frame is
+        // drawn, so compare the handles directly as well as through the focus
+        // tree of the last completed frame (children such as the listing).
+        let focused = window.focused(cx)?;
+        self.panes
+            .iter()
+            .find(|(_, pane)| {
+                let handle = pane.read(cx).focus_handle(cx);
+                handle == focused || handle.contains_focused(window, cx)
+            })
+            .map(|(kind, _)| *kind)
+    }
+
+    /// The window the user is currently in. Live keyboard focus is the truth;
+    /// while a menu is open (it takes focus itself) the last pane seen holding
+    /// focus stands in, then the last pane chosen by a menu/shortcut, and
+    /// finally the document tab on screen so a fresh or restored desktop still
+    /// marks one entry the way the egui UI did.
+    fn current_pane(&self, window: &Window, cx: &App) -> Option<Pane> {
+        let open = self.open_panes(cx);
+        for kind in [
+            self.focused_pane(window, cx),
+            self.last_pane_focus,
+            self.last_focused,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if open.contains(&kind) {
+                return Some(kind);
+            }
+        }
+        let shown = self.displayed_panes(cx);
+        shown
+            .iter()
+            .copied()
+            .find(|kind| {
+                !matches!(
+                    kind,
+                    Pane::Functions | Pane::Output | Pane::Ai | Pane::GraphOverview
+                )
+            })
+            .or_else(|| shown.first().copied())
+            .filter(|kind| open.contains(kind))
     }
 
     /// Finish an explicit Search-menu choice by activating that list's search
@@ -1077,6 +1210,18 @@ impl Render for Shell {
         // every `px()` in this frame, including the panes rendered below.
         crate::metrics::set_scale(self.zoom);
         self.frames += 1;
+        // Remember the pane holding keyboard focus before anything else in
+        // this frame can move it. Clicking the menu bar gives the shell focus
+        // (gpui transfers focus to the nearest tracked ancestor), so without
+        // this sample an open Window menu could not tell which pane the user
+        // was in.
+        if let Some(kind) = self.focused_pane(window, cx) {
+            self.last_pane_focus = Some(kind);
+        }
+        // The frozen "current window" only lives while the Window menu is open.
+        if self.open_menu != Some(6) {
+            self.window_menu_current = None;
+        }
 
         // IDA and egui open on the listing; with no project that tab hosts the
         // welcome page. A restored dock layout can be left on another tab
@@ -1529,6 +1674,23 @@ impl Render for Shell {
                         },
                     ));
                 }
+                // The Window menu is the one dynamic dropdown: its leading
+                // entries are the dock tabs that are open right now. The
+                // View menu stays the catalogue of kinds to open.
+                let open_windows = (index == 6).then(|| self.open_panes(cx));
+                let mut active_window = self.window_menu_current;
+                if let Some(open) = &open_windows {
+                    // Freeze "current window" when the menu first appears. A
+                    // mouse-down on a menu row can move focus to the pane under
+                    // the dropdown before the click runs; the check mark and
+                    // "Close current panel" must keep naming the window the
+                    // user saw when opening the menu.
+                    if !active_window.is_some_and(|kind| open.contains(&kind)) {
+                        active_window = self.current_pane(window, cx);
+                        self.window_menu_current = active_window;
+                    }
+                    items = window_menu_items(open, lang);
+                }
                 let recent_row = items
                     .iter()
                     .position(|(_, action)| matches!(action, MenuAction::Recent));
@@ -1536,6 +1698,23 @@ impl Render for Shell {
                     .iter()
                     .position(|(_, action)| matches!(action, MenuAction::LanguageSubmenu));
                 for (item_index, (label, action)) in items.into_iter().enumerate() {
+                    if matches!(action, MenuAction::Separator) {
+                        list = list.child(
+                            div()
+                                .id(("menu-separator", item_index))
+                                .test_support()
+                                .mx_2()
+                                .my(px(3.0))
+                                .h(px(1.0))
+                                .bg(rgb(border())),
+                        );
+                        continue;
+                    }
+                    let window_item = index == 6 && matches!(action, MenuAction::Focus(_));
+                    let checked = matches!(
+                        action,
+                        MenuAction::Focus(kind) if index == 6 && Some(kind) == active_window
+                    );
                     let enabled = menu_action_enabled(action, has_project);
                     let submenu = action_submenu(action);
                     let hover_color = menu_hover_color(palette, enabled);
@@ -1578,10 +1757,22 @@ impl Render for Shell {
                         .when_some(hover_color, |item, color| {
                             item.hover(move |style| style.bg(rgb(color)))
                         })
-                        .aria_label(label.clone());
+                        .aria_label(label.clone())
+                        .when(window_item, |item| item.aria_selected(checked));
                     row = if submenu.is_some() {
                         row.child(label)
                             .child(div().text_color(rgb(muted())).child("›"))
+                    } else if window_item {
+                        // IDA marks the current window with a check mark; the
+                        // fixed-width slot keeps every label aligned.
+                        row.child(
+                            div()
+                                .w(px(14.0))
+                                .flex_none()
+                                .text_color(rgb(accent()))
+                                .when(checked, |slot| slot.child("✓")),
+                        )
+                        .child(label)
                     } else {
                         row.child(label)
                     };
@@ -3009,6 +3200,261 @@ mod tests {
         assert!(focused.is_some(), "a pane should be focused");
     }
 
+    /// The Window menu lists the tabs that are actually open in the dock: the
+    /// dynamic part comes from the live layout tree, so closing a pane removes
+    /// it and reopening brings it back. The fixed commands follow a divider.
+    #[gpui_kit::test]
+    fn window_menu_lists_only_the_open_dock_tabs(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let lang = crate::i18n::Lang::Zh;
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            assert_eq!(open.len(), 11, "default desktop: {open:?}");
+            for closed in [Pane::Names, Pane::Segments, Pane::GraphOverview] {
+                assert!(!open.contains(&closed), "{closed:?} is not docked at start");
+            }
+            for kind in [Pane::View, Pane::Functions, Pane::Output, Pane::Ai] {
+                assert!(open.contains(&kind), "{kind:?} is docked at start");
+            }
+            window.click(("menu", 6usize), cx);
+            window.render_frame(cx);
+            for (i, kind) in open.iter().enumerate() {
+                assert_eq!(
+                    window.find(("menu-item", i)).label(),
+                    Some(kind.title(lang)),
+                    "Window menu entry {i} should be the open pane {kind:?}"
+                );
+            }
+            // The dynamic part ends with a divider, then the fixed commands.
+            assert!(
+                window.try_find(("menu-item", open.len())).is_none(),
+                "the divider is not a command"
+            );
+            assert!(window.try_find(("menu-separator", open.len())).is_some());
+            assert_eq!(
+                window.find(("menu-item", open.len() + 1)).label(),
+                Some("重置布局")
+            );
+            assert_eq!(
+                window.find(("menu-item", open.len() + 2)).label(),
+                Some("关闭当前面板")
+            );
+            // Close Strings: it leaves both the dock tree and the Window menu.
+            window.click(("menu", 6usize), cx);
+            window.render_frame(cx);
+            shell.update(cx, |shell, cx| shell.close_pane(Pane::Strings, window, cx));
+            window.render_frame(cx);
+            window.click(("menu", 6usize), cx);
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            assert_eq!(open.len(), 10);
+            assert!(!open.contains(&Pane::Strings));
+            for (i, kind) in open.iter().enumerate() {
+                assert_eq!(
+                    window.find(("menu-item", i)).label(),
+                    Some(kind.title(lang))
+                );
+            }
+            assert_eq!(
+                window.find(("menu-item", open.len() + 1)).label(),
+                Some("重置布局")
+            );
+            // Focusing it docks the pane again and the Window menu lists it.
+            shell.update(cx, |shell, cx| shell.focus_pane(Pane::Strings, window, cx));
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            assert!(open.contains(&Pane::Strings));
+            let strings_row = open
+                .iter()
+                .position(|kind| *kind == Pane::Strings)
+                .expect("Strings is back in the dock");
+            assert_eq!(
+                window.find(("menu-item", strings_row)).label(),
+                Some("字符串")
+            );
+        })
+        .unwrap();
+    }
+
+    /// The Window menu marks the current window and clicking another entry
+    /// switches to it; the mark follows the active tab, including between tab
+    /// groups.
+    #[gpui_kit::test]
+    fn window_menu_checks_the_current_window_and_click_switches(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                shell.read(cx).current_pane(window, cx),
+                Some(Pane::View),
+                "without a project the listing is the current window"
+            );
+            window.click(("menu", 6usize), cx);
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            for (i, kind) in open.iter().enumerate() {
+                assert_eq!(
+                    window.find(("menu-item", i)).selected(),
+                    Some(*kind == Pane::View),
+                    "only the current window is checked ({kind:?})"
+                );
+            }
+            assert_eq!(
+                window.find(("menu-item", open.len() + 1)).selected(),
+                None,
+                "fixed commands are not window entries"
+            );
+            // Pick Pseudocode from the Window menu.
+            let pseudo = open
+                .iter()
+                .position(|kind| *kind == Pane::Pseudo)
+                .expect("pseudocode tab");
+            window.click(("menu-item", pseudo), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                shell.read(cx).open_menu,
+                None,
+                "picking a window closes the menu"
+            );
+            assert_eq!(shell.read(cx).last_focused, Some(Pane::Pseudo));
+            assert_eq!(shell.read(cx).current_pane(window, cx), Some(Pane::Pseudo));
+            // Reopen: the check mark moved with the active tab.
+            window.click(("menu", 6usize), cx);
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            for (i, kind) in open.iter().enumerate() {
+                assert_eq!(
+                    window.find(("menu-item", i)).selected(),
+                    Some(*kind == Pane::Pseudo),
+                    "the check should follow the active window ({kind:?})"
+                );
+            }
+            // A tab living in another tab group can be switched to as well.
+            let output = open
+                .iter()
+                .position(|kind| *kind == Pane::Output)
+                .expect("output window");
+            window.click(("menu-item", output), cx);
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).last_focused, Some(Pane::Output));
+            assert_eq!(shell.read(cx).current_pane(window, cx), Some(Pane::Output));
+        })
+        .unwrap();
+    }
+
+    /// A tab picked with the mouse never went through a menu or shortcut, so
+    /// this covers the focus-based current-window detection: the Window menu
+    /// still marks the tab the user clicked, even after clicking the menu bar
+    /// moves focus to the shell.
+    #[gpui_kit::test]
+    fn window_menu_marks_a_mouse_picked_tab(cx: &mut TestAppContext) {
+        use gpui_kit::Focusable as _;
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let hex = shell
+                .read(cx)
+                .panes
+                .iter()
+                .find(|(kind, _)| *kind == Pane::Hex)
+                .map(|(_, pane)| pane.clone())
+                .expect("Hex pane");
+            // What clicking the Hex tab does in the dock: make it the active
+            // tab and focus its panel handle, without `Shell::focus_pane`.
+            shell.update(cx, |shell, cx| {
+                let id = PanelId::from(hex.entity_id());
+                shell
+                    .area
+                    .update(cx, |area, cx| area.select_panel(id, window, cx));
+                window.focus(&hex.read(cx).focus_handle(cx), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                shell.read(cx).last_focused,
+                Some(Pane::View),
+                "a mouse tab pick leaves the last menu/shortcut target alone"
+            );
+            assert_eq!(shell.read(cx).current_pane(window, cx), Some(Pane::Hex));
+            window.click(("menu", 6usize), cx);
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            let hex_row = open
+                .iter()
+                .position(|kind| *kind == Pane::Hex)
+                .expect("Hex tab");
+            assert_eq!(
+                window.find(("menu-item", hex_row)).selected(),
+                Some(true),
+                "the mouse-picked tab is the current window"
+            );
+            let view_row = open
+                .iter()
+                .position(|kind| *kind == Pane::View)
+                .expect("View tab");
+            assert_eq!(window.find(("menu-item", view_row)).selected(), Some(false));
+        })
+        .unwrap();
+    }
+
+    /// Closing from the Window menu closes the pane it marks as current (not a
+    /// stale shortcut target), and Reset layout still follows the divider.
+    #[gpui_kit::test]
+    fn window_menu_closes_the_current_window_and_keeps_reset(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shell.update(cx, |shell, cx| {
+                shell.focus_pane(Pane::Functions, window, cx)
+            });
+            window.render_frame(cx);
+            window.click(("menu", 6usize), cx);
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            let functions = open
+                .iter()
+                .position(|kind| *kind == Pane::Functions)
+                .expect("functions window");
+            assert_eq!(
+                window.find(("menu-item", functions)).selected(),
+                Some(true),
+                "Functions is the current window"
+            );
+            let close = open.len() + 2;
+            assert_eq!(
+                window.find(("menu-item", close)).label(),
+                Some("关闭当前面板")
+            );
+            window.click(("menu-item", close), cx);
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            assert!(
+                !open.contains(&Pane::Functions),
+                "Close current window closes the marked pane, not a stale shortcut target: open={open:?}"
+            );
+            // Reset layout still follows the reduced list, behind its divider.
+            window.click(("menu", 6usize), cx);
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            assert_eq!(open.len(), 10);
+            let reset = open.len() + 1;
+            assert_eq!(window.find(("menu-item", reset)).label(), Some("重置布局"));
+            window.click(("menu-item", reset), cx);
+            window.render_frame(cx);
+            let open = shell.read(cx).open_panes(cx);
+            assert_eq!(open.len(), 11);
+            assert!(
+                open.contains(&Pane::Functions),
+                "Reset layout brings the default panes back"
+            );
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn search_menu_explicitly_activates_the_lists_search_box(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -3697,9 +4143,12 @@ mod tests {
         let before = dumped_names(&shell, cx);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            // 窗口 starts with the open windows and a divider; 重置布局 is the
+            // first fixed command after them.
+            let reset_index = shell.read(cx).open_panes(cx).len() + 1;
             window.click(("menu", 6usize), cx);
             window.render_frame(cx);
-            window.click(("menu-item", 0usize), cx);
+            window.click(("menu-item", reset_index), cx);
         })
         .unwrap();
         let after = dumped_names(&shell, cx);
@@ -4034,6 +4483,8 @@ pub enum MenuAction {
     Bytes,
     ResetLayout,
     ClosePane,
+    /// Non-interactive divider between groups of menu entries.
+    Separator,
     Focus(Pane),
     About,
 }
@@ -4195,6 +4646,21 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
         ],
         _ => Vec::new(),
     }
+}
+
+/// The 窗口 dropdown: the windows that are open right now (from the live dock
+/// tree), a divider when there are any, then the fixed layout commands. What
+/// can be opened belongs to 视图; this menu is not a second copy of that list.
+fn window_menu_items(open: &[Pane], lang: crate::i18n::Lang) -> Vec<(String, MenuAction)> {
+    let mut items: Vec<(String, MenuAction)> = open
+        .iter()
+        .map(|kind| (kind.title(lang).to_owned(), MenuAction::Focus(*kind)))
+        .collect();
+    if !items.is_empty() {
+        items.push((String::new(), MenuAction::Separator));
+    }
+    items.extend(menu_items(6, lang));
+    items
 }
 
 /// The second-level entries of Options → Language. The names are shown in
