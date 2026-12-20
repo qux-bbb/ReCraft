@@ -1667,6 +1667,7 @@ impl Render for PaneView {
                 &workspace.ai,
                 &self.ai_input,
                 lang,
+                workspace.has_session(),
                 self.workspace.clone(),
                 view.clone(),
                 window,
@@ -3034,12 +3035,103 @@ const AI_INPUT_MAX_ROWS: usize = 6;
 /// measured during prepaint.
 const AI_INPUT_FALLBACK_WRAP_WIDTH: f32 = 280.0;
 
+/// Notice shown at the top of the AI sidebar while no project is open. The
+/// assistant can only read an analysed binary, so instead of letting an ask go
+/// nowhere it points at the two ways to open one.
+fn ai_open_project_prompt(lang: crate::i18n::Lang, workspace: Entity<Workspace>) -> AnyElement {
+    let title = crate::i18n::pick(
+        lang,
+        "请先打开一个文件或项目",
+        "Open a file or project first",
+    );
+    let hint = crate::i18n::pick(
+        lang,
+        "AI 助手需要分析已打开的二进制，打开后就可以在这里提问。",
+        "The AI assistant analyses an opened binary. Open one to ask questions here.",
+    );
+    let request = {
+        let workspace = workspace.clone();
+        move |wanted: crate::workspace::WelcomeRequest| {
+            let workspace = workspace.clone();
+            move |_event: &gpui_kit::ClickEvent,
+                  _window: &mut gpui_kit::Window,
+                  cx: &mut gpui_kit::App| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.pending_request = Some(wanted.clone());
+                    cx.notify();
+                });
+            }
+        }
+    };
+    div()
+        .id("ai-needs-project")
+        .test_support()
+        .aria_label(title)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_md()
+        .bg(rgb(crate::theme::surface_2()))
+        .border_1()
+        .border_color(rgb(crate::theme::border()))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(rgb(crate::theme::text()))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(hint),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    div()
+                        .id("ai-open-file")
+                        .test_support()
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(rgb(crate::theme::accent()))
+                        .text_color(rgb(crate::theme::surface_0()))
+                        .text_size(px(11.5))
+                        .cursor_pointer()
+                        .child(crate::i18n::pick(lang, "打开文件…", "Open file…"))
+                        .on_click(request(crate::workspace::WelcomeRequest::ImportFile)),
+                )
+                .child(
+                    div()
+                        .id("ai-open-project")
+                        .test_support()
+                        .px_3()
+                        .py_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(crate::theme::border()))
+                        .text_color(rgb(crate::theme::text()))
+                        .text_size(px(11.5))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(crate::theme::surface_1())))
+                        .child(crate::i18n::pick(lang, "打开项目…", "Open project…"))
+                        .on_click(request(crate::workspace::WelcomeRequest::OpenProject)),
+                ),
+        )
+        .into_any_element()
+}
+
 /// The AI sidebar: message list, input bar, status line.
 #[allow(clippy::too_many_arguments)]
 fn ai_pane(
     state: &crate::workspace::AiState,
     input: &TextInput,
     lang: crate::i18n::Lang,
+    has_project: bool,
     workspace: Entity<Workspace>,
     view: Entity<PaneView>,
     window: &mut Window,
@@ -3165,7 +3257,7 @@ fn ai_pane(
         .flex()
         .flex_col()
         .gap_1();
-    if state.messages.is_empty() {
+    if state.messages.is_empty() && has_project {
         list = list.child(
             div()
                 .text_size(px(11.5))
@@ -3430,6 +3522,7 @@ fn ai_pane(
                 }),
         )
         .child(toolbar)
+        .children((!has_project).then(|| ai_open_project_prompt(lang, workspace.clone())))
         .child(
             div()
                 .relative()
@@ -4618,6 +4711,84 @@ mod tests {
             assert!(window.try_find("ai-input").is_some());
         })
         .unwrap();
+    }
+
+    /// With no project open the assistant cannot answer, so the sidebar offers
+    /// the two ways to open one and an ask keeps the draft instead of sending.
+    #[gpui_kit::test]
+    fn ai_pane_without_project_prompts_to_open_a_file_or_project(cx: &mut TestAppContext) {
+        use crate::workspace::{AiStatus, WelcomeRequest};
+
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("ai-needs-project").label(),
+                Some("请先打开一个文件或项目")
+            );
+            assert!(window.try_find("ai-open-file").is_some());
+            assert!(window.try_find("ai-open-project").is_some());
+
+            // Asking without a project keeps the draft and leaves the prompt up.
+            window.click("ai-input", cx);
+            window.input("这个函数做什么？", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).ai.status, AiStatus::NoProject);
+            assert_eq!(workspace.read(cx).ai.input, "这个函数做什么？");
+            assert!(workspace.read(cx).ai.messages.is_empty());
+            assert!(window.try_find("ai-needs-project").is_some());
+
+            window.click("ai-open-file", cx);
+            assert_eq!(
+                workspace.read(cx).pending_request,
+                Some(WelcomeRequest::ImportFile),
+                "Open file must reach the shell's import dialog"
+            );
+            workspace.update(cx, |workspace, cx| {
+                workspace.pending_request = None;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            window.click("ai-open-project", cx);
+            assert_eq!(
+                workspace.read(cx).pending_request,
+                Some(WelcomeRequest::OpenProject),
+                "Open project must reach the shell's project dialog"
+            );
+        })
+        .unwrap();
+    }
+
+    /// Once a project is open the sidebar is the normal chat again: the prompt
+    /// and its buttons are gone and the empty transcript explains what to ask.
+    #[gpui_kit::test]
+    fn ai_pane_with_project_open_hides_the_open_file_or_project_prompt(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-ai-open-prompt-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("ai-needs-project").is_none());
+            assert!(window.try_find("ai-open-file").is_none());
+            assert!(window.try_find("ai-open-project").is_none());
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&project);
+        let _ = std::fs::remove_file(project.with_extension("rcraft-shm"));
+        let _ = std::fs::remove_file(project.with_extension("rcraft-wal"));
     }
 
     /// The AI prompt is a multiline editor: pasted newlines and tabs survive,

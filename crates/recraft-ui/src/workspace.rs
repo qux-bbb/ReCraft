@@ -241,7 +241,9 @@ impl AiStatus {
             AiStatus::Empty => String::new(),
             AiStatus::Ready => pick_owned(lang, "就绪", "Ready"),
             AiStatus::Thinking => pick_owned(lang, "思考中…", "Thinking…"),
-            AiStatus::NoProject => pick_owned(lang, "先打开一个工程", "Open a project first"),
+            AiStatus::NoProject => {
+                pick_owned(lang, "请先打开文件或项目", "Open a file or project first")
+            }
             AiStatus::SavedIncomplete => pick_owned(
                 lang,
                 "已保存，但端点或密钥仍不完整",
