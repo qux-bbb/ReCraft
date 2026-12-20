@@ -22,9 +22,11 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, IntoElement, ListHorizontalSizingBehavior, MouseButton, Pixels, Render,
-    TestSupportExt, UTF16Selection, UniformListScrollHandle, Window, div, rgb, uniform_list,
+    Subscription, TestSupportExt, UTF16Selection, UniformListScrollHandle, Window, div, rgb,
+    uniform_list,
 };
 
+use crate::caret::CaretBlink;
 use crate::metrics::px;
 use crate::text_input::TextInput;
 use crate::workspace::{StringEditDraft, StringRow, Workspace};
@@ -136,6 +138,13 @@ pub struct PaneView {
     ai_wrap_width: f32,
     /// Vertical scroll of the prompt rows once they outgrow [`AI_INPUT_MAX_ROWS`].
     ai_input_scroll: gpui_kit::ScrollHandle,
+    /// Blink phase of the AI prompt's caret. Its focus handle lives on
+    /// `Workspace::ai`, so the pane tracks the phase and paints the caret only
+    /// while that handle owns the keyboard of an active window.
+    ai_caret: CaretBlink,
+    /// Window activation and prompt-focus observers for `ai_caret`, installed on
+    /// the first paint (construction has no window).
+    ai_caret_subscriptions: Vec<Subscription>,
     /// Scroll of the Functions list. IDA keeps the function-name column at the
     /// left and scrolls the later columns sideways when the pane is too narrow
     /// for all of them; the name column never absorbs the squeeze.
@@ -181,6 +190,8 @@ impl PaneView {
             ai_input: TextInput::multiline(&prompt),
             ai_wrap_width: 0.0,
             ai_input_scroll: gpui_kit::ScrollHandle::new(),
+            ai_caret: CaretBlink::new(),
+            ai_caret_subscriptions: Vec::new(),
             functions_scroll: UniformListScrollHandle::new(),
             lang_cell,
             ime_marked: None,
@@ -400,6 +411,23 @@ impl PaneView {
         scroll.set_offset(gpui_kit::point(px(0.0), px(-top * AI_INPUT_LINE_H)));
     }
 
+    /// Show the AI prompt's caret at once and restart its half-second blink
+    /// cycle. Called when the prompt gains focus or receives a click, key or IME
+    /// edit.
+    fn wake_ai_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_caret.wake(window, cx, Self::tick_ai_caret);
+    }
+
+    /// One tick of the AI prompt's blink loop: keep blinking while the prompt
+    /// owns the keyboard in an active window; otherwise stop with the caret
+    /// ready to be shown again by the next click or key.
+    fn tick_ai_caret(&mut self, epoch: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let keep_blinking = self.kind == Pane::Ai
+            && window.is_window_active()
+            && self.workspace.read(cx).ai.focus.is_focused(window);
+        self.ai_caret.tick(epoch, keep_blinking, cx)
+    }
+
     /// Keyboard handling for the AI prompt field. Printable text arrives through
     /// the IME/input handler; this covers caret movement, selection, deletion,
     /// clipboard, undo and Enter/Esc. Enter asks, Shift+Enter inserts a line
@@ -412,6 +440,7 @@ impl PaneView {
         cx: &mut Context<Self>,
     ) -> bool {
         self.sync_ai_input(cx);
+        self.wake_ai_caret(window, cx);
         let keystroke = &event.keystroke;
         let command = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
@@ -527,6 +556,7 @@ impl PaneView {
         index: usize,
         shift: bool,
         click_count: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.sync_ai_input(cx);
@@ -536,6 +566,7 @@ impl PaneView {
         } else {
             self.ai_input.place_caret(index, shift, true);
         }
+        self.wake_ai_caret(window, cx);
         cx.notify();
     }
 
@@ -596,6 +627,7 @@ impl PaneView {
                 self.write_ai_input(cx);
             }
             if changed {
+                self.wake_ai_caret(window, cx);
                 self.ai_reveal_caret(window);
                 cx.notify();
             }
@@ -1516,6 +1548,32 @@ impl PaneView {
 
 impl Render for PaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.kind == Pane::Ai && self.ai_caret_subscriptions.is_empty() {
+            // The prompt's focus handle lives on the workspace, so watch window
+            // activation and that handle's focus here. Losing activation stops and
+            // hides the caret; coming back, or gaining focus, restarts the blink.
+            let prompt_focus = self.workspace.read(cx).ai.focus.clone();
+            let mut subscriptions =
+                vec![cx.observe_window_activation(window, |pane, window, cx| {
+                    if !window.is_window_active() {
+                        pane.ai_caret.reset();
+                        cx.notify();
+                    } else {
+                        let focused = pane.workspace.read(cx).ai.focus.is_focused(window);
+                        if focused {
+                            pane.wake_ai_caret(window, cx);
+                        }
+                    }
+                })];
+            subscriptions.push(cx.on_focus(&prompt_focus, window, |pane, window, cx| {
+                pane.wake_ai_caret(window, cx);
+            }));
+            // Repaint without the caret as soon as focus leaves the prompt.
+            subscriptions.push(cx.on_blur(&prompt_focus, window, |_pane, _window, cx| {
+                cx.notify();
+            }));
+            self.ai_caret_subscriptions = subscriptions;
+        }
         // The prompt's committed text lives in the workspace (asking clears it,
         // Analyze fills it). Adopt that text before painting, and drop a preview
         // if keyboard focus has left the field.
@@ -1536,6 +1594,7 @@ impl Render for PaneView {
             self.ime_owner = None;
         }
         let view = cx.entity();
+        let ai_caret_visible = self.ai_caret.visible();
         let workspace = self.workspace.read(cx);
         let lang = workspace.lang;
         let search_active = self.search_focus.is_focused(window);
@@ -1683,6 +1742,7 @@ impl Render for PaneView {
                 workspace.has_session(),
                 self.workspace.clone(),
                 view.clone(),
+                ai_caret_visible,
                 window,
                 self.ai_text_width(),
                 &self.ai_input_scroll,
@@ -3335,6 +3395,7 @@ fn ai_pane(
     has_project: bool,
     workspace: Entity<Workspace>,
     view: Entity<PaneView>,
+    caret_blink_visible: bool,
     window: &mut Window,
     wrap_width: f32,
     input_scroll: &gpui_kit::ScrollHandle,
@@ -3553,6 +3614,10 @@ fn ai_pane(
     let ime_focus = state.focus.clone();
     let status_ws = workspace.clone();
     let busy = state.busy;
+    // Only the focused, idle prompt in an active window paints a caret, and only
+    // during the visible half of its blink cycle.
+    let caret_visible =
+        caret_blink_visible && !busy && window.is_window_active() && state.focus.is_focused(window);
     // Painted rows are logical lines soft-wrapped at the column width that was
     // measured during the last prepaint. No newline is inserted by wrapping.
     let rows = crate::ai_settings::prompt_rows(input, wrap_width, AI_INPUT_FONT_SIZE, window);
@@ -3581,9 +3646,7 @@ fn ai_pane(
             row.into_iter()
                 .map(|mut piece| {
                     // The busy state hides the caret just as the old painted "|" did.
-                    if busy {
-                        piece.caret = false;
-                    }
+                    piece.caret = piece.caret && caret_visible;
                     piece
                 })
                 .collect()
@@ -3600,6 +3663,7 @@ fn ai_pane(
     let up_view = view.clone();
     let key_view = view.clone();
     let overlay_view = view.clone();
+    let outer_view = view.clone();
     let measure_view = view;
     let down_focus = focus.clone();
     let outer_focus = focus.clone();
@@ -3658,7 +3722,7 @@ fn ai_pane(
             let shift = event.modifiers.shift;
             let click_count = event.click_count;
             down_view.update(cx, |pane, cx| {
-                pane.ai_pointer_down(index, shift, click_count, cx);
+                pane.ai_pointer_down(index, shift, click_count, window, cx);
             });
             cx.stop_propagation();
         })
@@ -3764,6 +3828,7 @@ fn ai_pane(
                 .cursor_text()
                 .on_mouse_down(gpui_kit::MouseButton::Left, move |_e, window, cx| {
                     window.focus(&outer_focus, cx);
+                    outer_view.update(cx, |pane, cx| pane.wake_ai_caret(window, cx));
                 })
                 .on_key_down(
                     move |event: &gpui_kit::KeyDownEvent, window, cx: &mut gpui_kit::App| {
@@ -4434,6 +4499,35 @@ mod tests {
                 overridden: false,
             },
         ])
+    }
+
+    /// Number of caret bars the last completed frame painted.
+    fn ai_caret_count(window: &Window) -> usize {
+        window.find_all("text-caret").len()
+    }
+
+    /// The only caret in the last completed frame must sit inside `id`.
+    fn assert_ai_caret_in(window: &Window, id: &'static str) {
+        let carets = window.find_all("text-caret");
+        assert_eq!(carets.len(), 1, "expected one caret, inside {id}");
+        let caret = carets[0].bounds();
+        let target = window.find(id).bounds();
+        let inside_x = caret.origin.x >= target.origin.x
+            && caret.origin.x + caret.size.width <= target.origin.x + target.size.width;
+        let inside_y = caret.origin.y >= target.origin.y
+            && caret.origin.y + caret.size.height <= target.origin.y + target.size.height;
+        assert!(
+            inside_x && inside_y,
+            "caret {caret:?} must be painted inside {id} {target:?}"
+        );
+    }
+
+    /// Let queued foreground work run, move the executor clock forward and let the
+    /// timers that became due wake the view.
+    fn advance_pane_clock(cx: &mut TestAppContext, duration: std::time::Duration) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(duration);
+        cx.run_until_parked();
     }
 
     /// Opens a window that renders one PaneView, the way the dock hosts it.
@@ -5680,6 +5774,95 @@ mod tests {
                 },
                 "double click selects the whole multiline draft"
             );
+        })
+        .unwrap();
+    }
+
+    /// The AI sidebar prompt used to paint a fixed caret bar even when it did
+    /// not own the keyboard. Like the settings fields, only the focused, idle
+    /// prompt in an active window shows the caret, and it blinks every 500 ms.
+    #[gpui_kit::test]
+    fn ai_prompt_caret_shows_only_while_focused_and_blinks(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        let handle = handle.into();
+        // Headless windows start inactive, and an inactive window paints no caret.
+        cx.update_window(handle, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.is_window_active());
+            assert_eq!(
+                ai_caret_count(window),
+                0,
+                "the unfocused prompt paints no caret"
+            );
+
+            window.click("ai-input", cx);
+            window.render_frame(cx);
+            assert!(workspace.read(cx).ai.focus.is_focused(window));
+            assert_ai_caret_in(window, "ai-input");
+        })
+        .unwrap();
+
+        // One half-period later the focused caret hides; the next shows it again.
+        advance_pane_clock(cx, crate::caret::CARET_BLINK_INTERVAL);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(ai_caret_count(window), 0, "the focused caret blinks off");
+        })
+        .unwrap();
+        advance_pane_clock(cx, crate::caret::CARET_BLINK_INTERVAL);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_ai_caret_in(window, "ai-input");
+        })
+        .unwrap();
+
+        // Typing makes the caret visible again at once and restarts the cycle.
+        advance_pane_clock(cx, crate::caret::CARET_BLINK_INTERVAL);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(ai_caret_count(window), 0);
+            window.input("hi", cx);
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).ai.input, "hi");
+            assert_ai_caret_in(window, "ai-input");
+
+            // Moving keyboard focus elsewhere hides the caret; the focus observer
+            // repaints the pane on the frame after the focus change settles.
+            pane.update(cx, |pane, cx| pane.focus_content(window, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(!workspace.read(cx).ai.focus.is_focused(window));
+            assert_eq!(
+                ai_caret_count(window),
+                0,
+                "an unfocused prompt paints no caret"
+            );
+
+            // Clicking the prompt again focuses it and shows the caret at once.
+            window.click("ai-input", cx);
+            window.render_frame(cx);
+            assert!(workspace.read(cx).ai.focus.is_focused(window));
+            assert_ai_caret_in(window, "ai-input");
+
+            // A busy assistant hides the prompt caret; it returns when idle.
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.busy = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(ai_caret_count(window), 0, "a busy prompt hides the caret");
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.busy = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_ai_caret_in(window, "ai-input");
         })
         .unwrap();
     }

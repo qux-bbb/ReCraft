@@ -9,6 +9,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod ai_settings;
+mod caret;
 mod disasm;
 mod graph;
 mod i18n;

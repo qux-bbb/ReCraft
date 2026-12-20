@@ -12,18 +12,17 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
-    MouseButton, Pixels, Render, Subscription, Task, TestSupportExt, UTF16Selection, Window, div,
-    rgb,
+    MouseButton, Pixels, Render, Subscription, TestSupportExt, UTF16Selection, Window, div, rgb,
 };
 use recraft_ai::{PromptKind, PromptLanguage, ProviderMode, ProviderSettings};
 
+use crate::caret::CaretBlink;
 use crate::metrics::px;
 use crate::text_input::{Piece, TextInput};
 use crate::workspace::{AiStatus, Workspace};
@@ -34,9 +33,6 @@ const PROMPT_FONT_SIZE: f32 = 10.5;
 const PROMPT_LINE_H: f32 = 16.0;
 /// Height of the prompt editing box (14 lines).
 const PROMPT_BOX_H: f32 = 224.0;
-/// Half of a caret's blink cycle (visible phase, then hidden phase), matching the
-/// caret cadence of the stock GPUI text inputs.
-const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(500);
 
 // Field indices in `AiSettingsPanel::inputs` (the prompt editor is `PROMPT_FIELD`).
 const ENDPOINT_FIELD: usize = 0;
@@ -66,13 +62,9 @@ pub struct AiSettingsPanel {
     /// Focus handle per field; index 5 is the prompt editor.
     focus: [FocusHandle; 6],
     focus_field: usize,
-    /// Whether the focused field's caret is in its visible blink phase. A click,
-    /// key or edit turns it back on and restarts the cycle.
-    caret_visible: bool,
-    /// The running blink loop; replacing it cancels the previous one.
-    caret_task: Task<()>,
-    /// Identifies the latest blink loop so a tick queued before a restart is ignored.
-    caret_epoch: u64,
+    /// Blink phase of the focused field's caret. A click, key or edit turns it
+    /// back on and restarts the cycle.
+    caret: CaretBlink,
     /// Stops the caret while the window is inactive and resumes it when the window
     /// is active again.
     _caret_subscriptions: Vec<Subscription>,
@@ -120,13 +112,16 @@ impl AiSettingsPanel {
             TextInput::single_line(settings.api_key.as_deref().unwrap_or("")),
             TextInput::single_line(&settings.max_tokens.to_string()),
         ];
+        // Each rendered editor is a tab stop, so gpui-base Root's Tab / Shift+Tab
+        // traversal visits exactly the fields visible this frame; fields hidden
+        // by the mode or a collapsed prompt editor are not painted and drop out.
         let focus = [
-            cx.focus_handle(),
-            cx.focus_handle(),
-            cx.focus_handle(),
-            cx.focus_handle(),
-            cx.focus_handle(),
-            cx.focus_handle(),
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
+            cx.focus_handle().tab_stop(true),
         ];
         let mut subscriptions: Vec<Subscription> = Vec::new();
         for (index, handle) in focus.iter().enumerate() {
@@ -155,9 +150,7 @@ impl AiSettingsPanel {
             prompt: TextInput::multiline(&prompt_text),
             focus,
             focus_field: 0,
-            caret_visible: true,
-            caret_task: Task::ready(()),
-            caret_epoch: 0,
+            caret: CaretBlink::new(),
             _caret_subscriptions: subscriptions,
             show_key: false,
             model_menu_open: false,
@@ -209,7 +202,7 @@ impl AiSettingsPanel {
     /// The field whose caret is painted this frame: only the focused editable field,
     /// and only while its window is active and the blink is in its visible phase.
     fn caret_field(&self, window: &Window) -> Option<usize> {
-        if !self.caret_visible || !window.is_window_active() {
+        if !self.caret.visible() || !window.is_window_active() {
             return None;
         }
         self.focused_editable_field(window)
@@ -404,7 +397,7 @@ impl AiSettingsPanel {
         self.settings.refresh_enabled();
     }
 
-    fn select_mode(&mut self, mode: ProviderMode, cx: &mut Context<Self>) {
+    fn select_mode(&mut self, mode: ProviderMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == mode {
             return;
         }
@@ -416,11 +409,33 @@ impl AiSettingsPanel {
         self.settings.switch_mode(mode);
         self.mode = mode;
         self.sync_provider_fields();
+        self.blur_hidden_focus(window, cx);
         self.set_message(
             format!("已切换到 {}（保存后生效）", mode.label()),
             format!("Switched to {} (save to apply)", mode.label()),
             false,
         );
+        cx.notify();
+    }
+
+    /// A focused field that is about to vanish (the endpoint, model and key
+    /// variable fields in a preset mode, or the collapsed prompt editor) must not
+    /// keep the window's keyboard focus: that would leave Tab and typing bound to
+    /// a handle that is no longer rendered. Clearing focus lets the next Tab (or
+    /// the user's click) start over from the visible fields.
+    fn blur_hidden_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let hidden = (0..=PROMPT_FIELD)
+            .any(|field| self.focus[field].is_focused(window) && !self.field_editable(field));
+        if hidden {
+            window.blur(cx);
+        }
+    }
+
+    /// Expand or collapse the system-prompt editor. Collapsing it while it owns
+    /// the keyboard releases that focus instead of keeping it on a hidden editor.
+    fn toggle_prompts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompts_open = !self.prompts_open;
+        self.blur_hidden_focus(window, cx);
         cx.notify();
     }
 
@@ -546,46 +561,22 @@ impl AiSettingsPanel {
     /// Show the caret at once and restart its half-second blink cycle. Called when
     /// a field gains focus and whenever it receives a click, key or IME edit.
     fn wake_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.caret_visible = true;
-        self.caret_epoch = self.caret_epoch.wrapping_add(1);
-        let epoch = self.caret_epoch;
-        self.caret_task = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(CARET_BLINK_INTERVAL).await;
-                let keep_blinking = this
-                    .update_in(cx, |panel, window, cx| panel.tick_caret(epoch, window, cx))
-                    .unwrap_or(false);
-                if !keep_blinking {
-                    break;
-                }
-            }
-        });
-        cx.notify();
+        self.caret.wake(window, cx, Self::tick_caret);
     }
 
     /// Stop the blink loop and leave the caret in its visible phase so the next
     /// focus starts with a lit caret.
     fn reset_caret(&mut self, cx: &mut Context<Self>) {
-        self.caret_visible = true;
-        self.caret_epoch = self.caret_epoch.wrapping_add(1);
-        self.caret_task = Task::ready(());
+        self.caret.reset();
         cx.notify();
     }
 
     /// One caret timer tick: flip the phase while an editable field is focused in
     /// an active window; otherwise stop and leave the caret ready to be woken again.
     fn tick_caret(&mut self, epoch: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if epoch != self.caret_epoch {
-            return false;
-        }
-        if !window.is_window_active() || self.focused_editable_field(window).is_none() {
-            self.caret_visible = true;
-            cx.notify();
-            return false;
-        }
-        self.caret_visible = !self.caret_visible;
-        cx.notify();
-        true
+        let keep_blinking =
+            window.is_window_active() && self.focused_editable_field(window).is_some();
+        self.caret.tick(epoch, keep_blinking, cx)
     }
 
     fn field_pointer_down(
@@ -1591,8 +1582,8 @@ impl Render for AiSettingsPanel {
                     }))
                     .cursor_pointer()
                     .child(label_text)
-                    .on_click(move |_event, _window, cx| {
-                        click_view.update(cx, |panel, cx| panel.select_mode(mode, cx));
+                    .on_click(move |_event, window, cx| {
+                        click_view.update(cx, |panel, cx| panel.select_mode(mode, window, cx));
                     }),
             );
         }
@@ -1837,11 +1828,8 @@ impl Render for AiSettingsPanel {
             .font_weight(gpui_kit::FontWeight::BOLD)
             .child(if self.prompts_open { "▾" } else { "▸" })
             .child(pick("系统提示词", "System prompt"))
-            .on_click(move |_event, _window, cx| {
-                toggle_prompts_view.update(cx, |panel, cx| {
-                    panel.prompts_open = !panel.prompts_open;
-                    cx.notify();
-                });
+            .on_click(move |_event, window, cx| {
+                toggle_prompts_view.update(cx, |panel, cx| panel.toggle_prompts(window, cx));
             });
 
         let mut language_buttons = div().flex().items_center().gap_1();
@@ -2065,11 +2053,13 @@ impl Render for AiSettingsPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::caret::CARET_BLINK_INTERVAL;
     use gpui_kit::TestAppContext;
     use gpui_kit::test::TestWindowExt;
     use gpui_kit::{Bounds, WindowBounds, WindowOptions, open_window, px, size};
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     const ABSENT_ENV: &str = "RECRAFT_AI_TEST_ABSENT_KEY_ENV";
 
@@ -2124,6 +2114,21 @@ mod tests {
             saved_api_keys: BTreeMap::from([("deepseek".to_owned(), "old-secret".to_owned())]),
             max_tokens: 65_536,
             prompt_language: PromptLanguage::En,
+            ..ProviderSettings::default()
+        }
+    }
+
+    fn custom_settings() -> ProviderSettings {
+        ProviderSettings {
+            endpoint: "https://a.example".to_owned(),
+            model: "model-a".to_owned(),
+            api_key_env: ABSENT_ENV.to_owned(),
+            api_key: Some("a-secret".to_owned()),
+            saved_api_keys: BTreeMap::from([(
+                "custom:https://a.example".to_owned(),
+                "a-secret".to_owned(),
+            )]),
+            max_tokens: 4096,
             ..ProviderSettings::default()
         }
     }
@@ -2622,19 +2627,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let workspace = cx.update(|cx| cx.new(Workspace::empty));
         let path = temp_path("caret");
-        let settings = ProviderSettings {
-            endpoint: "https://a.example".to_owned(),
-            model: "model-a".to_owned(),
-            api_key_env: ABSENT_ENV.to_owned(),
-            api_key: Some("a-secret".to_owned()),
-            saved_api_keys: BTreeMap::from([(
-                "custom:https://a.example".to_owned(),
-                "a-secret".to_owned(),
-            )]),
-            max_tokens: 4096,
-            ..ProviderSettings::default()
-        };
-        let (handle, panel) = open_settings(cx, workspace.clone(), settings, path.clone());
+        let (handle, panel) = open_settings(cx, workspace.clone(), custom_settings(), path.clone());
         // Headless windows start inactive and an inactive window must not paint a
         // caret; activate this one the way the real settings window is.
         cx.update_window(handle, |_, window, _| window.activate_window())
@@ -2723,6 +2716,91 @@ mod tests {
             window.click("ai-tokens", cx);
             assert_eq!(panel.read(cx).caret_field(window), Some(TOKENS_FIELD));
             assert_single_caret_in(window, "ai-tokens");
+        })
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Tab and Shift+Tab move keyboard focus through the visible editable fields
+    /// in visual order. gpui-base Root binds the keys and walks GPUI's tab stops,
+    /// so fields hidden by the current mode or a collapsed prompt editor are
+    /// skipped, and the newly focused field paints the blinking caret.
+    #[gpui_kit::test]
+    fn tab_moves_focus_through_the_visible_editable_fields(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let path = temp_path("tab-order");
+        let (handle, panel) = open_settings(cx, workspace.clone(), custom_settings(), path.clone());
+        // The caret only paints in the active window; focus movement itself does
+        // not depend on activation.
+        cx.update_window(handle, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let expect_focus = |window: &mut Window, cx: &mut App, field: usize, id: &'static str| {
+            window.render_frame(cx);
+            assert_eq!(panel.read(cx).focus_field, field, "focus_field tracks {id}");
+            assert!(
+                panel.read(cx).focus[field].is_focused(window),
+                "{id} must own keyboard focus"
+            );
+            assert_eq!(panel.read(cx).caret_field(window), Some(field));
+            assert_single_caret_in(window, id);
+        };
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(caret_count(window), 0, "no field starts focused");
+
+            // With nothing focused yet, GPUI's Root puts Tab on the first stop.
+            window.press("tab", cx);
+            expect_focus(window, cx, ENDPOINT_FIELD, "ai-endpoint");
+            for (field, id) in [
+                (MODEL_FIELD, "ai-model"),
+                (KEY_ENV_FIELD, "ai-key-env"),
+                (API_KEY_FIELD, "ai-api-key"),
+                (TOKENS_FIELD, "ai-tokens"),
+            ] {
+                window.press("tab", cx);
+                expect_focus(window, cx, field, id);
+            }
+
+            // Tab wraps from the last visible field to the first; Shift+Tab walks back.
+            window.press("tab", cx);
+            expect_focus(window, cx, ENDPOINT_FIELD, "ai-endpoint");
+            window.press("shift-tab", cx);
+            expect_focus(window, cx, TOKENS_FIELD, "ai-tokens");
+
+            // Expanding the prompt editor appends it to the visual order.
+            window.click("ai-prompts-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(panel.read(cx).caret_field(window), Some(TOKENS_FIELD));
+            window.press("tab", cx);
+            expect_focus(window, cx, PROMPT_FIELD, "ai-prompt-text");
+            window.press("shift-tab", cx);
+            expect_focus(window, cx, TOKENS_FIELD, "ai-tokens");
+            window.press("tab", cx);
+            expect_focus(window, cx, PROMPT_FIELD, "ai-prompt-text");
+
+            // Collapsing the prompt editor drops it from the order: Tab from the
+            // now hidden editor lands on the first remaining field.
+            window.click("ai-prompts-toggle", cx);
+            window.render_frame(cx);
+            assert_eq!(panel.read(cx).caret_field(window), None);
+            window.press("tab", cx);
+            expect_focus(window, cx, ENDPOINT_FIELD, "ai-endpoint");
+
+            // Preset modes only show the API key and max-token fields, so Tab
+            // visits just those two and skips the hidden endpoint/model/env fields.
+            window.click("ai-mode-deepseek", cx);
+            window.render_frame(cx);
+            window.press("tab", cx);
+            expect_focus(window, cx, API_KEY_FIELD, "ai-api-key");
+            window.press("tab", cx);
+            expect_focus(window, cx, TOKENS_FIELD, "ai-tokens");
+            window.press("tab", cx);
+            expect_focus(window, cx, API_KEY_FIELD, "ai-api-key");
         })
         .unwrap();
 
