@@ -390,8 +390,9 @@ impl PaneView {
 
     /// Keyboard handling for the AI prompt field. Printable text arrives through
     /// the IME/input handler; this covers caret movement, selection, deletion,
-    /// clipboard, undo and Enter/Esc. Enter inserts a line break; Ctrl+Enter
-    /// (with or without Shift) asks. Returns whether the chord was consumed.
+    /// clipboard, undo and Enter/Esc. Enter asks, Shift+Enter inserts a line
+    /// break, and Ctrl+Enter (with or without Shift) also asks. Returns whether
+    /// the chord was consumed.
     fn ai_key_down(
         &mut self,
         event: &gpui_kit::KeyDownEvent,
@@ -404,7 +405,9 @@ impl PaneView {
         let shift = keystroke.modifiers.shift;
         let alt = keystroke.modifiers.alt;
         if keystroke.key == "enter" && !alt {
-            if command {
+            // Chat convention: Enter sends, Shift+Enter breaks the line, and
+            // Ctrl+Enter is the second send chord for people used to editors.
+            if command || !shift {
                 self.workspace
                     .update(cx, |workspace, cx| workspace.ai_ask(cx));
                 cx.notify();
@@ -3502,8 +3505,8 @@ fn ai_pane(
                         } else {
                             crate::i18n::pick(
                                 lang,
-                                "Enter 换行 · Ctrl+Enter 提问 · Esc 清空",
-                                "Enter newline · Ctrl+Enter asks · Esc clears",
+                                "Enter 发送 · Shift+Enter 换行 · Esc 清空",
+                                "Enter sends · Shift+Enter newline · Esc clears",
                             )
                         }),
                 ),
@@ -4685,10 +4688,11 @@ mod tests {
         .unwrap();
     }
 
-    /// Enter inserts a line break instead of asking; Ctrl+Enter sends the whole
-    /// multiline question. Up/Down move across logical lines.
+    /// Chat shortcuts: Enter sends the whole multiline question, Ctrl+Enter is
+    /// the second send chord, and Shift+Enter inserts a line break. Up/Down move
+    /// across logical lines.
     #[gpui_kit::test]
-    fn ai_prompt_enter_inserts_a_line_break_and_ctrl_enter_asks(cx: &mut TestAppContext) {
+    fn ai_prompt_enter_sends_and_shift_enter_breaks_the_line(cx: &mut TestAppContext) {
         use crate::workspace::AiStatus;
 
         cx.update(gpui_kit::init);
@@ -4699,7 +4703,7 @@ mod tests {
             window.click("ai-input", cx);
 
             window.input("第一行", cx);
-            window.press("enter", cx);
+            window.press("shift-enter", cx);
             window.input("第二行", cx);
             window.press("shift-enter", cx);
             window.input("第三行", cx);
@@ -4707,9 +4711,25 @@ mod tests {
             assert_eq!(
                 workspace.read(cx).ai.status,
                 AiStatus::Disabled,
-                "Enter only edits the prompt; it must not ask"
+                "Shift+Enter only edits the prompt; it must not ask"
             );
             assert!(workspace.read(cx).ai.messages.is_empty());
+
+            // Even when an ask would change the observable status, Shift+Enter
+            // appends a newline and leaves the status alone.
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = AiStatus::Ready;
+                cx.notify();
+            });
+            window.press("shift-enter", cx);
+            assert_eq!(workspace.read(cx).ai.input, "第一行\n第二行\n第三行\n");
+            assert_eq!(
+                workspace.read(cx).ai.status,
+                AiStatus::Ready,
+                "Shift+Enter neither sends nor touches the ask status"
+            );
+            window.press("backspace", cx);
+            assert_eq!(workspace.read(cx).ai.input, "第一行\n第二行\n第三行");
 
             // Up moves to the same column on the previous logical line.
             window.press("up", cx);
@@ -4729,8 +4749,12 @@ mod tests {
                 crate::text_input::Selection::collapsed("第一行\n".len())
             );
 
-            // Ctrl+Enter asks the whole text as one question. With no project open
-            // the ask is refused, which is the observable send attempt here.
+            // Ctrl+Enter sends the whole text as one question. With no project
+            // open the ask is refused, which is the observable send attempt here.
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = AiStatus::Ready;
+                cx.notify();
+            });
             window.press("ctrl-enter", cx);
             assert_eq!(workspace.read(cx).ai.status, AiStatus::NoProject);
             assert_eq!(
@@ -4739,6 +4763,33 @@ mod tests {
                 "a refused ask keeps the draft"
             );
             assert!(workspace.read(cx).ai.messages.is_empty());
+
+            // Plain Enter is the primary send key.
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = AiStatus::Ready;
+                cx.notify();
+            });
+            window.press("enter", cx);
+            assert_eq!(
+                workspace.read(cx).ai.status,
+                AiStatus::NoProject,
+                "plain Enter asks with the whole draft"
+            );
+            assert_eq!(
+                workspace.read(cx).ai.input,
+                "第一行\n第二行\n第三行",
+                "Enter must not append a newline"
+            );
+            assert!(workspace.read(cx).ai.messages.is_empty());
+
+            // Ctrl+Shift+Enter keeps sending, like Ctrl+Enter.
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = AiStatus::Ready;
+                cx.notify();
+            });
+            window.press("ctrl-shift-enter", cx);
+            assert_eq!(workspace.read(cx).ai.status, AiStatus::NoProject);
+            assert_eq!(workspace.read(cx).ai.input, "第一行\n第二行\n第三行");
         })
         .unwrap();
     }
