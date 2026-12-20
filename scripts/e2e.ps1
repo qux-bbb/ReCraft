@@ -209,13 +209,15 @@ try {
 
     # Truncation contract: a capped result must say so instead of looking complete.
     $mcpResponses = @($mcp -split '\r?\n' | Where-Object { $_.Trim().Length -gt 0 })
-    $cappedRows = @($mcpResponses | Where-Object { $_.StartsWith('{"id":4,') })
+    # Select by parsed request id rather than assuming a JSON field order: the server
+    # emits {"jsonrpc":"2.0","id":4,...}.
+    $cappedRows = @($mcpResponses | Where-Object { ($_ | ConvertFrom-Json).id -eq 4 })
     if ($cappedRows.Count -ne 1) { throw "MCP list_functions(limit=1) response missing or duplicated`n--- output ---`n$mcp" }
     Assert-Contains $cappedRows[0] '\"count\":1' 'MCP list_functions honours the row cap'
     Assert-Contains $cappedRows[0] '\"truncated\":true' 'MCP list_functions flags dropped rows'
     Assert-Contains $cappedRows[0] '\"total\":' 'MCP list_functions reports the untruncated total'
 
-    $cappedPseudo = @($mcpResponses | Where-Object { $_.StartsWith('{"id":5,') })
+    $cappedPseudo = @($mcpResponses | Where-Object { ($_ | ConvertFrom-Json).id -eq 5 })
     if ($cappedPseudo.Count -ne 1) { throw "MCP get_pseudocode(maxLines=1) response missing or duplicated`n--- output ---`n$mcp" }
     Assert-Contains $cappedPseudo[0] '\"total_lines\":' 'MCP get_pseudocode reports total_lines'
     Assert-Contains $cappedPseudo[0] '\"truncated\":true' 'MCP get_pseudocode honours maxLines'
