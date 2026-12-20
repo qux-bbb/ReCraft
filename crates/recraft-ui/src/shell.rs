@@ -168,9 +168,6 @@ impl Shell {
         skin.set_panel_style(PanelStyle::TabBar, cx);
         // ADR-018 P8: IDA shows a × on every tab; the dock hides those by default.
         skin.set_close_button_visible(true, cx);
-        // The right-edge ⋯ menu only repeats close/zoom, and every tab already has its
-        // own ×: keep pane title bars free of the extra dots.
-        skin.set_toolbar_menu_visible(false, cx);
 
         // S3: the workspace owns the session; the default pane is its listing.
         let initial_text = initial.as_ref().map(|path| path.display().to_string());
@@ -2717,24 +2714,6 @@ mod tests {
         let viewport = vcx.update(|window, _cx| window.viewport_size());
         println!("viewport: {viewport:?} close button: {bounds:?}");
         assert!(bounds.is_some(), "closable tabs should draw a close button");
-    }
-
-    /// Every pane already has its own close × on the tab; the trailing dots menu
-    /// in the title bar repeated close/zoom and is hidden via the DockSkin patch.
-    #[gpui_kit::test]
-    fn pane_title_bars_omit_the_ellipsis_menu(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let (_shell, vcx) = cx.add_window_view(|window, cx| Shell::new_with(window, cx, None));
-        vcx.run_until_parked();
-        vcx.update(|window, cx| window.render_frame(cx));
-        assert!(
-            vcx.debug_bounds("dock-tab-close-button").is_some(),
-            "the tab close button is still drawn"
-        );
-        assert!(
-            vcx.debug_bounds("dock-toolbar-menu").is_none(),
-            "the redundant ellipsis menu must not be drawn in any pane title bar"
-        );
     }
     #[gpui_kit::test]
     fn clicking_a_function_row_jumps_to_it(cx: &mut TestAppContext) {
