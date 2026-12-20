@@ -3586,6 +3586,10 @@ mod tests {
                     workspace
                         .lang_cell
                         .store(zh.code_u8(), std::sync::atomic::Ordering::Relaxed);
+                    // Pin the setup hint: a fresh workspace reads the machine's real
+                    // ai-settings.json, and this test checks the translated status text.
+                    workspace.ai.configured = false;
+                    workspace.ai.status = crate::workspace::AiStatus::Disabled;
                     cx.notify();
                 });
             });

@@ -181,6 +181,10 @@ pub struct AiState {
     pub input: String,
     pub busy: bool,
     pub status: AiStatus,
+    /// Whether an enabled LLM provider was found at startup or saved from the settings
+    /// window. The sidebar uses it to offer the setup prompt and to refuse an ask that
+    /// could only fail, instead of handing it to the placeholder provider.
+    pub configured: bool,
     pub focus: gpui_kit::FocusHandle,
     /// Events from the agent worker, drained by the shell's render loop. Visible to
     /// the shell tests that drive the platform's frame loop with a scripted worker.
@@ -607,6 +611,10 @@ impl Workspace {
             let cell = lang_cell.clone();
             cx.new(|cx| DisasmView::new(Vec::new(), String::new(), cell, cx))
         };
+        // AI settings live in the per-user ai-settings.json (falling back to RECRAFT_AI_*).
+        // Reading them here makes the first status line truthful: a configured provider is
+        // "Ready" from the start, an unconfigured one points at the settings window.
+        let ai_configured = recraft_ai::ProviderSettings::load().enabled;
         Self {
             disasm,
             functions: Arc::new(Vec::new()),
@@ -657,7 +665,12 @@ impl Workspace {
                 chat_scroll: gpui_kit::ScrollHandle::new(),
                 input: String::new(),
                 busy: false,
-                status: AiStatus::Disabled,
+                status: if ai_configured {
+                    AiStatus::Ready
+                } else {
+                    AiStatus::Disabled
+                },
+                configured: ai_configured,
                 focus: cx.focus_handle(),
                 events: None,
                 questions: None,
@@ -1121,10 +1134,12 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Send the AI input to the agent worker (single-turn; history resets each ask).
-    pub fn ai_ask(&mut self, cx: &mut Context<Self>) {
+    /// Send the AI input to the agent worker. Returns whether the question was sent.
+    /// A refused ask (busy, empty, no project, no provider) leaves the draft in place
+    /// and says why.
+    pub fn ai_ask(&mut self, cx: &mut Context<Self>) -> bool {
         if self.ai.busy {
-            return;
+            return false;
         }
         let selection = self.selection_for_ai(cx);
         let question = ai_prompt(
@@ -1134,13 +1149,23 @@ impl Workspace {
             self.lang,
         );
         if question.is_empty() {
-            return;
+            return false;
         }
         let Some(project) = self.last_project.clone().map(std::path::PathBuf::from) else {
             self.ai.status = AiStatus::NoProject;
             cx.notify();
-            return;
+            return false;
         };
+        if !self.ai.configured {
+            // Do not hand the question to the placeholder provider: the old error
+            // ("this provider does not support tool calls") blamed a feature instead of
+            // the missing setup. The pane shows the way into the settings window.
+            if self.ai.status != AiStatus::SavedIncomplete {
+                self.ai.status = AiStatus::Disabled;
+            }
+            cx.notify();
+            return false;
+        }
         self.ai.input.clear();
         self.ai.messages.push(AiMessage {
             role: AiRole::User,
@@ -1169,6 +1194,7 @@ impl Workspace {
             thinking: self.ai.thinking,
         });
         cx.notify();
+        true
     }
 
     /// Expand or fold one thinking block (the panel's header click).
@@ -1192,10 +1218,14 @@ impl Workspace {
         let mut finished = false;
         let mut changed = false;
         let mut connected = true;
+        let mut failed = false;
         loop {
             match rx.try_recv() {
                 Ok(event) => {
                     changed = true;
+                    if matches!(&event, AiEvent::Error(_)) {
+                        failed = true;
+                    }
                     if apply_ai_event(&mut self.ai.messages, &mut self.ai.streaming, event) {
                         finished = true;
                     }
@@ -1216,9 +1246,21 @@ impl Workspace {
             // follow-up questions still reach the transcript with the history intact.
             self.ai.events = Some(rx);
         }
+        if failed {
+            // The worker re-reads the provider settings for every question, so an error
+            // can mean the provider was disabled after this window's snapshot was taken.
+            // Follow the file again instead of leaving a stale Ready / setup prompt.
+            self.ai.configured = recraft_ai::ProviderSettings::load().enabled;
+        }
         if finished {
             self.ai.busy = false;
-            self.ai.status = AiStatus::Ready;
+            // Only a configured provider is "Ready"; an error from the placeholder (or a
+            // question deleted while busy) must not turn the setup hint into "Ready".
+            self.ai.status = if self.ai.configured {
+                AiStatus::Ready
+            } else {
+                AiStatus::Disabled
+            };
         }
         if changed || finished {
             cx.notify();
@@ -1540,7 +1582,13 @@ impl Workspace {
     pub fn ai_new_chat(&mut self, cx: &mut Context<Self>) {
         self.ai.messages.clear();
         self.ai.chat_scroll.scroll_to_bottom();
-        self.ai.status = AiStatus::Empty;
+        // A cleared transcript is only "empty" when a provider is configured; without
+        // one the sidebar must keep pointing at the settings window.
+        self.ai.status = if self.ai.configured {
+            AiStatus::Empty
+        } else {
+            AiStatus::Disabled
+        };
         self.ai.busy = false;
         self.ai.events = None;
         self.ai.questions = None;
@@ -1550,13 +1598,18 @@ impl Workspace {
 
     /// egui's "分析" button: ask the built-in analysis question about the cursor.
     pub fn ai_analyze(&mut self, cx: &mut Context<Self>) {
+        let draft = self.ai.input.clone();
         self.ai.input = pick_owned(
             self.lang,
             "分析当前光标处的内容，说明它做什么、关键分支与可疑之处。".to_owned(),
             "Analyze what is at the cursor: what it does, its key branches and anything suspicious."
                 .to_owned(),
         );
-        self.ai_ask(cx);
+        if !self.ai_ask(cx) {
+            // A refused ask (no project / no provider / busy) must not replace what the
+            // user had already typed with the canned analysis question.
+            self.ai.input = draft;
+        }
     }
 
     /// Left status-bar text: the project path / last message, or the no-project label.
@@ -3785,6 +3838,53 @@ mod tests {
                     (AiRole::Assistant, "第二答"),
                 ]
             );
+        });
+    }
+
+    /// "New chat" used to blank the status line, which also hid the setup hint when no
+    /// provider was configured. It now follows the sidebar's provider snapshot.
+    #[gpui_kit::test]
+    fn ai_new_chat_status_follows_the_provider_state(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        workspace.update(cx, |workspace, cx| {
+            workspace.ai.configured = false;
+            workspace.ai.messages.push(AiMessage {
+                role: AiRole::Assistant,
+                text: "旧回答".to_owned(),
+                open: false,
+            });
+            workspace.ai.status = AiStatus::Thinking;
+            workspace.ai.busy = true;
+            workspace.ai_new_chat(cx);
+            assert!(workspace.ai.messages.is_empty());
+            assert!(!workspace.ai.busy);
+            assert_eq!(workspace.ai.status, AiStatus::Disabled);
+
+            workspace.ai.configured = true;
+            workspace.ai.status = AiStatus::Thinking;
+            workspace.ai_new_chat(cx);
+            assert_eq!(workspace.ai.status, AiStatus::Empty);
+        });
+    }
+
+    /// Finishing a turn must not turn the status into "Ready" while no provider is
+    /// configured: the setup hint is the only useful next step then.
+    #[gpui_kit::test]
+    fn ai_poll_finish_does_not_claim_ready_without_a_provider(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (tx, rx) = std::sync::mpsc::channel::<AiEvent>();
+        workspace.update(cx, |workspace, cx| {
+            workspace.ai.configured = false;
+            workspace.ai.events = Some(rx);
+            workspace.ai.busy = true;
+            workspace.ai.status = AiStatus::Thinking;
+            tx.send(AiEvent::Answer("迟到的回答".to_owned()))
+                .expect("queue the answer");
+            workspace.poll_ai(cx);
+            assert!(!workspace.ai.busy);
+            assert_eq!(workspace.ai.status, AiStatus::Disabled);
         });
     }
 

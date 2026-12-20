@@ -1547,6 +1547,10 @@ pub fn provider_from_settings(settings: &ProviderSettings) -> Box<dyn Provider> 
     }
 }
 
+/// What every path of [`UnavailableProvider`] says while AI is not configured.
+const UNCONFIGURED_PROVIDER: &str =
+    "no LLM provider configured; open AI settings and set an endpoint, model and API key";
+
 /// Placeholder provider when AI is not configured; it never pretends to be a model.
 #[derive(Debug, Default)]
 pub struct UnavailableProvider;
@@ -1557,9 +1561,19 @@ impl Provider for UnavailableProvider {
     }
 
     fn complete(&mut self, _request: &PromptRequest) -> Result<String> {
-        Err(Error::unsupported(
-            "no LLM provider configured; open Provider settings and set an endpoint/model/API key",
-        ))
+        Err(Error::unsupported(UNCONFIGURED_PROVIDER))
+    }
+
+    /// The agent talks to providers through the tool-calling path. Without this override
+    /// the trait's default claimed "this provider does not support tool calls", which
+    /// blamed a missing feature instead of the missing configuration.
+    fn complete_chat(
+        &mut self,
+        _messages: &[ChatMessage],
+        _tools: &[ToolSpec],
+        _thinking: bool,
+    ) -> Result<ToolReply> {
+        Err(Error::unsupported(UNCONFIGURED_PROVIDER))
     }
 }
 
@@ -1996,6 +2010,16 @@ mod tests {
         let request = PromptRequest::new(TokenBudget::new(64), "system", "user");
         let error = UnavailableProvider.complete(&request).unwrap_err();
         assert!(error.to_string().contains("no LLM provider configured"));
+
+        // The agent uses the tool-calling path: an unconfigured provider must still
+        // report the missing configuration instead of inheriting the trait's
+        // "does not support tool calls" fallback.
+        let error = UnavailableProvider
+            .complete_chat(&[], &[], false)
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("no LLM provider configured"), "{text}");
+        assert!(!text.contains("does not support tool calls"), "{text}");
     }
 
     fn test_settings(kind: ProviderKind, endpoint: &str) -> ProviderSettings {

@@ -11,6 +11,22 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **AI 助手在未配置模型时不再发送提问、不再误报 "does not support tool calls"，也不再把状态显示成「就绪」。**
+  面板按 `ai-settings.json` 的真实 `enabled` 初始化状态行（已配置显示「就绪」，未配置显示
+  「AI：点击此处打开设置，配置模型与密钥」）；有工程但未配置时，工具栏下方显示「尚未配置
+  AI 助手」提示与「打开 AI 设置…」按钮。此时按 Enter / Ctrl+Enter 或点「分析」会保留输入框
+  草稿，不追加用户消息、不启动 worker、不写红色错误消息；「分析」被拒绝时也不会用内置分析
+  问题覆盖用户已输入的草稿。「新对话」以及回答/报错结束后的状态都按当前配置重算，未配置时
+  保持配置提示，不再谎报「就绪」；收到错误事件时会重新读取设置，避免配置被移除后界面状态
+  过期。`UnavailableProvider` 覆盖了工具调用入口，普通完成与 `complete_chat*` 都返回
+  `no LLM provider configured; open AI settings and set an endpoint, model and API key`，
+  而不是基类默认的 "this provider does not support tool calls; configure an OpenAI-compatible
+  endpoint"。新增 UI 测试 `ai_pane_without_provider_prompts_for_setup_and_keeps_the_draft`、
+  `ai_new_chat_status_follows_the_provider_state`、`ai_poll_finish_does_not_claim_ready_without_a_provider`
+  与 `recraft-ai` 单测断言；`docs/AI.md` 同步。
+
 ## [0.4.0] - 2026-12-20
 
 这一版把 gpui 版扶正为 ReCraft 的唯一界面，并按 IDA 的交互补齐反汇编、反编译与 AI 助手；

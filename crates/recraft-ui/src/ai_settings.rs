@@ -448,6 +448,9 @@ impl AiSettingsPanel {
                 let enabled = self.settings.enabled;
                 self.workspace.update(cx, |workspace, cx| {
                     workspace.push_log("AI 设置已保存", "AI settings saved");
+                    // Keep the sidebar's provider snapshot in step with the saved file so
+                    // the setup prompt appears / disappears without a restart.
+                    workspace.ai.configured = enabled;
                     if !workspace.ai.busy {
                         workspace.ai.status = if enabled {
                             AiStatus::Ready

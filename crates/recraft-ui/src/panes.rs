@@ -3258,6 +3258,74 @@ fn ai_open_project_prompt(lang: crate::i18n::Lang, workspace: Entity<Workspace>)
         .into_any_element()
 }
 
+/// Notice shown at the top of the AI sidebar while no provider is configured.
+/// Asking would only reach the placeholder provider and fail, so the notice opens the
+/// settings window instead and the prompt keeps the draft until a provider is enabled.
+fn ai_open_settings_prompt(lang: crate::i18n::Lang, workspace: Entity<Workspace>) -> AnyElement {
+    let title = crate::i18n::pick(
+        lang,
+        "尚未配置 AI 助手",
+        "AI assistant is not configured yet",
+    );
+    let hint = crate::i18n::pick(
+        lang,
+        "先在 AI 设置里选择模型服务并填写 API 密钥（DeepSeek、OpenCode Go 或自定义 OpenAI 兼容端点）。",
+        "First choose a model provider and enter an API key in AI settings (DeepSeek, OpenCode Go or a custom OpenAI-compatible endpoint).",
+    );
+    div()
+        .id("ai-needs-config")
+        .test_support()
+        .aria_label(title)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_md()
+        .bg(rgb(crate::theme::surface_2()))
+        .border_1()
+        .border_color(rgb(crate::theme::border()))
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(rgb(crate::theme::text()))
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(hint),
+        )
+        .child(
+            // A flex row keeps the button at its label's width instead of stretching
+            // it across the whole card.
+            div().flex().child(
+                div()
+                    .id("ai-open-settings")
+                    .test_support()
+                    .px_3()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(rgb(crate::theme::accent()))
+                    .text_color(rgb(crate::theme::surface_0()))
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .child(crate::i18n::pick(
+                        lang,
+                        "打开 AI 设置…",
+                        "Open AI settings…",
+                    ))
+                    .on_click(move |_e, _w, cx: &mut gpui_kit::App| {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.request_ai_window = true;
+                            cx.notify();
+                        });
+                    }),
+            ),
+        )
+        .into_any_element()
+}
+
 /// The AI sidebar: message list, input bar, status line.
 #[allow(clippy::too_many_arguments)]
 fn ai_pane(
@@ -3390,7 +3458,7 @@ fn ai_pane(
         .flex()
         .flex_col()
         .gap_1();
-    if state.messages.is_empty() && has_project {
+    if state.messages.is_empty() && has_project && state.configured {
         list = list.child(
             div()
                 .text_size(px(11.5))
@@ -3656,6 +3724,10 @@ fn ai_pane(
         )
         .child(toolbar)
         .children((!has_project).then(|| ai_open_project_prompt(lang, workspace.clone())))
+        .children(
+            (has_project && !state.configured)
+                .then(|| ai_open_settings_prompt(lang, workspace.clone())),
+        )
         .child(
             div()
                 .relative()
@@ -5038,12 +5110,97 @@ mod tests {
         recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
             .expect("create project from binary");
         let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        // Pin a configured provider: this test is about the project prompt, not about
+        // whatever ai-settings.json the machine running the tests happens to have.
+        workspace.update(cx, |workspace, cx| {
+            workspace.ai.configured = true;
+            workspace.ai.status = crate::workspace::AiStatus::Ready;
+            cx.notify();
+        });
         let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("ai-needs-project").is_none());
+            assert!(window.try_find("ai-needs-config").is_none());
             assert!(window.try_find("ai-open-file").is_none());
             assert!(window.try_find("ai-open-project").is_none());
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&project);
+        let _ = std::fs::remove_file(project.with_extension("rcraft-shm"));
+        let _ = std::fs::remove_file(project.with_extension("rcraft-wal"));
+    }
+
+    /// Without an enabled provider the sidebar offers the setup window, and asking
+    /// (Enter or Analyze) keeps the draft instead of sending it to a provider that can
+    /// only fail with "does not support tool calls".
+    #[gpui_kit::test]
+    fn ai_pane_without_provider_prompts_for_setup_and_keeps_the_draft(cx: &mut TestAppContext) {
+        use crate::workspace::AiStatus;
+
+        cx.update(gpui_kit::init);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-ai-needs-config-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.ai.configured = false;
+            workspace.ai.status = AiStatus::Disabled;
+            cx.notify();
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("ai-needs-project").is_none());
+            assert_eq!(
+                window.find("ai-needs-config").label(),
+                Some("尚未配置 AI 助手")
+            );
+
+            // The notice's button opens the settings window.
+            window.click("ai-open-settings", cx);
+            assert!(workspace.read(cx).request_ai_window);
+            workspace.update(cx, |workspace, cx| {
+                workspace.request_ai_window = false;
+                cx.notify();
+            });
+            window.render_frame(cx);
+
+            // Enter keeps the question in the prompt: no user bubble, no error bubble,
+            // no worker, and the state stays on the setup hint.
+            window.click("ai-input", cx);
+            window.input("这个函数做什么？", cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).ai.status, AiStatus::Disabled);
+            assert_eq!(workspace.read(cx).ai.input, "这个函数做什么？");
+            assert!(workspace.read(cx).ai.messages.is_empty());
+            assert!(!workspace.read(cx).ai.busy);
+            assert!(workspace.read(cx).ai.events.is_none());
+
+            // Analyze is an ask too: it must not replace the draft with its canned
+            // question while no provider is configured.
+            window.click("ai-analyze", cx);
+            window.render_frame(cx);
+            assert_eq!(workspace.read(cx).ai.input, "这个函数做什么？");
+            assert!(workspace.read(cx).ai.messages.is_empty());
+
+            // Saving an enabled provider from the settings window lifts the notice.
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.configured = true;
+                workspace.ai.status = AiStatus::Ready;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("ai-needs-config").is_none());
+            assert!(window.try_find("ai-open-settings").is_none());
         })
         .unwrap();
         let _ = std::fs::remove_file(&project);
@@ -5128,6 +5285,13 @@ mod tests {
 
         cx.update(gpui_kit::init);
         let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        // Pin the idle state: whether a fresh workspace starts Disabled or Ready depends
+        // on the machine's ai-settings.json, and this test is about the key chords.
+        workspace.update(cx, |workspace, cx| {
+            workspace.ai.configured = false;
+            workspace.ai.status = AiStatus::Disabled;
+            cx.notify();
+        });
         let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Ai);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);

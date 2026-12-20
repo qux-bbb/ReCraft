@@ -76,7 +76,12 @@ HTTP 传输：OpenAI-compatible 与 Ollama（`recraft-ai/transport.rs`），GUI 
 - **默认未配置**：`ProviderSettings` 默认 `disabled`（无 endpoint / key）；启用 HTTP provider
   必须同时设置 `RECRAFT_AI_PROVIDER=openai|ollama`、`RECRAFT_AI_ENDPOINT`，且
   `RECRAFT_AI_API_KEY`（变量名可配）非空，否则 `enabled=false`。UI 设置与文件配置同样遵守，
-  未配置时 GUI 与 CLI 都提示先配置（`ai ask` 直接报错，不会假装回答）。
+  未配置时 GUI 与 CLI 都提示先配置（`ai ask` 直接报错，不会假装回答）。桌面端 AI 面板按
+  `ai-settings.json` 的真实状态初始化：未启用时状态行显示「AI：点击此处打开设置，配置模型与
+  密钥」，有工程时聊天区顶部给出「尚未配置 AI 助手」提示与「打开 AI 设置…」按钮；此时按 Enter
+  或点「分析」只保留输入框里的草稿，不追加用户消息、不启动 worker、不产生红色错误消息。
+  `UnavailableProvider` 的普通完成与工具调用路径都返回 `no LLM provider configured`（兜底，
+  不再误报 "does not support tool calls"）。
 - **持久化**：`ProviderSettings::save()` 写入 `%LOCALAPPDATA%\ReCraft\ai-settings.json`；
   `load()` 优先读该文件，缺省回退环境变量，并按当前环境重算 `enabled`。GUI 设置窗口与 CLI
   （`ai ask` / `ai provider`）都走 `load()`，保存一次两边都生效；文件存在时以文件为准
