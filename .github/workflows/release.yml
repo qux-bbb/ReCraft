@@ -1,8 +1,9 @@
 name: Release
 
 # Builds the distributables (zip + Inno Setup installer), verifies them, and — when
-# asked — publishes a GitHub release. The tag push path only *builds*; publishing stays a
-# manual decision so a mis-tagged commit cannot become a download by itself.
+# asked — creates a DRAFT GitHub release. The tag push path only *builds*; publishing stays
+# manual: review the draft (notes, assets, hashes), get user confirmation, then use
+# `gh release edit v<version> --draft=false --latest`.
 #
 # The builds are unsigned by decision (docs/SIGNING.md, 2026-11-14). If that ever changes,
 # insert a signing step between "verify installer" and "publish" and upload the signed files
@@ -11,8 +12,8 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      publish:
-        description: "Publish a GitHub release for this tag (requires the tag to exist)"
+      draft:
+        description: "Create a DRAFT GitHub release for this tag (review and publish it manually later)"
         type: boolean
         default: false
   push:
@@ -80,10 +81,10 @@ jobs:
       # Unsigned by decision (docs/SIGNING.md). A future signing step belongs here, between
       # "verify installer" and "publish".
 
-      - name: publish GitHub release
-        # Publishing is manual by decision: a tag push only builds. Keep this condition
-        # workflow_dispatch-only (it used to fire on `push`, so a tag push auto-published).
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
+      - name: create draft GitHub release
+        # A tag push only builds. Dispatching with draft=true creates a draft for review;
+        # making it public is a separate manual step after the user confirms it.
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -91,7 +92,7 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
           $tag = "v$version"
           if (-not (git tag --list $tag)) {
-            throw "tag $tag does not exist; push the tag before publishing"
+            throw "tag $tag does not exist; push the tag before creating a draft release"
           }
           # Publish only the target version's CHANGELOG section, like the previous releases.
           $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
@@ -112,6 +113,7 @@ jobs:
           }
           [System.IO.File]::WriteAllLines($notes, $section, [System.Text.UTF8Encoding]::new($false))
           gh release create $tag `
+            --draft `
             --title "ReCraft $version" `
             --notes-file $notes `
             dist/*.zip dist/*-setup.exe dist/SHA256SUMS.txt

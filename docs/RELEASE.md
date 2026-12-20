@@ -115,8 +115,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-install.ps1 -
 - `check` job 的 `cargo build/test/clippy --workspace` 现在包含 GPUI 版 UI（egui 退役后它
   就是唯一的 GUI 代码）；`package` / `installer` job 在打包后各跑一次
   `scripts/smoke-ui.ps1`（启动 release 二进制、渲染一帧、断言帧大小）。
-- `release` workflow（tag）复用同一套 step，`gh release create` 的附件是
-  `dist/*.zip dist/*-setup.exe dist/SHA256SUMS.txt`。
+- `release` workflow（tag）复用同一套 step：tag push 只构建/校验；只有手动
+  `workflow_dispatch` 且 `draft=true` 才用 `gh release create --draft` 创建**草稿** Release，
+  附件是 `dist/*.zip dist/*-setup.exe dist/SHA256SUMS.txt`。草稿经核对、用户确认后才用
+  `gh release edit v<version> --draft=false --latest` 转为正式。
 
 ## 本机验证（2026-12-09，改用 Inno Setup 后）
 
@@ -237,17 +239,40 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\demo.ps1
 默认全勾且桌面图标/右键菜单/PATH 真的出现；任选一个文件右键确认“用 ReCraft 打开”
 （Windows 11 在“显示更多选项”里）。
 
-### 5. 推送与发布
+### 5. 推送、创建 Draft 与正式发布
 
 ```powershell
 git push origin main
 git tag -a v<version> -m "ReCraft <version>"
 git push origin v<version>
-gh release create v<version> --notes-file <notes.md> dist/*.zip dist/*-setup.exe dist/SHA256SUMS.txt
+
+# tag 触发 Release workflow 只构建/校验，不创建 Release。
+# 需要草稿时显式触发（在 tag ref 上重新构建/校验并创建 draft）：
+gh workflow run release.yml --ref v<version> -f draft=true
+gh run watch <run-id> --exit-status
 ```
 
+- **先草稿，后正式**：`release.yml` 的 `draft=true` 走 `gh release create --draft`；草稿只有
+  有写权限的人可见，不对外公开。也可在同一 tag 上手工执行
+  `gh release create v<version> --draft --title "ReCraft <version>" --notes-file <notes.md> dist/*.zip dist/*-setup.exe dist/SHA256SUMS.txt`。
+- **草稿核对**（转正式前逐项通过）：
+  - `gh release view v<version> --json isDraft,isPrerelease,body,assets` 确认
+    `isDraft=true`、无预发布标记、正文只是 CHANGELOG 的目标版本节；
+  - 三个附件的名字与大小符合预期；`zip` 与 `setup.exe` 的 GitHub asset digest 与
+    `SHA256SUMS.txt` 的对应行一致（`SHA256SUMS.txt` 还列出 zip 内两个 exe 的 SHA-256）；
+  - 核对笔记、迁移说明（0.3.0 及更早 MSI 需先卸载旧 MSI）与已知限制；把草稿链接和核对结果
+    交给用户，**得到明确确认后**才转正式。
+- **转正式**（用户确认后）：
+
+  ```powershell
+  gh release edit v<version> --draft=false --latest
+  gh release view v<version> --json isDraft,isPrerelease,url,assets
+  ```
+
+  确认 `isDraft=false`、成为 Latest，并复查发布页三个附件齐全。
 - Release notes 用 CHANGELOG 的目标版本节；临时文件必须 UTF-8 无 BOM
-  （PS 5.1 的 `>` 会写成 UTF-16 或 GBK）。
+  （PS 5.1 的 `>` 会写成 UTF-16 或 GBK）。工作流在 Windows runner 上自动提取该节，
+  **不整份上传 `CHANGELOG.md`**。
 - 明确 AGPL-3.0-only（`LICENSE` / `README`），发布物**不含任何样本二进制**。
 - 发布物保持未签名（2026-11-14 决定），完整性凭据只有 `SHA256SUMS.txt`；
   若将来重启签名，`signtool` 签两个 exe 与 setup.exe（Inno Setup 的安装包可直接签名）后重打
