@@ -63,10 +63,10 @@ PE/ELF/`.rcraft`；加 `--write` 后再提供 `rename`、`set_comment`、`set_pr
 
 ## 10. 什么时候有公开预览？
 
-已经发布了：**0.3.0（技术预览，2026-11-22）** 的 zip / MSI 在
+已经发布了：**0.4.0（技术预览，2026-12-20）** 的 zip / setup.exe 在
 [GitHub Releases](https://github.com/qux-bbb/ReCraft/releases)，本版未签名（SmartScreen
-会提示），请用 `SHA256SUMS.txt` 校验。仓库里的安装器已改为 Inno Setup（一个 setup.exe 带
-简体中文/英文向导），下一次打包起发布物是 zip + setup.exe；0.3.0 及更早仍是 MSI。里程碑见
+会提示），请用 `SHA256SUMS.txt` 校验。安装器使用 Inno Setup（一个 setup.exe 带简体中文/
+英文向导）；0.3.0 及更早发布的是 MSI，升级前先卸载旧 MSI。里程碑见
 [docs/ROADMAP.md](ROADMAP.md)，发布检查清单见 [docs/M4.md](M4.md)。
 
 ## 11. 安装后 `recraft-cli` 提示“不是内部或外部命令”？
@@ -79,7 +79,8 @@ PATH”（静默安装用 `/TASKS=""` 或 `/MERGETASKS="!addtopath"`），还有
 
 ## 12. 卸载后为什么 `%LOCALAPPDATA%\ReCraft` 还在？
 
-那里保存的是按用户的界面状态（`layout.json` 的停靠布局/主题、`recent.txt` 的最近项目）。
+那里保存的是按用户的界面状态（`gpui-state.json` 的窗口尺寸、停靠布局、主题、缩放、语言、
+最近项目以及 AI/MCP 设置）。
 安装器是按机器安装，卸载不会替每个用户删除个人数据；要彻底清理，卸载后手动删除该目录即可。
 
 ## 13. 「视图」和「窗口」菜单有什么区别？

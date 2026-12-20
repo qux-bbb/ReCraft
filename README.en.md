@@ -4,19 +4,19 @@
 
 [简体中文](README.md) | **English**
 
-> **Status: 0.3.0 (technical preview) is out** — everything after 0.2.0 (IDA-style lists,
-> graph and data views, row building moved into the core so the CLI and MCP print the same
-> listing, variable position comments, the shell context-menu verb) is in one release; build
-> artifacts are on [Releases](https://github.com/qux-bbb/ReCraft/releases). Import/analyze PE32/PE32+ and
+> **Status: 0.4.0 (technical preview) is out** — this release makes gpui the only UI, reworks
+> disassembly, decompilation, cross-references and the AI assistant after IDA, and moves the
+> Windows installer from WiX MSI to Inno Setup (`setup.exe`) with Simplified Chinese and English
+> wizards; build artifacts are on [Releases](https://github.com/qux-bbb/ReCraft/releases). Import/analyze PE32/PE32+ and
 > ELF32/ELF64 (x64 + Win32 + i386 + x86-64), structured pseudo-C with signatures/ABI/types, rename/comment/prototype/
 > struct-type/stack-variable/string writes through a journaled command bus with undo, an MCP server
 > (read-only by default, `--write` enables the write tools), and provider-backed AI (one
 > read-only analysis agent shared by the GUI sidebar and `ai ask`, plus selection-aware
 > questions), 43 built-in CRT signatures and editable English/Chinese system prompts.
 > Quality gates: corpus semantic coverage **97.4%**, structured rate **100%**; notepad
-> **99.6%** coverage and **97.6%** structured (494/506); crackme **92.9%** (460/495),
+> **99.7%** coverage and **98.4%** structured (498/506); crackme **93.3%** (462/495),
 > Go **91.9%** (2,998/3,261); 1 GiB
-> sample: import ~4 s, analyze ~0.3 s, peak 5.6 MiB (debug). The builds are not code-signed
+> sample: import ~4 s, analyze ~0.1 s, peak 3.7 MiB (debug). The builds are not code-signed
 > (SmartScreen will warn) — verify them against `SHA256SUMS.txt`. See
 > [`docs/M4.md`](docs/M4.md) for the preview checklist and [`docs/FAQ.md`](docs/FAQ.md).
 
@@ -55,22 +55,21 @@ IDA Pro, and does not use IDA's SDK, database format, or signature libraries.
 ## Installing (from a Release)
 
 The release page ships two packages (Windows x64, unsigned preview) plus a checksum file:
-**setup.exe installer** (recommended) and **portable zip**. (Releases up to 0.3.0 still ship the
-MSI; the setup.exe described here is produced by the next packaging/release. See "Packaging"
-below.)
+**setup.exe installer** (recommended) and **portable zip**. (Releases up to 0.3.0 shipped an
+MSI; uninstall that first before installing the setup.exe described here.)
 
 1. **Open [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)** and pick the newest
-   version (currently `v0.3.0`) from the Assets list.
+   version (currently `v0.4.0`) from the Assets list.
 2. **Download what you need** (both packages contain the GUI and `recraft-cli.exe`; there is no
    standalone exe asset):
-   - `recraft-v0.3.0-windows-x64-setup.exe` (~14.9 MiB) — Inno Setup installer for
+   - `recraft-v0.4.0-windows-x64-setup.exe` (~16 MiB) — Inno Setup installer for
      `%ProgramFiles%\ReCraft`; one setup carries both the Simplified Chinese and English wizards and
      lets you choose the install folder, PATH, desktop shortcut and context-menu entry;
-   - `recraft-v0.3.0-windows-x64.zip` (~17.9 MiB) — unzip and run; no registry writes, no admin;
+   - `recraft-v0.4.0-windows-x64.zip` (~21 MiB) — unzip and run; no registry writes, no admin;
    - `SHA256SUMS.txt` — SHA-256 for both packages; verify before running anything.
 3. **Verify the download**:
    ```powershell
-   Get-FileHash .\recraft-v0.3.0-windows-x64-setup.exe -Algorithm SHA256
+   Get-FileHash .\recraft-v0.4.0-windows-x64-setup.exe -Algorithm SHA256
    # compare with the matching line in SHA256SUMS.txt; if it differs, do not run it
    ```
 4. **Install** (pick one):
@@ -310,11 +309,11 @@ command that would run it.
 ```powershell
 # release build + green zip + SHA256SUMS (no installer)
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -NoInstaller
-#   → dist/recraft-v0.3.0-windows-x64.zip, dist/ReCraft-0.3.0/, dist/SHA256SUMS.txt
+#   → dist/recraft-v0.4.0-windows-x64.zip, dist/ReCraft-0.4.0/, dist/SHA256SUMS.txt
 
 # also builds setup.exe when Inno Setup 6.3+ is found
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
-#   → dist/recraft-v0.3.0-windows-x64-setup.exe
+#   → dist/recraft-v0.4.0-windows-x64-setup.exe
 #     (Inno Setup 6, per-machine to %ProgramFiles%\ReCraft, one UAC prompt)
 
 # installer: static structure + payload + install/uninstall (elevated)

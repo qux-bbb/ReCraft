@@ -4,18 +4,18 @@
 
 **简体中文** | [English](README.en.md)
 
-> **状态：0.3.0（技术预览）已发布** —— 0.2.0 之后的列表/图形/数据区按 IDA 重做、行构建下沉
-> core（CLI/MCP 与 GUI 同一份列表）、局部变量位置注释与安装包右键动词一次收口，发布包见
-> [Releases](https://github.com/qux-bbb/ReCraft/releases)。
+> **状态：0.4.0（技术预览）已发布** —— 这一版把 gpui 版扶正为唯一界面，按 IDA 的交互重做
+> 反汇编、反编译、交叉引用与 AI 助手，并把 Windows 安装包从 WiX MSI 换成同时带中英文向导的
+> Inno Setup（setup.exe），发布包见 [Releases](https://github.com/qux-bbb/ReCraft/releases)。
 > 支持导入/分析 PE32/PE32+（x64 + Win32）、ELF32/ELF64（i386 + x86-64）与
 > **ARM64（ELF/PE，AArch64）**；带签名、ABI 和类型的结构化伪 C（“带签名”指函数签名，不是代码签名）；通过带撤销的
 > 日志命令总线执行重命名/注释/原型/结构体类型/栈变量命名/字符串编辑；MCP 服务器（默认只读，
 > `--write` 开写工具）；AI 辅助（只读分析助手：GUI 侧栏与 `ai ask` 同一实现，可附带选中内容
 > 追问），内置 CRT 签名 43 条，系统提示词中英文可改。
 > 质量门禁：语料语义覆盖率 **97.4%**、结构化率 **100%**；真实样本 notepad 覆盖率
-> **99.6%**、结构化 **97.6%**（494/506）；crackme **92.9%**（460/495）、Go
+> **99.7%**、结构化 **98.4%**（498/506）；crackme **93.3%**（462/495）、Go
 > **91.9%**（2,998/3,261）；1 GiB 样本：导入约 4 秒，
-> 分析约 0.3 秒，峰值 5.6 MiB（debug）。发布包未签名（SmartScreen 会提示“未知发布者”），
+> 分析约 0.1 秒，峰值 3.7 MiB（debug）。发布包未签名（SmartScreen 会提示“未知发布者”），
 > 请用 `SHA256SUMS.txt` 校验；预览清单见 [`docs/M4.md`](docs/M4.md)，
 > 常见问题见 [`docs/FAQ.md`](docs/FAQ.md)。
 
@@ -51,20 +51,19 @@ ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
 ## 安装（从 Release 下载）
 
 发布页提供两个包（Windows x64，未签名预览版）和一个校验文件：**安装版 setup.exe**（推荐）与
-**便携 zip**。（0.3.0 及更早的 Release 附件仍是 MSI；本节的 setup.exe 从下一次打包/发布起
-提供，构建方式见下文“打包”。）
+**便携 zip**。（0.3.0 及更早的 Release 附件是 MSI；装本节的 setup.exe 前先卸载旧 MSI。）
 
 1. **打开 [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)**，进最新一版
-   （当前 `v0.3.0`）的 Assets 列表。
+   （当前 `v0.4.0`）的 Assets 列表。
 2. **按用途下载**（GUI 与命令行 `recraft-cli.exe` 两个包都含，没有单独的 exe 附件）：
-   - `recraft-v0.3.0-windows-x64-setup.exe`（约 14.9 MiB）——Inno Setup 安装程序，装到
+   - `recraft-v0.4.0-windows-x64-setup.exe`（约 16 MiB）——Inno Setup 安装程序，装到
      `%ProgramFiles%\ReCraft`；一个安装包同时带简体中文与英文向导，安装时可选择目录、
      PATH/桌面快捷方式/右键菜单；
-   - `recraft-v0.3.0-windows-x64.zip`（约 17.9 MiB）——解压即用，不写注册表、不需要管理员；
+   - `recraft-v0.4.0-windows-x64.zip`（约 21 MiB）——解压即用，不写注册表、不需要管理员；
    - `SHA256SUMS.txt`——上面两个包的 SHA-256，运行前先校验。
 3. **校验下载**：
    ```powershell
-   Get-FileHash .\recraft-v0.3.0-windows-x64-setup.exe -Algorithm SHA256
+   Get-FileHash .\recraft-v0.4.0-windows-x64-setup.exe -Algorithm SHA256
    # 与 SHA256SUMS.txt 里对应行比较；不一致就不要运行
    ```
 4. **安装**（二选一）：
@@ -287,11 +286,11 @@ lint（L1+L2）与 160 份 golden，ELF 版跑全量 lint、结构化率与覆�
 ```powershell
 # release build + green zip + SHA256SUMS（不含安装包）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -NoInstaller
-#   → dist/recraft-v0.3.0-windows-x64.zip, dist/ReCraft-0.3.0/, dist/SHA256SUMS.txt
+#   → dist/recraft-v0.4.0-windows-x64.zip, dist/ReCraft-0.4.0/, dist/SHA256SUMS.txt
 
 # 检测到 Inno Setup 6.3+ 时同时生成 setup.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
-#   → dist/recraft-v0.3.0-windows-x64-setup.exe
+#   → dist/recraft-v0.4.0-windows-x64-setup.exe
 #     (Inno Setup 6, 按机器装到 %ProgramFiles%\ReCraft, 一次 UAC)
 
 # 安装包：静态结构 + 载荷 + 安装/卸载（需提权提示符）

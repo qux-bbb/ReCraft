@@ -93,7 +93,25 @@ jobs:
           if (-not (git tag --list $tag)) {
             throw "tag $tag does not exist; push the tag before publishing"
           }
+          # Publish only the target version's CHANGELOG section, like the previous releases.
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $changelog = Get-Content CHANGELOG.md -Encoding UTF8
+          $heading = "^## \[$([regex]::Escape($version))\]"
+          $start = ($changelog | Select-String -Pattern $heading | Select-Object -First 1).LineNumber
+          if (-not $start) { throw "CHANGELOG.md has no release section for $version" }
+          $section = [System.Collections.Generic.List[string]]::new()
+          for ($i = $start; $i -lt $changelog.Count; $i++) {
+            if ($changelog[$i] -match '^## \[') { break }
+            $section.Add($changelog[$i])
+          }
+          while ($section.Count -gt 0 -and [string]::IsNullOrWhiteSpace($section[0])) {
+            $section.RemoveAt(0)
+          }
+          while ($section.Count -gt 0 -and [string]::IsNullOrWhiteSpace($section[$section.Count - 1])) {
+            $section.RemoveAt($section.Count - 1)
+          }
+          [System.IO.File]::WriteAllLines($notes, $section, [System.Text.UTF8Encoding]::new($false))
           gh release create $tag `
             --title "ReCraft $version" `
-            --notes-file CHANGELOG.md `
+            --notes-file $notes `
             dist/*.zip dist/*-setup.exe dist/SHA256SUMS.txt

@@ -9,7 +9,7 @@
 开发记录（每条修复、每次指标变化、每个负结果）归档在
 [docs/CHANGELOG-0.1.0.md](docs/CHANGELOG-0.1.0.md)。
 
-## [Unreleased]
+## [0.4.0] - 2026-12-20
 
 这一版把 gpui 版扶正为 ReCraft 的唯一界面，并按 IDA 的交互补齐反汇编、反编译与 AI 助手；
 Windows 安装包从 WiX MSI 换成同时带中英文向导的 Inno Setup。反编译器加入有界无环局部节点复制
@@ -1377,6 +1377,7 @@ Windows 安装包从 WiX MSI 换成同时带中英文向导的 Inno Setup。反�
 - `scripts/package.ps1` + `verify-package.ps1` + `verify-msi.ps1`：zip、MSI、哈希与
   包内二进制全链路通过。
 
+[0.4.0]: https://github.com/qux-bbb/ReCraft/releases/tag/v0.4.0
 [0.3.0]: https://github.com/qux-bbb/ReCraft/releases/tag/v0.3.0
 [0.2.0]: https://github.com/qux-bbb/ReCraft/releases/tag/v0.2.0
 [0.1.0]: https://github.com/qux-bbb/ReCraft/releases/tag/v0.1.0
