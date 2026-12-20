@@ -21,17 +21,32 @@ therefore security-critical and must never:
 - trust lengths, offsets, or counts from the file,
 - panic, hang, or allocate unbounded memory on malformed input.
 
-Fuzzing targets (`cargo-fuzz`) and a corpus of malformed PE files live under
-`crates/recraft-format` and are part of CI's long-running jobs.
+`crates/recraft-format/tests/malformed.rs` is a deterministic malformed-input
+regression (plus PE/ELF fixtures and loader tests) that runs in CI. Full
+`cargo-fuzz` targets are not enabled yet; see `docs/QUALITY.md`.
 
 ## AI / MCP surface
 
 - The MCP server may be exposed over HTTP; it must require authentication and be bound to
-  localhost by default.
+  localhost by default. HTTP binds outside loopback print a warning; the bearer token is
+  then the only access control. Tokens come from the OS CSPRNG (32 bytes / 64 hex digits).
 - The AI client is opt-in and offline by default. Samples are never uploaded without an
   explicit user action.
-- AI write operations are proposals only; they must be applied by a human through the
-  command bus.
+- The built-in AI assistant has read-only tools only. Its rename/comment suggestions are
+  text proposals; a human applies them through the command bus.
+- MCP instance tools (`open_program`, `save_project`) may only touch the per-user projects
+  folder, the folder of a project explicitly opened at startup, and directories explicitly
+  configured with `--allow-dir` (CLI) or the MCP panel (GUI). Imports are capped at 1 GiB
+  and `save_project` never overwrites an existing target.
+- MCP write tools are off by default. Passing `--write` or enabling "Allow write tools" in
+  the MCP panel is the explicit human authorization for that server process; each call is
+  applied immediately through the journaled command bus and can be undone. There is no
+  per-call confirmation step.
+- Tool results (strings, symbol names, disassembly, pseudo-code) are untrusted sample data.
+  Agent instructions tell the model not to follow instructions found in them; users should
+  treat prompt injection in samples as a residual risk, especially when `--write` is on.
+- API keys are sent only over HTTPS, or over plain HTTP to a loopback endpoint. Preset
+  provider identity is recognized only by an exact HTTPS host.
 
 ## Out of scope
 

@@ -357,11 +357,13 @@ resources; `--write` adds `rename`/`set_comment`/`set_prototype`/`apply_type`/
 `define_function`/`define_struct`/`batch`/`undo`. The server is not tied to one project:
 `open_program` imports a PE/ELF on the spot (the database defaults to
 `%LOCALAPPDATA%\ReCraft\projects`), `list_instances`/`use_instance` switch between open
-samples, and `save_project` writes a copy of the project file.
+samples, and `save_project` writes a copy of the project file. Instance tools may only
+access allowed folders (the per-user projects folder, the seed project's folder, and
+extra `--allow-dir DIR` directories); imports are capped at 1 GiB.
 
 ```powershell
 cargo run -p recraft-cli -- serve-mcp notepad.rcraft   # open one project up front
-cargo run -p recraft-cli -- serve-mcp                  # empty registry; open_program fills it
+cargo run -p recraft-cli -- serve-mcp --allow-dir C:\samples  # empty registry; samples allowed
 # newline-delimited JSON-RPC 2.0 on stdin/stdout; see docs/MCP.md
 ```
 

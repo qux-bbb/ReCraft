@@ -5,17 +5,20 @@ ReCraft 通过 **MCP（Model Context Protocol）** 把项目暴露给 AI 客户�
 （`rename`、`set_comment`、`set_prototype`、`apply_type`、`define_function`、
 `define_struct`、`batch` 和 `undo`），所有写操作走与 GUI 相同的 Command 总线并写入带来源标记的 journal，可以 undo
 回退（`batch` 一整组一起回退）。写工具默认关闭，`serve-mcp` 不加 `--write` 时服务器对项目
-的访问是只读的。
+的访问是只读的（不注册写工具；`open_program`/`save_project` 仍会在允许目录内新建导入工程或
+副本、对当前工程做 checkpoint，但不会改已有函数/注释/结构，目标文件已存在时拒绝覆盖）。
 
 ## 启动
 
-推荐让客户端在运行时打开程序：服务器启动时是**空注册表**，`open_program` 负责导入或打开
-任意 PE/ELF/`.rcraft`，同一个二进制再次打开会复用项目（名字、注释都在）：
+推荐让客户端在运行时打开程序：服务器启动时是**空注册表**，`open_program` 在服务器允许的
+目录内导入或打开 PE/ELF/`.rcraft`，同一个二进制再次打开会复用项目（名字、注释都在）。
+默认允许的目录是用户项目目录和启动时预打开项目所在目录；其他样本目录需用 `--allow-dir DIR`
+显式加入（可重复）。导入的二进制上限 1 GiB：
 
 ```powershell
-cargo run -p recraft-cli -- serve-mcp                 # 只读，空注册表（推荐）
+cargo run -p recraft-cli -- serve-mcp --allow-dir C:\samples  # 只读，空注册表（推荐）
 cargo run -p recraft-cli -- serve-mcp --write         # 只读 + 写工具
-cargo run -p recraft-cli -- serve-mcp notepad.rcraft  # 可选：启动时先打开一个项目
+cargo run -p recraft-cli -- serve-mcp notepad.rcraft  # 可选：启动时预打开（其所在目录也允许访问）
 ```
 
 传输：**stdio**，每条消息是一行 JSON-RPC 2.0（MCP stdio transport）。服务器只把
@@ -28,10 +31,10 @@ cargo run -p recraft-cli -- serve-mcp notepad.rcraft  # 可选：启动时先打
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `open_program` | `path`（PE/ELF 或 `.rcraft`）, `project?`, `analyze?` | 导入二进制或打开已有项目并设为活动实例；新导入自动跑函数发现 + xref + 字符串。`project` 不给时数据库落在**用户目录**（Windows `%LOCALAPPDATA%\ReCraft\projects`，Linux `$XDG_DATA_HOME/recraft/projects`），文件名按二进制路径哈希，因此同一程序再次打开会复用原项目（名字/注释都在）。重复打开已打开的同一项目只切过去。`analyze:true` 对已存在的项目重跑分析 |
+| `open_program` | `path`（PE/ELF 或 `.rcraft`）, `project?`, `analyze?` | 在允许目录内导入二进制（上限 1 GiB）或打开已有项目并设为活动实例；新导入自动跑函数发现 + xref + 字符串。`path` 与 `project` 都必须位于允许目录：用户项目目录、启动时预打开项目所在目录，以及 `--allow-dir` / GUI 面板显式配置的目录。`project` 不给时数据库落在**用户目录**（Windows `%LOCALAPPDATA%\ReCraft\projects`，Linux `$XDG_DATA_HOME/recraft/projects`），文件名按二进制路径哈希，因此同一程序再次打开会复用原项目（名字/注释都在）。重复打开已打开的同一项目只切过去。`analyze:true` 对已存在的项目重跑分析 |
 | `list_instances` | — | `{count, active, instances:[{id,active,project,format,arch,bits,image_base,entry,functions,strings,analyzed}]}` |
 | `use_instance` | `id` | 把某个实例设为活动实例 |
-| `save_project` | `path?`, `instance?` | 先 checkpoint（把 WAL 刷回项目文件），再在 `path` 与当前文件不同的情况下用 SQLite `VACUUM INTO` 写一份**一致快照**。目标已存在则拒绝（不覆盖用户项目）；不给 `path` 时复制到用户目录 |
+| `save_project` | `path?`, `instance?` | 先 checkpoint（把 WAL 刷回项目文件），再在 `path` 与当前文件不同的情况下用 SQLite `VACUUM INTO` 写一份**一致快照**。`path` 必须在允许目录内；目标已存在则拒绝（不覆盖用户项目）；不给 `path` 时复制到用户目录 |
 | `close_instance` | `id?` | 关闭实例、释放数据库句柄，项目文件保留 |
 
 其余所有工具（读工具、写工具、资源）都接受一个可选 `instance` 参数；**指定实例的调用会
@@ -48,46 +51,54 @@ cargo run -p recraft-cli -- serve-mcp notepad.rcraft  # 可选：启动时先打
 
 ### HTTP 传输（`--http`）
 
-`serve-mcp [project] --http [--bind 127.0.0.1:8765] [--token <token>]`。未传 `--token`
-时自动生成并打印到 stderr。`project` 可以省略：每个新会话从空注册表开始，客户端用
-`open_program` 打开任意程序；带项目时只是给新会话预打开一个项目。
+`serve-mcp [project] --http [--bind 127.0.0.1:8765] [--allow-dir DIR]... [--token <token>]`。
+未传 `--token` 时从操作系统 CSPRNG 生成 64 位十六进制令牌并打印到 stderr；不要用示例明文当
+真实令牌，也不要把真实令牌留在共享的命令历史里。`project` 可以省略：每个新会话从空注册表
+开始，客户端用 `open_program` 打开允许目录内的程序；带项目时只是给新会话预打开一个项目。
+绑定到非 loopback 地址时会打印警告，此时令牌是唯一访问控制。
 
 ```powershell
-# 推荐：空注册表，客户端 open_program 任意程序
-cargo run -p recraft-cli -- serve-mcp --http --bind 127.0.0.1:8765 --token demo
+# 推荐：空注册表，令牌自动生成并打印到 stderr；默认仅允许用户项目目录
+cargo run -p recraft-cli -- serve-mcp --http --bind 127.0.0.1:8765
+# 需要导入其他目录的样本时重复 --allow-dir
+cargo run -p recraft-cli -- serve-mcp --http --bind 127.0.0.1:8765 --allow-dir C:\samples
 
-# 可选：新会话预打开一个项目（仍可 open_program 其他程序）
-cargo run -p recraft-cli -- serve-mcp notepad.rcraft --http --bind 127.0.0.1:8765 --token demo
+# 可选：新会话预打开一个项目（项目目录自动允许，仍可在允许目录内 open_program 其他程序）
+cargo run -p recraft-cli -- serve-mcp notepad.rcraft --http --bind 127.0.0.1:8765
 ```
 
 - `POST /mcp`：单个 JSON-RPC 消息，`Authorization: Bearer <token>` 必需（缺失/错误返回
   401，scheme 或长度不符同样拒绝）；token 用恒定时间逐字节比较，避免按响应时间猜
   token。通知（无 `id`）返回 202；解析失败 400；未知路径 404；除 `DELETE` 外的非 POST
   方法 405。
-- **会话**：`initialize` 建立会话，响应头返回 `Mcp-Session-Id`；后续请求带上它。
-  会话拥有自己的实例注册表，`open_program`/`use_instance`/`close_instance` 都可用。
-  不带该头的简单客户端固定在 default 会话（`initialize` 也返回 `default`）。`DELETE /mcp`
-  （带会话头）关闭会话，之后用旧 id 请求返回 404。
+- **会话**：`initialize` 建立会话，响应头返回服务端从 CSPRNG 生成的 64 位十六进制
+  `Mcp-Session-Id`；后续请求带上它。会话拥有自己的实例注册表，
+  `open_program`/`use_instance`/`close_instance` 都可用。`initialize` 请求若自带
+  `Mcp-Session-Id` 会返回 400，不会覆盖已有会话。请求头里的会话 id 必须是
+  `[A-Za-z0-9_-]{1,64}`，否则 400。不带该头的简单客户端共用 `default` 兼容会话。
+  `DELETE /mcp`（带会话头）关闭会话，之后用旧 id 请求返回 404。
 - `GET /health`：`{"status":"ok"}`，无需 token（只用于存活探测）。`GET /mcp` 不提供
   SSE 流，返回 405；本传输用 POST 的 JSON 响应承载结果。
-- **并发**：每个连接一个线程；同一会话的请求由会话锁串行（一个慢反编译会挡住同一会话
-  的后续调用），不同会话、`ping` 和 `/health` 不受影响；同时处理超过 32 个请求返回 503。
+- **并发**：每个连接一个线程，最多同时处理 32 条已接受的连接（含尚未发完请求的空闲/慢连接）；
+  超出的连接在 spawn 线程前直接关闭。同一会话的请求由会话锁串行（一个慢反编译会挡住同一会话
+  的后续调用），不同会话、`ping` 和 `/health` 不受影响。
 - **会话回收**：30 分钟没有请求的会话在下一次请求时丢弃；最多 16 个会话。
 - **Origin 校验**：带 `Origin` 且不是 `127.0.0.1`/`localhost`/`[::1]` 的请求返回 403
   （MCP streamable HTTP 的 DNS-rebinding 防护）；不带 `Origin` 的本机客户端照常可用。
 - **协议版本**：请求带 `MCP-Protocol-Version` 时必须是 `2024-11-05` 或 `2025-06-18`，
   否则 400。
-- 读取上限：请求头 64 KiB、请求体 4 MiB；`Connection: close` 简化实现（v1）。
+- 读取上限：按块读取请求头并在 64 KiB 处中断（单行无换行也不会无界分配）、请求体 4 MiB；
+  `Connection: close` 简化实现（v1）。
 - 回归覆盖：`crates/recraft-mcp` 单测覆盖 token 拒绝/initialize/tools/call/health/404、
   Origin 拒绝与放行、协议版本校验、空闲连接不阻塞后续请求、会话隔离/`DELETE`/状态化
   `open_program`；`scripts/e2e.ps1` 会后台启动真实 HTTP 服务（随机端口 + token），断言
   `/health`、携带 token 的 `initialize` 返回 `serverInfo`、无 token 请求返回 401，然后
   强制结束进程。
 
-客户端配置示例（OpenCode，stdio）：**配一次，之后用 `open_program` 打开任意程序**：
+客户端配置示例（OpenCode，stdio）：**配一次，之后用 `open_program` 打开允许目录内的程序**：
 
 ```powershell
-opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp
+opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --allow-dir C:\samples
 # 需要写工具时在命令末尾加 --write：
 opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --write
 ```
@@ -110,19 +121,19 @@ opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --write
 }
 ```
 
-之后在会话里 `open_program({"path": "C:\\Windows\\System32\\notepad.exe"})` 即可；再打开
-第二个程序会并存为另一个实例，用 `list_instances`/`use_instance` 切换。若想固定一个项目，
-把项目路径加在 `serve-mcp` 后面（`serve-mcp C:\\work\\notepad.rcraft`），仍可用
-`open_program` 追加别的程序。
+之后在会话里 `open_program({"path": "C:\\samples\\notepad.exe"})` 即可（`C:\samples` 通过上面的
+`--allow-dir` 加入；启动时预打开的项目所在目录自动允许）；再打开第二个程序会并存为另一个实例，
+用 `list_instances`/`use_instance` 切换。若想固定一个项目，把项目路径加在 `serve-mcp` 后面
+（`serve-mcp C:\\work\\notepad.rcraft`），仍可在允许目录内用 `open_program` 追加别的程序。
 
 旧写法（服务器名直接挂在 `mcp` 下、`"enabled": true`、`command` 仍是数组）OpenCode 也照读，
 已存在的配置不必迁移；新加的建议按上面的 `mcp.servers` 放。
 
 走 HTTP 的客户端填 **URL + Authorization 头**，没有 `command`/`args`。服务端可以空注册表
-启动，同一个 URL 就能打开任意程序，不用为每个样本重启：
+启动，同一个 URL 就能在允许目录内打开程序，不用为每个样本重启：
 
 ```powershell
-opencode mcp add recraft-http --url http://127.0.0.1:8765/mcp --header Authorization=Bearer demo
+opencode mcp add recraft-http --url http://127.0.0.1:8765/mcp --header Authorization="Bearer <token>"
 ```
 
 ```json
@@ -133,14 +144,15 @@ opencode mcp add recraft-http --url http://127.0.0.1:8765/mcp --header Authoriza
         "type": "remote",
         "url": "http://127.0.0.1:8765/mcp",
         "oauth": false,
-        "headers": { "Authorization": "Bearer demo" }
+        "headers": { "Authorization": "Bearer <token>" }
       }
     }
   }
 }
 ```
 
-- `url` 指向 `--bind` 地址下的 `/mcp` 端点，header 里的 token 必须与 `--token` 一致；
+- `url` 指向 `--bind` 地址下的 `/mcp` 端点，`<token>` 换成服务器启动时打印/配置的真实令牌；
+  header 里的 token 必须与 `--token` 一致；
   `/health` 只用于探活，不要当 MCP 端点。
 - OpenCode 的 remote 服务器**默认走 OAuth**，只认 header token 的端点必须写 `oauth: false`，
   否则它会去找授权服务器。
@@ -159,8 +171,11 @@ opencode mcp add recraft-http --url http://127.0.0.1:8765/mcp --header Authoriza
   8765（勾选 `使用标准端口` 时输入框禁用；取消勾选可自行输入，**0 等同于空着不填**）；
   `随 ReCraft 启动` 让窗口一打开就启动；端口被占用时错误直接显示在状态栏，不会起一个坏掉的线程。
 - **令牌**：HTTP 传输必须带 `Authorization: Bearer <令牌>`。面板显示当前令牌，`复制` 取走，
-  `重新生成` 换一个（**重启服务器后才生效**，旧客户端配置里的令牌随之失效）。令牌随布局按用户
-  保存在 `%LOCALAPPDATA%\ReCraft\layout.json`。
+  `重新生成` 换一个（**重启服务器后才生效**，旧客户端配置里的令牌随之失效）。令牌是操作系统
+  CSPRNG 生成的 64 位十六进制字符串；面板按用户保存在 `%LOCALAPPDATA%\ReCraft\gpui-state.json`
+  的 `mcp` 键里（Unix 上状态文件权限为 0600）。
+- **允许目录**：`添加允许目录…` / `清空允许目录` 设置实例工具可访问的额外目录（默认只有用户
+  项目目录；`open_program`/`save_project` 不能越过该边界，导入上限 1 GiB）。改动**下次启动生效**。
 - **允许写工具（可撤销）**：默认关闭，服务器只读；打开后注册 `rename`/`set_comment`/… 等写工具
   （与 `serve-mcp --write` 相同），**下次启动生效**。
 - **OpenCode 配置**：`本地 HTTP` / `标准输入/输出` 二选一，面板给出对应的 `opencode.json` 条目
@@ -173,13 +188,13 @@ opencode mcp add recraft-http --url http://127.0.0.1:8765/mcp --header Authoriza
 
 GUI 把同一面板放在**独立窗口**里（菜单 **MCP → MCP 服务器…**，760×620、可缩放，
 关闭窗口不会停服务器，再点菜单会重新打开或提升已开的那扇）：服务器区（启停、端口、标准端口锁定、
-`随 ReCraft 启动`、令牌复制/轮换、写工具开关）、OpenCode 配置区（HTTP/stdio 二选一、条目与命令的
+`随 ReCraft 启动`、令牌复制/轮换、写工具开关、允许目录）、OpenCode 配置区（HTTP/stdio 二选一、条目与命令的
 复制/保存、端点提示）和工具清单，取值来自同一份 `Settings`；设置存在
 `%LOCALAPPDATA%\ReCraft\gpui-state.json` 的 `mcp` 键里。早先布局里若还留着 MCP dock 标签页，
 它会变成一个「打开 MCP 窗口」的入口，而不是被丢弃。
 
 面板托管的服务器和 `serve-mcp --http` 是**同一份实现**：空注册表启动、客户端用 `open_program`
-打开任意程序，状态化会话、令牌校验、Origin 校验、协议版本校验都一样。唯一的区别是数据库连接
+在允许目录内打开程序，状态化会话、令牌校验、Origin 校验、协议版本校验都一样。唯一的区别是数据库连接
 来自 GUI 进程——客户端用 `open_program` 打开 GUI 正在看的同一个 `.rcraft` 时，两边靠 SQLite WAL
 共存，GUI 照常通过 `data_version` 轮询看到对方的提交。只有一个 HTTP 端点，所以 `resources/subscribe`
 不可用（与命令行 HTTP 相同）。

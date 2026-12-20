@@ -13,6 +13,18 @@
 
 ### 修复
 
+- **安全加固：解析器、MCP、AI 传输与 CI。** DWARF v5 行表条目按固定上限、剩余字节与
+  路径总字节预算解析，不再按文件内 `count` 直接分配；MCP 实例工具限制在允许目录内
+  （默认用户项目目录 + 预打开项目目录，`--allow-dir`/面板可追加），导入上限 1 GiB；
+  MCP bearer token 与 HTTP 会话 id 改用操作系统 CSPRNG，HTTP 头部/行读取和连接线程有
+  硬上限，会话 id 校验格式且 `initialize` 不再覆盖已有会话；AI provider 身份按精确 HTTPS
+  host 识别，明文 HTTP 携带密钥仅允许 loopback，chunk 响应边界与响应体大小安全；
+  Unix 状态/设置文件收紧为 0600 且不再回退当前目录；CI Actions 固定 commit SHA、
+  最小化权限、校验 Inno Setup SHA-256 并把 advisories 纳入 cargo-deny（同时升级
+  `serde_json`、`url`、`rusqlite`/`libsqlite3-sys` 修复已披露漏洞，`deny.toml` 仅记录
+  gpui 传递依赖中无可用升级的 unmaintained 公告）。同步更新
+  `SECURITY.md`、`docs/MCP.md`、`docs/AI.md` 与提示词中的工具输出不可信提示。
+
 - **AI 侧栏聊天输入框只在聚焦时显示闪烁光标，AI 设置窗口支持 Tab / Shift+Tab 切换输入框。**
   侧栏提示词编辑器原先未聚焦也画固定竖线；现在与设置窗口共用 `CaretBlink` 计时，只在提示词获得
   键盘焦点、窗口激活且助手空闲时绘制，每 500 ms 闪烁，点击 / 按键 / 输入法编辑立即恢复并重置，
