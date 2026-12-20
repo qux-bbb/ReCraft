@@ -14,13 +14,15 @@ use std::sync::Arc;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{
+    ScrollableElement as _, Scrollbar, ScrollbarHandle as _, ScrollbarMode,
+};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
-    FocusHandle, Focusable, IntoElement, MouseButton, Pixels, Render, TestSupportExt,
-    UTF16Selection, Window, div, rgb, uniform_list,
+    FocusHandle, Focusable, IntoElement, ListHorizontalSizingBehavior, MouseButton, Pixels, Render,
+    TestSupportExt, UTF16Selection, UniformListScrollHandle, Window, div, rgb, uniform_list,
 };
 
 use crate::metrics::px;
@@ -129,6 +131,10 @@ pub struct PaneView {
     ai_wrap_width: f32,
     /// Vertical scroll of the prompt rows once they outgrow [`AI_INPUT_MAX_ROWS`].
     ai_input_scroll: gpui_kit::ScrollHandle,
+    /// Scroll of the Functions list. IDA keeps the function-name column at the
+    /// left and scrolls the later columns sideways when the pane is too narrow
+    /// for all of them; the name column never absorbs the squeeze.
+    functions_scroll: UniformListScrollHandle,
     /// Shared language cell: the dock label follows a language switch live.
     lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// Uncommitted IME composition (pinyin and the like) shown at the caret.
@@ -170,6 +176,7 @@ impl PaneView {
             ai_input: TextInput::multiline(&prompt),
             ai_wrap_width: 0.0,
             ai_input_scroll: gpui_kit::ScrollHandle::new(),
+            functions_scroll: UniformListScrollHandle::new(),
             lang_cell,
             ime_marked: None,
             ime_owner: None,
@@ -775,6 +782,7 @@ impl PaneView {
                 cursor,
                 lang,
                 self.workspace.clone(),
+                &self.functions_scroll,
             )))
             .into_any_element();
         self.searchable(key, content)
@@ -1861,12 +1869,46 @@ fn welcome(
                 )),
         )
 }
+
+/// Functions column geometry, in unscaled pixels at 100% zoom. IDA 8.3's
+/// Functions window keeps fixed column widths (Function name 257, Segment 79,
+/// Length 79 at the font used for the comparison); its Start column is 143
+/// wide because it shows the full address. ReCraft's Offset column shows the
+/// in-segment offset, so it gets its own compact fixed width. The sum of all
+/// columns, gaps and padding is what the horizontal scroll can reach.
+const FUNCTION_NAME_W: f32 = 257.0;
+const FUNCTION_SEG_W: f32 = 79.0;
+const FUNCTION_OFFSET_W: f32 = 80.0;
+const FUNCTION_LENGTH_W: f32 = 79.0;
+const FUNCTION_COLUMN_GAP: f32 = 8.0;
+const FUNCTION_ROW_PAD_X: f32 = 8.0;
+const FUNCTION_ROW_H: f32 = 20.0;
+/// IDA's horizontal scrollbar occupies its own strip under the rows (17 px in
+/// the probe); the toolbar-density version keeps the same 16 px band.
+const FUNCTION_HSCROLL_H: f32 = 16.0;
+
+fn functions_content_width() -> Pixels {
+    px(FUNCTION_ROW_PAD_X * 2.0
+        + FUNCTION_NAME_W
+        + FUNCTION_SEG_W
+        + FUNCTION_OFFSET_W
+        + FUNCTION_LENGTH_W
+        + FUNCTION_COLUMN_GAP * 3.0)
+}
+
 /// A clickable address list (functions, names, strings, segments).
 ///
 /// `uniform_list` is the framework's virtualized list: it only builds the
 /// visible rows, so a 3.5k-string sample costs the same as a 20-row one.
+///
 /// IDA's function window: a column header (name / segment / offset / length), the
 /// rows, and a `行 N / 总数` footer. The row text is `name seg+off len`.
+///
+/// The columns keep fixed widths, like IDA's list viewer: shrinking the pane
+/// clips the right-hand columns first, and the horizontal scrollbar reaches
+/// them. The function-name column is never the one that gives up its width.
+/// The header sits above the scrolled `uniform_list` and follows the list's
+/// horizontal offset on every frame.
 fn functions_list(
     empty: &'static str,
     rows: Arc<Vec<(u64, String)>>,
@@ -1874,44 +1916,76 @@ fn functions_list(
     cursor: usize,
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
+    scroll: UniformListScrollHandle,
 ) -> AnyElement {
+    let gap = px(FUNCTION_COLUMN_GAP);
+    let pad_x = px(FUNCTION_ROW_PAD_X);
+    let content_width = functions_content_width();
+    // The handle reports the offset from the last painted frame. Rows and the
+    // header therefore move together on the first frame that uses a new offset.
+    let header_offset_x = if rows.is_empty() {
+        Pixels::ZERO
+    } else {
+        scroll.offset().x
+    };
     let header = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .h(px(20.0))
-        .px_2()
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .h(px(FUNCTION_ROW_H))
+        .overflow_hidden()
         .bg(rgb(crate::theme::surface_1()))
         .border_b_1()
         .border_color(rgb(crate::theme::border()))
-        .text_size(px(11.0))
-        .text_color(rgb(crate::theme::muted()))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
-                .child(crate::i18n::pick(lang, "函数名", "Function")),
-        )
-        .child(
-            div()
-                .w(px(64.0))
-                .flex_none()
-                .child(crate::i18n::pick(lang, "段", "Segment")),
-        )
-        .child(
-            div()
-                .w(px(52.0))
-                .flex_none()
-                .text_right()
-                .child(crate::i18n::pick(lang, "偏移", "Offset")),
-        )
-        .child(
-            div()
-                .w(px(44.0))
-                .flex_none()
-                .text_right()
-                .child(crate::i18n::pick(lang, "长度", "Length")),
+                .id("functions-header")
+                .h_full()
+                .w(content_width)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gap)
+                .px(pad_x)
+                .relative()
+                .left(header_offset_x)
+                .text_size(px(11.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(
+                    div()
+                        .id("functions-header-name")
+                        .test_support()
+                        .w(px(FUNCTION_NAME_W))
+                        .flex_none()
+                        .overflow_hidden()
+                        .child(crate::i18n::pick(lang, "函数名", "Function")),
+                )
+                .child(
+                    div()
+                        .id("functions-header-segment")
+                        .test_support()
+                        .w(px(FUNCTION_SEG_W))
+                        .flex_none()
+                        .child(crate::i18n::pick(lang, "段", "Segment")),
+                )
+                .child(
+                    div()
+                        .id("functions-header-offset")
+                        .test_support()
+                        .w(px(FUNCTION_OFFSET_W))
+                        .flex_none()
+                        .text_right()
+                        .child(crate::i18n::pick(lang, "偏移", "Offset")),
+                )
+                .child(
+                    div()
+                        .id("functions-header-length")
+                        .test_support()
+                        .w(px(FUNCTION_LENGTH_W))
+                        .flex_none()
+                        .text_right()
+                        .child(crate::i18n::pick(lang, "长度", "Length")),
+                ),
         );
     let body = if rows.is_empty() {
         div()
@@ -1926,78 +2000,122 @@ fn functions_list(
             ))
             .into_any_element()
     } else {
+        let list_scroll = scroll.clone();
         div()
             .size_full()
             .min_w_0()
             .overflow_hidden()
+            .flex()
+            .flex_col()
             .child(
-                uniform_list(
-                    "list-functions-rows",
-                    rows.len(),
-                    move |range, _window, _cx| {
-                        let mut out = Vec::with_capacity(range.len());
-                        for ix in range {
-                            let (addr, text) = &rows[ix];
-                            let addr = *addr;
-                            let (label, segment, offset, length) = split_function_row(text);
-                            let ws = workspace.clone();
-                            out.push(
-                                div()
-                                    .id(("function-row", ix))
-                                    .test_support()
-                                    .h(px(20.0))
-                                    .w(px(0.0))
-                                    .min_w_full()
-                                    .px_2()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_2()
-                                    .items_center()
-                                    .text_size(px(12.0))
-                                    .font_family("Consolas")
-                                    .line_height(px(18.0))
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(crate::theme::text()))
-                                    .when(ix == cursor, |row| {
-                                        row.bg(rgb(crate::theme::selection()))
-                                            .text_color(rgb(crate::theme::text()))
-                                    })
-                                    .hover(|style| style.bg(rgb(crate::theme::surface_2())))
-                                    .cursor_pointer()
-                                    .on_click(move |_, _window, cx| {
-                                        crate::shell::note_click();
-                                        ws.update(cx, |workspace, cx| {
-                                            workspace.function_cursor = ix;
-                                            workspace.jump_to(recraft_common::Address(addr), cx);
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(div().flex_1().min_w_0().overflow_hidden().child(label))
-                                    .child(
-                                        div()
-                                            .w(px(64.0))
-                                            .flex_none()
-                                            .text_color(rgb(crate::theme::muted()))
-                                            .child(segment),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(52.0))
-                                            .flex_none()
-                                            .text_right()
-                                            .text_color(rgb(crate::theme::muted()))
-                                            .child(offset),
-                                    )
-                                    .child(
-                                        div().w(px(44.0)).flex_none().text_right().child(length),
-                                    ),
-                            );
-                        }
-                        out
-                    },
-                )
-                .h_full()
-                .w_full(),
+                div().flex_1().min_h_0().w_full().child(
+                    uniform_list(
+                        "list-functions-rows",
+                        rows.len(),
+                        move |range, _window, _cx| {
+                            let mut out = Vec::with_capacity(range.len());
+                            for ix in range {
+                                let (addr, text) = &rows[ix];
+                                let addr = *addr;
+                                let (label, segment, offset, length) = split_function_row(text);
+                                let ws = workspace.clone();
+                                out.push(
+                                    div()
+                                        .id(("function-row", ix))
+                                        .test_support()
+                                        .h(px(FUNCTION_ROW_H))
+                                        .w(content_width)
+                                        .min_w_full()
+                                        .px(pad_x)
+                                        .flex()
+                                        .flex_row()
+                                        .gap(gap)
+                                        .items_center()
+                                        .text_size(px(12.0))
+                                        .font_family("Consolas")
+                                        .line_height(px(18.0))
+                                        .whitespace_nowrap()
+                                        .text_color(rgb(crate::theme::text()))
+                                        .when(ix == cursor, |row| {
+                                            row.bg(rgb(crate::theme::selection()))
+                                                .text_color(rgb(crate::theme::text()))
+                                        })
+                                        .hover(|style| style.bg(rgb(crate::theme::surface_2())))
+                                        .cursor_pointer()
+                                        .on_click(move |_, _window, cx| {
+                                            crate::shell::note_click();
+                                            ws.update(cx, |workspace, cx| {
+                                                workspace.function_cursor = ix;
+                                                workspace
+                                                    .jump_to(recraft_common::Address(addr), cx);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .id(("function-name", ix))
+                                                .test_support()
+                                                .w(px(FUNCTION_NAME_W))
+                                                .flex_none()
+                                                .overflow_hidden()
+                                                .child(label),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("function-segment", ix))
+                                                .test_support()
+                                                .w(px(FUNCTION_SEG_W))
+                                                .flex_none()
+                                                .text_color(rgb(crate::theme::muted()))
+                                                .child(segment),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("function-offset", ix))
+                                                .test_support()
+                                                .w(px(FUNCTION_OFFSET_W))
+                                                .flex_none()
+                                                .text_right()
+                                                .text_color(rgb(crate::theme::muted()))
+                                                .child(offset),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("function-length", ix))
+                                                .test_support()
+                                                .w(px(FUNCTION_LENGTH_W))
+                                                .flex_none()
+                                                .text_right()
+                                                .child(length),
+                                        ),
+                                );
+                            }
+                            out
+                        },
+                    )
+                    // IDA's rows scroll on both axes: the fixed-width columns
+                    // keep their widths and the list pans sideways rather
+                    // than squeezing the name column to make them fit.
+                    .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                    .track_scroll(&list_scroll)
+                    .h_full()
+                    .w_full(),
+                ),
+            )
+            .child(
+                // A dedicated strip under the rows, like IDA's list viewer; the
+                // overlay variant would sit on top of the last visible row.
+                div()
+                    .relative()
+                    .flex_none()
+                    .w_full()
+                    .h(px(FUNCTION_HSCROLL_H))
+                    .child(
+                        Scrollbar::horizontal(&scroll)
+                            .id("functions-horizontal-scrollbar")
+                            .mode(ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
             )
             .into_any_element()
     };
@@ -2044,6 +2162,7 @@ fn split_function_row(text: &str) -> (String, String, String, String) {
         .unwrap_or_else(|| (middle.to_owned(), String::new()));
     (label, segment, offset, length)
 }
+#[allow(clippy::too_many_arguments)]
 fn list_pane(
     id: &'static str,
     empty: &'static str,
@@ -2052,9 +2171,18 @@ fn list_pane(
     cursor: usize,
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
+    functions_scroll: &UniformListScrollHandle,
 ) -> AnyElement {
     if id == "list-functions" {
-        return functions_list(empty, rows, total, cursor, lang, workspace);
+        return functions_list(
+            empty,
+            rows,
+            total,
+            cursor,
+            lang,
+            workspace,
+            functions_scroll.clone(),
+        );
     }
     // IDA's function window has no address column: name/segment/offset/length.
     let show_addr = id != "list-functions";
@@ -4520,6 +4648,133 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// IDA's Functions window keeps the Function name column at the left and
+    /// clips the later columns as it narrows. ReCraft used to give the name
+    /// column `flex_1` while Segment/Offset/Length were fixed, so the name was
+    /// the first thing to disappear. Keep the column fixed-width and let a
+    /// horizontal wheel gesture bring the later columns into view instead.
+    #[gpui_kit::test]
+    fn functions_list_keeps_the_name_column_visible_when_narrow(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // The Functions pane only shows the list when a session is mounted,
+        // unlike Names/Strings whose rows are plain snapshots.
+        let fixture =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.tmp/newline.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-functions-narrow-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        let rows: Vec<(u64, String)> = (0..40)
+            .map(|index| {
+                let name = if index == 0 {
+                    "main".to_owned()
+                } else {
+                    format!("sub_1400{:04x}", 0x1000 + index * 0x30)
+                };
+                (
+                    0x140001000 + index as u64 * 0x30,
+                    format!("{name} .text+{:x} {:x}", 0x10 + index * 0x30, 0x30),
+                )
+            })
+            .collect();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.functions = Arc::new(rows);
+            });
+        });
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Functions);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        // Narrow enough that the old flex row squeezed the name to nothing.
+        vcx.simulate_resize(gpui_kit::size(px(200.0), px(480.0)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.render_frame(cx));
+
+        let window_bounds = vcx.update(|window, _| window.bounds());
+        let pane_right = window_bounds.origin.x + window_bounds.size.width;
+        let name = vcx.update(|window, _| window.find(("function-name", 0usize)).bounds());
+        let segment = vcx.update(|window, _| window.find(("function-segment", 0usize)).bounds());
+        let header_name = vcx.update(|window, _| window.find("functions-header-name").bounds());
+        let header_segment =
+            vcx.update(|window, _| window.find("functions-header-segment").bounds());
+
+        assert!(
+            name.size.width >= px(FUNCTION_NAME_W - 1.0),
+            "the function name keeps its full IDA column width at a 200px pane: {name:?}"
+        );
+        assert!(
+            name.origin.x >= window_bounds.origin.x && name.origin.x + px(120.0) < pane_right,
+            "the function name is the visible column when the pane narrows: {name:?}"
+        );
+        assert!(
+            segment.origin.x >= pane_right,
+            "the later columns are clipped to the right instead of squeezing the name: \
+             pane ends at {pane_right:?}, segment is {segment:?}"
+        );
+        assert!(
+            (name.origin.x - header_name.origin.x).abs() <= px(1.0),
+            "header and rows start at the same x: {name:?} {header_name:?}"
+        );
+        assert!(
+            header_segment.origin.x >= pane_right,
+            "the header's later columns are clipped with their rows: {header_segment:?}"
+        );
+
+        // Shift+wheel is a horizontal scroll delta on Windows. At the left
+        // edge it only moves the columns sideways: the name scrolls out and
+        // Segment comes into the viewport, with the header following it.
+        vcx.simulate_event(gpui_kit::ScrollEvent {
+            position: name.center(),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(-120.0), px(0.0))),
+            ..Default::default()
+        });
+        vcx.update(|window, cx| window.render_frame(cx));
+        let after = vcx.update(|_, cx| pane.read(cx).functions_scroll.offset());
+        assert!(
+            after.x <= px(-119.0) && after.x >= px(-121.0),
+            "the horizontal gesture scrolls the list horizontally: {after:?}"
+        );
+        let scrolled_name = vcx.update(|window, _| window.find(("function-name", 0usize)).bounds());
+        let scrolled_segment =
+            vcx.update(|window, _| window.find(("function-segment", 0usize)).bounds());
+        let scrolled_header = vcx.update(|window, _| window.find("functions-header-name").bounds());
+        assert!(
+            (scrolled_name.origin.x - (name.origin.x + after.x)).abs() <= px(1.0),
+            "the row moves by the horizontal scroll offset: {scrolled_name:?} vs {name:?} + {after:?}"
+        );
+        assert!(
+            (scrolled_header.origin.x - scrolled_name.origin.x).abs() <= px(1.0),
+            "the header follows the horizontal scroll: {scrolled_header:?} {scrolled_name:?}"
+        );
+        assert!(
+            scrolled_segment.origin.x < pane_right,
+            "scrolling right brings the later columns into view: {scrolled_segment:?}"
+        );
+
+        // A plain vertical wheel must still scroll the rows (forwarded from
+        // the old vertical-only uniform list), not pan horizontally.
+        vcx.simulate_event(gpui_kit::ScrollEvent {
+            position: gpui_kit::point(px(60.0), px(200.0)),
+            delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-80.0))),
+            ..Default::default()
+        });
+        vcx.update(|window, cx| window.render_frame(cx));
+        let vertical = vcx.update(|_, cx| pane.read(cx).functions_scroll.offset());
+        assert!(
+            vertical.y <= px(-79.0),
+            "a plain wheel still scrolls the rows vertically: {vertical:?}"
+        );
+        assert!(
+            (vertical.x - after.x).abs() <= px(1.0),
+            "the vertical wheel leaves the horizontal offset alone: {vertical:?} vs {after:?}"
+        );
+        let _ = std::fs::remove_file(&project);
     }
 
     /// `隐藏表头` is on by default; the footer toggle brings HEADER rows back.
