@@ -82,8 +82,6 @@ pub struct Shell {
     drop_hover: bool,
     /// Whole-GUI scale (ADR-017 D3): `Ctrl+=` / `Ctrl+-` / `Ctrl+0`.
     zoom: f32,
-    /// Panes the user closed; the View menu re-adds them.
-    closed: Vec<Pane>,
     /// Cached recent projects (newest first).
     pub recent: Vec<String>,
     /// The MCP panel's own window (菜单 MCP → MCP 服务器…); `None` while it is closed.
@@ -357,7 +355,6 @@ impl Shell {
             about_open: false,
             drop_hover: false,
             zoom,
-            closed: Vec::new(),
             last_cursor_row: String::new(),
             last_analysis_running: false,
             last_analysis_notice: None,
@@ -613,9 +610,6 @@ impl Shell {
         };
         self.area
             .update(cx, |area, cx| area.remove_panel(entity, window, cx));
-        if !self.closed.contains(&kind) {
-            self.closed.push(kind);
-        }
         self.workspace.update(cx, |workspace, cx| {
             workspace.push_log(
                 format!("关闭面板 {}", kind.title(crate::i18n::Lang::Zh)),
@@ -627,6 +621,9 @@ impl Shell {
 
     /// Bring `kind` back after it was closed (View menu / shortcuts).
     fn reopen_pane(&mut self, kind: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_is_docked(kind, cx) {
+            return;
+        }
         let Some(entity) = self
             .panes
             .iter()
@@ -635,7 +632,6 @@ impl Shell {
         else {
             return;
         };
-        self.closed.retain(|other| *other != kind);
         self.area.update(cx, |area, cx| {
             area.add_panel(
                 entity,
@@ -646,9 +642,31 @@ impl Shell {
             );
         });
     }
+
+    /// Whether `kind` still belongs to one of the dock's live layout trees.
+    ///
+    /// The tab's own × removes the panel inside the dock without going through
+    /// [`Self::close_pane`], so the layout — not a parallel list kept by the shell — is
+    /// the source of truth for whether the View menu has to add it again.
+    fn pane_is_docked(&self, kind: Pane, cx: &App) -> bool {
+        let Some((_, panel)) = self.panes.iter().find(|(other, _)| *other == kind) else {
+            return false;
+        };
+        let id = PanelId::from(panel.entity_id());
+        [
+            DockPlacement::Center,
+            DockPlacement::Left,
+            DockPlacement::Right,
+            DockPlacement::Bottom,
+        ]
+        .into_iter()
+        .filter_map(|placement| self.area.read(cx).layout(placement))
+        .any(|tree| tree.panels().any(|other| other == id))
+    }
+
     fn focus_pane(&mut self, kind: Pane, window: &mut Window, cx: &mut Context<Self>) {
         keylog(&format!("focus-pane {kind:?}"));
-        if self.closed.contains(&kind) {
+        if !self.pane_is_docked(kind, cx) {
             self.reopen_pane(kind, window, cx);
         }
         let entity = self
@@ -3153,6 +3171,64 @@ mod tests {
         .unwrap();
         let reopened = dumped_names(&shell, cx);
         assert!(reopened.contains("字符串"), "focus should re-add the pane");
+    }
+
+    /// Closing a dock tab with its own × removes the panel inside the dock, not
+    /// through `Shell::close_pane`. The View menu must still see that it is absent and
+    /// re-add it; tracking only shell-initiated closes left the menu entry inert.
+    #[gpui_kit::test]
+    fn view_menu_reopens_a_pane_closed_from_the_dock(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let lang = crate::i18n::Lang::Zh;
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let target = shell
+                .read(cx)
+                .panes
+                .iter()
+                .find(|(kind, _)| *kind == Pane::Strings)
+                .map(|(_, panel)| panel.clone())
+                .expect("Strings pane");
+            // This is the dock-side removal performed by the tab's × handler; it
+            // intentionally bypasses `Shell::close_pane`.
+            shell.update(cx, |shell, cx| {
+                shell.area.update(cx, |area, cx| {
+                    area.remove_panel(target, window, cx);
+                });
+            });
+            window.render_frame(cx);
+            assert!(!shell.read(cx).open_panes(cx).contains(&Pane::Strings));
+
+            let view_row = menu_items(4, lang)
+                .iter()
+                .position(|(_, action)| *action == MenuAction::Focus(Pane::Strings))
+                .expect("Strings is listed by the View menu");
+            window.click(("menu", 4usize), cx);
+            window.render_frame(cx);
+            window.click(("menu-item", view_row), cx);
+            window.render_frame(cx);
+            assert!(
+                shell.read(cx).open_panes(cx).contains(&Pane::Strings),
+                "View → Strings must re-add a pane closed with its tab ×"
+            );
+            assert_eq!(shell.read(cx).last_focused, Some(Pane::Strings));
+
+            // Running the same menu entry while it is open must focus the existing
+            // tab instead of adding a duplicate.
+            window.click(("menu", 4usize), cx);
+            window.render_frame(cx);
+            window.click(("menu-item", view_row), cx);
+            window.render_frame(cx);
+            let strings_tabs = shell
+                .read(cx)
+                .open_panes(cx)
+                .into_iter()
+                .filter(|kind| *kind == Pane::Strings)
+                .count();
+            assert_eq!(strings_tabs, 1);
+        })
+        .unwrap();
     }
     #[gpui_kit::test]
     fn active_index_survives_set_center(cx: &mut TestAppContext) {
