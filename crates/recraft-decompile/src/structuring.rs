@@ -6493,6 +6493,7 @@ fn fold_return_values(lines: &mut Vec<PseudoLine>, ret: ReturnKind) {
         ReturnKind::Void => return,
         ReturnKind::Int32 => "eax",
         ReturnKind::Int64
+        | ReturnKind::SizeT
         | ReturnKind::CharPtr
         | ReturnKind::WCharPtr
         | ReturnKind::Int32Ptr

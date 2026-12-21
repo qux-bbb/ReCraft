@@ -66,6 +66,9 @@ pub enum ArgType {
     Int32,
     #[default]
     Int64,
+    /// Explicit CRT prototype width (`size_t`), printed as the portable typedef rather than
+    /// a fixed-width `int64` even though it has the same eight-byte register representation.
+    SizeT,
     /// Byte-sized memory access through the argument.
     CharPtr,
     /// 2-byte access (`wchar_t*`).
@@ -86,6 +89,7 @@ impl ArgType {
         match self {
             ArgType::Int32 => "int32",
             ArgType::Int64 => "int64",
+            ArgType::SizeT => "size_t",
             ArgType::CharPtr => "char*",
             ArgType::WCharPtr => "wchar_t*",
             ArgType::Int32Ptr => "int32*",
@@ -411,6 +415,7 @@ pub enum ReturnKind {
     Void,
     Int32,
     Int64,
+    SizeT,
     /// Pointer returns keep their pointee spelling in the signature (`char*`, `void*`, …)
     /// instead of collapsing to the 64-bit integer register width. The machine value still
     /// lives in `rax`; only the prototype-facing C type distinguishes them.
@@ -431,6 +436,7 @@ impl ReturnKind {
             ReturnKind::Void => "void",
             ReturnKind::Int32 => "int32",
             ReturnKind::Int64 => "int64",
+            ReturnKind::SizeT => "size_t",
             ReturnKind::CharPtr => "char*",
             ReturnKind::WCharPtr => "wchar_t*",
             ReturnKind::Int32Ptr => "int32*",
@@ -1735,7 +1741,10 @@ fn parse_return(text: &str) -> Option<ReturnKind> {
             _ => ReturnKind::VoidPtr,
         });
     }
-    if lower.contains("int64") || lower.contains("long long") || lower.contains("size_t") {
+    if lower.trim() == "size_t" {
+        return Some(ReturnKind::SizeT);
+    }
+    if lower.contains("int64") || lower.contains("long long") {
         return Some(ReturnKind::Int64);
     }
     Some(ReturnKind::Int32)
@@ -1780,7 +1789,9 @@ fn parse_param(raw: &str, index: usize) -> Option<ProtoParam> {
             "file" | "file_t" => ArgType::FilePtr,
             _ => ArgType::VoidPtr,
         }
-    } else if base.contains("int64") || base == "long long" || base == "size_t" {
+    } else if base == "size_t" {
+        ArgType::SizeT
+    } else if base.contains("int64") || base == "long long" {
         ArgType::Int64
     } else if base == "float" {
         ArgType::F32
@@ -1839,6 +1850,10 @@ mod tests {
         let read = parse_prototype("size_t fread(void* buffer, size_t size, FILE* stream)")
             .expect("FILE pointer parameter");
         assert_eq!(read.params[2].ty, ArgType::FilePtr);
+        let sized = parse_prototype("size_t fread(void* buffer, size_t size, FILE* stream)")
+            .expect("size_t prototype");
+        assert_eq!(sized.ret, ReturnKind::SizeT);
+        assert_eq!(sized.params[1].ty, ArgType::SizeT);
         assert_eq!(ptr.params[0].ty, ArgType::CharPtr);
 
         assert!(parse_prototype("int (*callback)(int)").is_none());

@@ -1186,6 +1186,18 @@ mod tests {
             fgets_text.contains("char* fgets(char* buffer, int32 size, FILE* stream) {"),
             "{fgets_text}"
         );
+        let memcpy = session.addr_of_name("memcpy").unwrap().unwrap();
+        let memcpy_text = pseudocode_l2(&session, memcpy).unwrap().text();
+        assert!(
+            memcpy_text.contains("void* memcpy(void* dest, void* src, size_t count) {"),
+            "{memcpy_text}"
+        );
+        let strlen = session.addr_of_name("strlen").unwrap().unwrap();
+        let strlen_text = pseudocode_l2(&session, strlen).unwrap().text();
+        assert!(
+            strlen_text.contains("size_t strlen(char* text) {"),
+            "{strlen_text}"
+        );
         let strpbrk_text = pseudocode_l2(&session, Address::new(0x140006fd0))
             .unwrap()
             .text();
