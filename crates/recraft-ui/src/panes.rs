@@ -3024,15 +3024,16 @@ pub(crate) fn mcp_panel_body(
     // A short description wraps to two or three lines, so plain rows run together; IDA's
     // lists separate them with an alternating row band. The card's border and the stripe
     // together make each tool a visible block without adding another scrollbar.
+    let palette = crate::theme::palette();
     let mut tool_rows = div()
         .w_full()
         .flex()
         .flex_col()
         .rounded_sm()
         .border_1()
-        .border_color(rgb(crate::theme::border()))
+        .border_color(rgb(palette.border))
         .overflow_hidden()
-        .bg(rgb(crate::theme::surface_2()));
+        .bg(rgb(palette.surface_2));
     for (index, (name, description)) in tools.iter().enumerate() {
         tool_rows = tool_rows.child(
             div()
@@ -3043,15 +3044,11 @@ pub(crate) fn mcp_panel_body(
                 .gap_3()
                 .px_2()
                 .py_1()
-                .bg(rgb(if index % 2 == 1 {
-                    crate::theme::surface_1()
-                } else {
-                    crate::theme::surface_2()
-                }))
-                // A hairline keeps the boundary visible in the dark palette too, where the
-                // two band greys are closer together than in the light one.
+                .bg(rgb(mcp_tool_row_background(palette, index)))
+                // A hairline keeps the boundary visible even when the two row bands are
+                // close in luminance.
                 .when(index + 1 < tools.len(), |this| {
-                    this.border_b_1().border_color(rgb(crate::theme::border()))
+                    this.border_b_1().border_color(rgb(palette.border))
                 })
                 .child(
                     div()
@@ -3235,6 +3232,17 @@ pub(crate) fn mcp_panel_body(
         .min_h_0()
         .child(body)
         .into_any_element()
+}
+
+/// Background of one MCP tool row. The odd-row stripe uses its own palette token:
+/// reusing `surface_1` made it identical to the MCP window background, so at the list
+/// edges the alternating rows could not be told apart from the panel behind them.
+fn mcp_tool_row_background(palette: crate::theme::Palette, index: usize) -> u32 {
+    if index.is_multiple_of(2) {
+        palette.surface_2
+    } else {
+        palette.row_alt
+    }
 }
 
 /// Colours for one AI sidebar message: a role label and the message body. The
@@ -4312,6 +4320,38 @@ mod tests {
             0xd4d4d4,
             "light AI answers must not reuse the dark listing's pale grey"
         );
+    }
+
+    /// The MCP tool catalog used `surface_1` for odd rows — the same colour as the
+    /// panel window behind it — so half the stripes merged into the background. Both
+    /// row bands must differ from the panel and from each other, and carry readable text.
+    #[test]
+    fn mcp_tool_rows_stand_out_from_the_window_background() {
+        use crate::theme::{DARK, LIGHT};
+
+        for palette in [LIGHT, DARK] {
+            let panel = palette.surface_1;
+            let even = mcp_tool_row_background(palette, 0);
+            let odd = mcp_tool_row_background(palette, 1);
+            assert_eq!(even, palette.surface_2);
+            assert_eq!(odd, palette.row_alt);
+            assert_eq!(mcp_tool_row_background(palette, 2), even);
+            assert_ne!(even, panel, "an even tool row must not match the window");
+            assert_ne!(odd, panel, "an odd tool row must not match the window");
+            assert_ne!(even, odd, "the alternating bands must be distinct");
+            for background in [even, odd] {
+                assert!(
+                    contrast_ratio(palette.text, background) >= 7.0,
+                    "tool text {:#06x} on {background:#06x} is too faint",
+                    palette.text
+                );
+                assert!(
+                    contrast_ratio(palette.muted, background) >= 4.5,
+                    "tool description {:#06x} on {background:#06x} is too faint",
+                    palette.muted
+                );
+            }
+        }
     }
 
     /// The AI pane shows streamed reasoning in a collapsible block; its toolbar

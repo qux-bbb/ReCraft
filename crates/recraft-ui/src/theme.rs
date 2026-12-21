@@ -67,6 +67,10 @@ pub struct Palette {
     pub surface_1: u32,
     /// Cards, overlays, inputs.
     pub surface_2: u32,
+    /// Alternating stripe in panel lists. Kept separate from `surface_1` (the
+    /// window background) so a banded row never disappears into the panel edge,
+    /// and from `surface_2` so the two row bands remain distinguishable.
+    pub row_alt: u32,
     pub border: u32,
     pub border_strong: u32,
     pub text: u32,
@@ -84,6 +88,7 @@ pub const DARK: Palette = Palette {
     surface_0: 0x0e1013,
     surface_1: 0x14171b,
     surface_2: 0x1a1e24,
+    row_alt: 0x202a34,
     border: 0x262b33,
     border_strong: 0x333a45,
     text: 0xe4e7eb,
@@ -99,6 +104,7 @@ pub const LIGHT: Palette = Palette {
     surface_0: 0xf7f7f5,
     surface_1: 0xeceef0,
     surface_2: 0xffffff,
+    row_alt: 0xdfe8ef,
     border: 0xc9ced6,
     border_strong: 0x9aa3b0,
     text: 0x1f2328,
