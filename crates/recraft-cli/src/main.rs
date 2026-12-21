@@ -244,7 +244,7 @@ enum Commands {
         limit: Option<usize>,
     },
     /// Check the decompiler output invariants over every function (non-zero exit on a
-    /// violation).
+    /// violation); L2 also reports raw register spellings as advisory warnings.
     Lint {
         project: PathBuf,
         /// Check at most this many functions (default: all).
@@ -1848,6 +1848,23 @@ fn cmd_lint(project: &Path, limit: Option<usize>, json: bool, level: Option<&str
                 )
             })
             .collect();
+        let warning_items: Vec<String> = report
+            .warnings
+            .iter()
+            .map(|finding| {
+                let name = finding
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("sub_{:x}", finding.start.get()));
+                format!(
+                    "{{\"name\":{:?},\"kind\":{:?},\"detail\":{:?},\"address\":\"{:#x}\"}}",
+                    name,
+                    finding.kind.as_str(),
+                    finding.detail,
+                    finding.start.get()
+                )
+            })
+            .collect();
         let counts: Vec<String> = [
             recraft_decompile::LintKind::GotoWithoutLabel,
             recraft_decompile::LintKind::DuplicateLabel,
@@ -1859,15 +1876,24 @@ fn cmd_lint(project: &Path, limit: Option<usize>, json: bool, level: Option<&str
         .into_iter()
         .map(|kind| format!("{:?}:{}", kind.as_str(), report.count(kind)))
         .collect();
+        let warning_counts = format!(
+            "{:?}:{}",
+            recraft_decompile::LintKind::RawRegisterIdentifier.as_str(),
+            report.warning_count(recraft_decompile::LintKind::RawRegisterIdentifier)
+        );
         println!(
-            "{{\"functions\":{},\"checked\":{},\"level\":{:?},\"findings\":{},\"affected\":{},\"rules\":{{{}}},\"items\":[{}]}}",
+            "{{\"functions\":{},\"checked\":{},\"level\":{:?},\"findings\":{},\"affected\":{},\"rules\":{{{}}},\"items\":[{}],\"warnings\":{},\"warning_affected\":{},\"warning_rules\":{{{}}},\"warning_items\":[{}]}}",
             report.functions,
             report.checked,
             levels,
             report.findings.len(),
             report.affected(),
             counts.join(","),
-            items.join(",")
+            items.join(","),
+            report.warnings.len(),
+            report.warning_affected(),
+            warning_counts,
+            warning_items.join(",")
         );
         return if report.ok() {
             Ok(())
@@ -1895,6 +1921,11 @@ fn cmd_lint(project: &Path, limit: Option<usize>, json: bool, level: Option<&str
         report.findings.len(),
         report.affected()
     );
+    println!(
+        "warnings:   {} lines in {} functions (advisory)",
+        report.warnings.len(),
+        report.warning_affected()
+    );
     for kind in [
         recraft_decompile::LintKind::GotoWithoutLabel,
         recraft_decompile::LintKind::DuplicateLabel,
@@ -1909,6 +1940,23 @@ fn cmd_lint(project: &Path, limit: Option<usize>, json: bool, level: Option<&str
         }
     }
     for finding in report.findings.iter().take(10) {
+        println!(
+            "  {} ({}) : {} — {}",
+            finding
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("sub_{:x}", finding.start.get())),
+            finding.kind.as_str(),
+            finding.detail,
+            finding.start
+        );
+    }
+    let kind = recraft_decompile::LintKind::RawRegisterIdentifier;
+    let count = report.warning_count(kind);
+    if count > 0 {
+        println!("  {:<24} {count}", kind.as_str());
+    }
+    for finding in report.warnings.iter().take(10) {
         println!(
             "  {} ({}) : {} — {}",
             finding

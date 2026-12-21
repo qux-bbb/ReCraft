@@ -263,6 +263,8 @@ pub enum LintKind {
     LabelAboveSignature,
     /// A `case`/`default` label that is not one level inside its `switch`.
     MisplacedCaseLabel,
+    /// Advisory: a raw x86 register spelling survived into the typed L2 text.
+    RawRegisterIdentifier,
 }
 
 impl LintKind {
@@ -275,6 +277,7 @@ impl LintKind {
             LintKind::UndeclaredArgument => "undeclared argument",
             LintKind::LabelAboveSignature => "label above signature",
             LintKind::MisplacedCaseLabel => "misplaced case label",
+            LintKind::RawRegisterIdentifier => "raw register identifier",
         }
     }
 }
@@ -295,6 +298,10 @@ pub struct LintReport {
     /// Functions whose L1 and L2 text were both checked.
     pub checked: usize,
     pub findings: Vec<LintFinding>,
+    /// Advisory findings that do not break the output invariants (currently raw register
+    /// spellings left in the typed L2 view). Kept separate so `ok()` and the CLI exit status
+    /// keep their existing meaning while the quality problem stays visible.
+    pub warnings: Vec<LintFinding>,
 }
 
 impl LintReport {
@@ -310,6 +317,19 @@ impl LintReport {
     /// How many distinct functions have at least one finding.
     pub fn affected(&self) -> usize {
         let mut starts: Vec<u64> = self.findings.iter().map(|f| f.start.get()).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        starts.len()
+    }
+
+    /// Advisory findings of one rule.
+    pub fn warning_count(&self, kind: LintKind) -> usize {
+        self.warnings.iter().filter(|f| f.kind == kind).count()
+    }
+
+    /// How many distinct functions carry at least one advisory finding.
+    pub fn warning_affected(&self) -> usize {
+        let mut starts: Vec<u64> = self.warnings.iter().map(|f| f.start.get()).collect();
         starts.sort_unstable();
         starts.dedup();
         starts.len()
@@ -332,6 +352,8 @@ pub enum LintLevel {
 /// label, balanced braces outside string literals, no conditionless branch, a signature that
 /// declares every argument the body uses, and no label above the signature. A violation is a
 /// decompiler bug, not a style question, so `recraft lint` exits non-zero when one is found.
+/// Raw x86 register spellings left in typed L2 are collected separately in
+/// [`LintReport::warnings`] so they surface without changing that exit contract.
 pub fn lint(session: &mut Session, limit: usize, level: LintLevel) -> Result<LintReport> {
     let mut functions = session.functions()?;
     functions.sort_by_key(|function| function.start);
@@ -352,6 +374,7 @@ pub fn lint(session: &mut Session, limit: usize, level: LintLevel) -> Result<Lin
         functions: total,
         checked: 0,
         findings: Vec::new(),
+        warnings: Vec::new(),
     };
     // Every function renders independently of every other one, so the whole set is checked
     // on all cores through a read-only snapshot of the session (rendering itself needs
@@ -363,19 +386,20 @@ pub fn lint(session: &mut Session, limit: usize, level: LintLevel) -> Result<Lin
         LintLevel::L1 | LintLevel::L2 => 1,
     };
     report.checked = functions.len() * per_text;
-    let batches: Result<Vec<Vec<LintFinding>>> = functions
+    let batches: Result<Vec<(Vec<LintFinding>, Vec<LintFinding>)>> = functions
         .par_iter()
         .map(|function| {
             let name = view.name_at(function.start)?;
             let mut texts = Vec::with_capacity(per_text);
             if level != LintLevel::L2 {
-                texts.push(pseudocode_l1(&view, function.start)?.text());
+                texts.push((false, pseudocode_l1(&view, function.start)?.text()));
             }
             if level != LintLevel::L1 {
-                texts.push(pseudocode_l2(&view, function.start)?.text());
+                texts.push((true, pseudocode_l2(&view, function.start)?.text()));
             }
             let mut findings = Vec::new();
-            for text in texts {
+            let mut warnings = Vec::new();
+            for (typed, text) in texts {
                 for (kind, detail) in lint_text(&text) {
                     findings.push(LintFinding {
                         start: function.start,
@@ -384,16 +408,30 @@ pub fn lint(session: &mut Session, limit: usize, level: LintLevel) -> Result<Lin
                         detail,
                     });
                 }
+                if typed {
+                    for (kind, detail) in raw_register_warnings(&text) {
+                        warnings.push(LintFinding {
+                            start: function.start,
+                            name: name.clone(),
+                            kind,
+                            detail,
+                        });
+                    }
+                }
             }
-            Ok(findings)
+            Ok((findings, warnings))
         })
         .collect();
-    for findings in batches? {
+    for (findings, warnings) in batches? {
         report.findings.extend(findings);
+        report.warnings.extend(warnings);
     }
     // Stable order so a truncated report always shows the lowest addresses.
     report
         .findings
+        .sort_by_key(|finding| (finding.start.get(), finding.kind, finding.detail.clone()));
+    report
+        .warnings
         .sort_by_key(|finding| (finding.start.get(), finding.kind, finding.detail.clone()));
     if report.checked == 0 {
         // `--limit 0` would otherwise look like a clean run that inspected nothing.
@@ -402,6 +440,158 @@ pub fn lint(session: &mut Session, limit: usize, level: LintLevel) -> Result<Lin
         ));
     }
     Ok(report)
+}
+
+/// Raw register spellings left in the typed L2 output. L1 is register-level by design, so
+/// only L2 is scanned. These are advisory: a leaked `eax` is not a broken structural
+/// invariant (labels/braces remain valid), but it makes the emitted C uncompilable and is a
+/// concrete readability bug in the value-flow recovery.
+fn raw_register_warnings(text: &str) -> Vec<(LintKind, String)> {
+    let mut warnings = Vec::new();
+    let mut in_block_comment = false;
+    for (index, line) in text.lines().enumerate() {
+        let code = code_outside_literals_and_comments(line, &mut in_block_comment);
+        let mut names = BTreeSet::new();
+        for token in code.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+            if is_register_spelling(token) {
+                names.insert(token.to_owned());
+            }
+        }
+        if !names.is_empty() {
+            warnings.push((
+                LintKind::RawRegisterIdentifier,
+                format!(
+                    "line {} uses {}: {}",
+                    index + 1,
+                    names.into_iter().collect::<Vec<_>>().join(", "),
+                    line.trim()
+                ),
+            ));
+        }
+    }
+    warnings
+}
+
+/// One line with string/char literals and comments blanked out. `in_block_comment` carries
+/// the `/* … */` state across lines; pseudo-C uses line comments in practice, but a block
+/// comment copied from a user prototype must not make its words look like code.
+fn code_outside_literals_and_comments(line: &str, in_block_comment: &mut bool) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut quoted: Option<char> = None;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if *in_block_comment {
+            if ch == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                *in_block_comment = false;
+            }
+            out.push(' ');
+            continue;
+        }
+        if let Some(quote) = quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                quoted = None;
+            }
+            out.push(' ');
+            continue;
+        }
+        match ch {
+            '/' if chars.peek() == Some(&'/') => break,
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                *in_block_comment = true;
+                out.push(' ');
+            }
+            '"' | '\'' => {
+                quoted = Some(ch);
+                out.push(' ');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// x86-64 general-purpose, segment and vector register spellings that the printer can leak
+/// as bare C identifiers when a value is not recovered as a local.
+fn is_register_spelling(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "rax"
+            | "rbx"
+            | "rcx"
+            | "rdx"
+            | "rsi"
+            | "rdi"
+            | "rbp"
+            | "rsp"
+            | "eax"
+            | "ebx"
+            | "ecx"
+            | "edx"
+            | "esi"
+            | "edi"
+            | "ebp"
+            | "esp"
+            | "ax"
+            | "bx"
+            | "cx"
+            | "dx"
+            | "si"
+            | "di"
+            | "bp"
+            | "sp"
+            | "al"
+            | "bl"
+            | "cl"
+            | "dl"
+            | "ah"
+            | "bh"
+            | "ch"
+            | "dh"
+            | "sil"
+            | "dil"
+            | "bpl"
+            | "spl"
+            | "rip"
+            | "eip"
+            | "ip"
+            | "rflags"
+            | "eflags"
+            | "cs"
+            | "ds"
+            | "es"
+            | "fs"
+            | "gs"
+            | "ss"
+    ) {
+        return true;
+    }
+    for prefix in ["r", "xmm", "ymm", "zmm"] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && let Ok(number) = rest.parse::<u32>()
+        {
+            if prefix == "r" {
+                return (8..=15).contains(&number);
+            }
+            return number <= 31;
+        }
+    }
+    // 32-bit extended registers: r8d..r15d, r8w..r15w, r8b..r15b.
+    if let Some(rest) = lower.strip_prefix('r')
+        && let Some(index) = rest.find(|ch: char| !ch.is_ascii_digit())
+        && let Ok(number) = rest[..index].parse::<u32>()
+        && (8..=15).contains(&number)
+    {
+        return matches!(&rest[index..], "d" | "w" | "b");
+    }
+    false
 }
 
 /// The invariant violations in one rendered function.
@@ -946,6 +1136,25 @@ mod tests {
         let report = lint(&mut session, REAL_CRACKME_SNAPSHOTS, LintLevel::Both).unwrap();
         assert!(report.findings.is_empty(), "{:?}", report.findings);
         assert_eq!(report.affected(), 0);
+    }
+
+    #[test]
+    fn raw_register_warnings_scan_only_the_typed_view() {
+        let Some((mut session, _dir)) = real_crackme() else {
+            return;
+        };
+        let l1 = lint(&mut session, REAL_CRACKME_SNAPSHOTS, LintLevel::L1).unwrap();
+        assert!(l1.warnings.is_empty(), "L1 is register-level by design");
+        let l2 = lint(&mut session, REAL_CRACKME_SNAPSHOTS, LintLevel::L2).unwrap();
+        assert!(l2.findings.is_empty(), "{:?}", l2.findings);
+        assert!(!l2.warnings.is_empty());
+        assert!(l2.warning_affected() > 0);
+        assert!(
+            l2.warnings
+                .iter()
+                .any(|warning| warning.detail.contains("eax")),
+            "the strpbrk SIMD fallback should expose its raw register spelling"
+        );
     }
 
     /// Committed snapshots for the fixture: `tests/golden/crackme-real` once a rebuild has
@@ -1598,6 +1807,38 @@ mod tests {
                 "int32 sub_1(int32 arg1) {\n    switch (arg1) {\n        case 0x1: {\n            switch (arg1) {\n                case 0x2: {\n                    break;\n                }\n            }\n            break;\n        }\n    }\n}\n"
             )
             .is_empty()
+        );
+    }
+    #[test]
+    fn raw_register_leaks_are_advisory_but_reported() {
+        let text = concat!(
+            "int32 sub_1(void) {\n",
+            "    eax = 1;\n",
+            "    rax_count = 2;\n",
+            "    log(\"edx\"); // rbx\n",
+            "    __asm(\"mov ecx, 1\");\n",
+            "    return 0;\n",
+            "}\n",
+        );
+        let warnings = raw_register_warnings(text);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].0, LintKind::RawRegisterIdentifier);
+        assert!(warnings[0].1.contains("eax"), "{warnings:?}");
+        assert!(!warnings[0].1.contains("edx"), "{warnings:?}");
+        assert!(!warnings[0].1.contains("rbx"), "{warnings:?}");
+        assert!(!warnings[0].1.contains("ecx"), "{warnings:?}");
+        assert!(!warnings[0].1.contains("rax_count"), "{warnings:?}");
+
+        // The invariant lint itself stays clean: the warning is advisory, not a broken
+        // structural contract, and must not fail the existing `lint` exit status.
+        assert!(lint_text(text).is_empty());
+        assert_eq!(
+            raw_register_warnings("int32 f(void) { r8d = r15b; }").len(),
+            1
+        );
+        assert_eq!(
+            raw_register_warnings("int32 f(void) { xmm3 = 0; zmm32 = 0; }").len(),
+            1
         );
     }
     #[test]
