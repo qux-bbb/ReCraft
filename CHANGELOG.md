@@ -31,6 +31,11 @@
   新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
 
+- **条件移动输出捕获为单一局部。** typed L2 在 `cmovcc` asm 后仅当后续首个 C 读取
+  目标时补宽寄存器自赋值；完整覆盖或未再使用则跳过。crackme raw-register advisory
+  **30/15→26/15**（`sub_140006830` 5→1），Go 5899/1975→5893/1975；notepad 35/7、
+  结构化/覆盖率与 golden 不变。
+
 - **64 位除法降为 `_udiv128`/`_div128`。** typed L2 对同块可见 RDX/RAX 初始化的
   `div`/`idiv` 寄存器或 `qword ptr` 内存形式生成除法 intrinsic，并将余数写回 RDX；
   缺失初始化或复杂形式保守保留 asm。crackme raw-register advisory **36/18→30/15**，

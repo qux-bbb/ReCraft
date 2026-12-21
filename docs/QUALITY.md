@@ -15,11 +15,12 @@
 > 标签与括号平衡，crackme raw-register warning 先降至 81/32，再把寄存器宽乘除降为
 > 显式半结果、降级简单原子操作为 interlocked intrinsic、把 MXCSR 存取映射为
 > `_mm_getcsr/_mm_setcsr`，并把可见输入的 CPUID/XGETBV 映射为 `__cpuidex/_xgetbv`、
-> 64 位除法映射为 `_udiv128/_div128`，当前降至 **30/15**。当前实测：
+> 64 位除法映射为 `_udiv128/_div128`，并在条件移动后捕获单一输出局部，当前降至
+> **26/15**。当前实测：
 > crackme **488/518（94.2%）** 结构化、覆盖率 98.6%、goto fallback 30；
 > notepad 510/518（98.5%）、99.7%，warning 35/7；corpus 31/31、
 > corpus86 32/32。`lint` 的 raw-register advisory 从 crackme 285 行/46 函数降到
-> **30 行/15 函数**（corpus/corpus86 均 0/0）；所有样本 invariant findings=0。
+> **26 行/15 函数**（corpus/corpus86 均 0/0）；所有样本 invariant findings=0。
 > CLI golden 八套 **935** 份全部通过；`tests/golden/aarch64` 的 32 份是
 > cargo 测试直接比较的原始 L0 快照，与 CLI 规范化 L1 golden 分开。详见
 > [REPORT-2026-12-21-decompile-quality.md](REPORT-2026-12-21-decompile-quality.md) §6–7。

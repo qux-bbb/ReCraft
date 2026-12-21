@@ -280,18 +280,25 @@ golden 无差异。多个 goto 共享目标或已有 `break` 的循环仍保守�
   notepad **37/9→35/7**（`sub_140004f4c`/`sub_14000717c` 清零）、Go
   **5916/1977→5899/1975**；结构化/覆盖率与 935 份 golden 不变。新增 qword 寄存器/
   内存除法、保守保护与余数声明单测；ratchet 收紧至 **30 行 / 15 函数**。
+- **条件移动输出捕获为单一局部**（`15df1d6`）：typed L2 在 `cmovcc` asm 后，仅当后续
+  首个 C 出现确实读取目标时才追加宽寄存器自赋值，让恢复器生成一个局部表示条件移动
+  后的混合值；后续内存写与增量共用该局部，asm 边界和 warning 只保留一次。目标先被
+  完整覆盖或不再使用时跳过，避免无收益 warning。实测 crackme raw-register advisory
+  **30/15→26/15**（`sub_140006830` 5→1），Go 5899/1975→5893/1975；notepad 35/7、
+  结构化/覆盖率与 935 份 golden 不变。新增读取/覆盖/未用门控单测；ratchet 收紧至
+  **26 行 / 15 函数**。
 
 ### 6.4 当前门槛与诚实边界
 
 | 样本 | 函数数 | 结构化 | 语义覆盖率 | L2 raw-register warnings |
 |---|---:|---:|---:|---:|
-| crackme | 518 | **488（94.2%）** | 98.6% | **30 行 / 15 函数**（起始 285 / 46） |
+| crackme | 518 | **488（94.2%）** | 98.6% | **26 行 / 15 函数**（起始 285 / 46） |
 | notepad | 518 | 510（98.5%） | 99.7% | 35 行 / 7 函数 |
 | corpus x64 | 31 | 31（100%） | 97.4% | 0 / 0（起始 39 / 2） |
 | corpus x86 | 32 | 32（100%） | 97.6% | 0 / 0（起始 32 / 2） |
 
 Go scratch 工程用当前二进制重建后为 2000 个函数、1807（90.3%）结构化、覆盖率 99.0%、
-lint 0 findings、5899 行/1975 函数 warning；它与前一阶段记录的 3170 函数不是同一工程
+lint 0 findings、5893 行/1975 函数 warning；它与前一阶段记录的 3170 函数不是同一工程
 状态，不直接作差值。CLI golden 八套 **935** 份通过（crackme 160、notepad 518、corpus
 31、corpus86 32、go 前 60、elf 53、elf32 57、elf-cpp 24；本轮重新分析后补充 ELF
 `deregister_tm_clones` 新快照，并保留 `bef7bd0` 的 3 份辅助函数快照）。`tests/golden/aarch64` 的 32 份是 cargo 测试直接比较的原始
@@ -305,9 +312,10 @@ L0 快照，不是 CLI 的规范化 L1 golden；两者不要混跑。全量验�
 - `strpbrk` 的 **91 个 goto**、47 路 `switch(index)` 与两处 `__asm("jmp rcx")` 未解决；
   SIMD 降级只缩短了真实表达式，没有改写其 CFG。case 30/46 标签修复后其 3 条 warning
   已清零，现在输出完整且 warning 为 0。
-- crackme 剩余 30 条 warning 集中在 `sub_140006830`（5 条 `cmovne` 裸目标）、
-  `__isa_available_init`（4 条）、`sub_140015470`（4 条）、
-  `sub_140010f1c`（3 条 `sete al` 后 `return eax`）等；
+- crackme 剩余 26 条 warning 集中在 `__isa_available_init`（4 条缺输入导致未降级的
+  `cpuid`）、`sub_140015470`（4 条）、`sub_140010f1c`（3 条 `sete al` 后 `return eax`）、
+  `sub_14000944c`（2 条 `setne al` 返回）、`sub_14000fcf0`（2 条条件移动）、
+  `memcpy`（2 条 YMM 收尾）等；
   notepad 余下 35 条集中在 `sub_140013154`（21 条）、`sub_140002418`（8 条）、
   `sub_1400081ac`（2 条缺可见 `EDX` 初始化的 `div ecx`）等；
   `memcpy` 的 2 条为上段 YMM 收尾的 `return rax` / `sfence` 边界。cpuid/xgetbv 的结果寄存器
