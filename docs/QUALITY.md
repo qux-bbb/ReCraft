@@ -13,11 +13,11 @@
 > 降到 15 处并清除其最后 3 条 warning；printf 包装器去掉纯拷贝/死零后只剩两个结果
 > 局部与直接传参。顶层 `return` 之后的不可达尾部在方案选定后清除，同时保护 live
 > 标签与括号平衡，crackme raw-register warning 先降至 81/32，再把寄存器宽乘除降为
-> 显式半结果，当前降至 **66/28**。当前实测：
+> 显式半结果并降级简单原子操作为 interlocked intrinsic，当前降至 **62/24**。当前实测：
 > crackme **488/518（94.2%）** 结构化、覆盖率 98.6%、goto fallback 30；
-> notepad 510/518（98.5%）、99.7%，warning 60/18；corpus 31/31、
+> notepad 510/518（98.5%）、99.7%，warning 39/9；corpus 31/31、
 > corpus86 32/32。`lint` 的 raw-register advisory 从 crackme 285 行/46 函数降到
-> **66 行/28 函数**（corpus/corpus86 均 0/0）；所有样本 invariant findings=0。
+> **62 行/24 函数**（corpus/corpus86 均 0/0）；所有样本 invariant findings=0。
 > CLI golden 八套 **935** 份全部通过；`tests/golden/aarch64` 的 32 份是
 > cargo 测试直接比较的原始 L0 快照，与 CLI 规范化 L1 golden 分开。详见
 > [REPORT-2026-12-21-decompile-quality.md](REPORT-2026-12-21-decompile-quality.md) §6–7。

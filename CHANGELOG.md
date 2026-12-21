@@ -31,6 +31,13 @@
   新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
 
+- **简单内存原子操作降为 interlocked intrinsic。** 32/64 位纯寄存器源、纯 GPR 或
+  绝对地址的 `lock cmpxchg`/`xchg` 分别降为 `_InterlockedCompareExchange[64]` /
+  `_InterlockedExchange[64]`；8 位、复杂地址、纯寄存器形式和 `cmpxchg8b/16b` 保守
+  保留。`asm_effects` 补全 `cmpxchg`/`cpuid`/`xgetbv` 的隐式输入读。
+  crackme raw-register advisory **66/28→62/24**，notepad **60/18→39/9**，
+  Go **5975/1999→5920/1979**；结构化/覆盖率与 golden 935 份不变。
+
 - **寄存器宽乘除降为显式半结果。** typed L2 将单操作数 `mul`/`imul` 的 32/64 位寄存器
   形式拆成高/低半赋值（64 位高位用 `__umulh`/`__mulh`）；32 位 `div`/`idiv` 仅在
   可见 `EDX/RDX` 初始化时拆成被除数、余数与商，否则保守保留 `__asm`。同时补记宽乘除的
