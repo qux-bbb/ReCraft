@@ -1205,12 +1205,24 @@ mod tests {
             strpbrk_text.contains("char* strpbrk(char* text, char* accept) {"),
             "{strpbrk_text}"
         );
+        assert!(
+            strpbrk_text.contains("_mm_cmpeq_epi8(")
+                && strpbrk_text.contains("_mm_movemask_epi8(")
+                && strpbrk_text.contains("_mm_or_ps(")
+                && strpbrk_text.contains("_mm_unpacklo_epi8(")
+                && strpbrk_text.contains("_mm_shuffle_epi32("),
+            "{strpbrk_text}"
+        );
+        assert!(
+            !strpbrk_text.contains("__asm(\"pcmpeqb") && !strpbrk_text.contains("__asm(\"pmovmskb"),
+            "{strpbrk_text}"
+        );
 
-        // 2026-12-22 baseline: 160 lines in 44 functions after vector/string and
-        // setcc/xchg/mov asm effects stopped clobbering unrelated GPRs. Improvements must
-        // lower these constants in the same commit; regressions fail before a golden diff.
-        const MAX_RAW_REGISTER_LINES: usize = 160;
-        const MAX_RAW_REGISTER_FUNCTIONS: usize = 44;
+        // 2026-12-22 baseline: 148 lines in 42 functions after register-only SSE ops were
+        // lowered to their C intrinsics in the typed view. Improvements must lower these
+        // constants in the same commit; regressions fail before a golden diff.
+        const MAX_RAW_REGISTER_LINES: usize = 148;
+        const MAX_RAW_REGISTER_FUNCTIONS: usize = 42;
         let report = lint(&mut session, usize::MAX, LintLevel::L2).unwrap();
         assert_eq!(report.findings.len(), 0, "{:?}", report.findings);
         assert!(

@@ -1264,6 +1264,10 @@ fn structure_once(
         text: "}".to_owned(),
     });
     if info.is_some() {
+        // Typed L2 view: express the common register-only SSE operations as their C
+        // intrinsics before value recovery names the XMM/GPR results. L1 keeps the raw
+        // assembly it had emitted (golden form and structure metrics stay unchanged).
+        lower_vector_pseudo_intrinsics(&mut lines);
         // The typed view is what a reader compares to source: replace machine registers by
         // recovered locals. L1 stays register-level (it is the golden snapshot form).
         crate::variables::recover_variables(
@@ -8162,6 +8166,246 @@ fn render_variadic_home_area(lines: &mut Vec<PseudoLine>) -> bool {
 fn token_mentions(text: &str, name: &str) -> bool {
     text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
         .any(|token| token == name)
+}
+
+/// Turn register-only SSE/AVX instructions that stayed `__asm("…")` into ordinary C
+/// intrinsic assignments in the typed view, so value recovery can name their results:
+/// `pcmpeqb xmm0, xmm1` → `xmm0 = _mm_cmpeq_epi8(xmm0, xmm1);`,
+/// `pmovmskb eax, xmm0` → `eax = _mm_movemask_epi8(xmm0);`.
+///
+/// Only the exact pure-register forms with a known MSVC intrinsic equivalent are lowered;
+/// memory operands, YMM/ZMM widths, flag-setting string compares (`pcmpistri`), indirect
+/// jumps and anything with side effects outside the written register stay as `__asm`.
+fn lower_vector_pseudo_intrinsics(lines: &mut [PseudoLine]) -> usize {
+    let mut lowered = 0usize;
+    for line in lines.iter_mut() {
+        let trimmed = line.text.trim();
+        let Some(body) = trimmed
+            .strip_prefix("__asm(\"")
+            .and_then(|rest| rest.strip_suffix("\");"))
+        else {
+            continue;
+        };
+        if body.contains('\\') || body.contains('"') {
+            continue;
+        }
+        let indent = " ".repeat(leading_spaces(&line.text));
+        let Some(replacement) = vector_intrinsic_replacement(body) else {
+            continue;
+        };
+        line.text = format!("{indent}{replacement};");
+        lowered += 1;
+    }
+    lowered
+}
+
+fn vector_intrinsic_replacement(body: &str) -> Option<String> {
+    let mut words = body.split_whitespace();
+    let mnemonic = words.next()?.to_ascii_lowercase();
+    let operand_text = words.collect::<Vec<_>>().join(" ");
+    let operands = vector_operands(operand_text.trim());
+    let is_xmm = |text: &str| {
+        text.strip_prefix("xmm")
+            .and_then(|digits| digits.parse::<u8>().ok())
+            .is_some_and(|number| number < 16)
+    };
+    let is_gpr32 = |text: &str| {
+        matches!(
+            text,
+            "eax"
+                | "ebx"
+                | "ecx"
+                | "edx"
+                | "esi"
+                | "edi"
+                | "r8d"
+                | "r9d"
+                | "r10d"
+                | "r11d"
+                | "r12d"
+                | "r13d"
+                | "r14d"
+                | "r15d"
+        )
+    };
+    // Legacy SSE destination is also its first source; VEX has an explicit third operand.
+    let binary = |intrinsic: &str, operands: &[&str]| -> Option<String> {
+        match operands {
+            [dest, rhs] if is_xmm(dest) && is_xmm(rhs) => {
+                Some(format!("{dest} = {intrinsic}({dest}, {rhs})"))
+            }
+            [dest, lhs, rhs] if is_xmm(dest) && is_xmm(lhs) && is_xmm(rhs) => {
+                Some(format!("{dest} = {intrinsic}({lhs}, {rhs})"))
+            }
+            _ => None,
+        }
+    };
+    let shuffle = |intrinsic: &str, operands: &[&str]| -> Option<String> {
+        let [dest, src, immediate] = operands else {
+            return None;
+        };
+        if !(is_xmm(dest) && is_xmm(src) && immediate.starts_with("0x")) {
+            return None;
+        }
+        Some(format!("{dest} = {intrinsic}({src}, {immediate})"))
+    };
+    let shift = |intrinsic: &str, operands: &[&str]| -> Option<String> {
+        let [dest, immediate] = operands else {
+            return None;
+        };
+        if !(is_xmm(dest) && immediate.starts_with("0x")) {
+            return None;
+        }
+        Some(format!("{dest} = {intrinsic}({dest}, {immediate})"))
+    };
+    match mnemonic.as_str() {
+        "pcmpeqb" => binary("_mm_cmpeq_epi8", &operands),
+        "pcmpeqw" => binary("_mm_cmpeq_epi16", &operands),
+        "pcmpeqd" => binary("_mm_cmpeq_epi32", &operands),
+        "pcmpeqq" => binary("_mm_cmpeq_epi64", &operands),
+        "pcmpgtb" => binary("_mm_cmpgt_epi8", &operands),
+        "pcmpgtw" => binary("_mm_cmpgt_epi16", &operands),
+        "pcmpgtd" => binary("_mm_cmpgt_epi32", &operands),
+        "pcmpgtq" => binary("_mm_cmpgt_epi64", &operands),
+        "vpcmpeqb" | "vpcmpeqw" | "vpcmpeqd" | "vpcmpeqq" | "vpcmpgtb" | "vpcmpgtw"
+        | "vpcmpgtd" | "vpcmpgtq" => {
+            let intrinsic = match mnemonic.as_str() {
+                "vpcmpeqb" => "_mm_cmpeq_epi8",
+                "vpcmpeqw" => "_mm_cmpeq_epi16",
+                "vpcmpeqd" => "_mm_cmpeq_epi32",
+                "vpcmpeqq" => "_mm_cmpeq_epi64",
+                "vpcmpgtb" => "_mm_cmpgt_epi8",
+                "vpcmpgtw" => "_mm_cmpgt_epi16",
+                "vpcmpgtd" => "_mm_cmpgt_epi32",
+                _ => "_mm_cmpgt_epi64",
+            };
+            binary(intrinsic, &operands)
+        }
+        "pmovmskb" | "vpmovmskb" => {
+            let [dest, src] = operands.as_slice() else {
+                return None;
+            };
+            (is_gpr32(dest) && is_xmm(src)).then(|| format!("{dest} = _mm_movemask_epi8({src})"))
+        }
+        "pshufd" => shuffle("_mm_shuffle_epi32", &operands),
+        "pshuflw" => shuffle("_mm_shufflelo_epi16", &operands),
+        "pshufhw" => shuffle("_mm_shufflehi_epi16", &operands),
+        "vpshufd" | "vpshuflw" | "vpshufhw" => {
+            let intrinsic = match mnemonic.as_str() {
+                "vpshufd" => "_mm_shuffle_epi32",
+                "vpshuflw" => "_mm_shufflelo_epi16",
+                _ => "_mm_shufflehi_epi16",
+            };
+            let [dest, src, immediate] = operands.as_slice() else {
+                return None;
+            };
+            (is_xmm(dest) && is_xmm(src) && immediate.starts_with("0x"))
+                .then(|| format!("{dest} = {intrinsic}({src}, {immediate})"))
+        }
+        "punpcklbw" => binary("_mm_unpacklo_epi8", &operands),
+        "punpcklwd" => binary("_mm_unpacklo_epi16", &operands),
+        "punpckldq" => binary("_mm_unpacklo_epi32", &operands),
+        "punpcklqdq" => binary("_mm_unpacklo_epi64", &operands),
+        "punpckhbw" => binary("_mm_unpackhi_epi8", &operands),
+        "punpckhwd" => binary("_mm_unpackhi_epi16", &operands),
+        "punpckhdq" => binary("_mm_unpackhi_epi32", &operands),
+        "punpckhqdq" => binary("_mm_unpackhi_epi64", &operands),
+        "vpunpcklbw" | "vpunpcklwd" | "vpunpckldq" | "vpunpcklqdq" | "vpunpckhbw"
+        | "vpunpckhwd" | "vpunpckhdq" | "vpunpckhqdq" => {
+            let intrinsic = match &mnemonic[1..] {
+                "punpcklbw" => "_mm_unpacklo_epi8",
+                "punpcklwd" => "_mm_unpacklo_epi16",
+                "punpckldq" => "_mm_unpacklo_epi32",
+                "punpcklqdq" => "_mm_unpacklo_epi64",
+                "punpckhbw" => "_mm_unpackhi_epi8",
+                "punpckhwd" => "_mm_unpackhi_epi16",
+                "punpckhdq" => "_mm_unpackhi_epi32",
+                _ => "_mm_unpackhi_epi64",
+            };
+            binary(intrinsic, &operands)
+        }
+        "por" | "pand" | "pxor" | "orps" | "andps" | "xorps" | "andpd" | "orpd" | "xorpd"
+        | "andnps" | "andnpd" => {
+            let intrinsic = match mnemonic.as_str() {
+                "por" => "_mm_or_si128",
+                "pand" => "_mm_and_si128",
+                "pxor" => "_mm_xor_si128",
+                "orps" => "_mm_or_ps",
+                "andps" => "_mm_and_ps",
+                "xorps" => "_mm_xor_ps",
+                "andpd" => "_mm_and_pd",
+                "orpd" => "_mm_or_pd",
+                "xorpd" => "_mm_xor_pd",
+                "andnps" => "_mm_andnot_ps",
+                _ => "_mm_andnot_pd",
+            };
+            binary(intrinsic, &operands)
+        }
+        "vpor" | "vpand" | "vpxor" | "vorps" | "vandps" | "vxorps" | "vandpd" | "vorpd"
+        | "vxorpd" => {
+            let intrinsic = match mnemonic.as_str() {
+                "vpor" => "_mm_or_si128",
+                "vpand" => "_mm_and_si128",
+                "vpxor" => "_mm_xor_si128",
+                "vorps" => "_mm_or_ps",
+                "vandps" => "_mm_and_ps",
+                "vxorps" => "_mm_xor_ps",
+                "vandpd" => "_mm_and_pd",
+                "vorpd" => "_mm_or_pd",
+                _ => "_mm_xor_pd",
+            };
+            binary(intrinsic, &operands)
+        }
+        "pslldq" => shift("_mm_slli_si128", &operands),
+        "psrldq" => shift("_mm_srli_si128", &operands),
+        "psllq" => shift("_mm_slli_epi64", &operands),
+        "psrlq" => shift("_mm_srli_epi64", &operands),
+        "psraq" => shift("_mm_srai_epi64", &operands),
+        "pslld" => shift("_mm_slli_epi32", &operands),
+        "psrld" => shift("_mm_srli_epi32", &operands),
+        "psrad" => shift("_mm_srai_epi32", &operands),
+        "psllw" => shift("_mm_slli_epi16", &operands),
+        "psrlw" => shift("_mm_srli_epi16", &operands),
+        "psraw" => shift("_mm_srai_epi16", &operands),
+        "vpaddq" | "vpsubq" | "vpaddd" | "vpsubd" | "vpaddw" | "vpsubw" | "vpaddb" | "vpsubb" => {
+            let intrinsic = match mnemonic.as_str() {
+                "vpaddq" => "_mm_add_epi64",
+                "vpsubq" => "_mm_sub_epi64",
+                "vpaddd" => "_mm_add_epi32",
+                "vpsubd" => "_mm_sub_epi32",
+                "vpaddw" => "_mm_add_epi16",
+                "vpsubw" => "_mm_sub_epi16",
+                "vpaddb" => "_mm_add_epi8",
+                _ => "_mm_sub_epi8",
+            };
+            binary(intrinsic, &operands)
+        }
+        _ => None,
+    }
+}
+
+/// Split vector instruction operands at top-level commas (brackets stay with their
+/// memory expression). Returns trimmed `&str` slices.
+fn vector_operands(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, ch) in text.char_indices() {
+        match ch {
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
 }
 
 fn conditional_goto(text: &str) -> Option<(&str, u64)> {
@@ -15791,5 +16035,41 @@ mod tests {
         let before = joined(&lines);
         assert!(!render_variadic_home_area(&mut lines));
         assert_eq!(joined(&lines), before);
+    }
+
+    #[test]
+    fn register_only_sse_operations_lower_to_intrinsics() {
+        let mut lines = vec![
+            test_line("        __asm(\"pcmpeqb xmm0, xmm1\");"),
+            test_line("        __asm(\"pmovmskb eax, xmm0\");"),
+            test_line("        __asm(\"orps xmm1, xmm2\");"),
+            test_line("        __asm(\"vpand xmm3, xmm4, xmm5\");"),
+            test_line("        __asm(\"pcmpgtw xmm6, xmm7\");"),
+            test_line("        __asm(\"pshufd xmm8, xmm9, 0x1b\");"),
+            test_line("        __asm(\"pcmpeqb xmm0, [rax]\");"),
+            test_line("        __asm(\"vpand ymm0, ymm1, ymm2\");"),
+            test_line("        __asm(\"pcmpistri xmm0, [r8], 0x40\");"),
+            test_line("        __asm(\"jmp rcx\");"),
+        ];
+        assert_eq!(lower_vector_pseudo_intrinsics(&mut lines), 6);
+        let text = joined(&lines);
+        for expected in [
+            "        xmm0 = _mm_cmpeq_epi8(xmm0, xmm1);",
+            "        eax = _mm_movemask_epi8(xmm0);",
+            "        xmm1 = _mm_or_ps(xmm1, xmm2);",
+            "        xmm3 = _mm_and_si128(xmm4, xmm5);",
+            "        xmm6 = _mm_cmpgt_epi16(xmm6, xmm7);",
+            "        xmm8 = _mm_shuffle_epi32(xmm9, 0x1b);",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+        for kept in [
+            "__asm(\"pcmpeqb xmm0, [rax]\");",
+            "__asm(\"vpand ymm0, ymm1, ymm2\");",
+            "__asm(\"pcmpistri xmm0, [r8], 0x40\");",
+            "__asm(\"jmp rcx\");",
+        ] {
+            assert!(text.contains(kept), "changed conservative {kept}:\n{text}");
+        }
     }
 }
