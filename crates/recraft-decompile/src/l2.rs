@@ -74,6 +74,8 @@ pub enum ArgType {
     Int64Ptr,
     /// Mixed or unknown access widths behind a pointer.
     VoidPtr,
+    /// Opaque C stdio stream (`FILE*`) from a canonical CRT prototype.
+    FilePtr,
     /// Scalar floating-point parameter (`xmm0`..`xmm3`).
     F32,
     F64,
@@ -89,6 +91,7 @@ impl ArgType {
             ArgType::Int32Ptr => "int32*",
             ArgType::Int64Ptr => "int64*",
             ArgType::VoidPtr => "void*",
+            ArgType::FilePtr => "FILE*",
             ArgType::F32 => "f32",
             ArgType::F64 => "f64",
         }
@@ -102,6 +105,7 @@ impl ArgType {
                 | ArgType::Int32Ptr
                 | ArgType::Int64Ptr
                 | ArgType::VoidPtr
+                | ArgType::FilePtr
         )
     }
 }
@@ -415,6 +419,7 @@ pub enum ReturnKind {
     Int32Ptr,
     Int64Ptr,
     VoidPtr,
+    FilePtr,
     /// Scalar floating-point return in `xmm0` (`f32`/`f64`).
     F32,
     F64,
@@ -431,6 +436,7 @@ impl ReturnKind {
             ReturnKind::Int32Ptr => "int32*",
             ReturnKind::Int64Ptr => "int64*",
             ReturnKind::VoidPtr => "void*",
+            ReturnKind::FilePtr => "FILE*",
             ReturnKind::F32 => "f32",
             ReturnKind::F64 => "f64",
         }
@@ -525,9 +531,14 @@ pub fn builtin_prototype(name: &str) -> Option<&'static str> {
         "printf" => "int32 printf(const char* format, ...)",
         "wprintf" => "int32 wprintf(const wchar_t* format, ...)",
         "puts" => "int32 puts(const char* text)",
-        "fgets" => "char* fgets(char* buffer, int32 size, void* stream)",
-        "fflush" => "int32 fflush(void* stream)",
-        "fclose" => "int32 fclose(void* stream)",
+        "fgets" => "char* fgets(char* buffer, int32 size, FILE* stream)",
+        "fflush" => "int32 fflush(FILE* stream)",
+        "fclose" => "int32 fclose(FILE* stream)",
+        "fopen" => "FILE* fopen(const char* path, const char* mode)",
+        "fread" | "fwrite" => "size_t fread(void* buffer, size_t size, size_t count, FILE* stream)",
+        "fputs" => "int32 fputs(const char* text, FILE* stream)",
+        "fputc" | "fgetc" => "int32 fgetc(FILE* stream)",
+        "putchar" | "getchar" => "int32 getchar(void)",
         "strpbrk" => "char* strpbrk(const char* text, const char* accept)",
         "strchr" | "strrchr" => "char* strchr(const char* text, int32 value)",
         "strcmp" => "int32 strcmp(const char* lhs, const char* rhs)",
@@ -542,7 +553,7 @@ pub fn builtin_prototype(name: &str) -> Option<&'static str> {
         "exit" => "void exit(int32 code)",
         "atexit" => "int32 atexit(void* function)",
         "_onexit" => "void* _onexit(void* function)",
-        "__acrt_iob_func" | "_acrt_iob_func" => "void* __acrt_iob_func(uint32 index)",
+        "__acrt_iob_func" | "_acrt_iob_func" => "FILE* __acrt_iob_func(uint32 index)",
         "strcpy_s" => "int32 strcpy_s(char* dest, size_t size, const char* src)",
         "strncpy_s" => "int32 strncpy_s(char* dest, size_t size, const char* src, size_t count)",
         _ => return None,
@@ -1720,6 +1731,7 @@ fn parse_return(text: &str) -> Option<ReturnKind> {
             "wchar_t" | "char16_t" => ReturnKind::WCharPtr,
             "int" | "int32" | "int32_t" | "uint32" | "uint32_t" => ReturnKind::Int32Ptr,
             "int64" | "int64_t" | "uint64" | "uint64_t" | "long long" => ReturnKind::Int64Ptr,
+            "file" | "file_t" => ReturnKind::FilePtr,
             _ => ReturnKind::VoidPtr,
         });
     }
@@ -1765,6 +1777,7 @@ fn parse_param(raw: &str, index: usize) -> Option<ProtoParam> {
             "wchar_t" | "char16_t" => ArgType::WCharPtr,
             "int" | "int32" | "int32_t" | "uint32" | "uint32_t" => ArgType::Int32Ptr,
             "int64" | "int64_t" | "uint64" | "uint64_t" | "long long" => ArgType::Int64Ptr,
+            "file" | "file_t" => ArgType::FilePtr,
             _ => ArgType::VoidPtr,
         }
     } else if base.contains("int64") || base == "long long" || base == "size_t" {
@@ -1819,6 +1832,13 @@ mod tests {
             parse_prototype("int64* slot64(void)").unwrap().ret,
             ReturnKind::Int64Ptr
         );
+        let stream = parse_prototype("FILE* fopen(const char* path, const char* mode)")
+            .expect("FILE pointer return");
+        assert_eq!(stream.ret, ReturnKind::FilePtr);
+        assert_eq!(stream.params[0].ty, ArgType::CharPtr);
+        let read = parse_prototype("size_t fread(void* buffer, size_t size, FILE* stream)")
+            .expect("FILE pointer parameter");
+        assert_eq!(read.params[2].ty, ArgType::FilePtr);
         assert_eq!(ptr.params[0].ty, ArgType::CharPtr);
 
         assert!(parse_prototype("int (*callback)(int)").is_none());

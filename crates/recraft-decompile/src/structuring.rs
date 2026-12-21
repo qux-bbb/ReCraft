@@ -6497,7 +6497,8 @@ fn fold_return_values(lines: &mut Vec<PseudoLine>, ret: ReturnKind) {
         | ReturnKind::WCharPtr
         | ReturnKind::Int32Ptr
         | ReturnKind::Int64Ptr
-        | ReturnKind::VoidPtr => "rax",
+        | ReturnKind::VoidPtr
+        | ReturnKind::FilePtr => "rax",
         // A float result stays in `xmm0`; there is no variable to fold it into, so the
         // statement keeps reading `return;`.
         ReturnKind::F32 | ReturnKind::F64 => return,

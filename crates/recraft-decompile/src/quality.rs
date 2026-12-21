@@ -1180,6 +1180,12 @@ mod tests {
             printf_text.contains(", 0, ap);") && !printf_text.contains("&var_58"),
             "{printf_text}"
         );
+        let fgets = session.addr_of_name("fgets").unwrap().unwrap();
+        let fgets_text = pseudocode_l2(&session, fgets).unwrap().text();
+        assert!(
+            fgets_text.contains("char* fgets(char* buffer, int32 size, FILE* stream) {"),
+            "{fgets_text}"
+        );
         let strpbrk_text = pseudocode_l2(&session, Address::new(0x140006fd0))
             .unwrap()
             .text();
