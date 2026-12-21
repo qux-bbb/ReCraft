@@ -1311,6 +1311,7 @@ fn structure_once(
         lower_atomic_intrinsic_asm(&mut lines);
         lower_wide_integer_asm(&mut lines);
         lower_vector_pseudo_intrinsics(&mut lines);
+        capture_conditional_move_outputs(&mut lines);
         // The typed view is what a reader compares to source: replace machine registers by
         // recovered locals. L1 stays register-level (it is the golden snapshot form).
         crate::variables::recover_variables(
@@ -8514,6 +8515,84 @@ fn lower_vector_pseudo_intrinsics(lines: &mut [PseudoLine]) -> usize {
         }
     }
     lowered
+}
+
+/// A conditional move leaves its destination register in an unknown blend of the old and
+/// source values. Value recovery cannot name that merge, so every later use otherwise stays
+/// a raw register and is reported separately. Leave the asm intact but add a post-cmov
+/// self-assignment: recovery turns it into one named local (`v = rdx;`), preserving the real
+/// asm boundary while all subsequent moves/stores share that single boundary value.
+fn capture_conditional_move_outputs(lines: &mut Vec<PseudoLine>) -> usize {
+    let mut captured = 0usize;
+    let mut index = 0usize;
+    while index < lines.len() {
+        let body = lines[index]
+            .text
+            .trim()
+            .strip_prefix("__asm(\"")
+            .and_then(|rest| rest.strip_suffix("\");"));
+        let Some(body) = body else {
+            index += 1;
+            continue;
+        };
+        let mut words = body.split_whitespace();
+        let Some(mnemonic) = words.next() else {
+            index += 1;
+            continue;
+        };
+        if !mnemonic.starts_with("cmov") {
+            index += 1;
+            continue;
+        }
+        let operand_text = words.collect::<Vec<_>>().join(" ");
+        let Some((destination, _source)) = operand_text.split_once(',') else {
+            index += 1;
+            continue;
+        };
+        let destination = destination.trim();
+        if destination.contains(['[', ']', ' ']) || wide_register_base(destination).is_none() {
+            index += 1;
+            continue;
+        }
+        let Some(base) = wide_register_base(destination) else {
+            index += 1;
+            continue;
+        };
+        let wide = wide_register(destination).unwrap_or(destination);
+        // Only materialize when the first later C mention reads the merged value. If the
+        // destination is fully overwritten first, a capture would add a warning without
+        // carrying any value forward.
+        let mut used_later = false;
+        for line in &lines[index + 1..] {
+            let text = line.text.trim();
+            if text.starts_with("__asm(") || !mentions_register_base(text, base) {
+                continue;
+            }
+            used_later = match plain_assignment(text) {
+                Some((lhs, rhs)) if wide_register_base(lhs) == Some(base) => {
+                    mentions_register_base(rhs, base)
+                }
+                _ => true,
+            };
+            break;
+        }
+        if !used_later {
+            index += 1;
+            continue;
+        }
+        let indent = " ".repeat(leading_spaces(&lines[index].text));
+        let addr = lines[index].addr;
+        lines.insert(
+            index + 1,
+            PseudoLine {
+                addr,
+                text: format!("{indent}{wide} = {wide};"),
+            },
+        );
+        captured += 1;
+        index += 2;
+    }
+    captured
 }
 
 /// One-operand `mul`/`imul` produce a double-width product in RDX:RAX, and dword
@@ -17548,6 +17627,34 @@ mod tests {
             "{}",
             joined(&declared)
         );
+    }
+
+    #[test]
+    fn conditional_move_output_is_captured_once_for_later_uses() {
+        let mut lines = vec![
+            test_line("    r9 = 0x1111;"),
+            test_line("    rdx = (r9 + 2);"),
+            test_line("    __asm(\"cmovne rdx, r9\");"),
+            test_line("    *(u8*)(rdx) = 1;"),
+            test_line("    rdx += 1;"),
+            test_line("    __asm(\"cmovns edi, eax\");"),
+            test_line("    r8 = rdi;"),
+            test_line("    __asm(\"cmove r10, r11\");"),
+            test_line("    __asm(\"cmove r12, r13\");"),
+            test_line("    r12 = 0;"),
+        ];
+        assert_eq!(capture_conditional_move_outputs(&mut lines), 2);
+        let text = joined(&lines);
+        assert!(
+            text.contains("    __asm(\"cmovne rdx, r9\");\n    rdx = rdx;\n    *(u8*)(rdx) = 1;"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    __asm(\"cmovns edi, eax\");\n    rdi = rdi;\n    r8 = rdi;"),
+            "{text}"
+        );
+        assert!(!text.contains("r10 = r10"), "{text}");
+        assert!(!text.contains("r12 = r12"), "{text}");
     }
 
     #[test]
