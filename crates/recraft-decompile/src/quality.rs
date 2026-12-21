@@ -1217,6 +1217,18 @@ mod tests {
             !strpbrk_text.contains("__asm(\"pcmpeqb") && !strpbrk_text.contains("__asm(\"pmovmskb"),
             "{strpbrk_text}"
         );
+        let b0e0_text = pseudocode_l2(&session, Address::new(0x14000b0e0))
+            .unwrap()
+            .text();
+        assert!(
+            b0e0_text.contains("v20 = _mm_cmpeq_epi8(v19, *(__m128*)(v15));")
+                && b0e0_text.contains("v21 = _mm_movemask_epi8(v20);"),
+            "{b0e0_text}"
+        );
+        assert!(
+            !b0e0_text.contains("__asm(\"pcmpeqb xmm0, [rax]\")"),
+            "{b0e0_text}"
+        );
 
         // 2026-12-22 baseline: 148 lines in 42 functions after register-only SSE ops were
         // lowered to their C intrinsics in the typed view. Improvements must lower these
