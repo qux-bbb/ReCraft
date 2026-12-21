@@ -7390,8 +7390,13 @@ fn drop_trailing_dead_tail_after_top_level_return(lines: &mut Vec<PseudoLine>) {
         .filter_map(|line| goto_target(&line.text))
         .collect();
     let mut dead_end = tail_end;
-    for index in tail_start..tail_end {
-        let trimmed = lines[index].text.trim();
+    for (index, line) in lines
+        .iter()
+        .enumerate()
+        .skip(tail_start)
+        .take(tail_end - tail_start)
+    {
+        let trimmed = line.text.trim();
         // A switch arm cannot be reached by fallthrough past a top-level `return`; refuse
         // to interpret case layout as dead statements.
         if trimmed.starts_with("case ") || trimmed.starts_with("default:") {
