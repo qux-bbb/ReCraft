@@ -255,12 +255,20 @@ golden 无差异。多个 goto 共享目标或已有 `break` 的循环仍保守�
   实测 crackme raw-register advisory **66/28→62/24**、notepad **60/18→39/9**、
   Go **5975/1999→5920/1979**；结构化/覆盖率和八套 golden 935 份通过不变。
   新增原子 intrinsic 降级单测并扩展隐式读单测；ratchet 降至 **62 行 / 24 函数**。
+- **MXCSR 存取降为 SSE 控制 intrinsic**（`18901a8`）：typed L2 恢复变量前把
+  `stmxcsr [rsp+disp]` 映射为 `var_disp = _mm_getcsr()`；栈槽声明后、用户/帧重命名前
+  把 `ldmxcsr [rsp+disp]` 改写为 `_mm_setcsr(var_disp)`。加载放在变量恢复后，避免把
+  无返回值的写入错误呈现在返回值链上；`asm_effects` 明确这两条指令不写 GPR。
+  实测 crackme raw-register advisory **62/24→53/18**（`sub_1400146a0`/
+  `sub_1400147d0`/`sub_140014560`/`sub_1400155f0`/`sub_140015610`/`sub_1400156b0`
+  等控制字辅助函数清除）；notepad 39/9、Go 5920/1979、其余指标不变，golden 935/935。
+  新增 MXCSR 存取与 asm effect 单测；ratchet 收紧至 **53 行 / 18 函数**。
 
 ### 6.4 当前门槛与诚实边界
 
 | 样本 | 函数数 | 结构化 | 语义覆盖率 | L2 raw-register warnings |
 |---|---:|---:|---:|---:|
-| crackme | 518 | **488（94.2%）** | 98.6% | **62 行 / 24 函数**（起始 285 / 46） |
+| crackme | 518 | **488（94.2%）** | 98.6% | **53 行 / 18 函数**（起始 285 / 46） |
 | notepad | 518 | 510（98.5%） | 99.7% | 39 行 / 9 函数 |
 | corpus x64 | 31 | 31（100%） | 97.4% | 0 / 0（起始 39 / 2） |
 | corpus x86 | 32 | 32（100%） | 97.6% | 0 / 0（起始 32 / 2） |
@@ -280,7 +288,7 @@ L0 快照，不是 CLI 的规范化 L1 golden；两者不要混跑。全量验�
 - `strpbrk` 的 **91 个 goto**、47 路 `switch(index)` 与两处 `__asm("jmp rcx")` 未解决；
   SIMD 降级只缩短了真实表达式，没有改写其 CFG。case 30/46 标签修复后其 3 条 warning
   已清零，现在输出完整且 warning 为 0。
-- crackme 剩余 62 条 warning 集中在 `__isa_available_init`（cpuid/xgetbv 16 条）、
+- crackme 剩余 53 条 warning 集中在 `__isa_available_init`（cpuid/xgetbv 16 条）、
   `sub_140015470`（9 条 cpuid/xgetbv）、`sub_140006830`（5 条 `cmovne` 裸目标）、
   `sub_140011350`（4 条）、`sub_140010f1c`（3 条 `sete al` 后 `return eax`）等；
   notepad 余下 39 条集中在 `sub_140013154`（21 条）、`sub_140002418`（10 条 cpuid/xgetbv）、

@@ -31,6 +31,11 @@
   新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
 
+- **MXCSR 存取降为 SSE 控制 intrinsic。** typed L2 将 `stmxcsr`/`ldmxcsr` 的栈槽形式
+  映射为 `_mm_getcsr()`/`_mm_setcsr(var)`；加载在变量恢复后改名，避免破坏返回值链。
+  `asm_effects` 明确这两条指令不写 GPR。crackme raw-register advisory
+  **62/24→53/18**（notepad 39/9、Go 5920/1979 不变），结构与 golden 935 份不变。
+
 - **简单内存原子操作降为 interlocked intrinsic。** 32/64 位纯寄存器源、纯 GPR 或
   绝对地址的 `lock cmpxchg`/`xchg` 分别降为 `_InterlockedCompareExchange[64]` /
   `_InterlockedExchange[64]`；8 位、复杂地址、纯寄存器形式和 `cmpxchg8b/16b` 保守
