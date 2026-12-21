@@ -207,15 +207,23 @@ golden 无差异。多个 goto 共享目标或已有 `break` 的循环仍保守�
   寄存器会被标记为污染：只有其后被普通建模赋值覆盖时，才允许再次降级读取者，避免把
   `pmovmskb` 错误绑定到 asm 之前的变量（`sub_14000b0e0` 首循环因此正确呈现
   `v20 = _mm_cmpeq_epi8(v19, *(__m128*)(v15)); v21 = _mm_movemask_epi8(v20);`）。
-  复杂寻址内存、YMM/ZMM、flag-setting `pcmpistri` 与间接跳转保持 `__asm`。crackme ratchet **160→148 行、
+  复杂寻址内存、YMM/ZMM、flag-setting `pcmpistri` 与间接跳转保持 `__asm`。该步 crackme ratchet **160→148 行、
   44→42 函数**，`strrchr` 6→0、`strchr` 1→0、`strpbrk` 6→3；corpus/corpus86 裸寄存器
   warnings 从 39/2、32/2 均降到 **0/0**。L1 仍保留原始 asm 形态，golden 不因该降级而变。
+- **return 尾复制保留 switch case 标签**（`9b321eb`）：`fold_return_tail_labels` 与
+  `fold_last_label_tails` 原先会把 `case N: goto loc_tail;` 整行替换成尾语句，丢掉
+  `case N:` 前缀；该臂的语句于是落在 switch 作用域，对应跳表项既不执行尾也破坏
+  L2 变量恢复。两处现在都经 `append_tail_after_jump` 保留前缀并把多行尾包成
+  `case N: { … }` 块。`strpbrk` 的 case 30/46 恢复为 `v33 = 0; return sub_140006f30();`
+  与 `v34 = 0; return v6;`，最后 3 条 XMM/r8 warning 清零；`memcpy` 两个 YMM 收尾的
+  `return rax` 因 case 正常进入变量恢复而显式出现（真实机器边界）。ratchet 再降到
+  **146 行 / 41 函数**；`tests/golden/crackme/strpbrk.c` 同步修复，其余 golden 无差异。
 
 ### 6.4 当前门槛与诚实边界
 
 | 样本 | 函数数 | 结构化 | 语义覆盖率 | L2 raw-register warnings |
 |---|---:|---:|---:|---:|
-| crackme | 518 | **486（93.8%）** | 98.6% | **148 行 / 42 函数**（起始 285 / 46） |
+| crackme | 518 | **486（93.8%）** | 98.6% | **146 行 / 41 函数**（起始 285 / 46） |
 | notepad | 518 | 510（98.5%） | 99.7% | 101 行 / 25 函数 |
 | corpus x64 | 31 | 31（100%） | 97.4% | 0 / 0（起始 39 / 2） |
 | corpus x86 | 32 | 32（100%） | 97.6% | 0 / 0（起始 32 / 2） |
@@ -233,11 +241,12 @@ L0 快照，不是 CLI 的规范化 L1 golden；两者不要混跑。全量验�
   （`sub_14000c6a8`/`sub_140011168` 等）、多出口共享标签与含 `break` 的循环；本阶段
   的单 flag 规则不覆盖它们。
 - `strpbrk` 的 **91 个 goto**、47 路 `switch(index)` 与两处 `__asm("jmp rcx")` 未解决；
-  SIMD 降级只缩短了真实表达式，没有改写其 CFG。剩余 3 条 warning 是未命名
-  `xmm1=0`/`xmm2=0` 死尾与 `return r8`。
-- crackme 剩余 148 条 warning 集中在 `__isa_available_init`（cpuid/xgetbv 16 条）、
+  SIMD 降级只缩短了真实表达式，没有改写其 CFG。case 30/46 标签修复后其 3 条 warning
+  已清零，现在输出完整且 warning 为 0。
+- crackme 剩余 146 条 warning 集中在 `__isa_available_init`（cpuid/xgetbv 16 条）、
   `sub_14000e118`（rep stosw 后的复杂分支 12 条）、`sub_140010304`（无 asm 的 11 条
-  跨块寄存器）、`sub_140015470`（9 条 cpuid/xgetbv）等；cpuid/xgetbv 的结果寄存器
+  跨块寄存器）、`sub_140015470`（9 条 cpuid/xgetbv）、`sub_14000277c`（9 条）等；
+  `memcpy` 的 2 条为上段 YMM 收尾的 `return rax` / `sfence` 边界。cpuid/xgetbv 的结果寄存器
   仍以 asm 边界裸名呈现，完整 intrinsic 化需要 IR 级别多返回值模型。
 - YMM/ZMM 与复杂寻址内存操作数的 SIMD 未降级；`va_list` 仍是文本级封闭形状规范化，不覆盖
   任意变参函数或 GPU/系统调用；指针与 `size_t` 是原型呈现层类型，不改变机器宽度。

@@ -9,13 +9,13 @@
 > format);`；纯寄存器与纯单 GPR 地址内存源 SSE 运算降为 `_mm_*`（未降级 asm 的 XMM 写
 > 会污染后续读取者直至被覆盖），复杂地址/YMM/ZMM/flag-setting 指令保守保留。
 > `main` 的跨层失败 goto 已改成 flag + `break`；crackme 结构化 **486/518（93.8%）**、
-> goto fallback **32**，raw-register advisory **285→148 行 / 46→42 函数**，corpus/
+> goto fallback **32**，raw-register advisory **285→146 行 / 46→41 函数**，corpus/
 > corpus86 均 0 warning；notepad 101/25、510/518（98.5%）。CLI golden 八套 **934** 份
 > 全绿，aarch64 32 份原始 L0 快照由 cargo 测试单独验证。详细原因、边界与命令见
 > [REPORT-2026-12-21-decompile-quality.md](REPORT-2026-12-21-decompile-quality.md) §6–7。
 > **仍未解决的重点**：`strpbrk` 的 91 goto / 2 处 `__asm`（`jmp rcx` + `pcmpistri`）/
 > 47 路兜底 switch 与 CFG 结构；剩余 32 个 crackme 回退函数的多出口/共享标签/已有
-> `break` 形状；`cpuid`/`xgetbv` 多输出 intrinsic 化及剩余 148 条裸寄存器 warning。
+> `break` 形状；`cpuid`/`xgetbv` 多输出 intrinsic 化及剩余 146 条裸寄存器 warning。
 
 > **2026-12-19 更新（Phase 1 有界无环局部节点复制落地）**：按 12-17 spike 报告在
 > `crates/recraft-decompile/src/structuring.rs` 实现了“最终清单里仍残留的 goto →

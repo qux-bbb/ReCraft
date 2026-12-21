@@ -22,8 +22,9 @@
   `_mm_cmpeq_epi8`/`_mm_movemask_epi8`/`_mm_or_ps` 等 intrinsic 赋值；纯单 GPR 地址
   内存源（如 `[rax]`）也安全降级，未降级 asm 的 XMM 输出带污染保护以免跨越未知写。
   crackme
-  raw-register advisory 从 285 行/46 函数降至 **148 行/42 函数**，corpus/corpus86
-  清零；新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照。
+  raw-register advisory 从 285 行/46 函数降至 **146 行/41 函数**，corpus/corpus86
+  清零；return 尾复制保留 switch `case N:` 前缀并包裹块体，修复 SIMD 跳表臂漏标签。
+  新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
 
 - **后向直接调用目标不再丢失，填充幽灵函数不再进入函数表。** 函数扫描的 `target <= start`

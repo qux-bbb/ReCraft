@@ -7,10 +7,11 @@
 > L2 现在支持指针返回类型、`FILE*`/`size_t` 原型、printf 包装器的 `va_list ap;
 > va_start(ap, format);`，并把纯寄存器/单 GPR 地址内存源 SSE 运算降为 `_mm_*` intrinsic
 > 赋值（未降级 asm 写出的 XMM 寄存器带污染保护，避免跨越未知写的错误数据流）；`main` 的
-> 跨层失败 goto 改为 flag + `break`。当前实测：crackme **486/518（93.8%）** 结构化、
+> 跨层失败 goto 改为 flag + `break`；return 尾复制保留 `case N:` 前缀并把尾包成块，
+> 修复 `strpbrk` 的 case 30/46 并清除其最后 warning。当前实测：crackme **486/518（93.8%）** 结构化、
 > 覆盖率 98.6%、goto fallback 32；notepad 510/518（98.5%）、99.7%；corpus 31/31、
 > corpus86 32/32。`lint` 的 raw-register advisory 从 crackme 285 行/46 函数降到
-> **148 行/42 函数**（corpus/corpus86 均 0/0），notepad 101/25；所有样本 invariant
+> **146 行/41 函数**（corpus/corpus86 均 0/0），notepad 101/25；所有样本 invariant
 > findings=0。CLI golden 八套 **934** 份全部通过；`tests/golden/aarch64` 的 32 份是
 > cargo 测试直接比较的原始 L0 快照，与 CLI 规范化 L1 golden 分开。详见
 > [REPORT-2026-12-21-decompile-quality.md](REPORT-2026-12-21-decompile-quality.md) §6–7。
