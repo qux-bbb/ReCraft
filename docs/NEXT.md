@@ -12,16 +12,16 @@
 > `main` 的跨层失败 goto 已改成 flag + `break`；顶层 `return` 后的不可达尾部也已安全
 > 清除；寄存器宽乘除也降为显式半结果，简单内存原子操作降为 interlocked intrinsic，
 > MXCSR 存取降为 `_mm_getcsr/_mm_setcsr`，可见输入的 CPUID/XGETBV 降为
-> `__cpuidex/_xgetbv`。crackme 结构化 **488/518（94.2%）**、
-> goto fallback **30**，raw-register advisory **285→36 行 / 46→18 函数**，corpus/corpus86
-> 均 0 warning；notepad 37/9、510/518
+> `__cpuidex/_xgetbv`，64 位除法降为 `_udiv128/_div128`。crackme 结构化
+> **488/518（94.2%）**、goto fallback **30**，raw-register advisory
+> **285→30 行 / 46→15 函数**，corpus/corpus86 均 0 warning；notepad 35/7、510/518
 > （98.5%）。CLI golden 八套 **935** 份
 > 全绿，aarch64 32 份原始 L0 快照由 cargo 测试单独验证。详细原因、边界与命令见
 > [REPORT-2026-12-21-decompile-quality.md](REPORT-2026-12-21-decompile-quality.md) §6–7。
 > **仍未解决的重点**：`strpbrk` 的 91 goto / 2 处 `__asm`（`jmp rcx` + `pcmpistri`）/
 > 47 路兜底 switch 与 CFG 结构；剩余 30 个 crackme 回退函数的多出口/共享标签/已有
 > `break` 形状；`cpuid`/`xgetbv` 多输出 intrinsic 化、`cmovcc`/`setcc` 标志建模及
-> 剩余 36 条裸寄存器 warning。
+> 剩余 30 条裸寄存器 warning。
 
 > **2026-12-19 更新（Phase 1 有界无环局部节点复制落地）**：按 12-17 spike 报告在
 > `crates/recraft-decompile/src/structuring.rs` 实现了“最终清单里仍残留的 goto →

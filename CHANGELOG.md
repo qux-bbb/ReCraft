@@ -31,6 +31,11 @@
   新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
 
+- **64 位除法降为 `_udiv128`/`_div128`。** typed L2 对同块可见 RDX/RAX 初始化的
+  `div`/`idiv` 寄存器或 `qword ptr` 内存形式生成除法 intrinsic，并将余数写回 RDX；
+  缺失初始化或复杂形式保守保留 asm。crackme raw-register advisory **36/18→30/15**，
+  notepad **37/9→35/7**，Go **5916/1977→5899/1975**；结构化/覆盖率与 golden 不变。
+
 - **CPUID/XGETBV 降为 intrinsic。** typed L2 对同块可见 `EAX/ECX` 初始化的 `cpuid`
   生成 `__cpuidex(cpuid_regs, …)` 与四个结果赋值；可见 `ECX` 的 `xgetbv` 生成
   `_xgetbv(ecx)` 并拆分 `EDX:EAX`；缺输入的站点保守保留 asm。crackme
