@@ -1427,8 +1427,21 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
             reads.push(token.reg);
         }
     }
-    let lower = body.trim_start();
-    let lower = lower.strip_prefix("lock ").unwrap_or(lower).trim_start();
+    // Prefixes such as `rep stosw` carry the actual mnemonic after the prefix. Treating
+    // `rep` as the mnemonic fell into the unknown-instruction catch-all and clobbered all
+    // GPRs, even though a string store only updates RDI (and RCX for a repeat count).
+    let mut lower = body.trim_start();
+    loop {
+        let before = lower;
+        for prefix in ["lock ", "rep ", "repe ", "repne ", "repz ", "repnz "] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                lower = rest.trim_start();
+            }
+        }
+        if lower == before {
+            break;
+        }
+    }
     let mnemonic = lower
         .split(|ch: char| !ch.is_ascii_alphanumeric())
         .next()
@@ -1485,16 +1498,21 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
                 push(Reg::Rdx);
             }
         }
-        "stos" => {
+        m if m.starts_with("stos") => {
             push(Reg::Rdi);
             push(Reg::Rcx);
         }
-        "movs" | "lods" => {
+        m if m.starts_with("movs") || m.starts_with("lods") => {
             push(Reg::Rsi);
             push(Reg::Rdi);
             push(Reg::Rcx);
         }
-        "scas" => {
+        m if m.starts_with("scas") => {
+            push(Reg::Rdi);
+            push(Reg::Rcx);
+        }
+        m if m.starts_with("cmps") => {
+            push(Reg::Rsi);
             push(Reg::Rdi);
             push(Reg::Rcx);
         }
@@ -4049,6 +4067,10 @@ mod tests {
         assert_eq!(writes, vec![Reg::Rax]);
         let (_, writes) = asm_effects("__asm(\"pcmpistri xmm0, [r8], 0x40\");");
         assert_eq!(writes, vec![Reg::Rcx]);
+        let (_, writes) = asm_effects("__asm(\"rep stosw [rdi]\");");
+        assert_eq!(writes, vec![Reg::Rdi, Reg::Rcx]);
+        let (_, writes) = asm_effects("__asm(\"rep movsq [rdi], [rsi]\");");
+        assert_eq!(writes, vec![Reg::Rsi, Reg::Rdi, Reg::Rcx]);
     }
 
     #[test]
