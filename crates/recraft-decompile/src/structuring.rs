@@ -8871,12 +8871,22 @@ fn lower_cpuid_xgetbv_intrinsics(lines: &mut Vec<PseudoLine>) -> usize {
             continue;
         }
         let statements: Vec<String> = match body {
-            "cpuid"
-                if has_visible_register_setup(lines, index, &["eax", "rax"])
-                    && has_visible_register_setup(lines, index, &["ecx", "rcx"]) =>
-            {
+            "cpuid" if has_visible_register_setup(lines, index, &["eax", "rax"]) => {
+                let subleaf = if has_visible_register_setup(lines, index, &["ecx", "rcx"]) {
+                    "ecx".to_owned()
+                } else if matches!(
+                    visible_register_constant(lines, index, &["eax", "rax"]),
+                    Some(0 | 1)
+                ) {
+                    // Basic leaves 0 and 1 ignore the ECX subleaf; pass explicit zero when
+                    // the emitter folded away the setup instead of inventing a stale local.
+                    "0".to_owned()
+                } else {
+                    index += 1;
+                    continue;
+                };
                 vec![
-                    "__cpuidex(cpuid_regs, eax, ecx);".to_owned(),
+                    format!("__cpuidex(cpuid_regs, eax, {subleaf});"),
                     "eax = cpuid_regs[0];".to_owned(),
                     "ebx = cpuid_regs[1];".to_owned(),
                     "ecx = cpuid_regs[2];".to_owned(),
@@ -9004,6 +9014,37 @@ fn has_visible_register_setup(lines: &[PseudoLine], index: usize, names: &[&str]
         }
     }
     false
+}
+
+/// Value of the nearest visible plain assignment to one of `names` in the same block, when
+/// that assignment is a literal. Used for CPUID leaves where a missing subleaf is irrelevant.
+fn visible_register_constant(lines: &[PseudoLine], index: usize, names: &[&str]) -> Option<u64> {
+    let indent = leading_spaces(&lines[index].text);
+    for line in lines[..index].iter().rev() {
+        let text = line.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let line_indent = leading_spaces(&line.text);
+        if line_indent < indent {
+            break;
+        }
+        if line_indent == indent
+            && (text.starts_with('}')
+                || text.starts_with("else")
+                || text.starts_with("case ")
+                || text.starts_with("default:"))
+        {
+            break;
+        }
+        if line_indent == indent
+            && let Some((lhs, rhs)) = plain_assignment(text)
+            && names.contains(&lhs)
+        {
+            return parse_constant(rhs);
+        }
+    }
+    None
 }
 
 fn xmm_index(text: &str) -> Option<u8> {
@@ -17613,6 +17654,23 @@ mod tests {
         let mut bare = vec![test_line("    __asm(\"cpuid\");")];
         assert_eq!(lower_cpuid_xgetbv_intrinsics(&mut bare), 0);
         assert!(joined(&bare).contains("__asm(\"cpuid\")"));
+
+        let mut basic_leaf = vec![
+            test_line("    eax = 1;"),
+            test_line("    __asm(\"cpuid\");"),
+        ];
+        assert_eq!(lower_cpuid_xgetbv_intrinsics(&mut basic_leaf), 1);
+        assert!(
+            joined(&basic_leaf).contains("    __cpuidex(cpuid_regs, eax, 0);"),
+            "{}",
+            joined(&basic_leaf)
+        );
+        let mut indexed_leaf = vec![
+            test_line("    eax = 7;"),
+            test_line("    __asm(\"cpuid\");"),
+        ];
+        assert_eq!(lower_cpuid_xgetbv_intrinsics(&mut indexed_leaf), 0);
+        assert!(joined(&indexed_leaf).contains("__asm(\"cpuid\")"));
 
         let mut declared = vec![
             test_line("uint32 f(void) {"),

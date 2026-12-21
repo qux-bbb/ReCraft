@@ -1272,15 +1272,16 @@ mod tests {
             "{fp_text}"
         );
 
-        // 2026-12-22 baseline: 26 lines in 15 functions. Register-form wide multiply and
+        // 2026-12-22 baseline: 23 lines in 15 functions. Register-form wide multiply and
         // dword divide name both result halves, simple memory xchg/cmpxchg become
         // interlocked intrinsics, MXCSR save/restore uses _mm_getcsr/_mm_setcsr, and
         // CPUID/XGETBV with visible inputs use __cpuidex/_xgetbv; qword division with
         // visible RDX:RAX uses _udiv128/_div128; conditional-move outputs are captured once
-        // after the asm boundary; notepad is 35/7. Unreachable tails were removed previously.
+        // after the asm boundary; CPUID leaves 0/1 pass explicit zero when ECX was folded
+        // away; notepad is 35/7. Unreachable tails were removed previously.
         // Improvements must lower these constants in the same commit; regressions fail
         // before a golden diff.
-        const MAX_RAW_REGISTER_LINES: usize = 26;
+        const MAX_RAW_REGISTER_LINES: usize = 23;
         const MAX_RAW_REGISTER_FUNCTIONS: usize = 15;
         let report = lint(&mut session, usize::MAX, LintLevel::L2).unwrap();
         assert_eq!(report.findings.len(), 0, "{:?}", report.findings);
