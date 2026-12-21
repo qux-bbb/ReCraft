@@ -1319,6 +1319,8 @@ fn structure_once(
             crate::sysv_frames(session),
         );
         declare_intrinsic_temporary(&mut lines, "cpuid_regs", "uint32 cpuid_regs[4];");
+        declare_intrinsic_temporary(&mut lines, "udiv128_rem", "uint64 udiv128_rem;");
+        declare_intrinsic_temporary(&mut lines, "idiv128_rem", "int64 idiv128_rem;");
         // The frame slots the body names are locals too, and IDA declares them with their
         // storage behind a comment (`uint64 var_20; // [rsp+20h] [rbp-108h]`). Runs before
         // the user renames and the frame relabel so both reach the declaration lines.
@@ -8554,23 +8556,44 @@ fn lower_wide_integer_asm(lines: &mut Vec<PseudoLine>) -> usize {
             index += 1;
             continue;
         }
-        let Some(operand) = words.next() else {
-            index += 1;
-            continue;
-        };
-        if words.next().is_some() || operand.contains(',') {
+        let operand = words.collect::<Vec<_>>().join(" ");
+        if operand.is_empty() || operand.contains(',') {
             index += 1;
             continue;
         }
+        let single_operand = !operand.contains(' ');
         let statements: Vec<String> = if matches!(mnemonic, "div" | "idiv") {
-            if !GPR32.contains(&operand)
+            let divisor64 = if GPR64.contains(&operand.as_str()) {
+                Some(operand.clone())
+            } else {
+                operand
+                    .strip_prefix("qword ptr ")
+                    .and_then(memory_address_expr)
+                    .map(|address| format!("*(u64*)({address})"))
+            };
+            if let Some(divisor) = divisor64 {
+                if !has_visible_register_setup(lines, index, &["rax", "eax"])
+                    || !has_visible_register_setup(lines, index, &["rdx", "edx"])
+                {
+                    index += 1;
+                    continue;
+                }
+                let (intrinsic, temporary) = if mnemonic == "div" {
+                    ("_udiv128", "udiv128_rem")
+                } else {
+                    ("_div128", "idiv128_rem")
+                };
+                vec![
+                    format!("rax = {intrinsic}(rdx, rax, {divisor}, &{temporary});"),
+                    format!("rdx = {temporary};"),
+                ]
+            } else if !GPR32.contains(&operand.as_str())
                 || operand == "edx"
                 || !has_visible_register_setup(lines, index, &["edx", "rdx"])
             {
                 index += 1;
                 continue;
-            }
-            if mnemonic == "div" {
+            } else if mnemonic == "div" {
                 vec![
                     "rax = (((uint64)(uint32)edx << 0x20) | (uint32)eax);".to_owned(),
                     format!("rdx = (uint64)((uint32)(rax % (uint64)(uint32){operand}));"),
@@ -8583,7 +8606,7 @@ fn lower_wide_integer_asm(lines: &mut Vec<PseudoLine>) -> usize {
                     format!("rax = (uint64)((uint32)((int64)rax / (int64)(int32){operand}));"),
                 ]
             }
-        } else if GPR64.contains(&operand) {
+        } else if single_operand && GPR64.contains(&operand.as_str()) {
             let high = if mnemonic == "mul" {
                 "__umulh"
             } else {
@@ -8593,7 +8616,7 @@ fn lower_wide_integer_asm(lines: &mut Vec<PseudoLine>) -> usize {
                 format!("rdx = {high}(rax, {operand});"),
                 format!("rax = (rax * {operand});"),
             ]
-        } else if GPR32.contains(&operand) {
+        } else if single_operand && GPR32.contains(&operand.as_str()) {
             if mnemonic == "mul" {
                 let product = format!("((uint64)(uint32)eax * (uint64)(uint32){operand})");
                 vec![
@@ -17372,6 +17395,49 @@ mod tests {
         assert_eq!(lower_wide_integer_asm(&mut lines), 0);
         let text = joined(&lines);
         assert!(text.contains("    __asm(\"div ecx\");"), "{text}");
+    }
+
+    #[test]
+    fn qword_division_with_visible_dividend_uses_division_intrinsics() {
+        let mut lines = vec![
+            test_line("    rdx = 0;"),
+            test_line("    rax = 100;"),
+            test_line("    __asm(\"div rcx\");"),
+            test_line("    rax = 200;"),
+            test_line("    __asm(\"idiv qword ptr [r9+0x10]\");"),
+            test_line("    __asm(\"div rax\");"),
+        ];
+        assert_eq!(lower_wide_integer_asm(&mut lines), 3);
+        let text = joined(&lines);
+        for expected in [
+            "    rax = _udiv128(rdx, rax, rcx, &udiv128_rem);",
+            "    rdx = udiv128_rem;",
+            "    rax = _div128(rdx, rax, *(u64*)((r9 + 0x10)), &idiv128_rem);",
+            "    rdx = idiv128_rem;",
+            "    rax = _udiv128(rdx, rax, rax, &udiv128_rem);",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+        assert!(!text.contains("__asm(\"div rcx\")"), "{text}");
+        assert!(!text.contains("__asm(\"idiv qword"), "{text}");
+        assert!(!text.contains("__asm(\"div rax\")"), "{text}");
+
+        let mut declared = vec![
+            test_line("uint64 f(void) {"),
+            test_line("    uint64 v1;"),
+            test_line("    v1 = udiv128_rem;"),
+            test_line("    v1 = idiv128_rem;"),
+            test_line("}"),
+        ];
+        declare_intrinsic_temporary(&mut declared, "udiv128_rem", "uint64 udiv128_rem;");
+        declare_intrinsic_temporary(&mut declared, "idiv128_rem", "int64 idiv128_rem;");
+        let text = joined(&declared);
+        assert!(
+            text.contains(
+                "    uint64 v1;\n    uint64 udiv128_rem;\n    int64 idiv128_rem;\n    v1 = udiv128_rem;"
+            ),
+            "{text}"
+        );
     }
 
     #[test]
