@@ -20,23 +20,4 @@ void sub_14000277c_l1(void) {
     }
     rax = rsi;
     return;
-    do {
-        rax = (int64)(*(u32*)(rdx));
-        if (rax == r10) {
-            rax = *(u64*)(r13);
-            rcx += (rcx * 4);
-            rcx = (int64)(*(u32*)(((r8 + (rcx * 4)) + 0xADDR)));
-            rcx = *(u64*)((rcx + rax));
-            *(u64*)(rsi) = rcx;
-            rax = rsi;
-            return;
-        }
-        ecx += 1;
-        rdx += 0xADDR;
-    } while (ecx < r9d);
-    rax = *(u64*)(r13);
-    rcx += (rcx * 4);
-    rcx = (int64)(*(u32*)(((r8 + (rcx * 4)) + 0xADDR)));
-    rcx = *(u64*)((rcx + rax));
-    *(u64*)(rsi) = rcx;
 }

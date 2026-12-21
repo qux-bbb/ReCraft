@@ -165,49 +165,4 @@ void sub_140021474_l1(void) {
     }
     r11 = &var_e0;
     return;
-    loc_ADDR:
-    *(u16*)(rcx) = r13w;
-    goto loc_ADDR;
-    r8 -= rdx;
-    r9 = off_140034870;
-    r9 -= rcx;
-    do {
-        rax = (rdx + r8);
-        if (rax == 0) break;
-        eax = (uint32)(*(u16*)((rcx + r9)));
-        if (ax == 0) break;
-        *(u16*)(rcx) = ax;
-        rcx += 2;
-        rdx -= 1;
-    } while (rdx != 0);
-    loc_ADDR:
-    while (1) {
-        rax = (rcx - 2);
-        rax = ((rdx != 0) ? rcx : rax);
-        *(u16*)(rax) = r13w;
-        loc_ADDR:
-        do {
-            *(u32*)(((rbp + (r14 * 4)) - 1)) = r10d;
-            r8 = (int64)(eax);
-            rdx = r15;
-            rax = (r14 << 8);
-            rax += rdi;
-            rcx = (rsi + (rax * 2));
-            rdx -= rdi;
-        } while (rdx == 0);
-        if (rdx > 0xADDR) goto loc_ADDR;
-        if (r8 > 0xADDR) goto loc_ADDR;
-        r8 -= rdx;
-        r9 = off_140034670;
-        r9 -= rcx;
-        do {
-            rax = (rdx + r8);
-            if (rax == 0) goto loc_ADDR;
-            eax = (uint32)(*(u16*)((rcx + r9)));
-            if (ax == 0) goto loc_ADDR;
-            *(u16*)(rcx) = ax;
-            rcx += 2;
-            rdx -= 1;
-        } while (rdx != 0);
-    }
 }

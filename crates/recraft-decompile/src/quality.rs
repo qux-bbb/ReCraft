@@ -1272,13 +1272,13 @@ mod tests {
             "{fp_text}"
         );
 
-        // 2026-12-22 baseline: 143 lines in 40 functions. The expanded SSE/VEX lowering
-        // (indexed memory sources, VEX shifts/bitwise, scalar arithmetic/FMA, typed scalar
-        // loads/stores) clears sub_140013fa0's last three raw spellings while its remaining
-        // comisd flag branches stay explicit asm. Improvements must lower these constants
-        // in the same commit; regressions fail before a golden diff.
-        const MAX_RAW_REGISTER_LINES: usize = 143;
-        const MAX_RAW_REGISTER_FUNCTIONS: usize = 40;
+        // 2026-12-22 baseline: 81 lines in 32 functions. Removing trailing unreachable
+        // regions after a settled top-level `return` clears raw spills in blocks that no
+        // emitted path or label reaches (and notepad drops 101/25 -> 68/23 independently).
+        // Improvements must lower these constants in the same commit; regressions fail
+        // before a golden diff.
+        const MAX_RAW_REGISTER_LINES: usize = 81;
+        const MAX_RAW_REGISTER_FUNCTIONS: usize = 32;
         let report = lint(&mut session, usize::MAX, LintLevel::L2).unwrap();
         assert_eq!(report.findings.len(), 0, "{:?}", report.findings);
         assert!(

@@ -527,10 +527,10 @@ fn structure(
     // planned edges redirected to clones (Phase 1 of the 2026-12-17 CFG spike).
     let (baseline, plans) = structure_once(session, start, info.clone(), &[], true)?;
     let Some(plans) = plans else {
-        return Ok(baseline);
+        return Ok(finalize_structure(baseline));
     };
     if plans.is_empty() {
-        return Ok(baseline);
+        return Ok(finalize_structure(baseline));
     }
     if std::env::var_os("RECRAFT_DEBUG_CLONES").is_some() {
         for plan in &plans {
@@ -542,9 +542,48 @@ fn structure(
     }
     let (cloned, _) = structure_once(session, start, info, &plans, false)?;
     if cloned_listing_is_better(&baseline, &cloned) {
-        Ok(cloned)
+        Ok(finalize_structure(cloned))
     } else {
-        Ok(baseline)
+        Ok(finalize_structure(baseline))
+    }
+}
+
+/// Apply the final dead-tail cleanup after the structured/cloned variant has been chosen.
+/// Keeping it outside `structure_once` avoids changing the baseline used to plan local
+/// clones (removing a tail could otherwise make a poorer cloned layout look preferable).
+fn finalize_structure(mut code: Pseudocode) -> Pseudocode {
+    drop_trailing_dead_tail_after_top_level_return(&mut code.lines);
+    refresh_recovery_header(&mut code.lines);
+    code
+}
+
+fn refresh_recovery_header(lines: &mut Vec<PseudoLine>) {
+    let gotos = lines
+        .iter()
+        .filter(|line| line.text.contains("goto loc_"))
+        .count();
+    if let Some(header) = lines
+        .iter_mut()
+        .find(|line| line.text.starts_with("// L2 structure recovery ("))
+    {
+        let mut base = header.text.trim_end_matches(')').to_owned();
+        if let Some(marker) = base.rfind(", ")
+            && base[marker + 2..].ends_with(" goto")
+        {
+            base.truncate(marker);
+        }
+        header.text = if gotos > 0 {
+            format!("{base}, {gotos} goto)")
+        } else {
+            format!("{base})")
+        };
+    }
+    if gotos == 0 {
+        lines.retain(|line| {
+            !line
+                .text
+                .starts_with("// some loops keep labels (an inner loop exits its parent)")
+        });
     }
 }
 
@@ -7304,6 +7343,105 @@ fn drop_unreachable_tails(lines: &mut Vec<PseudoLine>) {
             }
         }
         index += 1;
+    }
+}
+
+/// Remove a trailing region emitted after the last top-level unconditional `return` when no
+/// edge or label from the live prefix reaches it. This shape appears after late return
+/// folding: the disassembler/CFG keeps leftover blocks, but the emitted function already
+/// returned at its top level. Stop before the first label named by a live-prefix `goto`, and
+/// never touch switch arm labels, so reachable shared tails remain intact.
+fn drop_trailing_dead_tail_after_top_level_return(lines: &mut Vec<PseudoLine>) {
+    let Some(sig) = lines.iter().position(|line| {
+        let trimmed = line.text.trim_start();
+        !trimmed.starts_with("//") && trimmed.trim_end().ends_with(") {")
+    }) else {
+        return;
+    };
+    let body_indent = leading_spaces(&lines[sig].text) + 4;
+    let Some(return_index) = (sig + 1..lines.len()).find(|&index| {
+        if leading_spaces(&lines[index].text) != body_indent {
+            return false;
+        }
+        let trimmed = lines[index].text.trim();
+        trimmed == "return;"
+            || (trimmed.starts_with("return ")
+                && !trimmed.starts_with("return sub_")
+                && trimmed.ends_with(';'))
+    }) else {
+        return;
+    };
+    let tail_start = return_index + 1;
+    if tail_start >= lines.len() {
+        return;
+    }
+    let mut tail_end = lines.len();
+    for (index, line) in lines.iter().enumerate().skip(tail_start) {
+        if !line.text.trim().is_empty() && leading_spaces(&line.text) < body_indent {
+            tail_end = index;
+            break;
+        }
+    }
+    if tail_end <= tail_start {
+        return;
+    }
+    let live_labels: BTreeSet<u64> = lines[..=return_index]
+        .iter()
+        .filter_map(|line| goto_target(&line.text))
+        .collect();
+    let mut dead_end = tail_end;
+    for index in tail_start..tail_end {
+        let trimmed = lines[index].text.trim();
+        // A switch arm cannot be reached by fallthrough past a top-level `return`; refuse
+        // to interpret case layout as dead statements.
+        if trimmed.starts_with("case ") || trimmed.starts_with("default:") {
+            return;
+        }
+        if let Some(label) = trimmed.strip_suffix(':')
+            && let Some(address) = label
+                .strip_prefix("loc_")
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            && live_labels.contains(&address)
+        {
+            dead_end = index;
+            break;
+        }
+    }
+    // Never orphan a label that the kept lines still jump to. A label earlier in the
+    // discarded prefix can be the header of a loop whose back-edge lives after the first
+    // live-entry label; in that case keep the whole tail untouched.
+    let kept_references: BTreeSet<u64> = lines[dead_end..]
+        .iter()
+        .filter_map(|line| goto_target(&line.text))
+        .collect();
+    let removes_referenced_label = lines[tail_start..dead_end].iter().any(|line| {
+        line.text
+            .trim()
+            .strip_suffix(':')
+            .and_then(|label| label.strip_prefix("loc_"))
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+            .is_some_and(|address| kept_references.contains(&address))
+    });
+    if removes_referenced_label {
+        return;
+    }
+    // The discarded prefix must be a self-contained sequence of statements/blocks. A
+    // label that a live `goto` enters from inside an enclosing `do`/`if` cannot be cut
+    // out of its braces without corrupting the kept block.
+    let mut depth = 0i32;
+    for line in &lines[tail_start..dead_end] {
+        let (open, close) = brace_counts(&line.text);
+        depth += open as i32;
+        depth -= close as i32;
+        if depth < 0 {
+            return;
+        }
+    }
+    if depth != 0 {
+        return;
+    }
+    if dead_end > tail_start {
+        lines.drain(tail_start..dead_end);
     }
 }
 
@@ -16774,5 +16912,82 @@ mod tests {
             text.contains("        ecx = _mm_movemask_epi8(xmm0);"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn trailing_dead_tail_after_top_level_return_is_dropped() {
+        let mut lines = vec![
+            test_line("void f(void) {"),
+            test_line("    x = 1;"),
+            test_line("    return;"),
+            test_line("    do {"),
+            test_line("        y += 1;"),
+            test_line("    } while (y != 0);"),
+            test_line("    loc_10:"),
+            test_line("    z = 2;"),
+            test_line("    return;"),
+            test_line("}"),
+        ];
+        drop_trailing_dead_tail_after_top_level_return(&mut lines);
+        let text = joined(&lines);
+        assert!(text.contains("    x = 1;\n    return;"), "{text}");
+        assert!(!text.contains("y += 1"), "{text}");
+        assert!(!text.contains("z = 2"), "{text}");
+        assert!(text.ends_with("}"), "{text}");
+    }
+
+    #[test]
+    fn trailing_tail_keeps_live_label_and_its_enclosing_loop() {
+        let mut lines = vec![
+            test_line("void f(void) {"),
+            test_line("    if (x) goto loc_30;"),
+            test_line("    return;"),
+            test_line("    do {"),
+            test_line("        y = 1;"),
+            test_line("        loc_30:"),
+            test_line("        z = 2;"),
+            test_line("    } while (x);"),
+            test_line("}"),
+        ];
+        let before = joined(&lines);
+        drop_trailing_dead_tail_after_top_level_return(&mut lines);
+        assert_eq!(joined(&lines), before);
+    }
+
+    #[test]
+    fn trailing_tail_stops_at_a_live_label_outside_the_dead_prefix() {
+        let mut lines = vec![
+            test_line("void f(void) {"),
+            test_line("    if (x) goto loc_30;"),
+            test_line("    return;"),
+            test_line("    dead();"),
+            test_line("    loc_30:"),
+            test_line("    live();"),
+            test_line("    return;"),
+            test_line("}"),
+        ];
+        drop_trailing_dead_tail_after_top_level_return(&mut lines);
+        let text = joined(&lines);
+        assert!(!text.contains("dead();"), "{text}");
+        assert!(text.contains("loc_30:\n    live();\n    return;"), "{text}");
+    }
+
+    #[test]
+    fn trailing_tail_does_not_orphan_a_label_referenced_by_kept_code() {
+        let mut lines = vec![
+            test_line("void f(void) {"),
+            test_line("    if (x) goto loc_40;"),
+            test_line("    return;"),
+            test_line("    dead1();"),
+            test_line("    loc_20:"),
+            test_line("    loop_body();"),
+            test_line("    loc_40:"),
+            test_line("    live();"),
+            test_line("    if (y) goto loc_20;"),
+            test_line("}"),
+        ];
+        let before = joined(&lines);
+        drop_trailing_dead_tail_after_top_level_return(&mut lines);
+        assert_eq!(joined(&lines), before);
     }
 }

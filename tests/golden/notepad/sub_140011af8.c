@@ -272,21 +272,6 @@ void sub_140011af8_l1(void) {
     }
     r11 = &var_490;
     return;
-    do {
-        ecx = (uint32)(*(u16*)(rbx));
-        edx = (uint32)(*(u8*)((rbx + 1)));
-        ecx *= r10d;
-        dx += cx;
-        *(u16*)(rbx) = dx;
-        rbx += 2;
-        r9 -= 1;
-    } while (r9 != 0);
-    goto loc_ADDR;
-    if (((eax >> 0xADDR) & 1) == 0) goto loc_ADDR;
-    DecryptFileW(rbx, 0);
-    if (eax != 0) goto loc_ADDR;
-    sub_140007cd0(var_4b8, 0xADDR, "shell\\osshell\\accesory\\common\\edpapphelper\\edpapphelper.cpp");
-    if (eax < 0 /* signed */) goto loc_ADDR;
     loc_ADDR:
     do {
         if (var_280 == r12w) {
