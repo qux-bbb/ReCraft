@@ -1138,6 +1138,57 @@ mod tests {
         assert_eq!(report.affected(), 0);
     }
 
+    /// The L2 view is not covered by the normalised L1 golden files. Pin the signature,
+    /// variadic marker and byte-array subscript improvements that the L1 snapshots cannot
+    /// see, and ratchet the advisory raw-register count so a refactor cannot silently make
+    /// the hard functions less readable.
+    #[test]
+    fn the_real_crackme_l2_keeps_prototypes_subscripts_and_warning_ratchet() {
+        let Some((mut session, _dir)) = real_crackme() else {
+            return;
+        };
+        let main = Address::new(0x140001010);
+        let main_text = pseudocode_l2(&session, main).unwrap().text();
+        assert!(main_text.contains("int32 main(void) {"), "{main_text}");
+        assert!(main_text.contains("v13 = var_20[v11];"), "{main_text}");
+        assert!(!main_text.contains("*(u8*)(&var_20 + v11)"), "{main_text}");
+        assert!(
+            main_text.contains("if (v13 != byte_1400183a0[v10]) goto loc_140001130;"),
+            "{main_text}"
+        );
+        let printf_text = pseudocode_l2(&session, Address::new(0x140001170))
+            .unwrap()
+            .text();
+        assert!(
+            printf_text.contains("int32 printf(char* format, ...) {"),
+            "{printf_text}"
+        );
+        let strpbrk_text = pseudocode_l2(&session, Address::new(0x140006fd0))
+            .unwrap()
+            .text();
+        assert!(
+            strpbrk_text.contains("int64 strpbrk(char* text, char* accept) {"),
+            "{strpbrk_text}"
+        );
+
+        // 2026-12-22 baseline: 285 lines in 46 functions. Improvements must lower these
+        // constants in the same commit; regressions fail here before a golden diff.
+        const MAX_RAW_REGISTER_LINES: usize = 285;
+        const MAX_RAW_REGISTER_FUNCTIONS: usize = 46;
+        let report = lint(&mut session, usize::MAX, LintLevel::L2).unwrap();
+        assert_eq!(report.findings.len(), 0, "{:?}", report.findings);
+        assert!(
+            report.warnings.len() <= MAX_RAW_REGISTER_LINES,
+            "raw register warnings rose to {} (baseline {MAX_RAW_REGISTER_LINES})",
+            report.warnings.len()
+        );
+        assert!(
+            report.warning_affected() <= MAX_RAW_REGISTER_FUNCTIONS,
+            "functions with raw register warnings rose to {} (baseline {MAX_RAW_REGISTER_FUNCTIONS})",
+            report.warning_affected()
+        );
+    }
+
     #[test]
     fn raw_register_warnings_scan_only_the_typed_view() {
         let Some((mut session, _dir)) = real_crackme() else {
