@@ -449,14 +449,91 @@ pub struct L2Info {
     pub args: ArgNames,
     pub ret: ReturnKind,
     pub abi: CallingConvention,
+    /// The callee spills all four x64 argument registers into the caller's home area and
+    /// forwards a `va_list`; the signature must carry the trailing `...` without treating
+    /// the spilled registers as fixed parameters.
+    pub variadic: bool,
+}
+
+impl L2Info {
+    /// Parameter list for the signature line. Ordinary functions keep the recovered list
+    /// verbatim; a variadic callee appends the C `...` marker after its fixed parameters.
+    pub fn signature(&self) -> String {
+        let params = self.args.signature();
+        if !self.variadic {
+            return params;
+        }
+        if params == "void" {
+            "...".to_owned()
+        } else {
+            format!("{params}, ...")
+        }
+    }
 }
 
 /// Recover argument names, return type and calling convention.
 pub fn recover_l2(session: &dyn SessionView, start: Address, end: Address) -> Result<L2Info> {
     let abi = calling_convention(session, start, end)?;
-    let args = recover_args(session, start, end)?;
-    let ret = recover_return(session, start, end)?;
-    Ok(L2Info { args, ret, abi })
+    let mut args = recover_args(session, start, end)?;
+    let mut ret = recover_return(session, start, end)?;
+    // Names recognised by the built-in CRT signatures (or given by the user) can carry a
+    // canonical prototype. The machine evidence still supplies the calling convention and
+    // variadic flag; the prototype only fixes the types, parameter names and return width
+    // that the binary cannot spell out after symbols were stripped.
+    if let Some(name) = session.name_at(start)?
+        && let Some(text) = builtin_prototype(&name)
+        && let Some(parsed) = parse_prototype(text)
+    {
+        ret = parsed.ret;
+        if session.image().is_64 {
+            args = ArgNames::from_prototype(&parsed.params);
+        } else {
+            args.apply_prototype_x86(&parsed.params);
+        }
+    }
+    let variadic =
+        session.image().is_64 && crate::structuring::is_variadic_target(session, start, end);
+    Ok(L2Info {
+        args,
+        ret,
+        abi,
+        variadic,
+    })
+}
+
+/// Canonical prototypes for the library names ReCraft can recover without symbols.
+///
+/// These are deliberately limited to functions with a single stable C signature across the
+/// Win64/SysV targets we currently lift. Crucially they are applied only when recovering a
+/// function's *own* signature; call sites keep using the user-prototype map and the format
+/// string arity logic, so making `printf` variadic here does not truncate its `%` arguments.
+pub fn builtin_prototype(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "printf" => "int32 printf(const char* format, ...)",
+        "wprintf" => "int32 wprintf(const wchar_t* format, ...)",
+        "puts" => "int32 puts(const char* text)",
+        "fgets" => "char* fgets(char* buffer, int32 size, void* stream)",
+        "fflush" => "int32 fflush(void* stream)",
+        "fclose" => "int32 fclose(void* stream)",
+        "strpbrk" => "char* strpbrk(const char* text, const char* accept)",
+        "strchr" | "strrchr" => "char* strchr(const char* text, int32 value)",
+        "strcmp" => "int32 strcmp(const char* lhs, const char* rhs)",
+        "strlen" => "size_t strlen(const char* text)",
+        "memcpy" | "memmove" => "void* memcpy(void* dest, const void* src, size_t count)",
+        "memset" => "void* memset(void* dest, int32 value, size_t count)",
+        "malloc" => "void* malloc(size_t size)",
+        "calloc" => "void* calloc(size_t count, size_t size)",
+        "free" => "void free(void* memory)",
+        "qsort" => "void qsort(void* base, size_t count, size_t size, void* compare)",
+        "abort" => "void abort(void)",
+        "exit" => "void exit(int32 code)",
+        "atexit" => "int32 atexit(void* function)",
+        "_onexit" => "void* _onexit(void* function)",
+        "__acrt_iob_func" | "_acrt_iob_func" => "void* __acrt_iob_func(uint32 index)",
+        "strcpy_s" => "int32 strcpy_s(char* dest, size_t size, const char* src)",
+        "strncpy_s" => "int32 strncpy_s(char* dest, size_t size, const char* src, size_t count)",
+        _ => return None,
+    })
 }
 
 /// The calling convention a function's compiler used, looked up by architecture.
@@ -1700,6 +1777,30 @@ mod tests {
         let variadic = parse_prototype("int printf(const char* format, ...)").expect("variadic");
         assert_eq!(variadic.params.len(), 1);
         assert_eq!(variadic.params[0].name, "format");
+    }
+
+    #[test]
+    fn builtin_prototypes_are_parsed_and_variadic_printf_keeps_its_marker() {
+        for name in [
+            "printf", "wprintf", "puts", "fgets", "fflush", "strpbrk", "strcmp", "strlen",
+            "memcpy", "memset", "malloc", "free", "qsort", "strcpy_s",
+        ] {
+            let text = builtin_prototype(name).unwrap_or_else(|| panic!("no prototype: {name}"));
+            assert!(parse_prototype(text).is_some(), "{name}: {text}");
+        }
+        let printf = parse_prototype(builtin_prototype("printf").unwrap()).unwrap();
+        assert_eq!(printf.ret, ReturnKind::Int32);
+        assert_eq!(printf.params.len(), 1);
+        assert_eq!(printf.params[0].ty, ArgType::CharPtr);
+        assert_eq!(printf.params[0].name, "format");
+        let info = L2Info {
+            args: ArgNames::from_prototype(&printf.params),
+            ret: printf.ret,
+            abi: CallingConvention::System,
+            variadic: true,
+        };
+        assert_eq!(info.signature(), "char* format, ...");
+        assert_eq!(info.args.count(), 1);
     }
 
     #[test]

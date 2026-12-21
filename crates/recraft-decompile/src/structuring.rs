@@ -235,6 +235,7 @@ fn declare_stack_slots(
         ("esp", "ebp")
     };
     let mut declarations: Vec<String> = Vec::with_capacity(locals.len());
+    let mut arrays: Vec<String> = Vec::new();
     for (offset, name, use_) in &locals {
         let extent = offsets
             .iter()
@@ -255,6 +256,7 @@ fn declare_stack_slots(
             && extent.is_some_and(|extent| extent > i64::from(word));
         let declaration = if aggregate {
             let size = extent.unwrap_or(0);
+            arrays.push(name.clone());
             crate::variables::local_declaration("uint8", &format!("{name}[{size:#x}]"), &home)
         } else {
             // The printer records the width of every real access; a slot it only sees
@@ -277,9 +279,96 @@ fn declare_stack_slots(
         at += 1;
     }
     let addr = lines[signature].addr;
+    let declaration_count = declarations.len();
     for (index, text) in declarations.into_iter().enumerate() {
         lines.insert(at + index, PseudoLine { addr, text });
     }
+    // A byte access through an array slot is an ordinary subscript in source:
+    // `*(u8*)(&var_20 + i)` becomes `var_20[i]` once the declaration above proved the slot
+    // is a byte array. Only the exact printer shape is rewritten; more complex address
+    // arithmetic keeps its explicit form rather than guessing an index expression.
+    rewrite_array_subscripts(lines, &arrays, at + declaration_count);
+}
+
+/// Rewrite `*(u8*)(&name + index)` to `name[index]` for known local byte arrays.
+fn rewrite_array_subscripts(lines: &mut [PseudoLine], arrays: &[String], body_start: usize) {
+    if arrays.is_empty() {
+        return;
+    }
+    for line in lines.iter_mut().skip(body_start) {
+        let original = line.text.clone();
+        let mut output = String::with_capacity(original.len());
+        let mut rest = original.as_str();
+        let mut changed = false;
+        while let Some(position) = arrays
+            .iter()
+            .filter_map(|name| {
+                rest.find(&format!("*(u8*)(&{name} + "))
+                    .map(|position| (position, name))
+            })
+            .min_by_key(|(position, _)| *position)
+        {
+            let (position, name) = position;
+            let needle = format!("*(u8*)(&{name} + ");
+            output.push_str(&rest[..position]);
+            let after = &rest[position + needle.len()..];
+            let Some(close) = matching_paren(after) else {
+                output.push_str(&needle);
+                rest = after;
+                continue;
+            };
+            let index = after[..close].trim();
+            if index.is_empty() || index.contains(['"', '\'']) {
+                output.push_str(&needle);
+                output.push_str(&after[..close]);
+                output.push(')');
+                rest = &after[close + 1..];
+                continue;
+            }
+            output.push_str(name);
+            output.push('[');
+            output.push_str(index);
+            output.push(']');
+            rest = &after[close + 1..];
+            changed = true;
+        }
+        if !changed {
+            continue;
+        }
+        output.push_str(rest);
+        line.text = output;
+    }
+}
+
+/// Offset of the `)` closing the outer cast parenthesis whose contents begin at `text`.
+fn matching_paren(text: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut quoted: Option<char> = None;
+    let mut escaped = false;
+    for (offset, ch) in text.char_indices() {
+        if let Some(quote) = quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                quoted = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quoted = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The local part of a function's stack frame, measured from the bottom of the frame.
@@ -862,7 +951,7 @@ fn structure_once(
                     info.ret.c_name(),
                     info.abi.keyword(),
                     name,
-                    info.args.signature()
+                    info.signature()
                 ),
                 None => format!("void {name}_l1(void) {{"),
             },
@@ -908,7 +997,7 @@ fn structure_once(
                     info.ret.c_name(),
                     info.abi.keyword(),
                     name,
-                    info.args.signature()
+                    info.signature()
                 ),
             });
         }
@@ -14983,6 +15072,32 @@ mod tests {
             "{lines:?}"
         );
         assert!(lines[1].ends_with("// [rsp+20h]"), "{lines:?}");
+    }
+
+    #[test]
+    fn indexed_byte_array_slots_render_as_subscripts() {
+        let lines = declared(
+            &[
+                "    v13 = *(u8*)(&var_20 + v11);",
+                "    v14 = *(u8*)(&var_20 + (v11 + 1));",
+                "    v15 = *(u8*)(&var_200 + v11);",
+            ],
+            &[
+                ("var_20", slot_use(0, false, false, true)),
+                ("var_200", slot_use(0, false, false, true)),
+            ],
+            Some(LocalArea {
+                size: 0x120,
+                rbp: None,
+            }),
+            true,
+        );
+        let text = lines.join("\n");
+        assert!(text.contains("    v13 = var_20[v11];"), "{text}");
+        assert!(text.contains("    v14 = var_20[(v11 + 1)];"), "{text}");
+        // The declaration itself and a different array name are left alone.
+        assert!(text.contains("uint8 var_20["), "{text}");
+        assert!(text.contains("v15 = *(u8*)(&var_200 + v11);"), "{text}");
     }
 
     #[test]
