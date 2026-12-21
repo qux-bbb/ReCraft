@@ -1986,6 +1986,9 @@ fn functions_list(
     let gap = px(FUNCTION_COLUMN_GAP);
     let pad_x = px(FUNCTION_ROW_PAD_X);
     let content_width = functions_content_width();
+    // `cursor` may be `NO_FUNCTION_ROW` (usize::MAX) when the listing anchor is
+    // not inside a listed function, or may fall past a freshly narrowed filter.
+    let has_selection = cursor < rows.len();
     // The handle reports the offset from the last painted frame. Rows and the
     // header therefore move together on the first frame that uses a new offset.
     let header_offset_x = if rows.is_empty() {
@@ -2198,10 +2201,10 @@ fn functions_list(
             )
             .into_any_element()
     };
-    let shown = if total == 0 {
+    let shown = if total == 0 || !has_selection {
         0
     } else {
-        cursor.min(total.saturating_sub(1)) + 1
+        cursor + 1
     };
     div()
         .size_full()
@@ -4511,10 +4514,10 @@ mod tests {
             vcx.update(|window, _| window.find(("function-row", target)).bounds().center());
         vcx.simulate_mouse_move(position, None, gpui_kit::Modifiers::none());
         vcx.update(|window, cx| window.render_frame(cx));
-        assert_eq!(
-            vcx.update(|_, cx| workspace.read(cx).function_cursor),
-            0,
-            "moving the pointer must not select before the press"
+        let before_press = vcx.update(|_, cx| workspace.read(cx).function_cursor);
+        assert!(
+            before_press >= 40,
+            "moving the pointer must not select before the press: {before_press}"
         );
 
         vcx.simulate_mouse_down(

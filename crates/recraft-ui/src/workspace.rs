@@ -26,6 +26,9 @@ pub const WINDOW_ROWS: usize = 400;
 /// Rows fetched when a wheel-up reaches the top of the loaded listing. The old
 /// egui view kept the same page size, small enough to prepend without a hitch.
 const EARLIER_ROWS: usize = 50;
+/// `function_cursor` when the listing anchor is not inside any listed function
+/// (for example, when it sits on data). Every real row index is smaller.
+const NO_FUNCTION_ROW: usize = usize::MAX;
 
 type Rows = Arc<Vec<(u64, String)>>;
 
@@ -483,7 +486,9 @@ pub struct Workspace {
     pub pending_request: Option<WelcomeRequest>,
     /// Pane a click asked the shell to raise (panes cannot reach the dock).
     pub focus_request: Option<crate::panes::Pane>,
-    /// Selected row of the functions list (the footer shows `行 N / 总数`).
+    /// Selected row of the functions list (the footer shows `行 N / 总数`), as an
+    /// index into the rows that pass the list's quick filter. `NO_FUNCTION_ROW`
+    /// when the listing anchor is not inside a listed function.
     pub function_cursor: usize,
     /// Recent projects, mirrored from the shell so the welcome page can list them.
     pub recent: Vec<std::path::PathBuf>,
@@ -534,6 +539,38 @@ impl Workspace {
         } else {
             self.filters.insert(key, text);
         }
+        if key == "pane_functions" {
+            // Filtering changes which visible index is the function under the
+            // listing anchor; clearing it must bring the highlight back.
+            self.sync_function_cursor();
+        }
+    }
+
+    /// The visible Functions row for the function that owns `addr`.
+    ///
+    /// A row is keyed by its function start, so an anchor inside a function still
+    /// highlights that function's one row. Matching starts among the visible rows
+    /// first also keeps the click path consistent with what the pane drew.
+    fn function_row_at(&self, addr: Address) -> Option<usize> {
+        let visible = self.rows_for("pane_functions");
+        if let Some(index) = visible.iter().position(|(start, _)| *start == addr.0) {
+            return Some(index);
+        }
+        let session = self.session.as_ref()?;
+        let functions = session.functions().ok()?;
+        let owner = functions
+            .iter()
+            .find(|function| function.start <= addr && addr < function.end)?;
+        visible
+            .iter()
+            .position(|(start, _)| *start == owner.start.0)
+    }
+
+    /// Keep the Functions pane's highlight on the function under the listing
+    /// anchor. Navigation and auto-landing change the anchor, not the pane's
+    /// last-clicked row, so the cursor must follow every anchor or list change.
+    fn sync_function_cursor(&mut self) {
+        self.function_cursor = self.function_row_at(self.anchor).unwrap_or(NO_FUNCTION_ROW);
     }
 
     /// Install freshly read Strings rows: the pane shows them and the listing
@@ -817,6 +854,7 @@ impl Workspace {
             .as_ref()
             .and_then(|session| session.data_version().ok())
             .unwrap_or(0);
+        workspace.sync_function_cursor();
         let status = workspace.status.clone();
         workspace.disasm.update(cx, |disasm, cx| {
             disasm.replace(items, status);
@@ -2338,6 +2376,9 @@ impl Workspace {
             disasm.replace(items, status);
             cx.notify();
         });
+        // Edits, renames and analysis can rebuild `functions` without changing the
+        // anchor; the row that owns it may have moved in the refreshed list.
+        self.sync_function_cursor();
     }
 
     /// Refresh the side-pane snapshots (names and functions change with renames).
@@ -2370,6 +2411,7 @@ impl Workspace {
                 .map(|(addr, name)| (addr.0, name))
                 .collect(),
         );
+        self.sync_function_cursor();
     }
 
     /// The decompile statement at `start`: the next larger row address (structured
@@ -2528,6 +2570,7 @@ impl Workspace {
         self.anchor = addr;
         self.hex = Arc::new(hex_rows(session, addr));
         if items.is_empty() {
+            self.sync_function_cursor();
             return;
         }
         // Decompiling and building the CFG cost 7–17 ms and 0.4–1 ms; visiting the same
@@ -2558,6 +2601,7 @@ impl Workspace {
             cx,
         );
         self.graph = graph;
+        self.sync_function_cursor();
         let status = self.status.clone();
         self.disasm.update(cx, |disasm, cx| {
             disasm.replace(items, status);
@@ -3243,17 +3287,43 @@ mod tests {
         });
         workspace.update(cx, |workspace, cx| workspace.start_analysis(cx));
         wait_for_analysis(cx, &workspace);
-        let (anchor, main) = cx.update(|cx| {
+        let (anchor, main, cursor) = cx.update(|cx| {
             let workspace = workspace.read(cx);
-            let main = workspace.functions.iter().find_map(|(addr, row)| {
-                let name = row.split_whitespace().next();
-                (name == Some("main")).then_some(Address(*addr))
-            });
-            (workspace.anchor, main)
+            let main = workspace
+                .functions
+                .iter()
+                .enumerate()
+                .find_map(|(index, (addr, row))| {
+                    let name = row.split_whitespace().next();
+                    (name == Some("main")).then_some((Address(*addr), index))
+                });
+            (workspace.anchor, main, workspace.function_cursor)
         });
-        let main = main.expect("the startup signature names main");
+        let (main, main_index) = main.expect("the startup signature names main");
         assert_ne!(main, entry);
         assert_eq!(anchor, main, "analysis completion jumps to main");
+        assert_eq!(
+            cursor, main_index,
+            "the Functions pane highlights the same main row the listing landed on"
+        );
+        // The visible index follows the quick filter, and clearing the filter must
+        // restore the highlight to main's unfiltered row.
+        workspace.update(cx, |workspace, _| {
+            workspace.set_filter("pane_functions", "main ".to_owned());
+        });
+        assert_eq!(
+            cx.update(|cx| workspace.read(cx).function_cursor),
+            0,
+            "the filtered list highlights main at its visible index"
+        );
+        workspace.update(cx, |workspace, _| {
+            workspace.set_filter("pane_functions", String::new());
+        });
+        assert_eq!(
+            cx.update(|cx| workspace.read(cx).function_cursor),
+            main_index,
+            "clearing the filter restores main's original row"
+        );
         let _ = std::fs::remove_file(&project);
     }
 
