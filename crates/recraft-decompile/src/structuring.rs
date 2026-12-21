@@ -1307,6 +1307,7 @@ fn structure_once(
         // intrinsics before value recovery names the XMM/GPR results. L1 keeps the raw
         // assembly it had emitted (golden form and structure metrics stay unchanged).
         lower_mxcsr_intrinsics(&mut lines);
+        lower_cpuid_xgetbv_intrinsics(&mut lines);
         lower_atomic_intrinsic_asm(&mut lines);
         lower_wide_integer_asm(&mut lines);
         lower_vector_pseudo_intrinsics(&mut lines);
@@ -1317,6 +1318,7 @@ fn structure_once(
             session.image().is_64,
             crate::sysv_frames(session),
         );
+        declare_intrinsic_temporary(&mut lines, "cpuid_regs", "uint32 cpuid_regs[4];");
         // The frame slots the body names are locals too, and IDA declares them with their
         // storage behind a comment (`uint64 var_20; // [rsp+20h] [rbp-108h]`). Runs before
         // the user renames and the frame relabel so both reach the declaration lines.
@@ -8561,7 +8563,9 @@ fn lower_wide_integer_asm(lines: &mut Vec<PseudoLine>) -> usize {
             continue;
         }
         let statements: Vec<String> = if matches!(mnemonic, "div" | "idiv") {
-            if !GPR32.contains(&operand) || operand == "edx" || !has_visible_edx_setup(lines, index)
+            if !GPR32.contains(&operand)
+                || operand == "edx"
+                || !has_visible_register_setup(lines, index, &["edx", "rdx"])
             {
                 index += 1;
                 continue;
@@ -8742,6 +8746,97 @@ fn lower_mxcsr_intrinsics(lines: &mut [PseudoLine]) -> usize {
     lowered
 }
 
+/// CPUID writes EAX/EBX/ECX/EDX and XGETBV writes EAX/EDX, so the ordinary assignment
+/// machinery cannot name their outputs. Rewrite only sites whose accumulator/index inputs
+/// are visibly initialized in the same block, using the standard MSVC intrinsics. A
+/// synthetic `cpuid_regs` array carries CPUID's four results; its declaration is added
+/// after value recovery (the undeclared name is opaque to that pass and stays unchanged).
+fn lower_cpuid_xgetbv_intrinsics(lines: &mut Vec<PseudoLine>) -> usize {
+    let mut lowered = 0usize;
+    let mut index = 0usize;
+    while index < lines.len() {
+        let Some(body) = lines[index]
+            .text
+            .trim()
+            .strip_prefix("__asm(\"")
+            .and_then(|rest| rest.strip_suffix("\");"))
+        else {
+            index += 1;
+            continue;
+        };
+        if body.contains('\\') || body.contains('"') {
+            index += 1;
+            continue;
+        }
+        let statements: Vec<String> = match body {
+            "cpuid"
+                if has_visible_register_setup(lines, index, &["eax", "rax"])
+                    && has_visible_register_setup(lines, index, &["ecx", "rcx"]) =>
+            {
+                vec![
+                    "__cpuidex(cpuid_regs, eax, ecx);".to_owned(),
+                    "eax = cpuid_regs[0];".to_owned(),
+                    "ebx = cpuid_regs[1];".to_owned(),
+                    "ecx = cpuid_regs[2];".to_owned(),
+                    "edx = cpuid_regs[3];".to_owned(),
+                ]
+            }
+            "xgetbv" if has_visible_register_setup(lines, index, &["ecx", "rcx"]) => vec![
+                "rax = _xgetbv(ecx);".to_owned(),
+                "rdx = (uint32)(rax >> 0x20);".to_owned(),
+                "rax = (uint32)rax;".to_owned(),
+            ],
+            _ => {
+                index += 1;
+                continue;
+            }
+        };
+        let indent = " ".repeat(leading_spaces(&lines[index].text));
+        let addr = lines[index].addr;
+        let replacement: Vec<PseudoLine> = statements
+            .into_iter()
+            .map(|statement| PseudoLine {
+                addr,
+                text: format!("{indent}{statement}"),
+            })
+            .collect();
+        let added = replacement.len();
+        lines.splice(index..=index, replacement);
+        lowered += 1;
+        index += added;
+    }
+    lowered
+}
+
+/// Insert a declaration for a synthetic intrinsic result buffer after value recovery, just
+/// after the declarations that recovery emitted at the top of the function.
+fn declare_intrinsic_temporary(lines: &mut Vec<PseudoLine>, name: &str, declaration: &str) {
+    if !lines.iter().any(|line| token_mentions(&line.text, name)) {
+        return;
+    }
+    let Some(signature) = lines.iter().position(|line| {
+        let trimmed = line.text.trim_start();
+        !trimmed.starts_with("//") && line.text.trim_end().ends_with(") {")
+    }) else {
+        return;
+    };
+    let indent = " ".repeat(leading_spaces(&lines[signature].text) + 4);
+    let mut insert = signature + 1;
+    while insert < lines.len()
+        && crate::variables::declaration_name(lines[insert].text.trim()).is_some()
+    {
+        insert += 1;
+    }
+    let addr = lines[signature].addr;
+    lines.insert(
+        insert,
+        PseudoLine {
+            addr,
+            text: format!("{indent}{declaration}"),
+        },
+    );
+}
+
 /// Replace `ldmxcsr [rsp+disp]` after stack slots have been declared and before user/frame
 /// renaming. It is a pure write of the named local into MXCSR, so it must not be represented
 /// as a value-returning C call during recovery (that would falsely make the preceding EAX
@@ -8776,11 +8871,11 @@ fn lower_ldmxcsr_intrinsics(lines: &mut [PseudoLine]) -> usize {
     lowered
 }
 
-/// A dword divide consumes the caller-visible high half in EDX. The emitter may omit an
-/// earlier `xor edx, edx` when register recovery saw the asm's write set; in that case
-/// turning the asm into a C expression would reference a local that is never initialized.
-/// Lower only when an explicit EDX/RDX assignment is visible in the same enclosing block.
-fn has_visible_edx_setup(lines: &[PseudoLine], index: usize) -> bool {
+/// Whether one of `names` is visibly assigned earlier in the same enclosing block (without
+/// crossing a closing/else/label boundary). Implicit-input instructions must not be
+/// lowered when the emitter omitted the setup: the resulting C expression would reference
+/// a stale or uninitialized local.
+fn has_visible_register_setup(lines: &[PseudoLine], index: usize, names: &[&str]) -> bool {
     let indent = leading_spaces(&lines[index].text);
     for line in lines[..index].iter().rev() {
         let text = line.text.trim();
@@ -8801,7 +8896,7 @@ fn has_visible_edx_setup(lines: &[PseudoLine], index: usize) -> bool {
         }
         if line_indent == indent
             && let Some((lhs, _)) = plain_assignment(text)
-            && matches!(lhs, "edx" | "rdx")
+            && names.contains(&lhs)
         {
             return true;
         }
@@ -17339,6 +17434,54 @@ mod tests {
         let text = joined(&lines);
         assert!(text.contains("    _mm_setcsr(var_10);"), "{text}");
         assert!(!text.contains("__asm(\"ldmxcsr"), "{text}");
+    }
+
+    #[test]
+    fn cpuid_and_xgetbv_with_visible_setup_lower_to_intrinsics() {
+        let mut lines = vec![
+            test_line("    eax = 1;"),
+            test_line("    ecx = 0;"),
+            test_line("    __asm(\"cpuid\");"),
+            test_line("    __asm(\"cpuid\");"),
+            test_line("    __asm(\"xgetbv\");"),
+        ];
+        assert_eq!(lower_cpuid_xgetbv_intrinsics(&mut lines), 3);
+        let text = joined(&lines);
+        assert!(
+            text.contains("    __cpuidex(cpuid_regs, eax, ecx);"),
+            "{text}"
+        );
+        for expected in [
+            "    eax = cpuid_regs[0];",
+            "    ebx = cpuid_regs[1];",
+            "    ecx = cpuid_regs[2];",
+            "    edx = cpuid_regs[3];",
+            "    rax = _xgetbv(ecx);",
+            "    rdx = (uint32)(rax >> 0x20);",
+            "    rax = (uint32)rax;",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+        assert!(!text.contains("__asm(\"cpuid\")"), "{text}");
+        assert!(!text.contains("__asm(\"xgetbv\")"), "{text}");
+
+        let mut bare = vec![test_line("    __asm(\"cpuid\");")];
+        assert_eq!(lower_cpuid_xgetbv_intrinsics(&mut bare), 0);
+        assert!(joined(&bare).contains("__asm(\"cpuid\")"));
+
+        let mut declared = vec![
+            test_line("uint32 f(void) {"),
+            test_line("    uint32 v1;"),
+            test_line("    v1 = cpuid_regs[0];"),
+            test_line("}"),
+        ];
+        declare_intrinsic_temporary(&mut declared, "cpuid_regs", "uint32 cpuid_regs[4];");
+        assert!(
+            joined(&declared)
+                .contains("    uint32 v1;\n    uint32 cpuid_regs[4];\n    v1 = cpuid_regs[0];"),
+            "{}",
+            joined(&declared)
+        );
     }
 
     #[test]
