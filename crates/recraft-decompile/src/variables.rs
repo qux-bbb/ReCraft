@@ -1457,6 +1457,11 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
             writes.push(reg);
         }
     };
+    let mut read = |reg: Reg| {
+        if !reads.contains(&reg) {
+            reads.push(reg);
+        }
+    };
     match mnemonic {
         "cmpxchg" => push(Reg::Rax),
         // A memory destination only writes memory; its addressing registers are reads. A
@@ -1498,7 +1503,17 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
             push(Reg::Rax);
             push(Reg::Rdx);
         }
-        "mul" | "div" | "idiv" => {
+        // One-operand multiply/divide consume implicit accumulator registers even though
+        // they are absent from the mnemonic text. Recording those reads keeps the setup
+        // assignments (`eax = …`, `edx = 0`) alive for both L1 and typed L2.
+        "mul" => {
+            read(Reg::Rax);
+            push(Reg::Rax);
+            push(Reg::Rdx);
+        }
+        "div" | "idiv" => {
+            read(Reg::Rax);
+            read(Reg::Rdx);
             push(Reg::Rax);
             push(Reg::Rdx);
         }
@@ -1511,6 +1526,7 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
                     push(reg);
                 }
             } else {
+                read(Reg::Rax);
                 push(Reg::Rax);
                 push(Reg::Rdx);
             }
@@ -4152,6 +4168,27 @@ mod tests {
         let (_, writes) = asm_effects("__asm(\"mov rdx, [r8+rcx*8]\");");
         assert_eq!(writes, vec![Reg::Rdx]);
         assert!(asm_effects("__asm(\"mov [rdi], eax\");").1.is_empty());
+        let (reads, writes) = asm_effects("__asm(\"div ecx\");");
+        assert!(
+            [Reg::Rax, Reg::Rdx, Reg::Rcx]
+                .into_iter()
+                .all(|reg| reads.contains(&reg)),
+            "{reads:?}"
+        );
+        assert_eq!(writes, vec![Reg::Rax, Reg::Rdx]);
+        let (reads, _) = asm_effects("__asm(\"mul r9\");");
+        assert!(
+            reads.contains(&Reg::Rax) && reads.contains(&Reg::R9),
+            "{reads:?}"
+        );
+        let (reads, _) = asm_effects("__asm(\"imul rcx\");");
+        assert!(
+            reads.contains(&Reg::Rax) && reads.contains(&Reg::Rcx),
+            "{reads:?}"
+        );
+        let (reads, writes) = asm_effects("__asm(\"imul rax, rbx, 3\");");
+        assert!(!reads.contains(&Reg::Rdx), "{reads:?}");
+        assert_eq!(writes, vec![Reg::Rax]);
     }
 
     #[test]

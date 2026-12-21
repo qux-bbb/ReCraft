@@ -1272,13 +1272,13 @@ mod tests {
             "{fp_text}"
         );
 
-        // 2026-12-22 baseline: 81 lines in 32 functions. Removing trailing unreachable
-        // regions after a settled top-level `return` clears raw spills in blocks that no
-        // emitted path or label reaches (and notepad drops 101/25 -> 68/23 independently).
+        // 2026-12-22 baseline: 66 lines in 28 functions. Register-form wide multiply and
+        // dword divide now name both result halves (with explicit EDX setup required for
+        // division); notepad is 60/18. Unreachable tails were removed previously.
         // Improvements must lower these constants in the same commit; regressions fail
         // before a golden diff.
-        const MAX_RAW_REGISTER_LINES: usize = 81;
-        const MAX_RAW_REGISTER_FUNCTIONS: usize = 32;
+        const MAX_RAW_REGISTER_LINES: usize = 66;
+        const MAX_RAW_REGISTER_FUNCTIONS: usize = 28;
         let report = lint(&mut session, usize::MAX, LintLevel::L2).unwrap();
         assert_eq!(report.findings.len(), 0, "{:?}", report.findings);
         assert!(

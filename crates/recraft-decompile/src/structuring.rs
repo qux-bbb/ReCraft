@@ -1306,6 +1306,7 @@ fn structure_once(
         // Typed L2 view: express the common register-only SSE operations as their C
         // intrinsics before value recovery names the XMM/GPR results. L1 keeps the raw
         // assembly it had emitted (golden form and structure metrics stay unchanged).
+        lower_wide_integer_asm(&mut lines);
         lower_vector_pseudo_intrinsics(&mut lines);
         // The typed view is what a reader compares to source: replace machine registers by
         // recovered locals. L1 stays register-level (it is the golden snapshot form).
@@ -8506,6 +8507,151 @@ fn lower_vector_pseudo_intrinsics(lines: &mut [PseudoLine]) -> usize {
         }
     }
     lowered
+}
+
+/// One-operand `mul`/`imul` produce a double-width product in RDX:RAX, and dword
+/// `div`/`idiv` consume EDX:EAX and leave quotient/remainder in RAX/RDX. In typed L2 those
+/// implicit outputs otherwise survive as raw-register captures (`v = rdx; ... rax ...`)
+/// even though the compiler used them only for ordinary wide arithmetic. Express the
+/// register forms as explicit assignments so value recovery can name both halves. Memory
+/// operands, qword division and multi-operand IMUL are intentionally left as inline asm.
+fn lower_wide_integer_asm(lines: &mut Vec<PseudoLine>) -> usize {
+    const GPR64: [&str; 16] = [
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ];
+    const GPR32: [&str; 16] = [
+        "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "r8d", "r9d", "r10d", "r11d",
+        "r12d", "r13d", "r14d", "r15d",
+    ];
+    let mut lowered = 0usize;
+    let mut index = 0usize;
+    while index < lines.len() {
+        let Some(body) = lines[index]
+            .text
+            .trim()
+            .strip_prefix("__asm(\"")
+            .and_then(|rest| rest.strip_suffix("\");"))
+        else {
+            index += 1;
+            continue;
+        };
+        if body.contains('\\') || body.contains('"') {
+            index += 1;
+            continue;
+        }
+        let mut words = body.split_whitespace();
+        let Some(mnemonic) = words.next() else {
+            index += 1;
+            continue;
+        };
+        if !matches!(mnemonic, "mul" | "imul" | "div" | "idiv") {
+            index += 1;
+            continue;
+        }
+        let Some(operand) = words.next() else {
+            index += 1;
+            continue;
+        };
+        if words.next().is_some() || operand.contains(',') {
+            index += 1;
+            continue;
+        }
+        let statements: Vec<String> = if matches!(mnemonic, "div" | "idiv") {
+            if !GPR32.contains(&operand) || operand == "edx" || !has_visible_edx_setup(lines, index)
+            {
+                index += 1;
+                continue;
+            }
+            if mnemonic == "div" {
+                vec![
+                    "rax = (((uint64)(uint32)edx << 0x20) | (uint32)eax);".to_owned(),
+                    format!("rdx = (uint64)((uint32)(rax % (uint64)(uint32){operand}));"),
+                    format!("rax = (rax / (uint64)(uint32){operand});"),
+                ]
+            } else {
+                vec![
+                    "rax = (((uint64)(uint32)edx << 0x20) | (uint32)eax);".to_owned(),
+                    format!("rdx = (uint64)((uint32)((int64)rax % (int64)(int32){operand}));"),
+                    format!("rax = (uint64)((uint32)((int64)rax / (int64)(int32){operand}));"),
+                ]
+            }
+        } else if GPR64.contains(&operand) {
+            let high = if mnemonic == "mul" {
+                "__umulh"
+            } else {
+                "__mulh"
+            };
+            vec![
+                format!("rdx = {high}(rax, {operand});"),
+                format!("rax = (rax * {operand});"),
+            ]
+        } else if GPR32.contains(&operand) {
+            if mnemonic == "mul" {
+                let product = format!("((uint64)(uint32)eax * (uint64)(uint32){operand})");
+                vec![
+                    format!("rdx = ({product} >> 0x20);"),
+                    format!("rax = (uint64)((uint32)eax * (uint32){operand});"),
+                ]
+            } else {
+                let product = format!("((int64)(int32)eax * (int64)(int32){operand})");
+                vec![
+                    format!("rdx = (uint64)((uint32)({product} >> 0x20));"),
+                    format!("rax = (uint64)(uint32){product};"),
+                ]
+            }
+        } else {
+            index += 1;
+            continue;
+        };
+        let indent = " ".repeat(leading_spaces(&lines[index].text));
+        let addr = lines[index].addr;
+        let replacement: Vec<PseudoLine> = statements
+            .into_iter()
+            .map(|statement| PseudoLine {
+                addr,
+                text: format!("{indent}{statement}"),
+            })
+            .collect();
+        let added = replacement.len();
+        lines.splice(index..=index, replacement);
+        lowered += 1;
+        index += added;
+    }
+    lowered
+}
+
+/// A dword divide consumes the caller-visible high half in EDX. The emitter may omit an
+/// earlier `xor edx, edx` when register recovery saw the asm's write set; in that case
+/// turning the asm into a C expression would reference a local that is never initialized.
+/// Lower only when an explicit EDX/RDX assignment is visible in the same enclosing block.
+fn has_visible_edx_setup(lines: &[PseudoLine], index: usize) -> bool {
+    let indent = leading_spaces(&lines[index].text);
+    for line in lines[..index].iter().rev() {
+        let text = line.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let line_indent = leading_spaces(&line.text);
+        if line_indent < indent {
+            break;
+        }
+        if line_indent == indent
+            && (text.starts_with('}')
+                || text.starts_with("else")
+                || text.starts_with("case ")
+                || text.starts_with("default:"))
+        {
+            break;
+        }
+        if line_indent == indent
+            && let Some((lhs, _)) = plain_assignment(text)
+            && matches!(lhs, "edx" | "rdx")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn xmm_index(text: &str) -> Option<u8> {
@@ -16917,6 +17063,65 @@ mod tests {
             text.contains("        ecx = _mm_movemask_epi8(xmm0);"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn register_only_wide_integer_asm_is_lowered() {
+        let mut lines = vec![
+            test_line("    eax = 0x12345678;"),
+            test_line("    r11d = ecx;"),
+            test_line("    __asm(\"mul r11d\");"),
+            test_line("    edx >>= 3;"),
+            test_line("    __asm(\"imul r9d\");"),
+            test_line("    __asm(\"imul rcx\");"),
+            test_line("    __asm(\"mul r9\");"),
+            test_line("    edx = 0;"),
+            test_line("    __asm(\"div ecx\");"),
+            test_line("    __asm(\"idiv r9d\");"),
+            test_line("    __asm(\"div edx\");"),
+            test_line("    __asm(\"mul qword ptr [rcx+0x10]\");"),
+            test_line("    __asm(\"imul rax, rbx, 3\");"),
+        ];
+        assert_eq!(lower_wide_integer_asm(&mut lines), 6);
+        let text = joined(&lines);
+        for expected in [
+            "    rdx = (((uint64)(uint32)eax * (uint64)(uint32)r11d) >> 0x20);",
+            "    rax = (uint64)((uint32)eax * (uint32)r11d);",
+            "    rdx = (uint64)((uint32)(((int64)(int32)eax * (int64)(int32)r9d) >> 0x20));",
+            "    rax = (uint64)(uint32)((int64)(int32)eax * (int64)(int32)r9d);",
+            "    rdx = __mulh(rax, rcx);",
+            "    rax = (rax * rcx);",
+            "    rdx = __umulh(rax, r9);",
+            "    rax = (rax * r9);",
+            "    rax = (((uint64)(uint32)edx << 0x20) | (uint32)eax);",
+            "    rdx = (uint64)((uint32)(rax % (uint64)(uint32)ecx));",
+            "    rax = (rax / (uint64)(uint32)ecx);",
+            "    rdx = (uint64)((uint32)((int64)rax % (int64)(int32)r9d));",
+            "    rax = (uint64)((uint32)((int64)rax / (int64)(int32)r9d));",
+            "    __asm(\"div edx\");",
+            "    __asm(\"mul qword ptr [rcx+0x10]\");",
+            "    __asm(\"imul rax, rbx, 3\");",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+        assert!(!text.contains("__asm(\"mul r11d\")"), "{text}");
+        assert!(!text.contains("__asm(\"imul r9d\")"), "{text}");
+        assert!(!text.contains("__asm(\"imul rcx\")"), "{text}");
+        assert!(!text.contains("__asm(\"mul r9\")"), "{text}");
+        assert!(!text.contains("__asm(\"div ecx\")"), "{text}");
+        assert!(!text.contains("__asm(\"idiv r9d\")"), "{text}");
+    }
+
+    #[test]
+    fn dword_division_without_visible_dividend_setup_is_left_alone() {
+        let mut lines = vec![
+            test_line("    eax = 1;"),
+            test_line("    ecx = 2;"),
+            test_line("    __asm(\"div ecx\");"),
+        ];
+        assert_eq!(lower_wide_integer_asm(&mut lines), 0);
+        let text = joined(&lines);
+        assert!(text.contains("    __asm(\"div ecx\");"), "{text}");
     }
 
     #[test]
