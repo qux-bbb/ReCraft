@@ -1152,8 +1152,17 @@ mod tests {
         assert!(main_text.contains("int32 main(void) {"), "{main_text}");
         assert!(main_text.contains("v13 = var_20[v11];"), "{main_text}");
         assert!(!main_text.contains("*(u8*)(&var_20 + v11)"), "{main_text}");
+        assert!(!main_text.contains("goto loc_"), "{main_text}");
         assert!(
-            main_text.contains("if (v13 != byte_1400183a0[v10]) goto loc_140001130;"),
+            main_text.contains("v14 = 0;")
+                && main_text.contains("v14 = 1;")
+                && main_text.contains("if (v14 == 0) {"),
+            "the early failure exit should use the structured flag:\n{main_text}"
+        );
+        assert!(
+            main_text.contains(
+                "if (v14 == 0) {\n                    puts(\"[+] Correct! Nice reversing.\");"
+            ),
             "{main_text}"
         );
         let printf_text = pseudocode_l2(&session, Address::new(0x140001170))

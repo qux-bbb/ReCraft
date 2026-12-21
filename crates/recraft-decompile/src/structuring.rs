@@ -1282,6 +1282,10 @@ fn structure_once(
         );
         apply_user_var_names(&mut lines, session, start);
     }
+    // A loop whose early failure exits past its normal-exit success tail is represented by
+    // a flag + break instead of a cross-scope goto. Runs on both views before the fallback
+    // count/header is refreshed; L1 is also what `metrics` uses for its structured rate.
+    fold_loop_early_exit_to_flag(&mut lines);
     // A function that still has jumps says so in the header: a reader can tell at a glance that
     // this body could not be reduced to structured control flow.
     let fallbacks = lines
@@ -1294,6 +1298,14 @@ fn structure_once(
             .find(|line| line.text.starts_with("// L2 structure recovery ("))
     {
         header.text = format!("{}, {fallbacks} goto)", header.text.trim_end_matches(')'));
+    } else if fallbacks == 0 {
+        // The early-exit flag removed the last cross-scope goto; do not leave the emitter's
+        // "some loops keep labels" note above an ordinary, label-free loop.
+        lines.retain(|line| {
+            !line
+                .text
+                .starts_with("// some loops keep labels (an inner loop exits its parent)")
+        });
     }
     // IDA spells locals by their distance below the frame pointer. The printer names them by
     // rsp offset whenever `stack_layout` could not prove the frame (a `pop` mid-prologue, an
@@ -7743,6 +7755,232 @@ fn split_shared_tail_into_branches(lines: &mut Vec<PseudoLine>) -> usize {
         folded += plans.len();
     }
     folded
+}
+
+/// Turn a guarded early exit from a `do { … } while (…);` loop into a result flag plus
+/// `break`, and guard the loop's normal-exit continuation with that flag.
+///
+/// Some MSVC loops have two meaningful exits: the latch falls through to a success tail,
+/// while a test inside the direct loop body jumps out of the loop's enclosing scopes to a
+/// failure continuation. C `break` alone cannot skip that success tail, so the emitter
+/// leaves a cross-scope `goto`. For this narrow shape the flag is exact:
+///
+/// ```c
+/// while (more) { do { if (bad) goto fail; advance(); } while (more); success(); return; }
+/// fail: retry();
+/// ```
+///
+/// becomes `flag = 0; do { if (bad) { flag = 1; break; } advance(); } while (more);
+/// if (flag == 0) { success(); return; } retry();`. The transformation is deliberately
+/// local: a direct conditional body statement, no other `break` in the loop, a target label
+/// outside the loop indentation, only closing braces between the loop and the label, and a
+/// non-empty straight continuation at or deeper than the loop indent. Anything else stays
+/// untouched rather than guessing multi-level control flow.
+fn fold_loop_early_exit_to_flag(lines: &mut Vec<PseudoLine>) -> usize {
+    let mut folded = 0;
+    loop {
+        let mut changed = false;
+        let candidates: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| (line.text.trim() == "do {").then_some(index))
+            .collect();
+        for do_idx in candidates.into_iter().rev() {
+            if fold_one_loop_early_exit(lines, do_idx) {
+                folded += 1;
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    folded
+}
+
+fn fold_one_loop_early_exit(lines: &mut Vec<PseudoLine>, do_idx: usize) -> bool {
+    let loop_indent = leading_spaces(&lines[do_idx].text);
+    let Some(close_idx) = matching_brace(lines, do_idx) else {
+        return false;
+    };
+    let close = lines[close_idx].text.trim();
+    if !(close.starts_with("} while") && close.ends_with(';')) {
+        return false;
+    }
+    // A pre-existing `break` already means "normal exit to the continuation"; wrapping the
+    // continuation under the flag would then suppress that path. Leave such loops alone.
+    if lines[do_idx + 1..close_idx]
+        .iter()
+        .any(|line| line.text.contains("break;"))
+    {
+        return false;
+    }
+    let Some((condition, target)) = lines[do_idx + 1..close_idx]
+        .iter()
+        .filter(|line| leading_spaces(&line.text) == loop_indent + 4)
+        .find_map(|line| {
+            conditional_goto(&line.text).map(|(cond, target)| (cond.to_owned(), target))
+        })
+    else {
+        return false;
+    };
+    // Only one goto to this label in the loop; shared targets need one flag per site and
+    // are intentionally left to the conservative fallback.
+    let reference = format!("goto loc_{target:x};");
+    if lines[do_idx + 1..close_idx]
+        .iter()
+        .filter(|line| line.text.contains(&reference))
+        .count()
+        != 1
+    {
+        return false;
+    }
+    let goto_idx = (do_idx + 1..close_idx).find(|&index| {
+        leading_spaces(&lines[index].text) == loop_indent + 4
+            && conditional_goto(&lines[index].text).is_some_and(|(_, at)| at == target)
+    });
+    let Some(goto_idx) = goto_idx else {
+        return false;
+    };
+    let label = format!("loc_{target:x}:");
+    let Some(label_idx) =
+        (close_idx + 1..lines.len()).find(|&index| lines[index].text.trim() == label)
+    else {
+        return false;
+    };
+    let label_indent = leading_spaces(&lines[label_idx].text);
+    if label_indent >= loop_indent {
+        return false;
+    }
+    // The normal-exit continuation consists of lines at the loop's indentation or deeper.
+    // It ends where the enclosing blocks close; only closing braces may sit between that
+    // end and the failure label.
+    let cont_start = close_idx + 1;
+    let mut cont_end = cont_start;
+    while cont_end < label_idx {
+        let trimmed = lines[cont_end].text.trim();
+        if trimmed.is_empty() || leading_spaces(&lines[cont_end].text) >= loop_indent {
+            cont_end += 1;
+        } else {
+            break;
+        }
+    }
+    if !lines[cont_start..cont_end]
+        .iter()
+        .any(|line| !line.text.trim().is_empty())
+    {
+        return false;
+    }
+    if !lines[cont_end..label_idx]
+        .iter()
+        .all(|line| line.text.trim().is_empty() || line.text.trim() == "}")
+    {
+        return false;
+    }
+    // The flag is a fresh ordinary local so it cannot alias a recovered variable.
+    let flag = next_local_name(lines);
+    let Some(sig_idx) = lines.iter().position(|line| {
+        let trimmed = line.text.trim();
+        !trimmed.is_empty() && !trimmed.starts_with("//")
+    }) else {
+        return false;
+    };
+    let mut decl_idx = sig_idx + 1;
+    while decl_idx < lines.len()
+        && crate::variables::declaration_name(lines[decl_idx].text.trim()).is_some()
+    {
+        decl_idx += 1;
+    }
+    if decl_idx > do_idx {
+        return false;
+    }
+    let still_uses_label = lines
+        .iter()
+        .enumerate()
+        .any(|(index, line)| index != goto_idx && line.text.contains(&reference));
+    let pad = " ".repeat(loop_indent);
+    let goto_pad = " ".repeat(loop_indent + 4);
+    let mut out: Vec<PseudoLine> = Vec::with_capacity(lines.len() + 8);
+    for (index, original) in lines.iter().enumerate() {
+        if index == decl_idx {
+            out.push(PseudoLine {
+                addr: lines[sig_idx].addr,
+                text: format!("    uint32 {flag};"),
+            });
+        }
+        if index == do_idx {
+            out.push(PseudoLine {
+                addr: original.addr,
+                text: format!("{pad}{flag} = 0;"),
+            });
+            out.push(original.clone());
+            continue;
+        }
+        if index == goto_idx {
+            let addr = original.addr;
+            out.push(PseudoLine {
+                addr,
+                text: format!("{goto_pad}if ({condition}) {{"),
+            });
+            out.push(PseudoLine {
+                addr,
+                text: format!("{goto_pad}    {flag} = 1;"),
+            });
+            out.push(PseudoLine {
+                addr,
+                text: format!("{goto_pad}    break;"),
+            });
+            out.push(PseudoLine {
+                addr,
+                text: format!("{goto_pad}}}"),
+            });
+            continue;
+        }
+        if index == cont_start {
+            out.push(PseudoLine {
+                addr: original.addr,
+                text: format!("{pad}if ({flag} == 0) {{"),
+            });
+        }
+        if index == cont_end {
+            out.push(PseudoLine {
+                addr: lines[cont_end.saturating_sub(1)].addr,
+                text: format!("{pad}}}"),
+            });
+        }
+        if index == label_idx && !still_uses_label {
+            continue;
+        }
+        if (cont_start..cont_end).contains(&index) && !original.text.trim().is_empty() {
+            let mut shifted = original.clone();
+            shifted.text = format!("    {}", original.text);
+            out.push(shifted);
+        } else {
+            out.push(original.clone());
+        }
+    }
+    *lines = out;
+    true
+}
+
+/// First unused `vN` spelling for an inserted compiler temporary.
+fn next_local_name(lines: &[PseudoLine]) -> String {
+    let mut highest = 0u32;
+    for line in lines {
+        for token in line
+            .text
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        {
+            if let Some(number) = token.strip_prefix('v')
+                && !number.is_empty()
+                && let Ok(number) = number.parse::<u32>()
+            {
+                highest = highest.max(number);
+            }
+        }
+    }
+    format!("v{}", highest + 1)
 }
 
 fn conditional_goto(text: &str) -> Option<(&str, u64)> {
@@ -15265,5 +15503,62 @@ mod tests {
             1,
             "{joined}"
         );
+    }
+
+    #[test]
+    fn early_failure_exit_uses_a_flag_instead_of_a_cross_scope_goto() {
+        let mut lines = vec![
+            test_line("void sub_1000(void) {"),
+            test_line("    uint32 v1;"),
+            test_line("    uint32 v2;"),
+            test_line("    if (v2 != 0) {"),
+            test_line("        do {"),
+            test_line("            if (v1 == 0) goto loc_30;"),
+            test_line("            v1 += 1;"),
+            test_line("        } while (v1 < 3);"),
+            test_line("        puts(\"ok\");"),
+            test_line("        return;"),
+            test_line("    }"),
+            test_line("loc_30:"),
+            test_line("    puts(\"bad\");"),
+            test_line("}"),
+        ];
+        assert_eq!(fold_loop_early_exit_to_flag(&mut lines), 1);
+        let text = joined(&lines);
+        assert!(!text.contains("goto loc_"), "{text}");
+        assert!(!text.contains("loc_30:"), "{text}");
+        assert!(text.contains("    uint32 v3;\n"), "{text}");
+        assert!(text.contains("        v3 = 0;\n        do {"), "{text}");
+        assert!(
+            text.contains(
+                "            if (v1 == 0) {\n                v3 = 1;\n                break;\n            }"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "        if (v3 == 0) {\n            puts(\"ok\");\n            return;\n        }\n    }\n    puts(\"bad\");"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn early_exit_with_an_existing_break_is_left_to_the_conservative_path() {
+        let mut lines = vec![
+            test_line("void sub_1000(void) {"),
+            test_line("    do {"),
+            test_line("        if (v1 == 0) goto loc_30;"),
+            test_line("        if (v1 == 1) break;"),
+            test_line("        v1 += 1;"),
+            test_line("    } while (v1 < 3);"),
+            test_line("    puts(\"ok\");"),
+            test_line("loc_30:"),
+            test_line("    puts(\"bad\");"),
+            test_line("}"),
+        ];
+        let before = joined(&lines);
+        assert_eq!(fold_loop_early_exit_to_flag(&mut lines), 0);
+        assert_eq!(joined(&lines), before);
     }
 }

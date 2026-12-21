@@ -1,6 +1,6 @@
 // L1 structure recovery (12 blocks)
 void main_l1(void) {
-// some loops keep labels (an inner loop exits its parent)
+    uint32 v3;
     puts("==========================================");
     puts("  Simple Crackme v2.0  (C edition)");
     puts("  flag format: flag{...}");
@@ -23,6 +23,7 @@ void main_l1(void) {
             strlen(&var_20);
             if (rax == 0xADDR) {
                 eax = 0;
+                v3 = 0;
                 do {
                     r8d = (uint32)(byte_ADDR[rax]);
                     rcx = rax;
@@ -30,15 +31,19 @@ void main_l1(void) {
                     edx = (uint32)(*(u8*)(&var_20 + r8));
                     dl ^= byte_ADDR[rcx];
                     dl += r8b;
-                    if (dl != byte_ADDR[rax]) goto loc_ADDR;
+                    if (dl != byte_ADDR[rax]) {
+                        v3 = 1;
+                        break;
+                    }
                     rax += 1;
                 } while (rax < 0xADDR);
-                puts("[+] Correct! Nice reversing.");
-                eax = 0;
-                return;
+                if (v3 == 0) {
+                    puts("[+] Correct! Nice reversing.");
+                    eax = 0;
+                    return;
+                }
             }
         }
-        loc_ADDR:
         puts("[-] Wrong flag. Try again.");
         ebx += 1;
     } while (ebx < 3 /* signed */);
