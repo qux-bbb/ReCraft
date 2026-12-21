@@ -1236,14 +1236,40 @@ mod tests {
             !b0e0_text.contains("__asm(\"pcmpeqb xmm0, [rax]\")"),
             "{b0e0_text}"
         );
+        let fp_text = pseudocode_l2(&session, Address::new(0x140013fa0))
+            .unwrap()
+            .text();
+        for intrinsic in [
+            "_mm_cvtepi32_pd(",
+            "_mm_srli_epi64(",
+            "_mm_and_si128(",
+            "_mm_sub_sd(",
+            "_mm_mul_sd(",
+            "_mm_fmadd_sd(",
+            "_mm_fmsub_sd(",
+            "_mm_add_sd(",
+            "_mm_cvtsi128_si64(",
+        ] {
+            assert!(
+                fp_text.contains(intrinsic),
+                "missing {intrinsic}:\n{fp_text}"
+            );
+        }
+        assert!(
+            !fp_text.contains("__asm(\"vfmadd")
+                && !fp_text.contains("__asm(\"vmulsd")
+                && !fp_text.contains("__asm(\"vmovdqa")
+                && fp_text.contains("*(f64*)((v31 + (v27 * 8)))"),
+            "{fp_text}"
+        );
 
-        // 2026-12-22 baseline: 146 lines in 41 functions. Case-prefix-preserving return-tail
-        // folding clears strpbrk's last three raw spellings; the two new memcpy boundaries
-        // are genuine YMM epilogue `return rax` sites now covered by their case labels.
-        // Improvements must lower these constants in the same commit; regressions fail
-        // before a golden diff.
-        const MAX_RAW_REGISTER_LINES: usize = 146;
-        const MAX_RAW_REGISTER_FUNCTIONS: usize = 41;
+        // 2026-12-22 baseline: 143 lines in 40 functions. The expanded SSE/VEX lowering
+        // (indexed memory sources, VEX shifts/bitwise, scalar arithmetic/FMA, typed scalar
+        // loads/stores) clears sub_140013fa0's last three raw spellings while its remaining
+        // comisd flag branches stay explicit asm. Improvements must lower these constants
+        // in the same commit; regressions fail before a golden diff.
+        const MAX_RAW_REGISTER_LINES: usize = 143;
+        const MAX_RAW_REGISTER_FUNCTIONS: usize = 40;
         let report = lint(&mut session, usize::MAX, LintLevel::L2).unwrap();
         assert_eq!(report.findings.len(), 0, "{:?}", report.findings);
         assert!(

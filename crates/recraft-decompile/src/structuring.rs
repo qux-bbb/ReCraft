@@ -8226,33 +8226,78 @@ fn xmm_index(text: &str) -> Option<u8> {
         .filter(|number| *number < 16)
 }
 
-/// Source operand of a lowered intrinsic: an untainted XMM register, or a simple
-/// `[gpr]` memory load whose only register is the address base (not an XMM value).
+/// Parse an iced x86 memory operand (`[r9+rax*8+0x10]`, `[rsp+0x20]`, `[0x14001ec00]`)
+/// into an ordinary parenthesised C address expression. Only plain GPR base/index/scale
+/// arithmetic is accepted; segments, pointers and non-address syntax stay asm.
+fn memory_address_expr(operand: &str) -> Option<String> {
+    let inner = operand.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.is_empty() || inner.contains(':') || inner.contains(' ') {
+        return None;
+    }
+    const GPRS: [&str; 16] = [
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ];
+    let mut terms: Vec<(bool, &str)> = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut start = 0usize;
+    let mut positive = true;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'+' || bytes[index] == b'-' {
+            if index == start {
+                return None;
+            }
+            terms.push((positive, &inner[start..index]));
+            positive = bytes[index] == b'+';
+            start = index + 1;
+        }
+        index += 1;
+    }
+    if start == inner.len() {
+        return None;
+    }
+    terms.push((positive, &inner[start..]));
+    let number = |text: &str| {
+        text.strip_prefix("0x")
+            .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+            .or_else(|| text.parse::<u64>().ok())
+    };
+    let mut expression: Option<String> = None;
+    for (is_positive, term) in terms {
+        let part = if let Some((register, scale)) = term.split_once('*') {
+            if !GPRS.contains(&register) || !matches!(scale, "1" | "2" | "4" | "8") {
+                return None;
+            }
+            if scale == "1" {
+                format!("({register} * 1)")
+            } else {
+                format!("({register} * {scale})")
+            }
+        } else if GPRS.contains(&term) {
+            term.to_owned()
+        } else if number(term).is_some() {
+            term.to_owned()
+        } else {
+            return None;
+        };
+        expression = Some(match expression {
+            Some(previous) if is_positive => format!("({previous} + {part})"),
+            Some(previous) => format!("({previous} - {part})"),
+            None if is_positive => part,
+            None => format!("(-{part})"),
+        });
+    }
+    expression
+}
+
+/// Source operand of a lowered vector intrinsic: an untainted XMM register, or a simple
+/// plain-GPR memory load as a 128-bit vector value.
 fn vector_source_expr(text: &str, tainted: u16) -> Option<String> {
     if let Some(index) = xmm_index(text) {
         return (tainted & (1 << index) == 0).then(|| text.to_owned());
     }
-    let inner = text.strip_prefix('[')?.strip_suffix(']')?;
-    let is_gpr = matches!(
-        inner,
-        "rax"
-            | "rbx"
-            | "rcx"
-            | "rdx"
-            | "rsi"
-            | "rdi"
-            | "rbp"
-            | "rsp"
-            | "r8"
-            | "r9"
-            | "r10"
-            | "r11"
-            | "r12"
-            | "r13"
-            | "r14"
-            | "r15"
-    );
-    is_gpr.then(|| format!("*(__m128*)({inner})"))
+    memory_address_expr(text).map(|address| format!("*(__m128*)({address})"))
 }
 
 /// XMM register written by an asm instruction that we did not lower. Reads, compares
@@ -8301,6 +8346,27 @@ fn vector_intrinsic_replacement(body: &str, tainted: u16) -> Option<(String, Opt
                 | "r15d"
         )
     };
+    let is_gpr64 = |text: &str| {
+        matches!(
+            text,
+            "rax"
+                | "rbx"
+                | "rcx"
+                | "rdx"
+                | "rsi"
+                | "rdi"
+                | "rbp"
+                | "rsp"
+                | "r8"
+                | "r9"
+                | "r10"
+                | "r11"
+                | "r12"
+                | "r13"
+                | "r14"
+                | "r15"
+        )
+    };
     // Legacy SSE destination is also its first source; VEX has an explicit third operand.
     let binary = |intrinsic: &str, operands: &[&str]| -> Option<(String, Option<u8>)> {
         match operands {
@@ -8312,9 +8378,8 @@ fn vector_intrinsic_replacement(body: &str, tainted: u16) -> Option<(String, Opt
             }
             [dest, lhs, rhs] => {
                 let index = xmm_index(dest)?;
-                if tainted & (1 << index) != 0 {
-                    return None;
-                }
+                // Three-operand VEX forms overwrite the destination without reading its
+                // previous value, so a tainted destination is safely replaced here.
                 let lhs = vector_source_expr(lhs, tainted)?;
                 let rhs = vector_source_expr(rhs, tainted)?;
                 Some((format!("{dest} = {intrinsic}({lhs}, {rhs})"), Some(index)))
@@ -8327,7 +8392,7 @@ fn vector_intrinsic_replacement(body: &str, tainted: u16) -> Option<(String, Opt
             return None;
         };
         let index = xmm_index(dest)?;
-        if tainted & (1 << index) != 0 || !immediate.starts_with("0x") {
+        if !immediate.starts_with("0x") {
             return None;
         }
         let src = vector_source_expr(src, tainted)?;
@@ -8348,6 +8413,89 @@ fn vector_intrinsic_replacement(body: &str, tainted: u16) -> Option<(String, Opt
             format!("{dest} = {intrinsic}({dest}, {immediate})"),
             Some(index),
         ))
+    };
+    let vex_shift = |intrinsic: &str, operands: &[&str]| -> Option<(String, Option<u8>)> {
+        let [dest, src, immediate] = operands else {
+            return None;
+        };
+        let index = xmm_index(dest)?;
+        if !immediate.starts_with("0x") {
+            return None;
+        }
+        let src = vector_source_expr(src, tainted)?;
+        Some((
+            format!("{dest} = {intrinsic}({src}, {immediate})"),
+            Some(index),
+        ))
+    };
+    // Scalar double/single operations read only the low lane of a memory operand, so a
+    // memory source is loaded as f64/f32 rather than the 16-byte vector cast.
+    let scalar_source = |text: &str, cast: &str| -> Option<String> {
+        if xmm_index(text).is_some() {
+            return vector_source_expr(text, tainted);
+        }
+        memory_address_expr(text).map(|address| format!("*({cast}*)({address})"))
+    };
+    let scalar_binary =
+        |intrinsic: &str, cast: &str, operands: &[&str]| -> Option<(String, Option<u8>)> {
+            match operands {
+                [dest, rhs] => {
+                    let index = xmm_index(dest)?;
+                    let lhs = scalar_source(dest, cast)?;
+                    let rhs = scalar_source(rhs, cast)?;
+                    Some((format!("{dest} = {intrinsic}({lhs}, {rhs})"), Some(index)))
+                }
+                [dest, lhs, rhs] => {
+                    let index = xmm_index(dest)?;
+                    let lhs = scalar_source(lhs, cast)?;
+                    let rhs = scalar_source(rhs, cast)?;
+                    Some((format!("{dest} = {intrinsic}({lhs}, {rhs})"), Some(index)))
+                }
+                _ => None,
+            }
+        };
+    // FMA 213: dest = dest*src2 + src3; 231: dest = src2*src3 + dest;
+    // 132: dest = dest*src3 + src2. All three read the old destination.
+    let fma = |intrinsic: &str,
+               cast: &str,
+               order: u16,
+               operands: &[&str]|
+     -> Option<(String, Option<u8>)> {
+        let [dest, src2, src3] = operands else {
+            return None;
+        };
+        let index = xmm_index(dest)?;
+        let old = scalar_source(dest, cast)?;
+        let src2 = scalar_source(src2, cast)?;
+        let src3 = scalar_source(src3, cast)?;
+        let call = match order {
+            213 => format!("{intrinsic}({old}, {src2}, {src3})"),
+            231 => format!("{intrinsic}({src2}, {src3}, {old})"),
+            132 => format!("{intrinsic}({old}, {src3}, {src2})"),
+            _ => return None,
+        };
+        Some((format!("{dest} = {call}"), Some(index)))
+    };
+    let vector_move = |operands: &[&str]| -> Option<(String, Option<u8>)> {
+        let [dest, src] = operands else {
+            return None;
+        };
+        if let Some(dest_index) = xmm_index(dest) {
+            if let Some(src_index) = xmm_index(src) {
+                if tainted & (1 << src_index) != 0 {
+                    return None;
+                }
+                return Some((format!("{dest} = {src}"), Some(dest_index)));
+            }
+            let address = memory_address_expr(src)?;
+            return Some((format!("{dest} = *(__m128*)({address})"), Some(dest_index)));
+        }
+        let source_index = xmm_index(src)?;
+        if tainted & (1 << source_index) != 0 {
+            return None;
+        }
+        let address = memory_address_expr(dest)?;
+        Some((format!("*(__m128*)({address}) = {src}"), None))
     };
     match mnemonic.as_str() {
         "pcmpeqb" => binary("_mm_cmpeq_epi8", &operands),
@@ -8467,6 +8615,17 @@ fn vector_intrinsic_replacement(body: &str, tainted: u16) -> Option<(String, Opt
         "psllw" => shift("_mm_slli_epi16", &operands),
         "psrlw" => shift("_mm_srli_epi16", &operands),
         "psraw" => shift("_mm_srai_epi16", &operands),
+        "vpslldq" => vex_shift("_mm_slli_si128", &operands),
+        "vpsrldq" => vex_shift("_mm_srli_si128", &operands),
+        "vpsllq" => vex_shift("_mm_slli_epi64", &operands),
+        "vpsrlq" => vex_shift("_mm_srli_epi64", &operands),
+        "vpsraq" => vex_shift("_mm_srai_epi64", &operands),
+        "vpslld" => vex_shift("_mm_slli_epi32", &operands),
+        "vpsrld" => vex_shift("_mm_srli_epi32", &operands),
+        "vpsrad" => vex_shift("_mm_srai_epi32", &operands),
+        "vpsllw" => vex_shift("_mm_slli_epi16", &operands),
+        "vpsrlw" => vex_shift("_mm_srli_epi16", &operands),
+        "vpsraw" => vex_shift("_mm_srai_epi16", &operands),
         "vpaddq" | "vpsubq" | "vpaddd" | "vpsubd" | "vpaddw" | "vpsubw" | "vpaddb" | "vpsubb" => {
             let intrinsic = match mnemonic.as_str() {
                 "vpaddq" => "_mm_add_epi64",
@@ -8479,6 +8638,75 @@ fn vector_intrinsic_replacement(body: &str, tainted: u16) -> Option<(String, Opt
                 _ => "_mm_sub_epi8",
             };
             binary(intrinsic, &operands)
+        }
+        "addsd" | "vaddsd" => scalar_binary("_mm_add_sd", "f64", &operands),
+        "subsd" | "vsubsd" => scalar_binary("_mm_sub_sd", "f64", &operands),
+        "mulsd" | "vmulsd" => scalar_binary("_mm_mul_sd", "f64", &operands),
+        "divsd" | "vdivsd" => scalar_binary("_mm_div_sd", "f64", &operands),
+        "addss" | "vaddss" => scalar_binary("_mm_add_ss", "f32", &operands),
+        "subss" | "vsubss" => scalar_binary("_mm_sub_ss", "f32", &operands),
+        "mulss" | "vmulss" => scalar_binary("_mm_mul_ss", "f32", &operands),
+        "divss" | "vdivss" => scalar_binary("_mm_div_ss", "f32", &operands),
+        "vfmadd132sd" => fma("_mm_fmadd_sd", "f64", 132, &operands),
+        "vfmadd213sd" => fma("_mm_fmadd_sd", "f64", 213, &operands),
+        "vfmadd231sd" => fma("_mm_fmadd_sd", "f64", 231, &operands),
+        "vfmsub132sd" => fma("_mm_fmsub_sd", "f64", 132, &operands),
+        "vfmsub213sd" => fma("_mm_fmsub_sd", "f64", 213, &operands),
+        "vfmsub231sd" => fma("_mm_fmsub_sd", "f64", 231, &operands),
+        "vfnmadd132sd" => fma("_mm_fnmadd_sd", "f64", 132, &operands),
+        "vfnmadd213sd" => fma("_mm_fnmadd_sd", "f64", 213, &operands),
+        "vfnmadd231sd" => fma("_mm_fnmadd_sd", "f64", 231, &operands),
+        "vfnmsub132sd" => fma("_mm_fnmsub_sd", "f64", 132, &operands),
+        "vfnmsub213sd" => fma("_mm_fnmsub_sd", "f64", 213, &operands),
+        "vfnmsub231sd" => fma("_mm_fnmsub_sd", "f64", 231, &operands),
+        "cvtdq2pd" | "vcvtdq2pd" => {
+            let [dest, src] = operands.as_slice() else {
+                return None;
+            };
+            let index = xmm_index(dest)?;
+            let source_index = xmm_index(src)?;
+            if tainted & (1 << source_index) != 0 {
+                return None;
+            }
+            Some((format!("{dest} = _mm_cvtepi32_pd({src})"), Some(index)))
+        }
+        "movaps" | "movapd" | "movups" | "movupd" | "movdqa" | "movdqu" | "vmovaps" | "vmovapd"
+        | "vmovups" | "vmovupd" | "vmovdqa" | "vmovdqu" => vector_move(&operands),
+        "vmovq" | "movq" => {
+            let [dest, src] = operands.as_slice() else {
+                return None;
+            };
+            if let Some(index) = xmm_index(src)
+                && is_gpr64(dest)
+            {
+                return (tainted & (1 << index) == 0)
+                    .then(|| (format!("{dest} = _mm_cvtsi128_si64({src})"), None));
+            }
+            if let Some(index) = xmm_index(dest)
+                && is_gpr64(src)
+            {
+                return Some((format!("{dest} = _mm_cvtsi64_si128({src})"), Some(index)));
+            }
+            let dest_xmm = xmm_index(dest)?;
+            let src = xmm_index(src)?;
+            (tainted & (1 << src) == 0)
+                .then(|| (format!("{dest} = _mm_move_epi64({src})"), Some(dest_xmm)))
+        }
+        "vmovsd" | "movsd" => {
+            let [dest, src] = operands.as_slice() else {
+                return None;
+            };
+            let index = xmm_index(dest)?;
+            let address = memory_address_expr(src)?;
+            Some((format!("{dest} = *(f64*)({address})"), Some(index)))
+        }
+        "vmovss" | "movss" => {
+            let [dest, src] = operands.as_slice() else {
+                return None;
+            };
+            let index = xmm_index(dest)?;
+            let address = memory_address_expr(src)?;
+            Some((format!("{dest} = *(f32*)({address})"), Some(index)))
         }
         _ => None,
     }
@@ -16274,7 +16502,7 @@ mod tests {
             test_line("        __asm(\"pshufb xmm0, xmm2\");"),
             test_line("        __asm(\"pmovmskb eax, xmm0\");"),
             test_line("        __asm(\"pcmpeqb xmm1, xmm0\");"),
-            test_line("        __asm(\"pcmpeqb xmm2, [rax+0x10]\");"),
+            test_line("        __asm(\"pcmpeqb xmm2, [rax+rbx*3]\");"),
             test_line("        __asm(\"pmovmskb edx, xmm2\");"),
             test_line("        xmm0 = *(__m128*)(rbx);"),
             test_line("        __asm(\"pmovmskb ecx, xmm0\");"),
@@ -16286,7 +16514,7 @@ mod tests {
             "__asm(\"pshufb xmm0, xmm2\");",
             "__asm(\"pmovmskb eax, xmm0\");",
             "__asm(\"pcmpeqb xmm1, xmm0\");",
-            "__asm(\"pcmpeqb xmm2, [rax+0x10]\");",
+            "__asm(\"pcmpeqb xmm2, [rax+rbx*3]\");",
             "__asm(\"pmovmskb edx, xmm2\");",
         ] {
             assert!(
@@ -16294,6 +16522,72 @@ mod tests {
                 "unsafe reader lowered past {kept}:\n{text}"
             );
         }
+        assert!(
+            text.contains("        ecx = _mm_movemask_epi8(xmm0);"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn vex_overwrite_and_typed_memory_sources_lower_to_intrinsics() {
+        let mut lines = vec![
+            test_line("        __asm(\"vpsrlq xmm3, xmm0, 0x34\");"),
+            test_line("        __asm(\"vpsubq xmm3, xmm3, [0x14001ec20]\");"),
+            test_line("        __asm(\"vmovdqa xmm6, [rsp+0x20]\");"),
+            test_line("        __asm(\"vmovsd xmm3, [0x14001ed50]\");"),
+            test_line("        __asm(\"vfmadd213sd xmm3, xmm1, [0x14001ed40]\");"),
+            test_line("        __asm(\"vfmadd231sd xmm1, xmm5, xmm0\");"),
+            test_line("        __asm(\"vfmsub213sd xmm5, xmm6, xmm1\");"),
+            test_line("        __asm(\"vmulsd xmm1, xmm1, [r9+rax*8]\");"),
+            test_line("        __asm(\"vmovdqa [rcx+0x20], xmm2\");"),
+            test_line("        __asm(\"vmovq rax, xmm1\");"),
+            test_line("        __asm(\"vcvtdq2pd xmm6, xmm3\");"),
+            test_line("        __asm(\"movapd xmm2, xmm0\");"),
+            test_line("        __asm(\"vcomisd xmm5, [0x14001ebf0]\");"),
+            test_line("        __asm(\"vmovdqu ymm1, [rdx]\");"),
+        ];
+        assert_eq!(lower_vector_pseudo_intrinsics(&mut lines), 12);
+        let text = joined(&lines);
+        for expected in [
+            "        xmm3 = _mm_srli_epi64(xmm0, 0x34);",
+            "        xmm3 = _mm_sub_epi64(xmm3, *(__m128*)(0x14001ec20));",
+            "        xmm6 = *(__m128*)((rsp + 0x20));",
+            "        xmm3 = *(f64*)(0x14001ed50);",
+            "        xmm3 = _mm_fmadd_sd(xmm3, xmm1, *(f64*)(0x14001ed40));",
+            "        xmm1 = _mm_fmadd_sd(xmm5, xmm0, xmm1);",
+            "        xmm5 = _mm_fmsub_sd(xmm5, xmm6, xmm1);",
+            "        xmm1 = _mm_mul_sd(xmm1, *(f64*)((r9 + (rax * 8))));",
+            "        *(__m128*)((rcx + 0x20)) = xmm2;",
+            "        rax = _mm_cvtsi128_si64(xmm1);",
+            "        xmm6 = _mm_cvtepi32_pd(xmm3);",
+            "        xmm2 = xmm0;",
+        ] {
+            assert!(text.contains(expected), "missing {expected}:\n{text}");
+        }
+        for kept in [
+            "__asm(\"vcomisd xmm5, [0x14001ebf0]\");",
+            "__asm(\"vmovdqu ymm1, [rdx]\");",
+        ] {
+            assert!(text.contains(kept), "changed conservative {kept}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn vex_overwrite_clears_tainted_destination_without_reading_it() {
+        let mut lines = vec![
+            test_line("        __asm(\"pshufb xmm0, xmm2\");"),
+            test_line("        __asm(\"pmovmskb eax, xmm0\");"),
+            test_line("        __asm(\"vpxor xmm0, xmm1, xmm2\");"),
+            test_line("        __asm(\"pmovmskb ecx, xmm0\");"),
+        ];
+        assert_eq!(lower_vector_pseudo_intrinsics(&mut lines), 2);
+        let text = joined(&lines);
+        assert!(text.contains("__asm(\"pshufb xmm0, xmm2\");"), "{text}");
+        assert!(text.contains("__asm(\"pmovmskb eax, xmm0\");"), "{text}");
+        assert!(
+            text.contains("        xmm0 = _mm_xor_si128(xmm1, xmm2);"),
+            "{text}"
+        );
         assert!(
             text.contains("        ecx = _mm_movemask_epi8(xmm0);"),
             "{text}"
