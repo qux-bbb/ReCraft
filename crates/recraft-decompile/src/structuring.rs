@@ -1306,6 +1306,7 @@ fn structure_once(
         // Typed L2 view: express the common register-only SSE operations as their C
         // intrinsics before value recovery names the XMM/GPR results. L1 keeps the raw
         // assembly it had emitted (golden form and structure metrics stay unchanged).
+        lower_atomic_intrinsic_asm(&mut lines);
         lower_wide_integer_asm(&mut lines);
         lower_vector_pseudo_intrinsics(&mut lines);
         // The typed view is what a reader compares to source: replace machine registers by
@@ -8617,6 +8618,81 @@ fn lower_wide_integer_asm(lines: &mut Vec<PseudoLine>) -> usize {
         lines.splice(index..=index, replacement);
         lowered += 1;
         index += added;
+    }
+    lowered
+}
+
+/// Memory `xchg` and `lock cmpxchg` are atomic read-modify-write operations. Their explicit
+/// memory operand and register source make them directly expressible with the standard
+/// MSVC interlocked intrinsics, unlike multi-output CPUID. Lower only the simple forms:
+/// plain-GPR/absolute address and a 32/64-bit plain register source. Register-only forms,
+/// addressing with segments/complex expressions and `cmpxchg8b/16b` stay as inline asm.
+fn lower_atomic_intrinsic_asm(lines: &mut [PseudoLine]) -> usize {
+    const GPR64: [&str; 16] = [
+        "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11", "r12",
+        "r13", "r14", "r15",
+    ];
+    const GPR32: [&str; 16] = [
+        "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "r8d", "r9d", "r10d", "r11d",
+        "r12d", "r13d", "r14d", "r15d",
+    ];
+    let mut lowered = 0usize;
+    for line in lines.iter_mut() {
+        let Some(body) = line
+            .text
+            .trim()
+            .strip_prefix("__asm(\"")
+            .and_then(|rest| rest.strip_suffix("\");"))
+        else {
+            continue;
+        };
+        if body.contains('\\') || body.contains('"') {
+            continue;
+        }
+        let mut words = body.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
+        let (mnemonic, operand_text) = if first == "lock" {
+            let Some(mnemonic) = words.next() else {
+                continue;
+            };
+            (mnemonic, words.collect::<Vec<_>>().join(" "))
+        } else {
+            (first, words.collect::<Vec<_>>().join(" "))
+        };
+        if !matches!(mnemonic, "cmpxchg" | "xchg") {
+            continue;
+        }
+        let Some((destination, source)) = operand_text.split_once(',') else {
+            continue;
+        };
+        let destination = destination.trim();
+        let source = source.trim();
+        let Some(address) = memory_address_expr(destination) else {
+            continue;
+        };
+        let (width, pointer) = if GPR64.contains(&source) {
+            (64, "int64*")
+        } else if GPR32.contains(&source) {
+            (32, "int32*")
+        } else {
+            continue;
+        };
+        let (result, intrinsic) = match (mnemonic, width) {
+            ("cmpxchg", 32) => ("eax", "_InterlockedCompareExchange"),
+            ("cmpxchg", 64) => ("rax", "_InterlockedCompareExchange64"),
+            ("xchg", 32) => (source, "_InterlockedExchange"),
+            ("xchg", 64) => (source, "_InterlockedExchange64"),
+            _ => continue,
+        };
+        let indent = " ".repeat(leading_spaces(&line.text));
+        line.text = if mnemonic == "cmpxchg" {
+            format!("{indent}{result} = {intrinsic}(({pointer})({address}), {source}, {result});")
+        } else {
+            format!("{indent}{result} = {intrinsic}(({pointer})({address}), {source});")
+        };
+        lowered += 1;
     }
     lowered
 }
@@ -17122,6 +17198,44 @@ mod tests {
         assert_eq!(lower_wide_integer_asm(&mut lines), 0);
         let text = joined(&lines);
         assert!(text.contains("    __asm(\"div ecx\");"), "{text}");
+    }
+
+    #[test]
+    fn simple_memory_atomics_lower_to_interlocked_intrinsics() {
+        let mut lines = vec![
+            test_line("    __asm(\"lock cmpxchg [r9], ecx\");"),
+            test_line("    __asm(\"lock cmpxchg [0x140023b38], rcx\");"),
+            test_line("    __asm(\"lock cmpxchg [r9+0x4], r8d\");"),
+            test_line("    __asm(\"xchg [rcx+0x14], eax\");"),
+            test_line("    __asm(\"xchg [r10], rdx\");"),
+            test_line("    __asm(\"lock cmpxchg [r9], cl\");"),
+            test_line("    __asm(\"lock cmpxchg fs:[r9], ecx\");"),
+            test_line("    __asm(\"lock xadd [r9], ecx\");"),
+            test_line("    __asm(\"xchg eax, ecx\");"),
+        ];
+        assert_eq!(lower_atomic_intrinsic_asm(&mut lines), 5);
+        let text = joined(&lines);
+        for expected in [
+            "    eax = _InterlockedCompareExchange((int32*)(r9), ecx, eax);",
+            "    rax = _InterlockedCompareExchange64((int64*)(0x140023b38), rcx, rax);",
+            "    eax = _InterlockedCompareExchange((int32*)((r9 + 0x4)), r8d, eax);",
+            "    eax = _InterlockedExchange((int32*)((rcx + 0x14)), eax);",
+            "    rdx = _InterlockedExchange64((int64*)(r10), rdx);",
+            "    __asm(\"lock cmpxchg [r9], cl\");",
+            "    __asm(\"lock cmpxchg fs:[r9], ecx\");",
+            "    __asm(\"lock xadd [r9], ecx\");",
+            "    __asm(\"xchg eax, ecx\");",
+        ] {
+            assert!(
+                text.lines().any(|line| line == expected),
+                "missing {expected}:\n{text}"
+            );
+        }
+        assert!(
+            !text.contains("__asm(\"lock cmpxchg [r9], ecx\")"),
+            "{text}"
+        );
+        assert!(!text.contains("__asm(\"xchg [r10], rdx\")"), "{text}");
     }
 
     #[test]

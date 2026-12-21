@@ -1463,7 +1463,10 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
         }
     };
     match mnemonic {
-        "cmpxchg" => push(Reg::Rax),
+        "cmpxchg" => {
+            read(Reg::Rax);
+            push(Reg::Rax);
+        }
         // A memory destination only writes memory; its addressing registers are reads. A
         // register destination is the first operand when it is a bare register.
         "mov" | "movzx" | "movsx" | "movsxd" | "bswap" => {
@@ -1494,12 +1497,15 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
             push(Reg::Rcx);
         }
         "cpuid" => {
+            read(Reg::Rax);
+            read(Reg::Rcx);
             push(Reg::Rax);
             push(Reg::Rbx);
             push(Reg::Rcx);
             push(Reg::Rdx);
         }
         "xgetbv" => {
+            read(Reg::Rcx);
             push(Reg::Rax);
             push(Reg::Rdx);
         }
@@ -4189,6 +4195,25 @@ mod tests {
         let (reads, writes) = asm_effects("__asm(\"imul rax, rbx, 3\");");
         assert!(!reads.contains(&Reg::Rdx), "{reads:?}");
         assert_eq!(writes, vec![Reg::Rax]);
+        let (reads, writes) = asm_effects("__asm(\"lock cmpxchg [r9], ecx\");");
+        assert!(
+            [Reg::Rax, Reg::Rcx, Reg::R9]
+                .into_iter()
+                .all(|reg| reads.contains(&reg)),
+            "{reads:?}"
+        );
+        assert_eq!(writes, vec![Reg::Rax]);
+        let (reads, writes) = asm_effects("__asm(\"cpuid\");");
+        assert!(
+            [Reg::Rax, Reg::Rcx]
+                .into_iter()
+                .all(|reg| reads.contains(&reg)),
+            "{reads:?}"
+        );
+        assert_eq!(writes, vec![Reg::Rax, Reg::Rbx, Reg::Rcx, Reg::Rdx]);
+        let (reads, writes) = asm_effects("__asm(\"xgetbv\");");
+        assert_eq!(reads, vec![Reg::Rcx], "{reads:?}");
+        assert_eq!(writes, vec![Reg::Rax, Reg::Rdx]);
     }
 
     #[test]
