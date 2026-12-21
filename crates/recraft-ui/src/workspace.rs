@@ -3267,6 +3267,13 @@ mod tests {
         cx.update(gpui_kit::init);
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../corpus/build/real/crackme/crackme.exe");
+        if !fixture.exists() {
+            eprintln!(
+                "skipping: {} is missing; run corpus/real/crackme/build.ps1",
+                fixture.display()
+            );
+            return;
+        }
         let bytes = std::fs::read(&fixture).expect("crackme fixture binary");
         let project = std::env::temp_dir().join(format!(
             "recraft-analysis-main-{}.rcraft",
