@@ -3308,6 +3308,49 @@ fn ai_message_colors(
     }
 }
 
+/// One-click whole-answer copy. Partial selections keep using the Markdown view's
+/// native text selection + Ctrl+C; this copies the complete original answer verbatim
+/// (including Markdown markers) so formatting can be pasted elsewhere.
+fn ai_copy_answer_button(
+    index: usize,
+    text: String,
+    workspace: Entity<Workspace>,
+    lang: crate::i18n::Lang,
+    palette: crate::theme::Palette,
+) -> AnyElement {
+    let label = crate::i18n::pick(lang, "复制", "Copy");
+    let accessible = crate::i18n::pick(lang, "复制 AI 回答", "Copy AI answer");
+    div()
+        .id(("ai-copy", index))
+        .test_support()
+        .aria_label(accessible)
+        .h(px(18.0))
+        .px(px(5.0))
+        .flex()
+        .items_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(palette.border))
+        .bg(rgb(palette.surface_2))
+        .text_size(px(10.0))
+        .text_color(rgb(palette.muted))
+        .cursor_pointer()
+        .hover(move |style| {
+            style
+                .bg(rgb(palette.selection))
+                .text_color(rgb(palette.text))
+        })
+        .child(label)
+        .on_click(move |_event, _window, cx: &mut gpui_kit::App| {
+            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            workspace.update(cx, |workspace, cx| {
+                workspace.push_log("已复制 AI 回答", "Copied AI answer");
+                cx.notify();
+            });
+        })
+        .into_any_element()
+}
+
 /// Font size of the AI prompt text, matching the pane's body text.
 const AI_INPUT_FONT_SIZE: f32 = 11.5;
 /// Height of one painted prompt row.
@@ -3692,6 +3735,23 @@ fn ai_pane(
             gpui_kit::base::SelectableText::new(("ai-message", index), message.text.clone())
                 .into_any_element()
         };
+        let mut label_column = div()
+            .w(px(34.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .child(div().text_color(rgb(colors.label)).child(label));
+        if message.role == AiRole::Assistant && !message.text.is_empty() {
+            label_column = label_column.child(ai_copy_answer_button(
+                index,
+                message.text.clone(),
+                workspace.clone(),
+                lang,
+                palette,
+            ));
+        }
         list = list.child(
             div()
                 .id(("ai-message-row", index))
@@ -3700,7 +3760,7 @@ fn ai_pane(
                 .flex_shrink_0()
                 .gap_2()
                 .text_size(px(11.5))
-                .child(div().w(px(34.0)).text_color(rgb(colors.label)).child(label))
+                .child(label_column)
                 .child(
                     div()
                         .id(("ai-message-body", index))
@@ -4669,6 +4729,78 @@ mod tests {
                     "Markdown marker {marker:?} must not be painted literally: {rendered:?}"
                 );
             }
+        })
+        .unwrap();
+    }
+
+    /// Every non-empty AI answer gets its own copy button, copying that complete
+    /// answer verbatim while user messages have no such button.
+    #[gpui_kit::test]
+    fn ai_answer_copy_button_copies_the_whole_matching_markdown(cx: &mut TestAppContext) {
+        use crate::workspace::{AiMessage, AiRole};
+
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let first = "## 结论\n\n- **第一项**\n- `code`\n".to_owned();
+        let second = "第二条回答\n\n```c\nreturn 0;\n```".to_owned();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = crate::workspace::AiStatus::Ready;
+                workspace.ai.messages = vec![
+                    AiMessage {
+                        role: AiRole::User,
+                        text: "请解释".to_owned(),
+                        open: false,
+                    },
+                    AiMessage {
+                        role: AiRole::Assistant,
+                        text: first.clone(),
+                        open: false,
+                    },
+                    AiMessage {
+                        role: AiRole::Assistant,
+                        text: second.clone(),
+                        open: false,
+                    },
+                ];
+                cx.notify();
+            });
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(("ai-copy", 0usize)).is_none(),
+                "user messages do not get an AI-answer copy button"
+            );
+            assert!(window.try_find(("ai-copy", 1usize)).is_some());
+            assert!(window.try_find(("ai-copy", 2usize)).is_some());
+
+            cx.write_to_clipboard(ClipboardItem::new_string("previous".to_owned()));
+            window.click(("ai-copy", 1usize), cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some(first.clone()),
+                "copying the first answer keeps its Markdown formatting"
+            );
+            window.click(("ai-copy", 2usize), cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some(second.clone()),
+                "the second button copies the second answer, not the first"
+            );
+            let log_zh = workspace.read(cx).log_rows(crate::i18n::Lang::Zh);
+            let log_en = workspace.read(cx).log_rows(crate::i18n::Lang::En);
+            assert!(
+                log_zh
+                    .iter()
+                    .any(|(_, line)| line.contains("已复制 AI 回答"))
+            );
+            assert!(
+                log_en
+                    .iter()
+                    .any(|(_, line)| line.contains("Copied AI answer"))
+            );
         })
         .unwrap();
     }
