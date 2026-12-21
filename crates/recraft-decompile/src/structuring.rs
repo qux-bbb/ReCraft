@@ -8159,8 +8159,153 @@ fn render_variadic_home_area(lines: &mut Vec<PseudoLine>) -> bool {
             text: format!("    va_start(ap, {last_fixed});"),
         },
     );
+    simplify_variadic_wrapper_locals(&mut candidate, sig_idx);
     *lines = candidate;
     true
+}
+
+/// The home-area unfolding leaves the wrapper's harmless register-shuffling locals:
+/// `v4 = v3;` (a pure single-use copy) and `v6 = 0;` (a write no remaining expression
+/// reads). Remove only those exact pure shapes inside a recognized variadic wrapper,
+/// then drop declarations left unused, so calls no longer carry dead setup variables.
+fn simplify_variadic_wrapper_locals(lines: &mut Vec<PseudoLine>, sig_idx: usize) {
+    let Some(va_start) = (sig_idx + 1..lines.len())
+        .find(|&index| lines[index].text.trim_start().starts_with("va_start("))
+    else {
+        return;
+    };
+    let mut declared: Vec<String> = Vec::new();
+    for line in &lines[sig_idx + 1..va_start] {
+        if let Some(name) = crate::variables::declaration_name(line.text.trim())
+            && name != "ap"
+        {
+            declared.push(name.to_owned());
+        }
+    }
+    // Propagate pure single-use copies (`v4 = v3;` then one read of `v4`) when the
+    // source local is untouched between the copy and that read.
+    loop {
+        let body_start = va_start + 1;
+        let mut changed = false;
+        for copy in body_start..lines.len() {
+            let Some((lhs, rhs)) = plain_assignment(&lines[copy].text) else {
+                continue;
+            };
+            if !declared.iter().any(|name| name == lhs) || !plain_identifier(rhs) {
+                continue;
+            }
+            let uses: Vec<usize> = (body_start..lines.len())
+                .filter(|&index| index != copy && token_mentions(&lines[index].text, lhs))
+                .collect();
+            if uses.len() != 1 || uses[0] <= copy {
+                continue;
+            }
+            let use_index = uses[0];
+            if lines[copy + 1..use_index]
+                .iter()
+                .any(|line| token_mentions(&line.text, rhs))
+            {
+                continue;
+            }
+            lines[use_index].text = replace_identifier(&lines[use_index].text, lhs, rhs);
+            lines.remove(copy);
+            changed = true;
+            break;
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A pure write whose local is never read afterwards is dead setup (`v6 = 0;`).
+    loop {
+        let body_start = va_start + 1;
+        let mut changed = false;
+        for index in body_start..lines.len() {
+            let Some((lhs, rhs)) = plain_assignment(&lines[index].text) else {
+                continue;
+            };
+            if !declared.iter().any(|name| name == lhs) {
+                continue;
+            }
+            let pure_rhs = plain_identifier(rhs)
+                || rhs
+                    .strip_prefix('-')
+                    .unwrap_or(rhs)
+                    .strip_prefix("0x")
+                    .is_some_and(|digits| {
+                        !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_hexdigit())
+                    })
+                || rhs.chars().all(|ch| ch.is_ascii_digit());
+            if !pure_rhs {
+                continue;
+            }
+            let read_elsewhere = (body_start..lines.len())
+                .any(|other| other != index && token_mentions(&lines[other].text, lhs));
+            if read_elsewhere {
+                continue;
+            }
+            lines.remove(index);
+            changed = true;
+            break;
+        }
+        if !changed {
+            break;
+        }
+    }
+    // Drop declarations left with no remaining body mention.
+    let mut index = sig_idx + 1;
+    while index < lines.len() {
+        if lines[index].text.trim_start().starts_with("va_start(") {
+            break;
+        }
+        let Some(name) = crate::variables::declaration_name(lines[index].text.trim()) else {
+            index += 1;
+            continue;
+        };
+        let used = lines
+            .iter()
+            .enumerate()
+            .any(|(other, line)| other != index && token_mentions(&line.text, &name));
+        if used {
+            index += 1;
+        } else {
+            lines.remove(index);
+        }
+    }
+}
+
+fn plain_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        && !text.as_bytes()[0].is_ascii_digit()
+}
+
+fn replace_identifier(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut token = String::new();
+    let flush = |out: &mut String, token: &mut String| {
+        if token.is_empty() {
+            return;
+        }
+        if token == from {
+            out.push_str(to);
+        } else {
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            token.push(ch);
+        } else {
+            flush(&mut out, &mut token);
+            out.push(ch);
+        }
+    }
+    flush(&mut out, &mut token);
+    out
 }
 
 fn token_mentions(text: &str, name: &str) -> bool {
@@ -16436,6 +16581,45 @@ mod tests {
             "{text}"
         );
         for gone in ["v1;", "v2;", "var_20;", "var_50", "var_58", "&var_58"] {
+            assert!(!text.contains(gone), "{gone} survived:\n{text}");
+        }
+    }
+
+    #[test]
+    fn variadic_wrapper_drops_single_use_copy_and_dead_zero() {
+        let mut lines = vec![
+            test_line("int32 printf(char* format, ...) {"),
+            test_line("    uint64 v3;                                    // rax"),
+            test_line("    uint64 v4;                                    // rbx"),
+            test_line("    uint64 v5;                                    // rax"),
+            test_line("    uint32 v6;                                    // r9"),
+            test_line("    uint64 var_20;                                // [rsp+20h]"),
+            test_line("    var_50 = format;"),
+            test_line("    var_58 = v1;"),
+            test_line("    v2 = &var_58;"),
+            test_line("    v3 = __acrt_iob_func(1);"),
+            test_line("    v4 = v3;"),
+            test_line("    v5 = sub_140001000();"),
+            test_line("    v6 = 0;"),
+            test_line("    var_20 = v2;"),
+            test_line("    return sub_140006e08(*(u64*)(v5), v4, format, 0, &var_58);"),
+            test_line("}"),
+        ];
+        assert!(render_variadic_home_area(&mut lines));
+        let text = joined(&lines);
+        assert!(
+            text.contains(
+                "    uint64 v3;                                    // rax\n    uint64 v5;                                    // rax\n    va_list ap;"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "    v3 = __acrt_iob_func(1);\n    v5 = sub_140001000();\n    return sub_140006e08(*(u64*)(v5), v3, format, 0, ap);"
+            ),
+            "{text}"
+        );
+        for gone in ["v4", "v6", "var_20", "var_50", "var_58"] {
             assert!(!text.contains(gone), "{gone} survived:\n{text}");
         }
     }

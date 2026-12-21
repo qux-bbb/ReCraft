@@ -1180,6 +1180,15 @@ mod tests {
             printf_text.contains(", 0, ap);") && !printf_text.contains("&var_58"),
             "{printf_text}"
         );
+        assert!(
+            printf_text.contains("    uint64 v3;")
+                && printf_text.contains("    uint64 v5;")
+                && printf_text
+                    .contains("    return sub_140006e08(*(u64*)(v5), v3, format, 0, ap);")
+                && !printf_text.contains("uint64 v4;")
+                && !printf_text.contains("v6 = 0;"),
+            "the variadic wrapper should not keep its pure single-use copy or dead zero:\n{printf_text}"
+        );
         let fgets = session.addr_of_name("fgets").unwrap().unwrap();
         let fgets_text = pseudocode_l2(&session, fgets).unwrap().text();
         assert!(
