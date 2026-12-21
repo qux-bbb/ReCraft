@@ -1451,7 +1451,6 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
         .map(|(_, rest)| rest)
         .unwrap_or("")
         .trim();
-    let first_register = scan_tokens(operands).first().map(|token| token.reg);
     let mut writes: Vec<Reg> = Vec::new();
     let mut push = |reg: Reg| {
         if !writes.contains(&reg) {
@@ -1460,9 +1459,24 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
     };
     match mnemonic {
         "cmpxchg" => push(Reg::Rax),
-        "xadd" | "xchg" | "mov" | "movzx" | "movsx" | "movsxd" | "bswap" => {
-            if let Some(reg) = first_register {
+        // A memory destination only writes memory; its addressing registers are reads. A
+        // register destination is the first operand when it is a bare register.
+        "mov" | "movzx" | "movsx" | "movsxd" | "bswap" => {
+            if let Some(reg) = asm_operands(operands)
+                .first()
+                .and_then(|operand| asm_register_operand(operand))
+            {
                 push(reg);
+            }
+        }
+        // XADD/XCHG update both a bare register operand and the second one; a memory form
+        // still writes its register source (e.g. `xchg [r15+...], r14` writes r14, not the
+        // r15 base register the old first-token shortcut mistook for the destination).
+        "xadd" | "xchg" => {
+            for operand in asm_operands(operands) {
+                if let Some(reg) = asm_register_operand(operand) {
+                    push(reg);
+                }
             }
         }
         "rdtsc" => {
@@ -1490,12 +1504,25 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
         }
         "imul" => {
             if operands.contains(',') {
-                if let Some(reg) = first_register {
+                if let Some(reg) = asm_operands(operands)
+                    .first()
+                    .and_then(|operand| asm_register_operand(operand))
+                {
                     push(reg);
                 }
             } else {
                 push(Reg::Rax);
                 push(Reg::Rdx);
+            }
+        }
+        // SETcc writes only the low byte of its destination operand and defines no full
+        // GPR; treating it as an unknown instruction used to clobber every register.
+        m if m.starts_with("set") => {
+            if let Some(reg) = asm_operands(operands)
+                .first()
+                .and_then(|operand| asm_register_operand(operand))
+            {
+                push(reg);
             }
         }
         m if m.starts_with("stos") => {
@@ -1521,7 +1548,10 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
         | "cmovle" | "cmovne" | "cmovns" | "cmovs" => {
             // Conditional writes preserve the destination, which the merge model does not
             // express; keeping the destination register-named is exact.
-            if let Some(reg) = first_register {
+            if let Some(reg) = asm_operands(operands)
+                .first()
+                .and_then(|operand| asm_register_operand(operand))
+            {
                 push(reg);
             }
         }
@@ -1554,6 +1584,50 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
         }
     }
     (reads, writes)
+}
+
+/// Operand text split at top-level commas; brackets/parentheses and quoted strings are kept
+/// together so memory address arithmetic is not mistaken for additional operands.
+fn asm_operands(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut quoted: Option<char> = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if let Some(quote) = quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                quoted = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quoted = Some(ch),
+            '[' | '(' | '{' => depth += 1,
+            ']' | ')' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(text[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// The register written by an operand that is exactly a register (not `[reg+…]`, a memory
+/// operand, or a compound expression).
+fn asm_register_operand(operand: &str) -> Option<Reg> {
+    let token = scan_tokens(operand).into_iter().next()?;
+    (token.start == 0 && operand[token.end..].trim().is_empty()).then_some(token.reg)
 }
 
 /// Legacy SSE/AVX/AVX-512 instruction mnemonics whose operands are vector registers or
@@ -4071,6 +4145,13 @@ mod tests {
         assert_eq!(writes, vec![Reg::Rdi, Reg::Rcx]);
         let (_, writes) = asm_effects("__asm(\"rep movsq [rdi], [rsi]\");");
         assert_eq!(writes, vec![Reg::Rsi, Reg::Rdi, Reg::Rcx]);
+        let (_, writes) = asm_effects("__asm(\"sete al\");");
+        assert_eq!(writes, vec![Reg::Rax]);
+        let (_, writes) = asm_effects("__asm(\"xchg [r15+rdi*8+0x23c78], r14\");");
+        assert_eq!(writes, vec![Reg::R14], "memory base is only read");
+        let (_, writes) = asm_effects("__asm(\"mov rdx, [r8+rcx*8]\");");
+        assert_eq!(writes, vec![Reg::Rdx]);
+        assert!(asm_effects("__asm(\"mov [rdi], eax\");").1.is_empty());
     }
 
     #[test]

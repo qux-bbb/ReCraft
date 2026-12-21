@@ -1206,11 +1206,11 @@ mod tests {
             "{strpbrk_text}"
         );
 
-        // 2026-12-22 baseline: 162 lines in 45 functions after vector and `rep stos/movs`
-        // asm effects stopped clobbering unrelated GPRs. Improvements must lower these
-        // constants in the same commit; regressions fail here before a golden diff.
-        const MAX_RAW_REGISTER_LINES: usize = 162;
-        const MAX_RAW_REGISTER_FUNCTIONS: usize = 45;
+        // 2026-12-22 baseline: 160 lines in 44 functions after vector/string and
+        // setcc/xchg/mov asm effects stopped clobbering unrelated GPRs. Improvements must
+        // lower these constants in the same commit; regressions fail before a golden diff.
+        const MAX_RAW_REGISTER_LINES: usize = 160;
+        const MAX_RAW_REGISTER_FUNCTIONS: usize = 44;
         let report = lint(&mut session, usize::MAX, LintLevel::L2).unwrap();
         assert_eq!(report.findings.len(), 0, "{:?}", report.findings);
         assert!(
