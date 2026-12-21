@@ -188,8 +188,9 @@ golden 无差异。多个 goto 共享目标或已有 `break` 的循环仍保守�
   内存地址基址，`setcc` 只写目的寄存器。ratchet 降至 **162 行/45 函数 → 160 行/44
   函数**。其中 `xchg [rcx+0x14], eax` 正确暴露 `return eax` 边界，`sub_140013bb8`
   新增 1 行 warning 是修正后的真实寄存器输出，不是回退。
-- **纯寄存器 SSE intrinsic 降级**（`c9bc862`）：在 L2 值恢复前，将无额外副作用且操作数
-  全为 XMM 寄存器的 `pcmpeqb/pcmpeqw/pcmpeqd`、`pcmpgt*`、`pmovmskb`、`pshufd`/
+- **SSE intrinsic 降级与数据流保护**（`c9bc862`、`466fd18`）：在 L2 值恢复前，将无额外
+  副作用且源操作数为 XMM 寄存器或纯单 GPR 地址内存（如 `[rax]` → `*(__m128*)(rax)`）的
+  `pcmpeqb/pcmpeqw/pcmpeqd`、`pcmpgt*`、`pmovmskb`、`pshufd`/
   `pshuflw`/`pshufhw`、`punpck*`、`por/pand/pxor`、`orps/andps/xorps`、`psll/psrl/psra`
   与部分 VEX 三操作数形式改写为 `_mm_*` 赋值，例如：
 
@@ -202,8 +203,11 @@ golden 无差异。多个 goto 共享目标或已有 `break` 的循环仍保守�
 
   `strpbrk` 现在是 `_mm_cmpeq_epi8`/`_mm_movemask_epi8`/`_mm_or_ps`/
   `_mm_unpacklo_epi8`/`_mm_shuffle_epi32`，`strrchr` 为 `_mm_shufflelo_epi16`/
-  `_mm_shuffle_epi32`/`_mm_cmpeq_epi8`/`_mm_movemask_epi8`；内存操作数、YMM/ZMM、
-  flag-setting `pcmpistri` 与间接跳转保持 `__asm`。crackme ratchet **160→148 行、
+  `_mm_shuffle_epi32`/`_mm_cmpeq_epi8`/`_mm_movemask_epi8`。未降级 asm 写入的 XMM 目的
+  寄存器会被标记为污染：只有其后被普通建模赋值覆盖时，才允许再次降级读取者，避免把
+  `pmovmskb` 错误绑定到 asm 之前的变量（`sub_14000b0e0` 首循环因此正确呈现
+  `v20 = _mm_cmpeq_epi8(v19, *(__m128*)(v15)); v21 = _mm_movemask_epi8(v20);`）。
+  复杂寻址内存、YMM/ZMM、flag-setting `pcmpistri` 与间接跳转保持 `__asm`。crackme ratchet **160→148 行、
   44→42 函数**，`strrchr` 6→0、`strchr` 1→0、`strpbrk` 6→3；corpus/corpus86 裸寄存器
   warnings 从 39/2、32/2 均降到 **0/0**。L1 仍保留原始 asm 形态，golden 不因该降级而变。
 
@@ -235,7 +239,7 @@ L0 快照，不是 CLI 的规范化 L1 golden；两者不要混跑。全量验�
   `sub_14000e118`（rep stosw 后的复杂分支 12 条）、`sub_140010304`（无 asm 的 11 条
   跨块寄存器）、`sub_140015470`（9 条 cpuid/xgetbv）等；cpuid/xgetbv 的结果寄存器
   仍以 asm 边界裸名呈现，完整 intrinsic 化需要 IR 级别多返回值模型。
-- YMM/ZMM 与带内存操作数的 SIMD 未降级；`va_list` 仍是文本级封闭形状规范化，不覆盖
+- YMM/ZMM 与复杂寻址内存操作数的 SIMD 未降级；`va_list` 仍是文本级封闭形状规范化，不覆盖
   任意变参函数或 GPU/系统调用；指针与 `size_t` 是原型呈现层类型，不改变机器宽度。
 
 ## 7. 2026-12-22 最终验证

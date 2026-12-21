@@ -19,7 +19,9 @@
   x64 home-area 形状）呈现 `va_list ap; va_start(ap, format);`；原型解析新增
   `char*`/`void*` 等指针返回、`FILE*` 与 `size_t`，扩充 stdio 签名。变量恢复精确建模
   向量/`rep` 字符串/`mov`/`cmov`/`setcc`/`xchg` 等 asm 写集，SSE 纯寄存器指令降为
-  `_mm_cmpeq_epi8`/`_mm_movemask_epi8`/`_mm_or_ps` 等 intrinsic 赋值。crackme
+  `_mm_cmpeq_epi8`/`_mm_movemask_epi8`/`_mm_or_ps` 等 intrinsic 赋值；纯单 GPR 地址
+  内存源（如 `[rax]`）也安全降级，未降级 asm 的 XMM 输出带污染保护以免跨越未知写。
+  crackme
   raw-register advisory 从 285 行/46 函数降至 **148 行/42 函数**，corpus/corpus86
   清零；新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。

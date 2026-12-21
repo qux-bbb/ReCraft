@@ -5,7 +5,8 @@
 
 > **2026-12-22 更新（跨层退出、va_list、FILE*/size_t、SSE intrinsics 与 warning 收敛）**：
 > L2 现在支持指针返回类型、`FILE*`/`size_t` 原型、printf 包装器的 `va_list ap;
-> va_start(ap, format);`，并把纯寄存器 SSE 运算降为 `_mm_*` intrinsic 赋值；`main` 的
+> va_start(ap, format);`，并把纯寄存器/单 GPR 地址内存源 SSE 运算降为 `_mm_*` intrinsic
+> 赋值（未降级 asm 写出的 XMM 寄存器带污染保护，避免跨越未知写的错误数据流）；`main` 的
 > 跨层失败 goto 改为 flag + `break`。当前实测：crackme **486/518（93.8%）** 结构化、
 > 覆盖率 98.6%、goto fallback 32；notepad 510/518（98.5%）、99.7%；corpus 31/31、
 > corpus86 32/32。`lint` 的 raw-register advisory 从 crackme 285 行/46 函数降到

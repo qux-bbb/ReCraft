@@ -6,7 +6,8 @@
 
 > **2026-12-22 更新（跨层退出、va_list、指针/stdio 类型与 SSE intrinsics）**：L2 已恢复
 > `char*` 等指针返回、`FILE*`/`size_t`、printf 包装器的 `va_list ap; va_start(ap,
-> format);`；纯寄存器 SSE 运算降为 `_mm_*`，memory/YMM/ZMM/flag-setting 指令保守保留。
+> format);`；纯寄存器与纯单 GPR 地址内存源 SSE 运算降为 `_mm_*`（未降级 asm 的 XMM 写
+> 会污染后续读取者直至被覆盖），复杂地址/YMM/ZMM/flag-setting 指令保守保留。
 > `main` 的跨层失败 goto 已改成 flag + `break`；crackme 结构化 **486/518（93.8%）**、
 > goto fallback **32**，raw-register advisory **285→148 行 / 46→42 函数**，corpus/
 > corpus86 均 0 warning；notepad 101/25、510/518（98.5%）。CLI golden 八套 **934** 份
