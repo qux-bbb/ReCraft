@@ -54,7 +54,7 @@ void sub_140026734_l1(void) {
         } else if (var_b0 > r14d) {
             r8 = var_a8;
             r8 = *(u64*)(r8);
-            sub_140008384(rsi, 0xADDR);
+            sub_140008384(rsi, 0xADDR, r8);
             sub_1400253cc(&var_30);
             rcx = *(u64*)(rbx);
             rax = *(u64*)((rcx + 0xADDR));

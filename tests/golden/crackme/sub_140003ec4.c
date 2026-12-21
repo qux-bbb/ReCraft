@@ -34,9 +34,6 @@ void sub_140003ec4_l1(void) {
             rax += rbx;
         }
         if (rax != 0) {
-            r8d = edi;
-            rdx = rsi;
-            rcx = r15;
             sub_140002c64(r15, rsi, edi);
             rbx = (int64)(*(u32*)((rsi + 8)));
             sub_140002b30(rcx);
@@ -63,9 +60,6 @@ void sub_140003ec4_l1(void) {
         *(u32*)((rax + 0xADDR)) -= 1;
     }
     if (edi == -1) {
-        r8d = edi;
-        rdx = rsi;
-        rcx = r15;
         sub_140002c64(r15, rsi, edi);
         return;
     }

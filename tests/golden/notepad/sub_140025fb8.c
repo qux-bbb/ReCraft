@@ -51,8 +51,7 @@ void sub_140025fb8_l1(void) {
                     ebx = eax;
                     if (eax >= 0 /* signed */) {
                         WindowsGetStringRawBuffer(hstring2, 0);
-                        r8 = rax;
-                        sub_140008384(rsi, 0xADDR);
+                        sub_140008384(rsi, 0xADDR, rax);
                         ebx = eax;
                         WindowsDeleteString(hstring2);
                         rcx = var_38;

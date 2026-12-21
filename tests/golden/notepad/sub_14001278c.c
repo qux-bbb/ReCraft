@@ -44,8 +44,7 @@ void sub_14001278c_l1(void) {
     }
     rdx = rbx;
     rbx = var_20;
-    rcx = rbx;
-    sub_140008384(rbx, rbx);
+    sub_140008384(rbx, rbx, r8);
     var_28 = r13;
     PathIsFileSpecW(r14);
     if (eax == 0) {

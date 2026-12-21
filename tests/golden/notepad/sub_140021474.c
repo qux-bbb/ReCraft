@@ -69,7 +69,6 @@ void sub_140021474_l1(void) {
                         rax <<= 8;
                         rdx -= rdi;
                         rax += rdi;
-                        r8 = rsi;
                         rcx += (rax * 2);
                         sub_140008384(rcx, rdx, rsi);
                         rax = -1;

@@ -72,8 +72,7 @@ void sub_140026268_l1(void) {
                         ebx = eax;
                         if (eax >= 0 /* signed */) {
                             WindowsGetStringRawBuffer(hstring, 0);
-                            r8 = rax;
-                            sub_140008384(r14, 0xADDR);
+                            sub_140008384(r14, 0xADDR, rax);
                             ebx = eax;
                             if (eax >= 0 /* signed */) {
                                 rcx = hstring;

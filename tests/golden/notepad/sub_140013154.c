@@ -2951,10 +2951,9 @@ void sub_140013154_l1(void) {
                                                                 sub_140028010(var_108, edi, 0xADDR);
                                                                 eax = -(eax);
                                                                 var_b00 = 0xADDR;
-                                                                r8 = rbx;
                                                                 var_af0 = eax;
                                                                 var_b0a = 5;
-                                                                sub_140008384(&var_b0c, 0xADDR);
+                                                                sub_140008384(&var_b0c, 0xADDR, rbx);
                                                                 rax = qword_ADDR;
                                                                 sub_140028010(&var_af0);
                                                                 edi = 0;

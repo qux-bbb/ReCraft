@@ -11,9 +11,7 @@ void sub_140004050_l1(void) {
         sub_140002c38(rbp, rsi, rdi);
         ebx = eax;
     } else {
-        r8d = ebx;
-        rdx = rdi;
-        sub_140002c64(&var_48);
+        sub_140002c64(&var_48, rdi, ebx);
         sub_140002c70(rbp, rsi, rdi, ebx);
     }
     eax = ebx;

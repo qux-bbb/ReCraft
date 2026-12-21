@@ -24,7 +24,6 @@ void sub_140004a60_l1(void) {
             eax = 0;
             return;
         }
-        rcx = rbx;
         sub_1400045f0(rbx);
         sub_140004b38(rbx);
         if (al != 0) {
@@ -48,7 +47,6 @@ void sub_140004a60_l1(void) {
             *(u8*)(rsi) = dil;
             rdi = r12;
         }
-        rcx = rbx;
         sub_1400045fc(rbx);
         rax = rdi;
     } else {

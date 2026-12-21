@@ -1,0 +1,40 @@
+// L1 structure recovery (1 blocks)
+void sub_1400039e4_l1(void) {
+    *(u32*)(rcx) = 0xADDR;
+    edx = 0;
+    *(u8*)((rcx + 4)) = 1;
+    *(u8*)((rcx + 8)) = 0xADDR;
+    *(u16*)((rcx + 0xADDR)) = 0xADDR;
+    *(u8*)((rcx + 0xADDR)) = 0xADDR;
+    eax = (rdx + 4);
+    *(u16*)((rcx + 6)) = ax;
+    *(u64*)((rcx + 0xADDR)) = rax;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u16*)((rcx + 0xADDR)) = ax;
+    rax = rcx;
+    *(u32*)((rcx + 0xADDR)) = 0xADDR;
+    *(u8*)((rcx + 0xADDR)) = 1;
+    *(u8*)((rcx + 0xADDR)) = 2;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = 8;
+    *(u16*)((rcx + 0xADDR)) = dx;
+    *(u8*)((rcx + 0xADDR)) = dl;
+    *(u32*)((rcx + 0xADDR)) = 0xADDR;
+    *(u8*)((rcx + 0xADDR)) = 1;
+    *(u16*)((rcx + 0xADDR)) = dx;
+    *(u8*)((rcx + 0xADDR)) = 1;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u64*)((rcx + 0xADDR)) = rdx;
+    *(u16*)((rcx + 0xADDR)) = dx;
+    *(u8*)((rcx + 0xADDR)) = dl;
+    return;
+}

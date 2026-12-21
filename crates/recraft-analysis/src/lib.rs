@@ -587,6 +587,11 @@ pub fn analyze_with_options(
                 MAX_INSTRUCTIONS_PER_FUNCTION,
             )?;
 
+            let call_targets: BTreeSet<u64> = output
+                .calls
+                .iter()
+                .map(|(_, target)| target.get())
+                .collect();
             calls.extend(output.calls);
             jumps.extend(output.jumps);
             data_refs.extend(output.data_refs);
@@ -600,10 +605,26 @@ pub fn analyze_with_options(
             }
 
             for target in output.leaving {
-                if target <= start || known.contains_key(&target.get()) {
+                // A backward direct call still names a real function. The old
+                // `target <= start` filter was meant for backward tail jumps; applying it
+                // to calls loses leaf helpers emitted before their first caller (for
+                // example the 8-byte `sub_140001000` called by the printf wrapper in a
+                // static CRT build).
+                let direct_call = call_targets.contains(&target.get());
+                if (target <= start && !direct_call) || known.contains_key(&target.get()) {
                     continue;
                 }
                 if !is_code(&segments, target) {
+                    continue;
+                }
+                // A conditional/fallthrough edge that stops on the merged function's
+                // exclusive end lands on alignment padding (`int3`/`nop`), not a new
+                // function. Only direct calls are allowed to name a target that starts in
+                // padding here; a real neighbouring function is already a `.pdata` seed.
+                if !direct_call
+                    && let Ok(Some(insn)) = session.insn_at(target)
+                    && (insn.is_invalid() || prologue::is_padding(&insn))
+                {
                     continue;
                 }
                 // Never invent a function in the middle of an already known one.
@@ -1765,6 +1786,52 @@ mod tests {
             .find(|function| function.start == Address::new(0x401010))
             .expect("the prologue-only function was not recovered");
         assert_eq!(recovered.source, FunctionSource::Prologue);
+    }
+
+    #[test]
+    fn a_backward_direct_call_names_a_function_before_its_caller() {
+        // Entry at 0x401010 calls 0x401000, a bare `ret` before it. The bare leaf is not
+        // discovered by a prologue scan and was previously dropped by the backward-edge
+        // filter; only the call target itself can name it.
+        let mut text = vec![0xCCu8; 0x20];
+        text[0] = 0xC3;
+        text[0x10..0x16].copy_from_slice(&[0xE8, 0xEB, 0xFF, 0xFF, 0xFF, 0xC3]);
+        let bytes = pe32_text(&text, 0x1010);
+        let (result, _session, _dir) = analyze_bytes(&bytes);
+        let target = result
+            .functions
+            .iter()
+            .find(|function| function.start == Address::new(0x401000))
+            .expect("backward direct call target was not discovered");
+        assert_eq!(target.source, FunctionSource::CallTarget);
+        assert!(target.end > target.start);
+    }
+
+    #[test]
+    fn alignment_padding_is_not_reported_as_a_function() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/real/crackme/crackme.exe");
+        let Ok(bytes) = std::fs::read(&path) else {
+            eprintln!("skipping: {} is missing", path.display());
+            return;
+        };
+        let (result, session, _dir) = analyze_bytes(&bytes);
+        let phantoms: Vec<u64> = result
+            .functions
+            .iter()
+            .filter(|function| {
+                session
+                    .insn_at(function.start)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|insn| insn.is_invalid() || crate::prologue::is_padding(&insn))
+            })
+            .map(|function| function.start.get())
+            .collect();
+        assert!(
+            phantoms.is_empty(),
+            "alignment padding reported as a function: {phantoms:x?}"
+        );
     }
 
     /// A PE resource section is an arbitrary byte stream. A word in it that happens to
