@@ -13,6 +13,15 @@
 
 ### 修复
 
+- **后向直接调用目标不再丢失，填充幽灵函数不再进入函数表。** 函数扫描的 `target <= start`
+  过滤此后只作用于非直接调用边；位于调用者之前的 `call` 目标（如静态 CRT 的 printf
+  包装器调用的 8 字节 `sub_140001000`）会进入函数表；非调用边落到 `int3`/`nop` 对齐
+  填充时不制造函数。crackme 495→**518** 个函数，与 IDA 的共同起点 489→**516**/530；
+  notepad 506→**518**。golden 同步刷新：crackme 新增 9 个真实函数并补全 3 个调用的实参，
+  notepad 新增 13 个函数、补全 8 个调用实参并删掉 1 个 `int3` 幽灵快照；Go 前 60 个快照
+  替换 4 个旧函数，corpus / corpus86 不变。详见
+  [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md)。
+
 - **安全加固：解析器、MCP、AI 传输与 CI。** DWARF v5 行表条目按固定上限、剩余字节与
   路径总字节预算解析，不再按文件内 `count` 直接分配；MCP 实例工具限制在允许目录内
   （默认用户项目目录 + 预打开项目目录，`--allow-dir`/面板可追加），导入上限 1 GiB；
@@ -63,6 +72,19 @@ Windows 安装包从 WiX MSI 换成同时带中英文向导的 Inno Setup。反�
 设置窗口，MCP 服务器可直接在 GUI 内启停。
 
 ### 新增
+
+- **L2 恢复内置 CRT 原型、变参签名与字节数组下标。** 已由内置签名或用户命名的常见
+  CRT 函数（`printf`/`wprintf`、`puts`、`fgets`、`strpbrk`、`strlen`、`memcpy`、`qsort`、
+  `strcpy_s` 等）现在获得稳定的返回/参数类型与参数名；入口四条参数寄存器写入 home area
+  的机器证据使签名末尾输出 `...`。printf 包装器从固定四参数变为
+  `int32 printf(char* format, ...)`（完整 `va_start`/`va_list` 建模仍待后续）。局部栈槽
+  被证明是字节数组后，`*(u8*)(&var_20 + i)` 渲染为 `var_20[i]`。
+
+- **`recraft-cli lint` 显示 L2 裸寄存器警告。** L2（`--level l2` 或默认 `both`）中出现在
+  C 表达式里的 x86-64 寄存器名（排除注释、字符串与 `__asm("...")`）现在按行报告为
+  `raw register identifier` **advisory warnings**；不改变 `findings` 或退出码，`--json`
+  增加 `warnings`、`warning_affected`、`warning_rules`、`warning_items`。crackme 当前
+  285 行/46 函数，notepad 101 行/25 函数；五个样本不变量仍为 0 findings。
 
 - **「窗口」菜单恢复 IDA 的语义：动态列出当前真实打开的 dock 标签。** 列表取自 dock 的实时布局树
   而不是 Pane 种类表：关闭的面板立刻消失，重新聚焦/添回后再次出现；当前窗口前带 ✓ 并标记为
