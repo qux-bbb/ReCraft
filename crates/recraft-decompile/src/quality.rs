@@ -1217,6 +1217,13 @@ mod tests {
             !strpbrk_text.contains("__asm(\"pcmpeqb") && !strpbrk_text.contains("__asm(\"pmovmskb"),
             "{strpbrk_text}"
         );
+        assert!(
+            strpbrk_text.contains("case 30: {")
+                && strpbrk_text.contains("case 46: {")
+                && strpbrk_text.contains("v33 = 0;")
+                && strpbrk_text.contains("v34 = 0;"),
+            "return-tail folding must keep every jump-table case label:\n{strpbrk_text}"
+        );
         let b0e0_text = pseudocode_l2(&session, Address::new(0x14000b0e0))
             .unwrap()
             .text();
@@ -1230,11 +1237,13 @@ mod tests {
             "{b0e0_text}"
         );
 
-        // 2026-12-22 baseline: 148 lines in 42 functions after register-only SSE ops were
-        // lowered to their C intrinsics in the typed view. Improvements must lower these
-        // constants in the same commit; regressions fail before a golden diff.
-        const MAX_RAW_REGISTER_LINES: usize = 148;
-        const MAX_RAW_REGISTER_FUNCTIONS: usize = 42;
+        // 2026-12-22 baseline: 146 lines in 41 functions. Case-prefix-preserving return-tail
+        // folding clears strpbrk's last three raw spellings; the two new memcpy boundaries
+        // are genuine YMM epilogue `return rax` sites now covered by their case labels.
+        // Improvements must lower these constants in the same commit; regressions fail
+        // before a golden diff.
+        const MAX_RAW_REGISTER_LINES: usize = 146;
+        const MAX_RAW_REGISTER_FUNCTIONS: usize = 41;
         let report = lint(&mut session, usize::MAX, LintLevel::L2).unwrap();
         assert_eq!(report.findings.len(), 0, "{:?}", report.findings);
         assert!(

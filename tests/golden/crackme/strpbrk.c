@@ -117,8 +117,10 @@ void strpbrk_l1(void) {
         case 27: goto loc_ADDR;
         case 28: goto loc_ADDR;
         case 29: goto loc_ADDR;
-        xmm1 = 0;
-        return sub_140006f30();
+        case 30: {
+            xmm1 = 0;
+            return sub_140006f30();
+        }
         case 31: goto loc_ADDR;
         case 32: goto loc_ADDR;
         case 33: goto loc_ADDR;
@@ -134,9 +136,11 @@ void strpbrk_l1(void) {
         case 43: goto loc_ADDR;
         case 44: goto loc_ADDR;
         case 45: goto loc_ADDR;
-        xmm2 = 0;
-        rax = r8;
-        return;
+        case 46: {
+            xmm2 = 0;
+            rax = r8;
+            return;
+        }
     }
     loc_ADDR:
     xmm1 >>= 1;

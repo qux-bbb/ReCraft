@@ -9130,7 +9130,7 @@ fn fold_return_tail_labels_filtered(
                 text: format!("{indent}}}"),
             });
         } else {
-            append_indented_tail(&mut output, &indent, tail.as_slice());
+            append_tail_after_jump(&mut output, line.addr, &indent, text, tail.as_slice());
         }
         replaced += 1;
     }
@@ -11151,7 +11151,7 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
                 text: format!("{indent}}}"),
             });
         } else {
-            append_indented_tail(&mut output, &indent, tail.as_slice());
+            append_tail_after_jump(&mut output, line.addr, &indent, text, tail.as_slice());
             if needs_return {
                 output.push(PseudoLine {
                     addr: line.addr,
@@ -11161,6 +11161,42 @@ fn fold_last_label_tails(lines: &mut Vec<PseudoLine>) {
         }
     }
     *lines = output;
+}
+
+/// Copy a straight-line tail into an unconditional jump site. A jump line may carry code
+/// before `goto loc_`: in particular a switch arm `case N: goto loc_tail;` (or `default:`).
+/// Replacing the whole line used to erase the case label, leaving the arm's statements at
+/// switch scope where the matching selector value fell through and never executed them.
+/// Keep the prefix and wrap the copied tail in a block so `case N: { … }` stays one arm.
+fn append_tail_after_jump(
+    output: &mut Vec<PseudoLine>,
+    addr: Address,
+    indent: &str,
+    text: &str,
+    tail: &[(Address, String)],
+) {
+    let prefix = text
+        .split_once("goto loc_")
+        .map(|(prefix, _)| prefix.trim_end())
+        .unwrap_or("");
+    if prefix.is_empty() {
+        append_indented_tail(output, indent, tail);
+        return;
+    }
+    let open = if prefix.ends_with('{') {
+        prefix.to_owned()
+    } else {
+        format!("{prefix} {{")
+    };
+    output.push(PseudoLine {
+        addr,
+        text: format!("{indent}{open}"),
+    });
+    append_indented_tail(output, &format!("{indent}    "), tail);
+    output.push(PseudoLine {
+        addr,
+        text: format!("{indent}}}"),
+    });
 }
 
 /// Copy a balanced tail while restoring one indentation level per brace. The source lines
@@ -12646,6 +12682,65 @@ mod tests {
             !text.contains("        return rax;\n        case"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn case_prefix_survives_copying_a_multiline_return_tail() {
+        let mut lines = vec![
+            test_line("void f(void) {"),
+            test_line("    switch (index) {"),
+            test_line("        case 0: goto loc_20;"),
+            test_line("        case 1: goto loc_30;"),
+            test_line("    }"),
+            test_line("loc_20:"),
+            test_line("    xmm1 = 0;"),
+            test_line("    return sub_140006f30();"),
+            test_line("loc_30:"),
+            test_line("    return rax;"),
+            test_line("}"),
+        ];
+        fold_return_tail_labels(&mut lines);
+        let text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(
+                "        case 0: {\n            xmm1 = 0;\n            return sub_140006f30();\n        }"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("        case 1: {\n            return rax;\n        }"),
+            "{text}"
+        );
+        assert!(!text.contains("goto loc_"), "{text}");
+    }
+
+    #[test]
+    fn last_label_tail_copy_keeps_case_prefix() {
+        let mut lines = vec![
+            test_line("    switch (index) {"),
+            test_line("        case 46: goto loc_20;"),
+            test_line("    }"),
+            test_line("loc_20:"),
+            test_line("    xmm2 = 0;"),
+            test_line("    return;"),
+        ];
+        fold_last_label_tails(&mut lines);
+        let text = lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(
+                "        case 46: {\n            xmm2 = 0;\n            return;\n        }"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("\n        xmm2 = 0;"), "{text}");
     }
 
     #[test]
