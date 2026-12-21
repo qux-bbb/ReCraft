@@ -1955,6 +1955,13 @@ impl Workspace {
                     self.graph = graph_for(session, self.anchor, self.lang);
                 }
                 self.reload(cx);
+                // A freshly analysed program opens at its program entry: `main` when
+                // analysis identified it, otherwise the loader entry `start` (or the
+                // DLL equivalent). Do not leave the view on whichever function sorts
+                // first in the list.
+                if let Some(target) = self.session.as_ref().map(analysis_landing) {
+                    self.jump_to(target, cx);
+                }
                 if let Some(request) = self.xrefs_query.clone() {
                     self.show_xrefs(request, cx);
                 }
@@ -2855,6 +2862,18 @@ mod tests {
         Some(target)
     }
 
+    /// Drive the worker until one full analysis pass has landed in the workspace.
+    fn wait_for_analysis(cx: &mut TestAppContext, workspace: &Entity<Workspace>) {
+        for _ in 0..500 {
+            if !cx.update(|cx| workspace.read(cx).analysis_running()) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.poll_analysis(cx)));
+        }
+        panic!("the analysis should finish within the polling window");
+    }
+
     /// The reported bug: part of the window kept its Chinese after switching to
     /// English. The status lines are shown, not logged, so they follow the switch.
     #[gpui_kit::test]
@@ -3137,17 +3156,7 @@ mod tests {
             cx.update(|cx| workspace.read(cx).analysis_notice().is_none()),
             "starting a new pass replaces the previous completion notice"
         );
-        for _ in 0..500 {
-            if !cx.update(|cx| workspace.read(cx).analysis_running()) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.poll_analysis(cx)));
-        }
-        assert!(
-            !cx.update(|cx| workspace.read(cx).analysis_running()),
-            "the analysis should finish within the loop"
-        );
+        wait_for_analysis(cx, &workspace);
         assert!(
             cx.update(|cx| workspace.read(cx).functions.len()) > 0,
             "the function list is rebuilt after analysis"
@@ -3175,6 +3184,76 @@ mod tests {
             !log.iter().any(|(_, line)| line.contains("自动分析…")),
             "a manual re-run must not be logged as an automatic import pass: {log:?}"
         );
+        // corpus.exe has no `main`: the completion jump goes to the loader entry
+        // `start`, not to the first row of the newly built function list.
+        let (anchor, entry) = cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            (
+                workspace.anchor,
+                workspace.session.as_ref().expect("session").entry_point(),
+            )
+        });
+        assert_eq!(anchor, entry, "without main the listing opens at start");
+        let other = cx
+            .update(|cx| {
+                workspace
+                    .read(cx)
+                    .functions
+                    .iter()
+                    .find_map(|(addr, _)| (*addr != entry.0).then_some(Address(*addr)))
+            })
+            .expect("a function away from the entry");
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| workspace.jump_to(other, cx));
+            workspace.update(cx, |workspace, cx| workspace.start_analysis(cx));
+        });
+        wait_for_analysis(cx, &workspace);
+        assert_eq!(
+            cx.update(|cx| workspace.read(cx).anchor),
+            entry,
+            "every completed pass lands on start when there is no main"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    /// A program whose CRT startup analysis recognises `main` lands there as soon as
+    /// the pass completes, even though the freshly imported project opened at `start`.
+    #[gpui_kit::test]
+    fn analysis_lands_on_main_when_the_program_has_one(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/real/crackme/crackme.exe");
+        let bytes = std::fs::read(&fixture).expect("crackme fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-analysis-main-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        let entry = cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(
+                workspace.anchor,
+                workspace.session.as_ref().expect("session").entry_point(),
+                "the raw import starts at the loader entry before analysis"
+            );
+            workspace.session.as_ref().expect("session").entry_point()
+        });
+        workspace.update(cx, |workspace, cx| workspace.start_analysis(cx));
+        wait_for_analysis(cx, &workspace);
+        let (anchor, main) = cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            let main = workspace.functions.iter().find_map(|(addr, row)| {
+                let name = row.split_whitespace().next();
+                (name == Some("main")).then_some(Address(*addr))
+            });
+            (workspace.anchor, main)
+        });
+        let main = main.expect("the startup signature names main");
+        assert_ne!(main, entry);
+        assert_eq!(anchor, main, "analysis completion jumps to main");
         let _ = std::fs::remove_file(&project);
     }
 
@@ -4428,6 +4507,23 @@ fn function_rows(session: &Session) -> Vec<(u64, String)> {
             )
         })
         .collect()
+}
+
+/// Where a completed analysis pass should leave the listing.
+///
+/// Prefer the program's `main` (including Go's `main.main`, which is how the Go symbol
+/// table spells it). Programs without a recognised `main` — DLLs and binaries whose
+/// startup signature is unknown — fall back to the image entry point, which ReCraft
+/// labels `start` (or `DllEntryPoint` for a DLL) when the import creates its names.
+fn analysis_landing(session: &Session) -> Address {
+    session
+        .functions_named()
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|(function, name)| {
+            matches!(name.as_deref(), Some("main" | "main.main")).then_some(function.start)
+        })
+        .unwrap_or_else(|| session.entry_point())
 }
 
 // ---------------------------------------------------------------- xref helpers --
