@@ -31,6 +31,12 @@
   新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
 
+- **CPUID/XGETBV 降为 intrinsic。** typed L2 对同块可见 `EAX/ECX` 初始化的 `cpuid`
+  生成 `__cpuidex(cpuid_regs, …)` 与四个结果赋值；可见 `ECX` 的 `xgetbv` 生成
+  `_xgetbv(ecx)` 并拆分 `EDX:EAX`；缺输入的站点保守保留 asm。crackme
+  raw-register advisory **53/18→36/18**，notepad **39/9→37/9**，Go
+  **5920/1979→5916/1977**；结构化/覆盖率与 golden 935 份不变。
+
 - **MXCSR 存取降为 SSE 控制 intrinsic。** typed L2 将 `stmxcsr`/`ldmxcsr` 的栈槽形式
   映射为 `_mm_getcsr()`/`_mm_setcsr(var)`；加载在变量恢复后改名，避免破坏返回值链。
   `asm_effects` 明确这两条指令不写 GPR。crackme raw-register advisory

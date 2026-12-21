@@ -263,18 +263,27 @@ golden 无差异。多个 goto 共享目标或已有 `break` 的循环仍保守�
   `sub_1400147d0`/`sub_140014560`/`sub_1400155f0`/`sub_140015610`/`sub_1400156b0`
   等控制字辅助函数清除）；notepad 39/9、Go 5920/1979、其余指标不变，golden 935/935。
   新增 MXCSR 存取与 asm effect 单测；ratchet 收紧至 **53 行 / 18 函数**。
+- **CPUID/XGETBV 降为 intrinsic**（`e8ee530`）：typed L2 变量恢复前，仅对同块内
+  `EAX/ECX` 输入设置可见的 `cpuid` 改写为 `__cpuidex(cpuid_regs, eax, ecx)` 并把四个
+  结果赋回 GPR；对 `ECX` 可见的 `xgetbv` 改写为 `_xgetbv(ecx)` 并拆分 `EDX:EAX`。
+  恢复后在声明区补入 `uint32 cpuid_regs[4];` 临时数组。输入设置不可见的站点保守保留
+  `__asm`，避免把缺失的 `xor eax,eax` 误当成陈旧变量。实测 crackme raw-register
+  advisory **53/18→36/18**（`__isa_available_init` 16→4、`sub_140015470` 9→4），
+  notepad **39/9→37/9**（`sub_140002418` 10→8），Go 5920/1979→5916/1977；
+  结构化/覆盖率与八套 golden 935 份不变。新增 CPUID/XGETBV 降级、裸输入保护与临时
+  声明单测；ratchet 收紧至 **36 行 / 18 函数**。
 
 ### 6.4 当前门槛与诚实边界
 
 | 样本 | 函数数 | 结构化 | 语义覆盖率 | L2 raw-register warnings |
 |---|---:|---:|---:|---:|
-| crackme | 518 | **488（94.2%）** | 98.6% | **53 行 / 18 函数**（起始 285 / 46） |
-| notepad | 518 | 510（98.5%） | 99.7% | 39 行 / 9 函数 |
+| crackme | 518 | **488（94.2%）** | 98.6% | **36 行 / 18 函数**（起始 285 / 46） |
+| notepad | 518 | 510（98.5%） | 99.7% | 37 行 / 9 函数 |
 | corpus x64 | 31 | 31（100%） | 97.4% | 0 / 0（起始 39 / 2） |
 | corpus x86 | 32 | 32（100%） | 97.6% | 0 / 0（起始 32 / 2） |
 
 Go scratch 工程用当前二进制重建后为 2000 个函数、1807（90.3%）结构化、覆盖率 99.0%、
-lint 0 findings、5920 行/1979 函数 warning；它与前一阶段记录的 3170 函数不是同一工程
+lint 0 findings、5916 行/1977 函数 warning；它与前一阶段记录的 3170 函数不是同一工程
 状态，不直接作差值。CLI golden 八套 **935** 份通过（crackme 160、notepad 518、corpus
 31、corpus86 32、go 前 60、elf 53、elf32 57、elf-cpp 24；本轮重新分析后补充 ELF
 `deregister_tm_clones` 新快照，并保留 `bef7bd0` 的 3 份辅助函数快照）。`tests/golden/aarch64` 的 32 份是 cargo 测试直接比较的原始
@@ -288,10 +297,10 @@ L0 快照，不是 CLI 的规范化 L1 golden；两者不要混跑。全量验�
 - `strpbrk` 的 **91 个 goto**、47 路 `switch(index)` 与两处 `__asm("jmp rcx")` 未解决；
   SIMD 降级只缩短了真实表达式，没有改写其 CFG。case 30/46 标签修复后其 3 条 warning
   已清零，现在输出完整且 warning 为 0。
-- crackme 剩余 53 条 warning 集中在 `__isa_available_init`（cpuid/xgetbv 16 条）、
-  `sub_140015470`（9 条 cpuid/xgetbv）、`sub_140006830`（5 条 `cmovne` 裸目标）、
-  `sub_140011350`（4 条）、`sub_140010f1c`（3 条 `sete al` 后 `return eax`）等；
-  notepad 余下 39 条集中在 `sub_140013154`（21 条）、`sub_140002418`（10 条 cpuid/xgetbv）、
+- crackme 剩余 36 条 warning 集中在 `sub_140006830`（5 条 `cmovne` 裸目标）、
+  `__isa_available_init`（4 条）、`sub_140011350`（4 条）、`sub_140015470`（4 条）、
+  `sub_140010f1c`（3 条 `sete al` 后 `return eax`）等；
+  notepad 余下 37 条集中在 `sub_140013154`（21 条）、`sub_140002418`（8 条）、
   `sub_1400081ac`（2 条缺可见 `EDX` 初始化的 `div ecx`）等；
   `memcpy` 的 2 条为上段 YMM 收尾的 `return rax` / `sfence` 边界。cpuid/xgetbv 的结果寄存器
   与 `setcc` 之后的标志值仍以 asm 边界裸名呈现，完整 intrinsic 化需要 IR 级别多返回值/
