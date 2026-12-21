@@ -3677,6 +3677,21 @@ fn ai_pane(
             AiRole::Thinking => unreachable!("thinking blocks are rendered above"),
         };
         let colors = ai_message_colors(message.role, palette);
+        let body: AnyElement = if message.role == AiRole::Assistant {
+            // Model answers are Markdown. The rich text view parses headings, emphasis,
+            // lists, tables, links and fenced code while keeping the text selectable for
+            // partial copies; user/tool/system rows stay literal text.
+            gpui_kit::component::text::TextView::markdown(
+                ("ai-message", index),
+                message.text.clone(),
+            )
+            .selectable(true)
+            .selection_format(gpui_kit::component::text::SelectionFormat::Plain)
+            .into_any_element()
+        } else {
+            gpui_kit::base::SelectableText::new(("ai-message", index), message.text.clone())
+                .into_any_element()
+        };
         list = list.child(
             div()
                 .id(("ai-message-row", index))
@@ -3693,10 +3708,7 @@ fn ai_pane(
                         .flex_1()
                         .min_w_0()
                         .text_color(rgb(colors.text))
-                        .child(gpui_kit::base::SelectableText::new(
-                            ("ai-message", index),
-                            message.text.clone(),
-                        )),
+                        .child(body),
                 ),
         );
     }
@@ -4592,6 +4604,71 @@ mod tests {
                     .is_some_and(|text| text.contains("copy me")),
                 "Ctrl+C copies the selected answer: {copied:?}"
             );
+        })
+        .unwrap();
+    }
+
+    /// AI answers are rendered as Markdown (the markup is formatting, not visible
+    /// syntax), while the user's own message stays literal text.
+    #[gpui_kit::test]
+    fn ai_answers_render_markdown_instead_of_raw_markers(cx: &mut TestAppContext) {
+        use crate::workspace::{AiMessage, AiRole};
+        use gpui_kit::base::test_support::texts;
+
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = crate::workspace::AiStatus::Ready;
+                workspace.ai.messages = vec![AiMessage {
+                    role: AiRole::Assistant,
+                    text: concat!(
+                        "## 结论\n\n",
+                        "这里有 **粗体** 和 `inline_code`。\n\n",
+                        "- 第一项\n",
+                        "- 第二项\n\n",
+                        "```rust\nfn main() { println!(\"hi\"); }\n```\n\n",
+                        "[参考链接](https://example.com)\n"
+                    )
+                    .to_owned(),
+                    open: false,
+                }];
+                cx.notify();
+            });
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let snapshots = texts(window);
+            let rendered: Vec<&str> = snapshots.iter().map(|text| text.text()).collect();
+            assert!(
+                rendered.contains(&"结论"),
+                "the heading is painted as text: {rendered:?}"
+            );
+            for expected in ["粗体", "inline_code", "第一项", "第二项", "参考链接"] {
+                assert!(
+                    rendered.iter().any(|text| text.contains(expected)),
+                    "{expected:?} should be painted: {rendered:?}"
+                );
+            }
+            assert!(
+                rendered
+                    .iter()
+                    .any(|text| text.contains("fn main() { println!(\"hi\"); }")),
+                "the fenced code body is painted: {rendered:?}"
+            );
+            for marker in [
+                "**粗体**",
+                "`inline_code`",
+                "```rust",
+                "## 结论",
+                "](https://",
+            ] {
+                assert!(
+                    !rendered.iter().any(|text| text.contains(marker)),
+                    "Markdown marker {marker:?} must not be painted literally: {rendered:?}"
+                );
+            }
         })
         .unwrap();
     }
