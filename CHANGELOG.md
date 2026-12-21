@@ -19,10 +19,12 @@
   x64 home-area 形状）呈现 `va_list ap; va_start(ap, format);`；原型解析新增
   `char*`/`void*` 等指针返回、`FILE*` 与 `size_t`，扩充 stdio 签名。变量恢复精确建模
   向量/`rep` 字符串/`mov`/`cmov`/`setcc`/`xchg` 等 asm 写集，SSE 纯寄存器指令降为
-  `_mm_cmpeq_epi8`/`_mm_movemask_epi8`/`_mm_or_ps` 等 intrinsic 赋值；纯单 GPR 地址
-  内存源（如 `[rax]`）也安全降级，未降级 asm 的 XMM 输出带污染保护以免跨越未知写。
+  `_mm_cmpeq_epi8`/`_mm_movemask_epi8`/`_mm_or_ps` 等 intrinsic 赋值；纯 GPR 寻址内存源
+  （`base+index*scale+disp` 与绝对地址）也安全降级，并扩展到 XMM 搬移/load/store、
+  `vmovq` 抽取、VEX 移位、`cvtdq2pd`、标量 `sd/ss` 算术与 FMA；未降级 asm 的 XMM 输出
+  带污染保护以免跨越未知写。
   crackme
-  raw-register advisory 从 285 行/46 函数降至 **146 行/41 函数**，corpus/corpus86
+  raw-register advisory 从 285 行/46 函数降至 **143 行/40 函数**，corpus/corpus86
   清零；return 尾复制保留 switch `case N:` 前缀并包裹块体，修复 SIMD 跳表臂漏标签。
   新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
