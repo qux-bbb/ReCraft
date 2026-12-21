@@ -31,6 +31,13 @@
   新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
 
+- **寄存器宽乘除降为显式半结果。** typed L2 将单操作数 `mul`/`imul` 的 32/64 位寄存器
+  形式拆成高/低半赋值（64 位高位用 `__umulh`/`__mulh`）；32 位 `div`/`idiv` 仅在
+  可见 `EDX/RDX` 初始化时拆成被除数、余数与商，否则保守保留 `__asm`。同时补记宽乘除的
+  隐式寄存器读。crackme raw-register advisory **81/32→66/28**，notepad **68/23→60/18**，
+  Go **6049/2014→5975/1999**；结构化、覆盖率和 L1 golden 不变，新增宽乘除/保守保护/
+  隐式读单测。
+
 - **结构选定后删除顶层 `return` 后的不可达尾部。** 仅移除顶层无条件 `return` 之后
   无 live `goto` 指向、且不拆开仍被跳入循环的括号平衡区域；保护被保留代码引用的标签，
   并刷新 L2 header 的 `goto` 计数。crackme 结构化 **488/518（94.2%）**、fallback 30，
