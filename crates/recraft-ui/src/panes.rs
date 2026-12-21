@@ -2084,6 +2084,8 @@ fn functions_list(
                                 let addr = *addr;
                                 let (label, segment, offset, length) = split_function_row(text);
                                 let ws = workspace.clone();
+                                let selected = ix == cursor;
+                                let palette = crate::theme::palette();
                                 out.push(
                                     div()
                                         .id(("function-row", ix))
@@ -2101,13 +2103,25 @@ fn functions_list(
                                         .line_height(px(18.0))
                                         .whitespace_nowrap()
                                         .text_color(rgb(crate::theme::text()))
-                                        .when(ix == cursor, |row| {
-                                            row.bg(rgb(crate::theme::selection()))
+                                        .when(selected, |row| {
+                                            row.bg(rgb(palette.selection))
                                                 .text_color(rgb(crate::theme::text()))
                                         })
-                                        .hover(|style| style.bg(rgb(crate::theme::surface_2())))
+                                        // Hover must not replace the selected wash: while the
+                                        // pointer stayed on a freshly clicked row, the hover
+                                        // style painted over `selection` and made the row
+                                        // look unselected until the pointer moved away.
+                                        .hover(move |style| {
+                                            style.bg(rgb(function_row_hover_background(
+                                                palette, selected,
+                                            )))
+                                        })
+                                        .aria_selected(selected)
                                         .cursor_pointer()
-                                        .on_click(move |_, _window, cx| {
+                                        // Like the listing, take selection on mouse-down rather
+                                        // than waiting for mouse-up (`on_click`), so the row
+                                        // highlights the instant it is pressed.
+                                        .on_mouse_down(MouseButton::Left, move |_, _window, cx| {
                                             crate::shell::note_click();
                                             ws.update(cx, |workspace, cx| {
                                                 workspace.function_cursor = ix;
@@ -2213,6 +2227,16 @@ fn functions_list(
                 )),
         )
         .into_any_element()
+}
+
+/// Hover wash for a Functions row. A selected row keeps its selection colour while the
+/// pointer is over it; only unselected rows get the ordinary hover surface.
+fn function_row_hover_background(palette: crate::theme::Palette, selected: bool) -> u32 {
+    if selected {
+        palette.selection
+    } else {
+        palette.surface_2
+    }
 }
 
 /// Split `name seg+off len` back into its four display columns.
@@ -4352,6 +4376,122 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A selected Functions row must keep its selection wash while the pointer is
+    /// still resting on it. The ordinary hover background used to paint over it.
+    #[test]
+    fn selected_function_row_keeps_its_wash_while_hovered() {
+        for palette in [crate::theme::LIGHT, crate::theme::DARK] {
+            assert_eq!(
+                function_row_hover_background(palette, true),
+                palette.selection
+            );
+            assert_eq!(
+                function_row_hover_background(palette, false),
+                palette.surface_2
+            );
+            assert_ne!(
+                function_row_hover_background(palette, true),
+                function_row_hover_background(palette, false)
+            );
+        }
+    }
+
+    /// Pressing a Functions row (before releasing the mouse) selects it immediately,
+    /// and the selection wash stays painted while the pointer is hovering over it.
+    #[gpui_kit::test]
+    fn functions_row_selects_on_press_and_stays_highlighted_under_the_pointer(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-pane-function-press-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        let rows: Vec<(u64, String)> = (0..40)
+            .map(|index| {
+                (
+                    0x140001000 + index as u64 * 0x30,
+                    format!(
+                        "sub_{:X} .text+{:x} 30",
+                        0x140001000u64 + index as u64 * 0x30,
+                        index * 0x30
+                    ),
+                )
+            })
+            .collect();
+        workspace.update(cx, |workspace, _| {
+            workspace.functions = Arc::new(rows);
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Functions);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        vcx.update(|window, cx| window.render_frame(cx));
+        let target = 5usize;
+        let position =
+            vcx.update(|window, _| window.find(("function-row", target)).bounds().center());
+        vcx.simulate_mouse_move(position, None, gpui_kit::Modifiers::none());
+        vcx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            vcx.update(|_, cx| workspace.read(cx).function_cursor),
+            0,
+            "moving the pointer must not select before the press"
+        );
+
+        vcx.simulate_mouse_down(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        // Still holding the button: already selected, as in the disassembly listing.
+        assert_eq!(
+            vcx.update(|_, cx| workspace.read(cx).function_cursor),
+            target
+        );
+        vcx.update(|window, cx| window.render_frame(cx));
+        let expected: gpui_kit::Background = rgb(crate::theme::selection()).into();
+        let selected_under_pointer = vcx.update(|window, _| {
+            let row = window.find(("function-row", target));
+            let scale = window.scale_factor();
+            let bounds = row.bounds();
+            let washed = window.painted_quads().into_iter().any(|quad| {
+                let quad_bounds = quad.bounds.map(|value| px(value.0 / scale));
+                quad.background == expected
+                    && quad_bounds.origin.x <= bounds.origin.x + px(300.0)
+                    && quad_bounds.right() >= bounds.origin.x + px(300.0)
+                    && quad_bounds.origin.y <= bounds.center().y
+                    && quad_bounds.bottom() >= bounds.center().y
+            });
+            (row.selected(), washed)
+        });
+        assert_eq!(
+            selected_under_pointer.0,
+            Some(true),
+            "the pressed row is marked selected"
+        );
+        assert!(
+            selected_under_pointer.1,
+            "the selection wash must survive the hover style while the pointer rests on the row"
+        );
+        vcx.simulate_mouse_up(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        vcx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            vcx.update(|_, cx| workspace.read(cx).function_cursor),
+            target
+        );
+        drop(vcx);
+        let _ = std::fs::remove_file(&project);
     }
 
     /// The AI pane shows streamed reasoning in a collapsible block; its toolbar
