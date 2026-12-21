@@ -22,7 +22,8 @@
   `_mm_cmpeq_epi8`/`_mm_movemask_epi8`/`_mm_or_ps` 等 intrinsic 赋值；纯 GPR 寻址内存源
   （`base+index*scale+disp` 与绝对地址）也安全降级，并扩展到 XMM 搬移/load/store、
   `vmovq` 抽取、VEX 移位、`cvtdq2pd`、标量 `sd/ss` 算术与 FMA；未降级 asm 的 XMM 输出
-  带污染保护以免跨越未知写。
+  带污染保护以免跨越未知写。已识别的变参包装器内还会传播只读一次的纯局部拷贝、删除
+  无读取的纯常量/标识符赋值并清理无引用声明（printf 不再保留多余的 v4/v6/栈槽局部）。
   crackme
   raw-register advisory 从 285 行/46 函数降至 **143 行/40 函数**，corpus/corpus86
   清零；return 尾复制保留 switch `case N:` 前缀并包裹块体，修复 SIMD 跳表臂漏标签。

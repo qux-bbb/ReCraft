@@ -126,24 +126,24 @@ L2 的 `strpbrk` 等 SIMD/CRT 函数仍会在 C 表达式里出现 `eax`、`r10`
 - **指针返回类型**（`e11f546`）：`char*`、`wchar_t*`、`int32*`、`int64*`、`void*` 不再
   统一写成 `int64`；`strpbrk`/`strchr`/`fgets`/`memcpy` 的返回类型和 `printf` 首参
   现在与 C 原型一致，机器返回值仍映射到 `rax`。
-- **`va_list`/`va_start`**（`8710e5c`）：仅对能证明封闭形状的 MSVC x64 变参包装器
+- **`va_list`/`va_start` 与包装器死局部清理**（`8710e5c`、`3bbbf33`）：仅对能证明封闭形状的 MSVC x64 变参包装器
   （固定参数写相邻 home slot、取该 slot 地址作为游标、只把游标指针用于初始化变参
-  调用）移除编译器搬运，输出：
+  调用）移除编译器搬运；在识别出的包装器内再传播只读一次的纯局部拷贝、删除无读取的
+  纯常量/标识符赋值并清理无引用声明，输出：
 
   ```c
   int32 printf(char* format, ...) {
-      uint64 v3; uint64 v4; uint64 v5; uint32 v6;
+      uint64 v3; uint64 v5;
       va_list ap;
       va_start(ap, format);
       v3 = __acrt_iob_func(1);
-      v4 = v3;
       v5 = sub_140001000();
-      v6 = 0;
-      return sub_140006e08(*(u64*)(v5), v4, format, 0, ap);
+      return sub_140006e08(*(u64*)(v5), v3, format, 0, ap);
   }
   ```
 
-  指针逃逸或 home slot 被复用的函数保持原样（正负单测）。
+  指针逃逸或 home slot 被复用的函数保持原样；清理只作用于已识别的包装器，不移动含
+  调用/内存访问的 RHS（正负单测与真实 L2 回归）。
 - **`FILE*` 与 `size_t`**（`385aba8`、`2b12483`）：原型解析器新增 `FilePtr` / `SizeT`，
   `fgets`/`fflush`/`fclose`/`__acrt_iob_func` 等显示 `FILE*`，扩充 `fopen`/`fread`/
   `fwrite`/`fputs`/`fgetc` 等签名；`strlen` 返回 `size_t`，`memcpy` 第三参和
