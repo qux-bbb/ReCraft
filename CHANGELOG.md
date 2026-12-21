@@ -31,6 +31,11 @@
   新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
 
+- **基本 CPUID 叶缺 ECX 时显式传零子叶。** typed L2 对可见 `EAX` 为 0/1 且未显式
+  设置 `ECX` 的 `cpuid` 生成 `__cpuidex(cpuid_regs, eax, 0)`；索引叶仍要求子叶可见。
+  crackme raw-register advisory **26/15→23/15**，Go **5893/1975→5891/1974**；
+  notepad 35/7、结构化/覆盖率与 golden 不变。
+
 - **条件移动输出捕获为单一局部。** typed L2 在 `cmovcc` asm 后仅当后续首个 C 读取
   目标时补宽寄存器自赋值；完整覆盖或未再使用则跳过。crackme raw-register advisory
   **30/15→26/15**（`sub_140006830` 5→1），Go 5899/1975→5893/1975；notepad 35/7、

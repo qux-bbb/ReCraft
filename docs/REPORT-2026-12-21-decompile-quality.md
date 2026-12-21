@@ -287,18 +287,24 @@ golden 无差异。多个 goto 共享目标或已有 `break` 的循环仍保守�
   **30/15→26/15**（`sub_140006830` 5→1），Go 5899/1975→5893/1975；notepad 35/7、
   结构化/覆盖率与 935 份 golden 不变。新增读取/覆盖/未用门控单测；ratchet 收紧至
   **26 行 / 15 函数**。
+- **基本 CPUID 叶缺 ECX 时显式传零子叶**（`ebc7809`）：若 `cpuid` 前可见 `EAX` 为字面
+  常量 0 或 1，而 `ECX` 输入被发射器折叠掉，按基本叶 0/1 忽略 `ECX` 输入项的语义生成
+  `__cpuidex(cpuid_regs, eax, 0)`；其它叶值（如 7）仍需显式可见的 `ECX`。实测 crackme
+  raw-register advisory **26/15→23/15**（`sub_140015470` 余下 4 条清零），Go
+  5893/1975→5891/1974；notepad 35/7、结构化/覆盖率与 935 份 golden 不变。新增基本叶
+  降级和索引叶保守保护单测；ratchet 收紧至 **23 行 / 15 函数**。
 
 ### 6.4 当前门槛与诚实边界
 
 | 样本 | 函数数 | 结构化 | 语义覆盖率 | L2 raw-register warnings |
 |---|---:|---:|---:|---:|
-| crackme | 518 | **488（94.2%）** | 98.6% | **26 行 / 15 函数**（起始 285 / 46） |
+| crackme | 518 | **488（94.2%）** | 98.6% | **23 行 / 15 函数**（起始 285 / 46） |
 | notepad | 518 | 510（98.5%） | 99.7% | 35 行 / 7 函数 |
 | corpus x64 | 31 | 31（100%） | 97.4% | 0 / 0（起始 39 / 2） |
 | corpus x86 | 32 | 32（100%） | 97.6% | 0 / 0（起始 32 / 2） |
 
 Go scratch 工程用当前二进制重建后为 2000 个函数、1807（90.3%）结构化、覆盖率 99.0%、
-lint 0 findings、5893 行/1975 函数 warning；它与前一阶段记录的 3170 函数不是同一工程
+lint 0 findings、5891 行/1974 函数 warning；它与前一阶段记录的 3170 函数不是同一工程
 状态，不直接作差值。CLI golden 八套 **935** 份通过（crackme 160、notepad 518、corpus
 31、corpus86 32、go 前 60、elf 53、elf32 57、elf-cpp 24；本轮重新分析后补充 ELF
 `deregister_tm_clones` 新快照，并保留 `bef7bd0` 的 3 份辅助函数快照）。`tests/golden/aarch64` 的 32 份是 cargo 测试直接比较的原始
@@ -312,8 +318,8 @@ L0 快照，不是 CLI 的规范化 L1 golden；两者不要混跑。全量验�
 - `strpbrk` 的 **91 个 goto**、47 路 `switch(index)` 与两处 `__asm("jmp rcx")` 未解决；
   SIMD 降级只缩短了真实表达式，没有改写其 CFG。case 30/46 标签修复后其 3 条 warning
   已清零，现在输出完整且 warning 为 0。
-- crackme 剩余 26 条 warning 集中在 `__isa_available_init`（4 条缺输入导致未降级的
-  `cpuid`）、`sub_140015470`（4 条）、`sub_140010f1c`（3 条 `sete al` 后 `return eax`）、
+- crackme 剩余 23 条 warning 集中在 `__isa_available_init`（4 条缺输入导致未降级的
+  `cpuid`）、`sub_140010f1c`（3 条 `sete al` 后 `return eax`）、
   `sub_14000944c`（2 条 `setne al` 返回）、`sub_14000fcf0`（2 条条件移动）、
   `memcpy`（2 条 YMM 收尾）等；
   notepad 余下 35 条集中在 `sub_140013154`（21 条）、`sub_140002418`（8 条）、
