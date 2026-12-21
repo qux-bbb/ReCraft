@@ -1306,6 +1306,7 @@ fn structure_once(
         // Typed L2 view: express the common register-only SSE operations as their C
         // intrinsics before value recovery names the XMM/GPR results. L1 keeps the raw
         // assembly it had emitted (golden form and structure metrics stay unchanged).
+        lower_mxcsr_intrinsics(&mut lines);
         lower_atomic_intrinsic_asm(&mut lines);
         lower_wide_integer_asm(&mut lines);
         lower_vector_pseudo_intrinsics(&mut lines);
@@ -1325,6 +1326,7 @@ fn structure_once(
             local_area(session, &cfg, session.image().is_64),
             session.image().is_64,
         );
+        lower_ldmxcsr_intrinsics(&mut lines);
         apply_user_var_names(&mut lines, session, start);
         render_variadic_home_area(&mut lines);
     }
@@ -8692,6 +8694,83 @@ fn lower_atomic_intrinsic_asm(lines: &mut [PseudoLine]) -> usize {
         } else {
             format!("{indent}{result} = {intrinsic}(({pointer})({address}), {source});")
         };
+        lowered += 1;
+    }
+    lowered
+}
+
+/// Render MXCSR saves with `_mm_getcsr()`. Compiler-generated rounding-mode helpers store
+/// into a local `[rsp+disp]` slot; map that slot to the structurer's `var_disp` local so no
+/// raw stack register leaks into the body. The matching load is handled after value
+/// recovery, where its slot has been renamed alongside the surrounding statements.
+fn lower_mxcsr_intrinsics(lines: &mut [PseudoLine]) -> usize {
+    let mut lowered = 0usize;
+    for line in lines.iter_mut() {
+        let Some(body) = line
+            .text
+            .trim()
+            .strip_prefix("__asm(\"")
+            .and_then(|rest| rest.strip_suffix("\");"))
+        else {
+            continue;
+        };
+        if body.contains('\\') || body.contains('"') {
+            continue;
+        }
+        let Some(operand) = body.strip_prefix("stmxcsr ") else {
+            continue;
+        };
+        let operand = operand.trim();
+        let slot = operand
+            .strip_prefix("[rsp+")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|offset| {
+                offset
+                    .strip_prefix("0x")
+                    .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            })
+            .map(|offset| format!("var_{offset:x}"));
+        let address = match memory_address_expr(operand) {
+            Some(address) => address,
+            None => continue,
+        };
+        let indent = " ".repeat(leading_spaces(&line.text));
+        let target = slot.unwrap_or_else(|| format!("*(u32*)({address})"));
+        line.text = format!("{indent}{target} = _mm_getcsr();");
+        lowered += 1;
+    }
+    lowered
+}
+
+/// Replace `ldmxcsr [rsp+disp]` after stack slots have been declared and before user/frame
+/// renaming. It is a pure write of the named local into MXCSR, so it must not be represented
+/// as a value-returning C call during recovery (that would falsely make the preceding EAX
+/// value look like the intrinsic's return).
+fn lower_ldmxcsr_intrinsics(lines: &mut [PseudoLine]) -> usize {
+    let mut lowered = 0usize;
+    for line in lines.iter_mut() {
+        let Some(operand) = line
+            .text
+            .trim()
+            .strip_prefix("__asm(\"ldmxcsr ")
+            .and_then(|rest| rest.strip_suffix("\");"))
+        else {
+            continue;
+        };
+        let Some(slot) = operand
+            .trim()
+            .strip_prefix("[rsp+")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .and_then(|offset| {
+                offset
+                    .strip_prefix("0x")
+                    .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            })
+        else {
+            continue;
+        };
+        let indent = " ".repeat(leading_spaces(&line.text));
+        line.text = format!("{indent}_mm_setcsr(var_{slot:x});");
         lowered += 1;
     }
     lowered
@@ -17236,6 +17315,30 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("__asm(\"xchg [r10], rdx\")"), "{text}");
+    }
+
+    #[test]
+    fn mxcsr_save_and_restore_use_intrinsics_without_changing_stack_slots() {
+        let mut lines = vec![
+            test_line("    __asm(\"stmxcsr [rsp+0x10]\");"),
+            test_line("    __asm(\"ldmxcsr [rsp+0x10]\");"),
+            test_line("    __asm(\"stmxcsr [rcx+0x20]\");"),
+        ];
+        assert_eq!(lower_mxcsr_intrinsics(&mut lines), 2);
+        let text = joined(&lines);
+        assert!(text.contains("    var_10 = _mm_getcsr();"), "{text}");
+        assert!(
+            text.contains("    *(u32*)((rcx + 0x20)) = _mm_getcsr();"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    __asm(\"ldmxcsr [rsp+0x10]\");"),
+            "{text}"
+        );
+        assert_eq!(lower_ldmxcsr_intrinsics(&mut lines), 1);
+        let text = joined(&lines);
+        assert!(text.contains("    _mm_setcsr(var_10);"), "{text}");
+        assert!(!text.contains("__asm(\"ldmxcsr"), "{text}");
     }
 
     #[test]

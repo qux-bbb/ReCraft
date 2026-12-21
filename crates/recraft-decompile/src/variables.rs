@@ -1509,6 +1509,9 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
             push(Reg::Rax);
             push(Reg::Rdx);
         }
+        // MXCSR save/restore touches only the addressed memory/control register, never a
+        // general-purpose result register.
+        "stmxcsr" | "ldmxcsr" => {}
         // One-operand multiply/divide consume implicit accumulator registers even though
         // they are absent from the mnemonic text. Recording those reads keeps the setup
         // assignments (`eax = …`, `edx = 0`) alive for both L1 and typed L2.
@@ -4214,6 +4217,8 @@ mod tests {
         let (reads, writes) = asm_effects("__asm(\"xgetbv\");");
         assert_eq!(reads, vec![Reg::Rcx], "{reads:?}");
         assert_eq!(writes, vec![Reg::Rax, Reg::Rdx]);
+        assert!(asm_effects("__asm(\"ldmxcsr [rsp+0x10]\");").1.is_empty());
+        assert!(asm_effects("__asm(\"stmxcsr [rsp+0x10]\");").1.is_empty());
     }
 
     #[test]
