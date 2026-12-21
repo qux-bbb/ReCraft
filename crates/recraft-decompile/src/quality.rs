@@ -1167,7 +1167,7 @@ mod tests {
             .unwrap()
             .text();
         assert!(
-            strpbrk_text.contains("int64 strpbrk(char* text, char* accept) {"),
+            strpbrk_text.contains("char* strpbrk(char* text, char* accept) {"),
             "{strpbrk_text}"
         );
 

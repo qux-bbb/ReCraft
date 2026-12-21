@@ -6479,7 +6479,12 @@ fn fold_return_values(lines: &mut Vec<PseudoLine>, ret: ReturnKind) {
     let register = match ret {
         ReturnKind::Void => return,
         ReturnKind::Int32 => "eax",
-        ReturnKind::Int64 => "rax",
+        ReturnKind::Int64
+        | ReturnKind::CharPtr
+        | ReturnKind::WCharPtr
+        | ReturnKind::Int32Ptr
+        | ReturnKind::Int64Ptr
+        | ReturnKind::VoidPtr => "rax",
         // A float result stays in `xmm0`; there is no variable to fold it into, so the
         // statement keeps reading `return;`.
         ReturnKind::F32 | ReturnKind::F64 => return,

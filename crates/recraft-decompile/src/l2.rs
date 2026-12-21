@@ -407,6 +407,14 @@ pub enum ReturnKind {
     Void,
     Int32,
     Int64,
+    /// Pointer returns keep their pointee spelling in the signature (`char*`, `void*`, …)
+    /// instead of collapsing to the 64-bit integer register width. The machine value still
+    /// lives in `rax`; only the prototype-facing C type distinguishes them.
+    CharPtr,
+    WCharPtr,
+    Int32Ptr,
+    Int64Ptr,
+    VoidPtr,
     /// Scalar floating-point return in `xmm0` (`f32`/`f64`).
     F32,
     F64,
@@ -418,6 +426,11 @@ impl ReturnKind {
             ReturnKind::Void => "void",
             ReturnKind::Int32 => "int32",
             ReturnKind::Int64 => "int64",
+            ReturnKind::CharPtr => "char*",
+            ReturnKind::WCharPtr => "wchar_t*",
+            ReturnKind::Int32Ptr => "int32*",
+            ReturnKind::Int64Ptr => "int64*",
+            ReturnKind::VoidPtr => "void*",
             ReturnKind::F32 => "f32",
             ReturnKind::F64 => "f64",
         }
@@ -1688,8 +1701,29 @@ fn parse_return(text: &str) -> Option<ReturnKind> {
     if !pointer && lower.contains("double") {
         return Some(ReturnKind::F64);
     }
-    if pointer || lower.contains("int64") || lower.contains("long long") || lower.contains("size_t")
-    {
+    if pointer {
+        // Normalize the same way parameters do so `const char*`, `char *` and
+        // `const wchar_t*` keep their pointer type in the signature.
+        let base = normalized
+            .replace(['*', '&'], " ")
+            .split_whitespace()
+            .filter(|token| {
+                !matches!(
+                    token.to_ascii_lowercase().as_str(),
+                    "const" | "volatile" | "struct" | "unsigned" | "signed"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        return Some(match base.to_ascii_lowercase().as_str() {
+            "char" | "int8_t" | "uint8_t" => ReturnKind::CharPtr,
+            "wchar_t" | "char16_t" => ReturnKind::WCharPtr,
+            "int" | "int32" | "int32_t" | "uint32" | "uint32_t" => ReturnKind::Int32Ptr,
+            "int64" | "int64_t" | "uint64" | "uint64_t" | "long long" => ReturnKind::Int64Ptr,
+            _ => ReturnKind::VoidPtr,
+        });
+    }
+    if lower.contains("int64") || lower.contains("long long") || lower.contains("size_t") {
         return Some(ReturnKind::Int64);
     }
     Some(ReturnKind::Int32)
@@ -1768,7 +1802,23 @@ mod tests {
         assert!(void.params.is_empty());
 
         let ptr = parse_prototype("char* dup(const char* text)").expect("pointer return");
-        assert_eq!(ptr.ret, ReturnKind::Int64);
+        assert_eq!(ptr.ret, ReturnKind::CharPtr);
+        assert_eq!(
+            parse_prototype("void* alloc(size_t size)").unwrap().ret,
+            ReturnKind::VoidPtr
+        );
+        assert_eq!(
+            parse_prototype("const wchar_t* wide(void)").unwrap().ret,
+            ReturnKind::WCharPtr
+        );
+        assert_eq!(
+            parse_prototype("int32* slot(void)").unwrap().ret,
+            ReturnKind::Int32Ptr
+        );
+        assert_eq!(
+            parse_prototype("int64* slot64(void)").unwrap().ret,
+            ReturnKind::Int64Ptr
+        );
         assert_eq!(ptr.params[0].ty, ArgType::CharPtr);
 
         assert!(parse_prototype("int (*callback)(int)").is_none());
