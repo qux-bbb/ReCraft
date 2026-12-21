@@ -4,16 +4,17 @@
 最新数字见 `docs/QUALITY.md` 的“2026-11-07 复核”，失败形状的统计见同文件
 「结构化失败的形状」。
 
-> **2026-12-21 更新（后向调用目标、L2 原型/数组渲染与 lint advisory）**：函数发现补回
-> 位于调用者之前的直接调用目标（`target <= start` 过滤不再误伤 `call`），并跳过落在
-> `int3`/`nop` 对齐填充上的非调用边；notepad/crackme 均为 518 个函数，crackme 与
-> IDA 的共同起点 516/530。L2 增加内置 CRT 原型、变参 `...` 与 `var_20[i]` 字节数组
-> 下标；`lint` 对新暴露的裸寄存器给出 advisory warning（crackme 285 行/46 函数）。
-> golden 原八套口径更新到 **931** 份（含 aarch64 共 963 份）且全部通过；详细数字和 diff 见
-> [REPORT-2026-12-21-decompile-quality.md](REPORT-2026-12-21-decompile-quality.md)。
-> **仍未解决的重点**：`main` 的跨层失败单 `goto`（未做文本 hack）；`strpbrk` 的
-> 91 goto / 12 处 `__asm` / 47 路兜底 switch 与 SIMD intrinsics；把 raw-register
-> warning 逐步清零；完整 `va_start`/`va_list` 建模。
+> **2026-12-22 更新（跨层退出、va_list、指针/stdio 类型与 SSE intrinsics）**：L2 已恢复
+> `char*` 等指针返回、`FILE*`/`size_t`、printf 包装器的 `va_list ap; va_start(ap,
+> format);`；纯寄存器 SSE 运算降为 `_mm_*`，memory/YMM/ZMM/flag-setting 指令保守保留。
+> `main` 的跨层失败 goto 已改成 flag + `break`；crackme 结构化 **486/518（93.8%）**、
+> goto fallback **32**，raw-register advisory **285→148 行 / 46→42 函数**，corpus/
+> corpus86 均 0 warning；notepad 101/25、510/518（98.5%）。CLI golden 八套 **934** 份
+> 全绿，aarch64 32 份原始 L0 快照由 cargo 测试单独验证。详细原因、边界与命令见
+> [REPORT-2026-12-21-decompile-quality.md](REPORT-2026-12-21-decompile-quality.md) §6–7。
+> **仍未解决的重点**：`strpbrk` 的 91 goto / 2 处 `__asm`（`jmp rcx` + `pcmpistri`）/
+> 47 路兜底 switch 与 CFG 结构；剩余 32 个 crackme 回退函数的多出口/共享标签/已有
+> `break` 形状；`cpuid`/`xgetbv` 多输出 intrinsic 化及剩余 148 条裸寄存器 warning。
 
 > **2026-12-19 更新（Phase 1 有界无环局部节点复制落地）**：按 12-17 spike 报告在
 > `crates/recraft-decompile/src/structuring.rs` 实现了“最终清单里仍残留的 goto →

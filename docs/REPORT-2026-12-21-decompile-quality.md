@@ -115,3 +115,138 @@ L2 的 `strpbrk` 等 SIMD/CRT 函数仍会在 C 表达式里出现 `eax`、`r10`
 - 裸寄存器 warning 目前是 advisory；本次没有把所有 46 个 crackme 函数的寄存器泄漏清零。
 - 内置原型只覆盖稳定名称的函数；函数发现仍保留 pdata 拆分出的合法 `ret` 尾部片段
   （例如 `sub_140002110`，IDA 把它并入父函数），属于边界策略差异而非填充幽灵。
+
+## 6. 2026-12-22 凌晨续作：跨层退出、变参、类型与 SIMD
+
+上一节是第一阶段快照。本阶段在不改版本号、不动分析器的前提下继续优化 L2 可读性，
+并保持每条改动有单测、真实样本断言与 warning ratchet。
+
+### 6.1 类型化与变参
+
+- **指针返回类型**（`e11f546`）：`char*`、`wchar_t*`、`int32*`、`int64*`、`void*` 不再
+  统一写成 `int64`；`strpbrk`/`strchr`/`fgets`/`memcpy` 的返回类型和 `printf` 首参
+  现在与 C 原型一致，机器返回值仍映射到 `rax`。
+- **`va_list`/`va_start`**（`8710e5c`）：仅对能证明封闭形状的 MSVC x64 变参包装器
+  （固定参数写相邻 home slot、取该 slot 地址作为游标、只把游标指针用于初始化变参
+  调用）移除编译器搬运，输出：
+
+  ```c
+  int32 printf(char* format, ...) {
+      uint64 v3; uint64 v4; uint64 v5; uint32 v6;
+      va_list ap;
+      va_start(ap, format);
+      v3 = __acrt_iob_func(1);
+      v4 = v3;
+      v5 = sub_140001000();
+      v6 = 0;
+      return sub_140006e08(*(u64*)(v5), v4, format, 0, ap);
+  }
+  ```
+
+  指针逃逸或 home slot 被复用的函数保持原样（正负单测）。
+- **`FILE*` 与 `size_t`**（`385aba8`、`2b12483`）：原型解析器新增 `FilePtr` / `SizeT`，
+  `fgets`/`fflush`/`fclose`/`__acrt_iob_func` 等显示 `FILE*`，扩充 `fopen`/`fread`/
+  `fwrite`/`fputs`/`fgetc` 等签名；`strlen` 返回 `size_t`，`memcpy` 第三参和
+  `malloc`/`calloc`/`qsort` 的计数为 `size_t`。
+
+### 6.2 `main` 的跨层失败 `goto`
+
+`5e1ccb5` 增加窄域规范化 `fold_loop_early_exit_to_flag`：对 `do { … if (cond) goto L;
+… } while (...);` 且 `L` 位于循环外层、循环正常退出后先经过一段成功尾、且循环体没有
+既有 `break` 的形状，插入新局部 flag，条件分支设 flag 并 `break`，正常退出尾由
+`if (flag == 0)` 保护，删除不再被引用的标签。`main` 现在为：
+
+```c
+v14 = 0;
+do {
+    ...
+    if (v13 != byte_1400183a0[v10]) {
+        v14 = 1;
+        break;
+    }
+    v10 += 1;
+} while (v10 < 0x20);
+if (v14 == 0) {
+    puts("[+] Correct! Nice reversing.");
+    return 0;
+}
+```
+
+crackme 结构化 **485→486/518（93.8%）**、goto fallback **33→32**、labels **182→181**；
+`main` L1 golden 刷新，其余四套（第二阶段当时检查的 notepad/corpus/corpus86/go）
+golden 无差异。多个 goto 共享目标或已有 `break` 的循环仍保守回退。
+
+### 6.3 裸寄存器泄漏：asm 副作用与类型恢复
+
+- **向量 asm 输出**（`274fe52`）：`vmovdqu`/`pcmpeqb`/`pmovmskb`/`pcmpistri` 等不再被
+  未知指令分支当成清空全部 GPR；向量指令只写其 GPR 目的操作数，地址基址与掩码读入
+  保持只读。crackme raw-register warnings **285→167 行/46 函数**，`strpbrk` 28→6，
+  `strrchr` 22→6，`memcpy` 18→1，`sub_140013fa0` 23→3。
+- **`rep` 字符串指令与通用操作数**（`97bd7ab`、`8388625`）：剥离
+  `lock/rep/repe/repne/repz/repnz` 前缀后按 `stos/movs/lods/scas/cmps` 族建模；`mov`/
+  `movzx`/`imul`/`cmov` 只写寄存器目的操作数，`xchg`/`xadd` 写所有纯寄存器操作数而非
+  内存地址基址，`setcc` 只写目的寄存器。ratchet 降至 **162 行/45 函数 → 160 行/44
+  函数**。其中 `xchg [rcx+0x14], eax` 正确暴露 `return eax` 边界，`sub_140013bb8`
+  新增 1 行 warning 是修正后的真实寄存器输出，不是回退。
+- **纯寄存器 SSE intrinsic 降级**（`c9bc862`）：在 L2 值恢复前，将无额外副作用且操作数
+  全为 XMM 寄存器的 `pcmpeqb/pcmpeqw/pcmpeqd`、`pcmpgt*`、`pmovmskb`、`pshufd`/
+  `pshuflw`/`pshufhw`、`punpck*`、`por/pand/pxor`、`orps/andps/xorps`、`psll/psrl/psra`
+  与部分 VEX 三操作数形式改写为 `_mm_*` 赋值，例如：
+
+  ```c
+  v12 = _mm_cmpeq_epi8(v10, v9);
+  v13 = (uint32)(_mm_movemask_epi8(v12));
+  ...
+  v9 = _mm_or_ps(v9, v14);
+  ```
+
+  `strpbrk` 现在是 `_mm_cmpeq_epi8`/`_mm_movemask_epi8`/`_mm_or_ps`/
+  `_mm_unpacklo_epi8`/`_mm_shuffle_epi32`，`strrchr` 为 `_mm_shufflelo_epi16`/
+  `_mm_shuffle_epi32`/`_mm_cmpeq_epi8`/`_mm_movemask_epi8`；内存操作数、YMM/ZMM、
+  flag-setting `pcmpistri` 与间接跳转保持 `__asm`。crackme ratchet **160→148 行、
+  44→42 函数**，`strrchr` 6→0、`strchr` 1→0、`strpbrk` 6→3；corpus/corpus86 裸寄存器
+  warnings 从 39/2、32/2 均降到 **0/0**。L1 仍保留原始 asm 形态，golden 不因该降级而变。
+
+### 6.4 当前门槛与诚实边界
+
+| 样本 | 函数数 | 结构化 | 语义覆盖率 | L2 raw-register warnings |
+|---|---:|---:|---:|---:|
+| crackme | 518 | **486（93.8%）** | 98.6% | **148 行 / 42 函数**（起始 285 / 46） |
+| notepad | 518 | 510（98.5%） | 99.7% | 101 行 / 25 函数 |
+| corpus x64 | 31 | 31（100%） | 97.4% | 0 / 0（起始 39 / 2） |
+| corpus x86 | 32 | 32（100%） | 97.6% | 0 / 0（起始 32 / 2） |
+
+Go scratch 工程用当前二进制重建后为 2000 个函数、1803（90.2%）结构化、覆盖率 99.0%、
+lint 0 findings、6345 行/2018 函数 warning；它与前一阶段记录的 3170 函数不是同一工程
+状态，不直接作差值。CLI golden 八套 **934** 份通过（crackme 160、notepad 518、corpus
+31、corpus86 32、go 前 60、elf 52、elf32 57、elf-cpp 24；`bef7bd0` 补齐分析器恢复的
+3 份 ELF 辅助函数快照）。`tests/golden/aarch64` 的 32 份是 cargo 测试直接比较的原始
+L0 快照，不是 CLI 的规范化 L1 golden；两者不要混跑。全量验证命令见 §7。
+
+仍未清零的边界：
+
+- `main` 本身已无 `goto`，但 crackme 其余 32 个兜底函数仍在，主要形状是循环外跳
+  （`sub_14000c6a8`/`sub_140011168` 等）、多出口共享标签与含 `break` 的循环；本阶段
+  的单 flag 规则不覆盖它们。
+- `strpbrk` 的 **91 个 goto**、47 路 `switch(index)` 与两处 `__asm("jmp rcx")` 未解决；
+  SIMD 降级只缩短了真实表达式，没有改写其 CFG。剩余 3 条 warning 是未命名
+  `xmm1=0`/`xmm2=0` 死尾与 `return r8`。
+- crackme 剩余 148 条 warning 集中在 `__isa_available_init`（cpuid/xgetbv 16 条）、
+  `sub_14000e118`（rep stosw 后的复杂分支 12 条）、`sub_140010304`（无 asm 的 11 条
+  跨块寄存器）、`sub_140015470`（9 条 cpuid/xgetbv）等；cpuid/xgetbv 的结果寄存器
+  仍以 asm 边界裸名呈现，完整 intrinsic 化需要 IR 级别多返回值模型。
+- YMM/ZMM 与带内存操作数的 SIMD 未降级；`va_list` 仍是文本级封闭形状规范化，不覆盖
+  任意变参函数或 GPU/系统调用；指针与 `size_t` 是原型呈现层类型，不改变机器宽度。
+
+## 7. 2026-12-22 最终验证
+
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`（含 280+ decompiler 单测；真实 crackme L2 回归与 aarch64
+  snapshot 测试通过）
+- `cargo test -p recraft-ui --bin recraft -- --ignored`（11 个 UI fixture 测试）
+- `cargo build -p recraft-ui -p recraft-cli`
+- 5 个样本 `recraft-cli lint --level l2 --json`：全部 0 findings，warning 见上表
+- 8 套 CLI `recraft-cli golden --check`：934/934，`missing: 0 / mismatched: 0`
+- 5 个样本 `recraft-cli metrics --json`：crackme / notepad / corpus / corpus86 / Go 见 6.4
+- 复验前均用当前二进制重新 `analyze` 临时工程，避免旧派生数据造成假差异。

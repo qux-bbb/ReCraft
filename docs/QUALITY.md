@@ -3,18 +3,16 @@
 反编译质量用两个可自动测量的指标 + 一组文本快照守住；数据来自已分析项目中的
 `func` 表与 L1 发射器。
 
-> **2026-12-21 更新（后向调用发现、填充过滤、L2 原型/数组渲染与 lint advisory）**：
-> 函数扫描不再丢掉位于调用者之前的直接 `call` 目标，并在非调用边落到对齐填充时不制造
-> 新函数；crackme 495→**518** 个函数（与 IDA 共同起点 489→**516**/530），notepad
-> 506→**518**；corpus / corpus86 不变。L2 对已命名 CRT 函数恢复内置原型，printf 包装器
-> 输出 `int32 printf(char* format, ...)`，局部字节数组渲染为 `var_20[i]`。`recraft-cli lint`
-> 在 L2 增加 `raw register identifier` **advisory** 提醒（`--json` 的 `warnings` /
-> `warning_items`），不改变 `findings` 和退出码；crackme 为 285 行/46 函数，notepad
-> 101 行/25 函数。当前实测：crackme 485/518（93.6%）结构化、覆盖率 98.6%；
-> notepad 510/518（98.5%）结构化、99.7% 覆盖率；golden 原八套口径共 **931** 份（notepad
-> 全部 518、crackme 160、corpus 31、corpus86 32、go 60、elf 52、elf32 55、elf-cpp 23；
-> 另有 aarch64 32 份，目录合计 963）全部通过。
-> 详见 [REPORT-2026-12-21-decompile-quality.md](REPORT-2026-12-21-decompile-quality.md)。
+> **2026-12-22 更新（跨层退出、va_list、FILE*/size_t、SSE intrinsics 与 warning 收敛）**：
+> L2 现在支持指针返回类型、`FILE*`/`size_t` 原型、printf 包装器的 `va_list ap;
+> va_start(ap, format);`，并把纯寄存器 SSE 运算降为 `_mm_*` intrinsic 赋值；`main` 的
+> 跨层失败 goto 改为 flag + `break`。当前实测：crackme **486/518（93.8%）** 结构化、
+> 覆盖率 98.6%、goto fallback 32；notepad 510/518（98.5%）、99.7%；corpus 31/31、
+> corpus86 32/32。`lint` 的 raw-register advisory 从 crackme 285 行/46 函数降到
+> **148 行/42 函数**（corpus/corpus86 均 0/0），notepad 101/25；所有样本 invariant
+> findings=0。CLI golden 八套 **934** 份全部通过；`tests/golden/aarch64` 的 32 份是
+> cargo 测试直接比较的原始 L0 快照，与 CLI 规范化 L1 golden 分开。详见
+> [REPORT-2026-12-21-decompile-quality.md](REPORT-2026-12-21-decompile-quality.md) §6–7。
 
 ## 指标定义
 

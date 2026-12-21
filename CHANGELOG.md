@@ -13,6 +13,17 @@
 
 ### 修复
 
+- **L2 反编译：跨层退出、`va_list`、stdio 类型与 SSE intrinsics 可读性提升。**
+  `main` 内层失败早退不再跨作用域 `goto`，改为独立 flag + `break` 并用 flag 保护成功
+  尾（crackme 结构化 485→486/518、fallback 33→32）。printf 包装器（仅封闭的 MSVC
+  x64 home-area 形状）呈现 `va_list ap; va_start(ap, format);`；原型解析新增
+  `char*`/`void*` 等指针返回、`FILE*` 与 `size_t`，扩充 stdio 签名。变量恢复精确建模
+  向量/`rep` 字符串/`mov`/`cmov`/`setcc`/`xchg` 等 asm 写集，SSE 纯寄存器指令降为
+  `_mm_cmpeq_epi8`/`_mm_movemask_epi8`/`_mm_or_ps` 等 intrinsic 赋值。crackme
+  raw-register advisory 从 285 行/46 函数降至 **148 行/42 函数**，corpus/corpus86
+  清零；新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照。
+  详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
+
 - **后向直接调用目标不再丢失，填充幽灵函数不再进入函数表。** 函数扫描的 `target <= start`
   过滤此后只作用于非直接调用边；位于调用者之前的 `call` 目标（如静态 CRT 的 printf
   包装器调用的 8 字节 `sub_140001000`）会进入函数表；非调用边落到 `int3`/`nop` 对齐
