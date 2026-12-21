@@ -25,10 +25,19 @@
   带污染保护以免跨越未知写。已识别的变参包装器内还会传播只读一次的纯局部拷贝、删除
   无读取的纯常量/标识符赋值并清理无引用声明（printf 不再保留多余的 v4/v6/栈槽局部）。
   crackme
-  raw-register advisory 从 285 行/46 函数降至 **143 行/40 函数**，corpus/corpus86
+  raw-register advisory 从 285 行/46 函数降至 **143 行/40 函数**（后续不可达尾部清理再降至
+  **81 行/32 函数**），corpus/corpus86
   清零；return 尾复制保留 switch `case N:` 前缀并包裹块体，修复 SIMD 跳表臂漏标签。
   新增/更新单测与真实 L2 回归 ratchet，补齐 ELF golden 3 份恢复函数快照并刷新 strpbrk。
   详见 [docs/REPORT-2026-12-21-decompile-quality.md](docs/REPORT-2026-12-21-decompile-quality.md) §6–7。
+
+- **结构选定后删除顶层 `return` 后的不可达尾部。** 仅移除顶层无条件 `return` 之后
+  无 live `goto` 指向、且不拆开仍被跳入循环的括号平衡区域；保护被保留代码引用的标签，
+  并刷新 L2 header 的 `goto` 计数。crackme 结构化 **488/518（94.2%）**、fallback 30，
+  raw-register advisory **81 行/32 函数**；notepad warning **68/23**（`sub_140012f3c`
+  13→0、`sub_140011af8` 7→0、`sub_140013154` 42→29）；Go 结构化 **1807/2000（90.3%）**。
+  新增 4 个安全单测，刷新 5 份 L1 golden，并补入重新分析发现的一份 ELF
+  `deregister_tm_clones` 快照（总计 **935** 份）。
 
 - **后向直接调用目标不再丢失，填充幽灵函数不再进入函数表。** 函数扫描的 `target <= start`
   过滤此后只作用于非直接调用边；位于调用者之前的 `call` 目标（如静态 CRT 的 printf

@@ -227,34 +227,46 @@ golden 无差异。多个 goto 共享目标或已有 `break` 的循环仍保守�
   （只剩 `comisd` 标志比较与条件跳转），读作 `_mm_cvtepi32_pd`/`_mm_srli_epi64`/
   `_mm_sub_sd`/`_mm_mul_sd`/`_mm_fmadd_sd`/`_mm_fmsub_sd`/`_mm_add_sd` 等；其最后
   3 条裸寄存器 warning 清零，ratchet 再降到 **143 行 / 40 函数**。仅有 L2 变化，L1 golden 不变。
+- **删除顶层 `return` 后的不可达尾部**（`d1ac180`、`d98e010`）：在结构化/局部克隆方案
+  最终选定后运行窄域清理，只删顶层无条件 `return` 之后、没有 live-prefix `goto` 指向
+  且不会拆开仍被跳入的外层循环块的完整括号平衡区域。停在被 live 代码引用的首个标签，
+  并拒绝删除仍被保留代码引用的标签或跨块前缀；随后刷新 L2 header 的 `goto` 计数。
+  清理放在方案选择之后，避免移除尾部影响常量折叠和 `fold_dispatch_ladders` 的选择
+  （`sub_140010f48` 的 switch 布局保持不变）。实测 crackme raw-register advisory
+  **143 行/40 函数→81 行/32 函数**，结构化 **486→488/518（94.2%）**、fallback
+  32→30；notepad **101/25→68/23**，`sub_140012f3c` 13→0、`sub_140011af8` 7→0、
+  `sub_140013154` 42→29；Go 结构化 1803→1807/2000（90.3%），advisory
+  6345/2018→6049/2014。新增 4 个安全单测并刷新 5 份 L1 golden（仅移除确实不可达的
+  尾部，未改变常量折叠或 switch 形态）。
 
 ### 6.4 当前门槛与诚实边界
 
 | 样本 | 函数数 | 结构化 | 语义覆盖率 | L2 raw-register warnings |
 |---|---:|---:|---:|---:|
-| crackme | 518 | **486（93.8%）** | 98.6% | **143 行 / 40 函数**（起始 285 / 46） |
-| notepad | 518 | 510（98.5%） | 99.7% | 101 行 / 25 函数 |
+| crackme | 518 | **488（94.2%）** | 98.6% | **81 行 / 32 函数**（起始 285 / 46） |
+| notepad | 518 | 510（98.5%） | 99.7% | 68 行 / 23 函数 |
 | corpus x64 | 31 | 31（100%） | 97.4% | 0 / 0（起始 39 / 2） |
 | corpus x86 | 32 | 32（100%） | 97.6% | 0 / 0（起始 32 / 2） |
 
-Go scratch 工程用当前二进制重建后为 2000 个函数、1803（90.2%）结构化、覆盖率 99.0%、
-lint 0 findings、6345 行/2018 函数 warning；它与前一阶段记录的 3170 函数不是同一工程
-状态，不直接作差值。CLI golden 八套 **934** 份通过（crackme 160、notepad 518、corpus
-31、corpus86 32、go 前 60、elf 52、elf32 57、elf-cpp 24；`bef7bd0` 补齐分析器恢复的
-3 份 ELF 辅助函数快照）。`tests/golden/aarch64` 的 32 份是 cargo 测试直接比较的原始
+Go scratch 工程用当前二进制重建后为 2000 个函数、1807（90.3%）结构化、覆盖率 99.0%、
+lint 0 findings、6049 行/2014 函数 warning；它与前一阶段记录的 3170 函数不是同一工程
+状态，不直接作差值。CLI golden 八套 **935** 份通过（crackme 160、notepad 518、corpus
+31、corpus86 32、go 前 60、elf 53、elf32 57、elf-cpp 24；本轮重新分析后补充 ELF
+`deregister_tm_clones` 新快照，并保留 `bef7bd0` 的 3 份辅助函数快照）。`tests/golden/aarch64` 的 32 份是 cargo 测试直接比较的原始
 L0 快照，不是 CLI 的规范化 L1 golden；两者不要混跑。全量验证命令见 §7。
 
 仍未清零的边界：
 
-- `main` 本身已无 `goto`，但 crackme 其余 32 个兜底函数仍在，主要形状是循环外跳
+- `main` 本身已无 `goto`，但 crackme 其余 30 个兜底函数仍在，主要形状是循环外跳
   （`sub_14000c6a8`/`sub_140011168` 等）、多出口共享标签与含 `break` 的循环；本阶段
   的单 flag 规则不覆盖它们。
 - `strpbrk` 的 **91 个 goto**、47 路 `switch(index)` 与两处 `__asm("jmp rcx")` 未解决；
   SIMD 降级只缩短了真实表达式，没有改写其 CFG。case 30/46 标签修复后其 3 条 warning
   已清零，现在输出完整且 warning 为 0。
-- crackme 剩余 143 条 warning 集中在 `__isa_available_init`（cpuid/xgetbv 16 条）、
-  `sub_14000e118`（rep stosw 后的复杂分支 12 条）、`sub_140010304`（无 asm 的 11 条
-  跨块寄存器）、`sub_140015470`（9 条 cpuid/xgetbv）、`sub_14000277c`（9 条）等；
+- crackme 剩余 81 条 warning 集中在 `__isa_available_init`（cpuid/xgetbv 16 条）、
+  `sub_140015470`（9 条 cpuid/xgetbv）、`sub_140011350`（6 条）、`sub_140006830`（5 条）、
+  `sub_1400117dc`（5 条）、`sub_14000b550`（4 条）等；notepad 余下 68 条集中在
+  `sub_140013154`（29 条）、`sub_140002418`（10 条）等；
   `memcpy` 的 2 条为上段 YMM 收尾的 `return rax` / `sfence` 边界。cpuid/xgetbv 的结果寄存器
   仍以 asm 边界裸名呈现，完整 intrinsic 化需要 IR 级别多返回值模型。
 - YMM/ZMM 与段寄存器/非纯 GPR 寻址的 SIMD 未降级（`sub_140013fa0` 余下的 15 处 asm 是
@@ -270,6 +282,6 @@ L0 快照，不是 CLI 的规范化 L1 golden；两者不要混跑。全量验�
 - `cargo test -p recraft-ui --bin recraft -- --ignored`（11 个 UI fixture 测试）
 - `cargo build -p recraft-ui -p recraft-cli`
 - 5 个样本 `recraft-cli lint --level l2 --json`：全部 0 findings，warning 见上表
-- 8 套 CLI `recraft-cli golden --check`：934/934，`missing: 0 / mismatched: 0`
+- 8 套 CLI `recraft-cli golden --check`：935/935，`missing: 0 / mismatched: 0`
 - 5 个样本 `recraft-cli metrics --json`：crackme / notepad / corpus / corpus86 / Go 见 6.4
 - 复验前均用当前二进制重新 `analyze` 临时工程，避免旧派生数据造成假差异。
