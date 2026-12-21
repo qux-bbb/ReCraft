@@ -8274,9 +8274,7 @@ fn memory_address_expr(operand: &str) -> Option<String> {
             } else {
                 format!("({register} * {scale})")
             }
-        } else if GPRS.contains(&term) {
-            term.to_owned()
-        } else if number(term).is_some() {
+        } else if GPRS.contains(&term) || number(term).is_some() {
             term.to_owned()
         } else {
             return None;
