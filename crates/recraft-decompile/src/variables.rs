@@ -1507,6 +1507,25 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
                 push(reg);
             }
         }
+        // String-compare SIMD writes live state implicitly: PCMPISTRI/PCMPESTRI produce the
+        // index in ECX and flags. The mask forms write XMM0, which the local recovery does
+        // not model as a scalar local today, so only the GPR output is recorded.
+        "pcmpistri" | "pcmpestri" => push(Reg::Rcx),
+        "pcmpistrm" | "pcmpestrm" => {}
+        // A vector instruction's GPR result (`pmovmskb eax, xmm…`, `movmskps`, …) is its
+        // first operand; XMM destinations are not scalar locals yet. Crucially, vector asm
+        // does not clobber the general-purpose registers it reads through addressing modes.
+        // The old catch-all marked every GPR clobbered, which broke loop induction variables
+        // around `vmovdqu`/`pcmpeqb`/`pmovmskb` asm and left them raw after recovery.
+        mnemonic if is_vector_instruction(mnemonic) => {
+            if let Some(token) = scan_tokens(operands).first()
+                && token.start == 0
+                && token.offset == 0
+                && !is_xmm(token.reg)
+            {
+                push(token.reg);
+            }
+        }
         "if" | "jmp" | "call" | "ret" | "nop" | "int" | "int3" => {}
         "prefetchw" | "prefetch" | "prefetchnta" | "prefetcht0" | "prefetcht1" | "prefetcht2" => {}
         _ => {
@@ -1517,6 +1536,71 @@ fn asm_effects(text: &str) -> (Vec<Reg>, Vec<Reg>) {
         }
     }
     (reads, writes)
+}
+
+/// Legacy SSE/AVX/AVX-512 instruction mnemonics whose operands are vector registers or
+/// memory (not GPR results). This is deliberately syntax-shaped: a destination register,
+/// when present, is the first operand and `pcmp*` implicit outputs are handled separately.
+fn is_vector_instruction(mnemonic: &str) -> bool {
+    mnemonic.starts_with('v')
+        || mnemonic.starts_with('p')
+        || matches!(
+            mnemonic,
+            "movaps"
+                | "movapd"
+                | "movups"
+                | "movupd"
+                | "movdqa"
+                | "movdqu"
+                | "movss"
+                | "movsd"
+                | "movhlps"
+                | "movlhps"
+                | "movmskps"
+                | "movmskpd"
+                | "movntps"
+                | "movntpd"
+                | "movntdq"
+                | "movntdqa"
+                | "lddqu"
+                | "addps"
+                | "addpd"
+                | "subps"
+                | "subpd"
+                | "mulps"
+                | "mulpd"
+                | "divps"
+                | "divpd"
+                | "sqrtps"
+                | "sqrtpd"
+                | "sqrtss"
+                | "sqrtsd"
+                | "minps"
+                | "minpd"
+                | "maxps"
+                | "maxpd"
+                | "andps"
+                | "andpd"
+                | "andnps"
+                | "andnpd"
+                | "orps"
+                | "orpd"
+                | "xorps"
+                | "xorpd"
+                | "cmpps"
+                | "cmppd"
+                | "comiss"
+                | "comisd"
+                | "ucomiss"
+                | "ucomisd"
+                | "unpcklps"
+                | "unpckhps"
+                | "unpcklpd"
+                | "unpckhpd"
+                | "shufps"
+                | "shufpd"
+                | "maskmovdqu"
+        )
 }
 
 fn reg_from_index(index: usize) -> Reg {
@@ -1658,7 +1742,11 @@ fn register_token(token: &str) -> Option<(Reg, u8, u8)> {
         "di" => (Reg::Rdi, 2, 0),
         "dil" => (Reg::Rdi, 1, 0),
         _ => {
-            if let Some(rest) = token.strip_prefix("xmm") {
+            if let Some(rest) = token
+                .strip_prefix("xmm")
+                .or_else(|| token.strip_prefix("ymm"))
+                .or_else(|| token.strip_prefix("zmm"))
+            {
                 let number: u8 = rest.parse().ok()?;
                 let reg = match number {
                     0 => Reg::Xmm0,
@@ -3946,6 +4034,21 @@ mod tests {
         ]);
         assert!(text.contains("v1 = rax;"), "{text}");
         assert!(!text.contains("uint64 v2;"), "{text}");
+    }
+
+    #[test]
+    fn vector_asm_does_not_clobber_general_purpose_loop_registers() {
+        // AVX/SSE register-to-memory moves read GPR addressing bases but leave the GPRs
+        // unchanged; treating them as clobber-all killed induction variables in the
+        // following loop. Only a real GPR destination is written.
+        let (reads, writes) = asm_effects("__asm(\"vmovdqu ymm0, [rdx]\");");
+        assert!(reads.contains(&Reg::Xmm0), "{reads:?}");
+        assert!(reads.contains(&Reg::Rdx), "{reads:?}");
+        assert!(writes.is_empty(), "{writes:?}");
+        let (_, writes) = asm_effects("__asm(\"pmovmskb eax, xmm1\");");
+        assert_eq!(writes, vec![Reg::Rax]);
+        let (_, writes) = asm_effects("__asm(\"pcmpistri xmm0, [r8], 0x40\");");
+        assert_eq!(writes, vec![Reg::Rcx]);
     }
 
     #[test]
