@@ -1172,6 +1172,14 @@ mod tests {
             printf_text.contains("int32 printf(char* format, ...) {"),
             "{printf_text}"
         );
+        assert!(
+            printf_text.contains("    va_list ap;\n    va_start(ap, format);"),
+            "{printf_text}"
+        );
+        assert!(
+            printf_text.contains(", 0, ap);") && !printf_text.contains("&var_58"),
+            "{printf_text}"
+        );
         let strpbrk_text = pseudocode_l2(&session, Address::new(0x140006fd0))
             .unwrap()
             .text();

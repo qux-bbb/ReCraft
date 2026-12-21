@@ -1281,6 +1281,7 @@ fn structure_once(
             session.image().is_64,
         );
         apply_user_var_names(&mut lines, session, start);
+        render_variadic_home_area(&mut lines);
     }
     // A loop whose early failure exits past its normal-exit success tail is represented by
     // a flag + break instead of a cross-scope goto. Runs on both views before the fallback
@@ -7981,6 +7982,184 @@ fn next_local_name(lines: &[PseudoLine]) -> String {
         }
     }
     format!("v{}", highest + 1)
+}
+
+/// Replace the raw MSVC x64 variadic home-area bookkeeping in the typed view with its C
+/// spelling: a `va_list` local initialized by `va_start(ap, last_fixed)` and passed as the
+/// variadic cursor. The register-level L1 view stays explicit.
+///
+/// The recognizer is deliberately narrow:
+/// - the signature ends in `...` and names its last fixed parameter;
+/// - the body stores that fixed argument to a `var_*` slot and a following `var_*` slot is
+///   saved before taking its address for a simple pointer local `p = &var_slot`;
+/// - any copies of `p` go to `var_*` slots that are not used afterwards, so they are just
+///   the outgoing stack-argument plumbing redundant with the explicit call argument;
+/// - after removing those stores, `&var_slot` is the only remaining use of the slot and
+///   becomes `ap`.
+///
+/// A body that reuses these slots or pointers for anything else is left untouched.
+fn render_variadic_home_area(lines: &mut Vec<PseudoLine>) -> bool {
+    let Some(sig_idx) = lines.iter().position(|line| {
+        let trimmed = line.text.trim();
+        !trimmed.is_empty() && !trimmed.starts_with("//")
+    }) else {
+        return false;
+    };
+    let signature = lines[sig_idx].text.trim().to_owned();
+    let Some(open) = signature.find('(') else {
+        return false;
+    };
+    let Some(close) = signature.rfind(')') else {
+        return false;
+    };
+    let inside = &signature[open + 1..close];
+    let Some((before_ellipsis, _)) = inside.rsplit_once("...") else {
+        return false;
+    };
+    let fixed_decl = before_ellipsis.trim_end().trim_end_matches(',').trim();
+    let Some(last_fixed_decl) = fixed_decl.rsplit(',').next() else {
+        return false;
+    };
+    let Some(last_fixed) = last_fixed_decl
+        .rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .find(|token| !token.is_empty())
+    else {
+        return false;
+    };
+    let last_fixed = last_fixed.to_owned();
+    let simple = |text: &str| {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            && !text.as_bytes()[0].is_ascii_digit()
+    };
+    let Some((pointer_idx, pointer_name, slot)) = lines
+        .iter()
+        .enumerate()
+        .skip(sig_idx + 1)
+        .find_map(|(index, line)| {
+            let (lhs, rhs) = plain_assignment(&line.text)?;
+            let slot = rhs.strip_prefix('&')?;
+            (simple(lhs) && slot.starts_with("var_") && simple(slot))
+                .then(|| (index, lhs.to_owned(), slot.to_owned()))
+        })
+    else {
+        return false;
+    };
+    let Some(value_idx) = lines[sig_idx + 1..pointer_idx]
+        .iter()
+        .rposition(|line| {
+            plain_assignment(&line.text)
+                .is_some_and(|(lhs, rhs)| lhs == slot && simple(rhs) && lhs.starts_with("var_"))
+        })
+        .map(|offset| sig_idx + 1 + offset)
+    else {
+        return false;
+    };
+    // The fixed-argument home save normally sits immediately before the first variadic
+    // save: `var_50 = format; var_58 = v1;`. Removing it is safe only for that exact
+    // adjacent, unconsumed store.
+    let fixed_store = value_idx.checked_sub(1).filter(|&index| {
+        index > sig_idx
+            && plain_assignment(&lines[index].text)
+                .is_some_and(|(lhs, rhs)| lhs.starts_with("var_") && rhs == last_fixed)
+    });
+    // Copies of the pointer local to outgoing `var_*` slots are stack-argument plumbing.
+    // The direct call below must spell `&slot`, otherwise those copies could be load-bearing.
+    let mut outgoing_copies = Vec::new();
+    for (index, line) in lines.iter().enumerate().skip(pointer_idx + 1) {
+        if !token_mentions(&line.text, &pointer_name) {
+            continue;
+        }
+        let Some((lhs, rhs)) = plain_assignment(&line.text) else {
+            return false;
+        };
+        if !(lhs.starts_with("var_") && rhs == pointer_name) {
+            return false;
+        }
+        // A copied slot read after this assignment is real stack-argument plumbing; stop.
+        if lines
+            .iter()
+            .enumerate()
+            .any(|(other, probe)| other > index && token_mentions(&probe.text, lhs))
+        {
+            return false;
+        }
+        outgoing_copies.push(index);
+    }
+    let after_pointer = pointer_idx + 1;
+    if !lines[after_pointer..]
+        .iter()
+        .any(|line| line.text.contains(&format!("&{slot}")))
+    {
+        return false;
+    }
+    let mut removed: HashSet<usize> = outgoing_copies.into_iter().collect();
+    removed.insert(value_idx);
+    removed.insert(pointer_idx);
+    if let Some(index) = fixed_store {
+        removed.insert(index);
+    }
+    let mut candidate: Vec<PseudoLine> = Vec::with_capacity(lines.len());
+    for (index, line) in lines.iter().enumerate() {
+        if removed.contains(&index) {
+            continue;
+        }
+        let mut rewritten = line.clone();
+        if index > pointer_idx {
+            rewritten.text = rewritten.text.replace(&format!("&{slot}"), "ap");
+            if token_mentions(&rewritten.text, &pointer_name)
+                || token_mentions(&rewritten.text, &slot)
+            {
+                return false;
+            }
+        }
+        candidate.push(rewritten);
+    }
+    // Drop declarations that only described the removed home-area temporaries.
+    let mut index = sig_idx + 1;
+    while index < candidate.len() {
+        let Some(name) = crate::variables::declaration_name(candidate[index].text.trim()) else {
+            break;
+        };
+        let used = candidate
+            .iter()
+            .enumerate()
+            .any(|(other, line)| other != index && token_mentions(&line.text, &name));
+        if used {
+            index += 1;
+        } else {
+            candidate.remove(index);
+        }
+    }
+    let Some(first_statement) = (sig_idx + 1..candidate.len())
+        .find(|&at| crate::variables::declaration_name(candidate[at].text.trim()).is_none())
+    else {
+        return false;
+    };
+    let start_addr = candidate[sig_idx].addr;
+    candidate.insert(
+        first_statement,
+        PseudoLine {
+            addr: start_addr,
+            text: "    va_list ap;".to_owned(),
+        },
+    );
+    candidate.insert(
+        first_statement + 1,
+        PseudoLine {
+            addr: start_addr,
+            text: format!("    va_start(ap, {last_fixed});"),
+        },
+    );
+    *lines = candidate;
+    true
+}
+
+fn token_mentions(text: &str, name: &str) -> bool {
+    text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+        .any(|token| token == name)
 }
 
 fn conditional_goto(text: &str) -> Option<(&str, u64)> {
@@ -15559,6 +15738,56 @@ mod tests {
         ];
         let before = joined(&lines);
         assert_eq!(fold_loop_early_exit_to_flag(&mut lines), 0);
+        assert_eq!(joined(&lines), before);
+    }
+
+    #[test]
+    fn variadic_home_area_is_rendered_as_va_list_and_va_start() {
+        let mut lines = vec![
+            test_line("int32 printf(char* format, ...) {"),
+            test_line("    uint64 v1;                                    // rdx"),
+            test_line("    uint64 v2;                                    // rsi"),
+            test_line("    uint64 v3;                                    // rax"),
+            test_line("    uint64 var_20;                                // [rsp+20h]"),
+            test_line("    var_50 = format;"),
+            test_line("    var_58 = v1;"),
+            test_line("    v2 = &var_58;"),
+            test_line("    v3 = __acrt_iob_func(1);"),
+            test_line("    var_20 = v2;"),
+            test_line("    return sub_140006e08(*(u64*)(v3), format, 0, &var_58);"),
+            test_line("}"),
+        ];
+        assert!(render_variadic_home_area(&mut lines));
+        let text = joined(&lines);
+        assert!(
+            text.contains("    va_list ap;\n    va_start(ap, format);"),
+            "{text}"
+        );
+        assert!(text.contains("    v3 = __acrt_iob_func(1);\n"), "{text}");
+        assert!(
+            text.contains("return sub_140006e08(*(u64*)(v3), format, 0, ap);"),
+            "{text}"
+        );
+        for gone in ["v1;", "v2;", "var_20;", "var_50", "var_58", "&var_58"] {
+            assert!(!text.contains(gone), "{gone} survived:\n{text}");
+        }
+    }
+
+    #[test]
+    fn variadic_home_area_is_left_alone_when_the_pointer_escapes() {
+        let mut lines = vec![
+            test_line("int32 printf(char* format, ...) {"),
+            test_line("    uint64 v1; // rdx"),
+            test_line("    uint64 v2; // rsi"),
+            test_line("    var_50 = format;"),
+            test_line("    var_58 = v1;"),
+            test_line("    v2 = &var_58;"),
+            test_line("    keep(v2);"),
+            test_line("    return sub_140006e08(format, &var_58);"),
+            test_line("}"),
+        ];
+        let before = joined(&lines);
+        assert!(!render_variadic_home_area(&mut lines));
         assert_eq!(joined(&lines), before);
     }
 }
