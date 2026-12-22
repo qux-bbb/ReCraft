@@ -91,7 +91,8 @@ MSI; uninstall that first before installing the setup.exe described here.)
    `"%ProgramFiles%\ReCraft\unins000.exe" /VERYSILENT`; for the zip, delete the folder). Uninstall
    removes the install folder, Start-menu/desktop shortcuts, the PATH entry and the HKLM
    registrations, but **leaves** `%LOCALAPPDATA%\ReCraft` (`gpui-state.json`: window size,
-   layout, theme, zoom and recent projects); delete that folder by hand for a clean slate.
+   layout, theme, zoom, recent projects and each project's last-viewed function); delete that
+   folder by hand for a clean slate.
 
 > **Upgrading from the old MSI**: releases up to 0.3.0 shipped a WiX MSI. Uninstall it from
 > Installed apps before running this setup; the two use separate uninstall registrations and setup
@@ -218,8 +219,9 @@ functions/strings/names/segments/imports/exports/output panes, the xref window (
 layout, wheel pan, `Ctrl+wheel` zoom), hex, the AI sidebar and the MCP panel. It also
 accepts dropped executables and projects, re-analyses from the Options menu,
 edits/hides/marks strings, toggles listing and pseudocode with Tab, and zooms the whole UI
-with `Ctrl+=`/`Ctrl+-`/`Ctrl+0`. Window size, zoom, language, theme and the dock layout
-persist in `%LOCALAPPDATA%\ReCraft\gpui-state.json`.
+with `Ctrl+=`/`Ctrl+-`/`Ctrl+0`. Window size, zoom, language, theme, the dock layout and each
+project's last-viewed function persist in `%LOCALAPPDATA%\ReCraft\gpui-state.json`. Reopening a
+project brings the Functions, Disassembly and Decompiler views back to that function.
 
 First import a binary from the command line (read-only commands such as `strings`,
 `funcs`, `decompile`, `search` or `callgraph` also accept a PE path directly and

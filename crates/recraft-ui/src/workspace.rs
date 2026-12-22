@@ -7,6 +7,7 @@
 //! side panes render. Panes never touch the session: they read an `Arc` snapshot
 //! and call back into the workspace (`jump_to`, `extend`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -470,6 +471,13 @@ pub struct Workspace {
     pub lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// Project opened in this session (persisted for the next launch).
     pub last_project: Option<String>,
+    /// Start address of the function each project was last viewing, keyed by
+    /// [`crate::persist::project_key`]. The Shell writes this map to gpui-state.json.
+    pub project_functions: BTreeMap<String, u64>,
+    /// Stable key of the open project in `project_functions`; `None` without one.
+    project_key: Option<String>,
+    /// The current function still has to be written to gpui-state.json.
+    pub view_dirty: bool,
     /// GUI-hosted MCP server state.
     pub mcp: McpState,
     /// A pane changed a persisted setting (MCP transport/port/token/…); the shell writes
@@ -571,6 +579,30 @@ impl Workspace {
     /// last-clicked row, so the cursor must follow every anchor or list change.
     fn sync_function_cursor(&mut self) {
         self.function_cursor = self.function_row_at(self.anchor).unwrap_or(NO_FUNCTION_ROW);
+    }
+
+    /// Start address of the function whose body owns the current listing anchor.
+    fn current_function(&self) -> Option<u64> {
+        let session = self.session.as_ref()?;
+        owning_function_start(session, self.anchor.0).map(|addr| addr.0)
+    }
+
+    /// Remember the current function for this project. Anchors outside every
+    /// function (for example a followed string or data row) do not erase the
+    /// project's last function. Returns whether the persisted value changed.
+    pub(crate) fn remember_current_function(&mut self) -> bool {
+        let Some(key) = self.project_key.clone() else {
+            return false;
+        };
+        let Some(function) = self.current_function() else {
+            return false;
+        };
+        if self.project_functions.get(&key).copied() == Some(function) {
+            return false;
+        }
+        self.project_functions.insert(key, function);
+        self.view_dirty = true;
+        true
     }
 
     /// Install freshly read Strings rows: the pane shows them and the listing
@@ -693,6 +725,9 @@ impl Workspace {
             history_ix: 0,
             filters: std::collections::HashMap::new(),
             last_project: None,
+            project_functions: saved.last_functions.clone(),
+            project_key: None,
+            view_dirty: false,
             mcp: McpState::new(cx, saved.mcp.clone().unwrap_or_default()),
             settings_dirty: false,
             request_mcp_window: false,
@@ -726,7 +761,21 @@ impl Workspace {
         }
     }
 
+    /// Open a project at the function it was last viewing. The lookup lives in
+    /// the per-user state file, so each project restores its own function.
     pub fn open(path: &Path, cx: &mut Context<Self>) -> Self {
+        let saved_function = crate::persist::load()
+            .last_functions
+            .get(&crate::persist::project_key(path))
+            .copied();
+        Self::open_with_last_function(path, saved_function, cx)
+    }
+
+    fn open_with_last_function(
+        path: &Path,
+        saved_function: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut workspace = Self::empty(cx);
         let mut session = match Session::open(path) {
             Ok(session) => session,
@@ -740,6 +789,7 @@ impl Workspace {
             }
         };
 
+        workspace.project_key = Some(crate::persist::project_key(path));
         workspace.set_string_rows(read_strings(&session));
         workspace.functions = Arc::new(function_rows(&session));
         workspace.names = Arc::new(
@@ -820,6 +870,7 @@ impl Workspace {
             workspace.filters.insert("pane_strings", filter);
         }
 
+        let saved_start = saved_function.and_then(|addr| owning_function_start(&session, addr));
         let start = if std::env::var("RECRAFT_GPUI_GRAPH").is_ok() {
             // Screenshot hook: start on the function with the most blocks-ish range.
             session
@@ -835,6 +886,7 @@ impl Workspace {
         } else {
             None
         }
+        .or(saved_start)
         .or_else(|| workspace.functions.first().map(|(addr, _)| Address(*addr)))
         .unwrap_or_else(|| session.entry_point());
         let (items, next) = load_page(&workspace.strings_hint, &mut session, start);
@@ -855,6 +907,7 @@ impl Workspace {
             .and_then(|session| session.data_version().ok())
             .unwrap_or(0);
         workspace.sync_function_cursor();
+        workspace.remember_current_function();
         let status = workspace.status.clone();
         workspace.disasm.update(cx, |disasm, cx| {
             disasm.replace(items, status);
@@ -2379,6 +2432,7 @@ impl Workspace {
         // Edits, renames and analysis can rebuild `functions` without changing the
         // anchor; the row that owns it may have moved in the refreshed list.
         self.sync_function_cursor();
+        self.remember_current_function();
     }
 
     /// Refresh the side-pane snapshots (names and functions change with renames).
@@ -2412,6 +2466,7 @@ impl Workspace {
                 .collect(),
         );
         self.sync_function_cursor();
+        self.remember_current_function();
     }
 
     /// The decompile statement at `start`: the next larger row address (structured
@@ -2571,6 +2626,7 @@ impl Workspace {
         self.hex = Arc::new(hex_rows(session, addr));
         if items.is_empty() {
             self.sync_function_cursor();
+            self.remember_current_function();
             return;
         }
         // Decompiling and building the CFG cost 7–17 ms and 0.4–1 ms; visiting the same
@@ -2602,6 +2658,7 @@ impl Workspace {
         );
         self.graph = graph;
         self.sync_function_cursor();
+        self.remember_current_function();
         let status = self.status.clone();
         self.disasm.update(cx, |disasm, cx| {
             disasm.replace(items, status);
@@ -2916,6 +2973,25 @@ mod tests {
             cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.poll_analysis(cx)));
         }
         panic!("the analysis should finish within the polling window");
+    }
+
+    /// A fresh analysed copy of the CI-built corpus fixture.
+    fn analyzed_corpus_project(tag: &str) -> std::path::PathBuf {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
+        let bytes =
+            std::fs::read(&fixture).expect("corpus.exe fixture (run corpus/build.ps1 first)");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-last-function-{tag}-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        let mut session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create corpus project");
+        let result = recraft_analysis::analyze(&mut session).expect("analyze corpus fixture");
+        recraft_analysis::persist(&mut session, &result).expect("persist analysis");
+        drop(session);
+        project
     }
 
     /// The reported bug: part of the window kept its Chinese after switching to
@@ -3257,6 +3333,172 @@ mod tests {
             entry,
             "every completed pass lands on start when there is no main"
         );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    /// Reopening a project restores the whole derived view: the listing starts at
+    /// the saved function, the Functions pane highlights its row, and the
+    /// decompiler shows the same function's body.
+    #[gpui_kit::test]
+    fn opening_restores_the_last_viewed_function_in_all_views(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("restore");
+        let baseline =
+            cx.update(|cx| cx.new(|cx| Workspace::open_with_last_function(&project, None, cx)));
+        let functions = cx.update(|cx| baseline.read(cx).functions.clone());
+        assert!(
+            functions.len() >= 2,
+            "the fixture needs at least two functions"
+        );
+        let target = Address(functions[1].0);
+        assert_ne!(
+            cx.update(|cx| baseline.read(cx).anchor),
+            target,
+            "the target must differ from the normal landing function"
+        );
+        baseline.update(cx, |workspace, cx| workspace.jump_to(target, cx));
+        let (first_row, target_cursor, title, pseudo) = cx.update(|cx| {
+            let workspace = baseline.read(cx);
+            (
+                workspace.disasm.read(cx).first_addr(),
+                workspace.function_cursor,
+                workspace.pseudo_title.clone(),
+                workspace.pseudo.clone(),
+            )
+        });
+
+        let restored = cx.update(|cx| {
+            cx.new(|cx| Workspace::open_with_last_function(&project, Some(target.0), cx))
+        });
+        cx.update(|cx| {
+            let workspace = restored.read(cx);
+            assert_eq!(workspace.anchor, target);
+            assert_eq!(
+                workspace.function_cursor, target_cursor,
+                "the Functions pane highlights the restored function's row"
+            );
+            assert_eq!(workspace.functions[workspace.function_cursor].0, target.0);
+            assert_eq!(
+                workspace.disasm.read(cx).first_addr(),
+                first_row,
+                "the listing starts at the restored function"
+            );
+            assert_eq!(workspace.pseudo_title, title);
+            assert_eq!(
+                workspace.pseudo, pseudo,
+                "the decompiler shows the restored function's body"
+            );
+            assert_eq!(
+                workspace
+                    .project_functions
+                    .get(&crate::persist::project_key(&project)),
+                Some(&target.0)
+            );
+        });
+        let _ = std::fs::remove_file(&project);
+    }
+
+    /// A saved address inside a function resolves to its owning start; an address
+    /// from an older analysis that no longer exists falls back to the old landing.
+    #[gpui_kit::test]
+    fn saved_function_resolves_owner_and_invalid_values_fall_back(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("resolve");
+        let baseline =
+            cx.update(|cx| cx.new(|cx| Workspace::open_with_last_function(&project, None, cx)));
+        let (fallback, target, inside) = cx.update(|cx| {
+            let workspace = baseline.read(cx);
+            let functions = workspace
+                .session
+                .as_ref()
+                .expect("session")
+                .functions()
+                .expect("functions");
+            let target = functions[1].start;
+            let inside = if target.0 + 1 < functions[1].end.0 {
+                target.0 + 1
+            } else {
+                target.0
+            };
+            (workspace.anchor, target, inside)
+        });
+
+        let owned = cx.update(|cx| {
+            cx.new(|cx| Workspace::open_with_last_function(&project, Some(inside), cx))
+        });
+        assert_eq!(
+            cx.update(|cx| owned.read(cx).anchor),
+            target,
+            "an address inside the saved function opens at that function"
+        );
+
+        let stale = cx.update(|cx| {
+            cx.new(|cx| Workspace::open_with_last_function(&project, Some(u64::MAX), cx))
+        });
+        assert_eq!(
+            cx.update(|cx| stale.read(cx).anchor),
+            fallback,
+            "a saved function that no longer exists falls back to the normal landing"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    /// Clicking another function updates the project's remembered address; moving
+    /// onto data does not erase the last real function.
+    #[gpui_kit::test]
+    fn navigation_remembers_the_owning_function_and_ignores_data(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("navigate");
+        let workspace =
+            cx.update(|cx| cx.new(|cx| Workspace::open_with_last_function(&project, None, cx)));
+        let key = crate::persist::project_key(&project);
+        let (first, target, data) = cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            let session = workspace.session.as_ref().expect("session");
+            let functions = session.functions().expect("functions");
+            let data = session
+                .strings()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|entry| entry.addr.0)
+                .find(|addr| {
+                    functions
+                        .iter()
+                        .all(|function| *addr < function.start.0 || *addr >= function.end.0)
+                })
+                .unwrap_or(u64::MAX);
+            (
+                workspace.anchor,
+                Address(functions[1].start.0),
+                Address(data),
+            )
+        });
+        assert_eq!(
+            cx.update(|cx| workspace.read(cx).project_functions.get(&key).copied()),
+            Some(first.0),
+            "the initial landing function is recorded for the project"
+        );
+        workspace.update(cx, |workspace, cx| workspace.jump_to(target, cx));
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(
+                workspace.project_functions.get(&key).copied(),
+                Some(target.0)
+            );
+            assert!(workspace.view_dirty);
+        });
+
+        workspace.update(cx, |workspace, _| workspace.view_dirty = false);
+        workspace.update(cx, |workspace, cx| workspace.jump_to(data, cx));
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(
+                workspace.project_functions.get(&key).copied(),
+                Some(target.0),
+                "data rows keep the project's last real function"
+            );
+            assert!(!workspace.view_dirty);
+        });
         let _ = std::fs::remove_file(&project);
     }
 
@@ -4584,6 +4826,15 @@ fn function_rows(session: &Session) -> Vec<(u64, String)> {
             )
         })
         .collect()
+}
+
+/// Function that owns `addr`, or the function starting at it. The exact-start arm
+/// keeps a saved address usable even for a zero-length record.
+fn owning_function_start(session: &Session, addr: u64) -> Option<Address> {
+    session.functions().ok()?.into_iter().find_map(|function| {
+        (function.start.0 == addr || (function.start.0 <= addr && addr < function.end.0))
+            .then_some(function.start)
+    })
 }
 
 /// Where a completed analysis pass should leave the listing.

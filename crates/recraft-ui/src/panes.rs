@@ -149,6 +149,9 @@ pub struct PaneView {
     /// left and scrolls the later columns sideways when the pane is too narrow
     /// for all of them; the name column never absorbs the squeeze.
     functions_scroll: UniformListScrollHandle,
+    /// Last Functions row index this pane ensured was in view. Manual scrolling
+    /// stays untouched while the selected function does not change.
+    last_function_cursor: Option<usize>,
     /// Shared language cell: the dock label follows a language switch live.
     lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
     /// Uncommitted IME composition (pinyin and the like) shown at the caret.
@@ -193,6 +196,7 @@ impl PaneView {
             ai_caret: CaretBlink::new(),
             ai_caret_subscriptions: Vec::new(),
             functions_scroll: UniformListScrollHandle::new(),
+            last_function_cursor: None,
             lang_cell,
             ime_marked: None,
             ime_owner: None,
@@ -1592,6 +1596,17 @@ impl Render for PaneView {
         if self.ime_owner.is_some() && self.ime_target(window, cx) != self.ime_owner {
             self.ime_marked = None;
             self.ime_owner = None;
+        }
+        if self.kind == Pane::Functions {
+            let workspace = self.workspace.read(cx);
+            let cursor = workspace.function_cursor;
+            if self.last_function_cursor != Some(cursor) {
+                self.last_function_cursor = Some(cursor);
+                if cursor < workspace.rows_for("pane_functions").len() {
+                    self.functions_scroll
+                        .scroll_to_item(cursor, gpui_kit::ScrollStrategy::Nearest);
+                }
+            }
         }
         let view = cx.entity();
         let ai_caret_visible = self.ai_caret.visible();
@@ -5270,6 +5285,59 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// A restored function can be far down a long list; the pane scrolls its
+    /// selected row into view instead of leaving the highlight off-screen.
+    #[gpui_kit::test]
+    fn functions_pane_reveals_the_restored_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-functions-reveal-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        let rows: Vec<(u64, String)> = (0..80)
+            .map(|index| {
+                (
+                    0x1400_1000 + index as u64 * 0x30,
+                    format!(
+                        "sub_1400{:04x} .text+{:x} 30",
+                        0x1000 + index * 0x30,
+                        index * 0x30
+                    ),
+                )
+            })
+            .collect();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.functions = Arc::new(rows);
+                workspace.function_cursor = 60;
+            });
+        });
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Functions);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        });
+        let offset = vcx.update(|_, cx| pane.read(cx).functions_scroll.offset());
+        assert!(
+            offset.y < px(0.0),
+            "the list scrolls down to the restored row: {offset:?}"
+        );
+        assert!(
+            vcx.update(|window, _| window.try_find(("function-row", 60usize)).is_some()),
+            "the restored function's row is visible after opening"
+        );
+        let _ = std::fs::remove_file(&project);
     }
 
     /// IDA's Functions window keeps the Function name column at the left and

@@ -327,6 +327,13 @@ impl Shell {
         {
             let shell = cx.weak_entity();
             window.on_window_should_close(cx, move |_, cx| {
+                let _ = shell.update(cx, |shell, cx| {
+                    // Before the third frame the dock has placeholder bounds and
+                    // `saved` is still zero; keep the last good geometry on disk.
+                    if shell.frames >= 3 {
+                        shell.flush_workspace_state(cx);
+                    }
+                });
                 if let Ok(Some(handle)) = shell.read_with(&*cx, |shell, _| shell.mcp_window) {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 }
@@ -968,6 +975,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Do not lose the old project's pending view state when the new workspace
+        // loads the per-user state file below.
+        self.flush_workspace_state(cx);
         let workspace = match &path {
             Some(path) => cx.new(|cx| Workspace::open(path, cx)),
             None => cx.new(Workspace::empty),
@@ -1162,15 +1172,16 @@ impl Shell {
         }
     }
 
-    /// Write window size, graph zoom, language, last project and the dock tree.
+    /// Write window size, graph zoom, language, last project, per-project
+    /// functions and the dock tree.
     ///
     /// Skipped for the first frames: the dock measures its slots during the first
     /// layout pass, and dumping before that persists placeholder sizes.
-    fn persist_now(&self, cx: &mut gpui_kit::App) {
+    fn persisted_state(&self, cx: &gpui_kit::App) -> crate::persist::AppState {
         let (width, height) = self.saved;
         let workspace = self.workspace.read(cx);
         let dock = serde_json::to_value(self.area.read(cx).dump(cx)).ok();
-        crate::persist::save(&crate::persist::AppState {
+        crate::persist::AppState {
             width,
             height,
             graph_zoom: workspace.graph_view.zoom,
@@ -1179,8 +1190,30 @@ impl Shell {
             lang: Some(workspace.lang.code().to_owned()),
             theme: Some(crate::theme::theme().code().to_owned()),
             recent: self.recent.clone(),
+            last_functions: workspace.project_functions.clone(),
             dock,
             mcp: Some(workspace.mcp.settings.clone()),
+        }
+    }
+
+    fn persist_now(&self, cx: &mut gpui_kit::App) {
+        crate::persist::save(&self.persisted_state(cx));
+    }
+
+    /// Flush workspace-owned state that gpui-state.json mirrors. Called once a
+    /// frame is settled, before swapping projects, and when the window closes.
+    fn flush_workspace_state(&mut self, cx: &mut Context<Self>) {
+        let dirty = {
+            let workspace = self.workspace.read(cx);
+            workspace.settings_dirty || workspace.view_dirty
+        };
+        if !dirty {
+            return;
+        }
+        self.persist_now(cx);
+        self.workspace.update(cx, |workspace, _| {
+            workspace.settings_dirty = false;
+            workspace.view_dirty = false;
         });
     }
 }
@@ -1372,12 +1405,11 @@ impl Render for Shell {
         // A hosted MCP server that died must stop claiming to listen.
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_mcp_server(cx));
-        // Pane edits to persisted settings (MCP transport/port/token/…) land on disk once.
-        // Same frame guard as the size write: the dock has not measured its slots before that.
-        if self.frames >= 3 && self.workspace.read(cx).settings_dirty {
-            self.persist_now(cx);
-            self.workspace
-                .update(cx, |workspace, _| workspace.settings_dirty = false);
+        // Pane edits to persisted settings (MCP transport/port/token/…) and a
+        // changed function land on disk once. Same frame guard as the size write:
+        // the dock has not measured its slots before that.
+        if self.frames >= 3 {
+            self.flush_workspace_state(cx);
         }
         // Another connection (MCP server, second GUI) may have committed.
         if self.frames.is_multiple_of(30) {
@@ -3948,6 +3980,77 @@ mod tests {
             assert_eq!(shell.recent.first(), Some(&project_text));
         });
         let _ = std::fs::remove_file(project);
+    }
+
+    /// Navigating inside a project updates the per-project function map that
+    /// gpui-state.json stores, independent of dock/theme/other projects.
+    #[gpui_kit::test]
+    fn persisted_state_tracks_each_projects_current_function(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = make_analyzed_test_project("last-function");
+        let key = crate::persist::project_key(&project);
+        let (handle, shell) = open_shell_with(cx, Some(project.clone()));
+        let handle: gpui_kit::AnyWindowHandle = handle.into();
+        let (initial, target) = cx.update(|cx| {
+            let workspace = shell.read(cx).workspace.read(cx);
+            let initial = workspace
+                .disasm
+                .read(cx)
+                .first_addr()
+                .expect("the opened listing has rows");
+            let target = workspace
+                .functions
+                .iter()
+                .map(|(addr, _)| recraft_common::Address(*addr))
+                .find(|addr| *addr != initial)
+                .expect("the fixture has another function");
+            (initial, target)
+        });
+
+        // Once the dock has measured its slots, the next frames flush the
+        // remembered function without any special exit path.
+        cx.update_window(handle, |_, window, cx| {
+            for _ in 0..4 {
+                window.render_frame(cx);
+            }
+        })
+        .unwrap();
+        let state = cx.update(|cx| shell.read(cx).persisted_state(cx));
+        assert_eq!(state.last_functions.get(&key).copied(), Some(initial.0));
+        assert!(
+            !cx.update(|cx| shell.read(cx).workspace.read(cx).view_dirty),
+            "the saved function clears its pending flag"
+        );
+
+        cx.update(|cx| {
+            shell.update(cx, |shell, cx| {
+                shell
+                    .workspace
+                    .update(cx, |workspace, cx| workspace.jump_to(target, cx));
+            });
+        });
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let state = cx.update(|cx| shell.read(cx).persisted_state(cx));
+        assert_eq!(
+            state.last_functions.get(&key).copied(),
+            Some(target.0),
+            "the function chosen before exiting is what the next launch reads"
+        );
+        assert_eq!(
+            cx.update(|cx| {
+                shell
+                    .read(cx)
+                    .workspace
+                    .read(cx)
+                    .disasm
+                    .read(cx)
+                    .first_addr()
+            }),
+            Some(target),
+            "the views switched to the function before it was saved"
+        );
+        let _ = std::fs::remove_file(&project);
     }
 
     #[gpui_kit::test]

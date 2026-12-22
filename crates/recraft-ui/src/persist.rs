@@ -4,11 +4,12 @@
 //! App-level persistence (ADR-016 S7/S10).
 //!
 //! `%LOCALAPPDATA%\ReCraft\gpui-state.json` holds the window size, the graph
-//! zoom, the UI language and the dock tree (`DockArea::dump`). Restoring the
-//! dock tree goes through `PanelRegistry`, which `shell.rs` populates before the
-//! area is created.
+//! zoom, the UI language, the dock tree (`DockArea::dump`) and the function each
+//! project was last viewing. Restoring the dock tree goes through `PanelRegistry`,
+//! which `shell.rs` populates before the area is created.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,11 @@ pub struct AppState {
     /// Recently opened projects, newest first (capped at [`RECENT_MAX`]).
     #[serde(default)]
     pub recent: Vec<String>,
+    /// Start address of the function each project was last viewing, keyed by
+    /// [`project_key`]. Missing entries (including older state files) open at the
+    /// normal landing function.
+    #[serde(default)]
+    pub last_functions: BTreeMap<String, u64>,
     /// Dock tree (DockArea::dump) as JSON, restored through the panel registry.
     #[serde(default)]
     pub dock: Option<serde_json::Value>,
@@ -49,6 +55,7 @@ impl Default for AppState {
             lang: None,
             theme: None,
             recent: Vec::new(),
+            last_functions: BTreeMap::new(),
             dock: None,
             mcp: None,
         }
@@ -84,6 +91,26 @@ fn state_dir() -> Option<PathBuf> {
 
 pub fn path() -> Option<PathBuf> {
     state_dir().map(|dir| dir.join("gpui-state.json"))
+}
+
+/// Stable key for per-project UI state. Canonicalising first keeps a relative
+/// command-line path, a file-picker path and a differently cased Windows spelling
+/// on the same entry; an unreadable/missing path still gets a best-effort key.
+pub fn project_key(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.display().to_string();
+    #[cfg(windows)]
+    {
+        // Rust's Windows canonicaliser returns a verbatim path. Strip the marker
+        // so the JSON stays readable and matches the ordinary spelling.
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return rest.to_owned();
+        }
+    }
+    text
 }
 
 pub fn load() -> AppState {
@@ -202,5 +229,53 @@ mod tests {
         }
         assert_eq!(recent.len(), RECENT_MAX);
         assert_eq!(recent[0], "p11");
+    }
+
+    #[test]
+    fn last_functions_round_trip_per_project() {
+        let mut state = AppState::default();
+        state
+            .last_functions
+            .insert("C:\\one.rcraft".to_owned(), 0x1400_1000);
+        state
+            .last_functions
+            .insert("C:\\two.rcraft".to_owned(), 0x1400_2000);
+        let json = serde_json::to_string(&state).expect("serialize");
+        let back: AppState = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(
+            back.last_functions.get("C:\\one.rcraft"),
+            Some(&0x1400_1000)
+        );
+        assert_eq!(
+            back.last_functions.get("C:\\two.rcraft"),
+            Some(&0x1400_2000)
+        );
+
+        let legacy: AppState = serde_json::from_str(
+            r#"{"width":1400.0,"height":900.0,"graph_zoom":1.0,"last_project":null}"#,
+        )
+        .expect("legacy file parses");
+        assert!(legacy.last_functions.is_empty());
+    }
+
+    #[test]
+    fn project_key_treats_equivalent_paths_as_one_entry() {
+        let file = std::env::temp_dir().join(format!(
+            "recraft-key-{}-{}.rcraft",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|time| time.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&file, b"probe").expect("create key probe");
+        let direct = project_key(&file);
+        let alias = file
+            .parent()
+            .expect("temporary directory")
+            .join(".")
+            .join(file.file_name().expect("probe filename"));
+        assert_eq!(direct, project_key(&alias));
+        let _ = std::fs::remove_file(&file);
     }
 }

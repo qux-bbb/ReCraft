@@ -83,7 +83,7 @@ ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
 6. **卸载**：设置 → 应用 → 已安装的应用 → ReCraft → 卸载（静默：
    `"%ProgramFiles%\ReCraft\unins000.exe" /VERYSILENT`；zip 版直接删目录）。卸载会删除安装
     目录、开始菜单/桌面快捷方式、PATH 条目和 HKLM 注册项，但**不会删除**
-    `%LOCALAPPDATA%\ReCraft`（`gpui-state.json` 里的窗口尺寸、布局、主题、缩放与最近项目）；
+    `%LOCALAPPDATA%\ReCraft`（`gpui-state.json` 里的窗口尺寸、布局、主题、缩放、最近项目与各工程上次查看的函数）；
     要彻底清理，卸载后手动删除该目录即可。
 
 > **从旧版 MSI 升级**：0.3.0 及更早发布的是 WiX MSI。装本安装包前先在“已安装的应用”里卸载
@@ -200,8 +200,9 @@ cargo run -p recraft-ui -- path\to\sample.rcraft
 `Ctrl+P` 命令面板、图形视图（分层布局、滚轮平移、`Ctrl+滚轮`缩放）、十六进制、AI 侧栏与 MCP
 面板；支持拖放打开工程/二进制、「选项 → 重新分析」（无工程时禁用；右键状态栏左下角的分析指示器
 同样可以重新分析或取消分析）、字符串编辑/隐藏/标为字符串、Tab 在反汇编
-与伪代码之间切换、`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 整窗缩放。窗口尺寸、缩放、语言、主题与 dock 布局
-记忆在 `%LOCALAPPDATA%\ReCraft\gpui-state.json`。
+与伪代码之间切换、`Ctrl+=`/`Ctrl+-`/`Ctrl+0` 整窗缩放。窗口尺寸、缩放、语言、主题、dock 布局
+与每个工程上次查看的函数记忆在 `%LOCALAPPDATA%\ReCraft\gpui-state.json`；重开工程时，函数窗口、
+反汇编和反编译同步回到上次查看的函数。
 
 先在命令行导入二进制（`strings`、`funcs`、`decompile`、`search`、`callgraph` 等只读命令
 也接受 PE 路径，并自动分析到临时项目）：
