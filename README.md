@@ -23,15 +23,15 @@ ARM64（AArch64），内置 MCP 服务器和 AI 助手。
 
 ## 安装（从 Release 下载）
 
-发布页提供两个包（Windows x64，未签名预览版）和一个校验文件：**安装版 setup.exe**（推荐）与
-**便携 zip**。（0.3.0 及更早的 Release 附件是 MSI；装本节的 setup.exe 前先卸载旧 MSI。）
+打开 [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)，在最新一版的 **Assets** 中下载
+Windows x64 包：
 
-**打开 [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)**，进最新一版的 Assets 列表。
+- `recraft-v*-windows-x64-setup.exe`（推荐）——安装版，装到
+  `%ProgramFiles%\ReCraft`。
+- `recraft-v*-windows-x64.zip`——便携版，解压即用。
 
-**按用途下载**（GUI 与命令行 `recraft-cli.exe` 两个包都含，没有单独的 exe 附件）：
-   - `recraft-v*-windows-x64-setup.exe`——Inno Setup 安装程序，装到
-     `%ProgramFiles%\ReCraft`；安装时可选择目录
-   - `recraft-v*-windows-x64.zip`——解压即用
+两个包都包含 GUI 和命令行 `recraft-cli.exe`。预览版未签名，SmartScreen 可能提示“未知发布者”；
+0.3.0 及更早的 MSI 请先卸载。
 
 ## 文档
 

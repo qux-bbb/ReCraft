@@ -23,18 +23,15 @@ Screenshots are from the current GPUI build, using the crackme sample from this 
 
 ## Installing (from a Release)
 
-The release page ships two packages (Windows x64, unsigned preview) plus a checksum file:
-**setup.exe installer** (recommended) and **portable zip**. (Releases up to 0.3.0 shipped an
-MSI; uninstall that first before installing the setup.exe described here.)
+Open [Releases](https://github.com/qux-bbb/ReCraft/releases/latest) and download a Windows x64
+package from the latest release's **Assets**:
 
-**Open [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)** and go to the latest
-release's Assets list.
+- `recraft-v*-windows-x64-setup.exe` (recommended) — installer, installs to
+  `%ProgramFiles%\ReCraft`.
+- `recraft-v*-windows-x64.zip` — portable build; unzip and run.
 
-**Download what you need** (both packages contain the GUI and `recraft-cli.exe`; there is no
-standalone exe asset):
-   - `recraft-v*-windows-x64-setup.exe` — Inno Setup installer, installs to
-     `%ProgramFiles%\ReCraft`; the install folder is selectable
-   - `recraft-v*-windows-x64.zip` — unzip and run
+Both packages include the GUI and the `recraft-cli.exe` command line. Preview builds are unsigned,
+so SmartScreen may warn about an unknown publisher; uninstall an MSI from 0.3.0 or earlier first.
 
 ## Documents
 
