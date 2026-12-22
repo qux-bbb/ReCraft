@@ -1588,7 +1588,7 @@ impl Render for PseudoView {
         })
         .track_scroll(&self.scroll);
 
-        let mut body = div()
+        let body = div()
             .id("pseudo-body")
             .size_full()
             .min_w_0()
@@ -1784,9 +1784,10 @@ impl Render for PseudoView {
             );
 
         // IDA's `/` prompt is a modal dialog centred over the window, the same
-        // `Please enter text` dialog the disassembly comment uses. The stack
-        // slot rename (`V`) keeps its in-flow bar.
-        let mut comment_layer = None;
+        // `Please enter text` dialog the disassembly comment uses. Rename (`N` /
+        // `V`) follows the listing's top-anchored quick-input card, so `G` and
+        // rename look and sit the same way across the two code views.
+        let mut prompt_layer = None;
         if let Some(prompt) = &self.prompt {
             let label = match prompt.kind {
                 PromptKind::Comment => crate::i18n::pick_owned(
@@ -1796,15 +1797,15 @@ impl Render for PseudoView {
                 ),
                 PromptKind::Var(offset) => crate::i18n::pick_owned(
                     lang,
-                    format!("栈变量 var_{offset:X} @ {:016X}", prompt.addr.0),
-                    format!("Stack slot var_{offset:X} @ {:016X}", prompt.addr.0),
+                    format!("重命名栈变量 var_{offset:X}"),
+                    format!("Rename stack slot var_{offset:X}"),
                 ),
                 PromptKind::RenameVar => {
                     let from = prompt.from.as_deref().unwrap_or(&prompt.text);
                     crate::i18n::pick_owned(
                         lang,
-                        format!("变量 {from} @ {:016X}", prompt.addr.0),
-                        format!("Variable {from} @ {:016X}", prompt.addr.0),
+                        format!("重命名变量 {from}"),
+                        format!("Rename variable {from}"),
                     )
                 }
             };
@@ -1814,7 +1815,7 @@ impl Render for PseudoView {
                 // IDA's "Please enter text" is a multiline editor: Enter starts a
                 // new line, Ctrl+Enter accepts, and the dialog grows with the text.
                 let lines = crate::ime::editor_lines(text, self.ime_marked.as_deref(), "|");
-                comment_layer = Some(
+                prompt_layer = Some(
                     div()
                         .absolute()
                         .inset_0()
@@ -1881,25 +1882,32 @@ impl Render for PseudoView {
                         .into_any_element(),
                 );
             } else {
-                body = body.child(
+                let dialog =
                     div()
-                        .h(px(24.0))
-                        .px_2()
+                        .id("pseudo-prompt-dialog")
+                        .test_support()
+                        .w(px(560.0))
+                        .min_h(px(34.0))
+                        .py_1()
+                        .px_3()
                         .flex()
                         .items_center()
                         .gap_2()
-                        .bg(rgb(crate::theme::surface_1()))
-                        .border_b_1()
-                        .border_color(rgb(crate::theme::border_strong()))
-                        .text_size(px(11.5))
-                        .text_color(rgb(crate::theme::text()))
-                        .child(label)
+                        .bg(rgb(crate::theme::surface_2()))
+                        .border_1()
+                        .border_color(rgb(crate::theme::accent()))
+                        .rounded_md()
+                        .text_size(px(12.5))
+                        .font_family("Consolas")
+                        .child(div().text_color(rgb(crate::theme::muted())).child(label))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .relative()
-                                .child(format!("{text}{preview}|"))
+                                .whitespace_nowrap()
+                                .text_color(rgb(crate::theme::text()))
+                                .child(format!("{text}{preview}▌"))
                                 .child(crate::ime::input_overlay(
                                     vec![self.focus.clone()],
                                     cx.entity(),
@@ -1908,10 +1916,20 @@ impl Render for PseudoView {
                         .child(div().text_color(rgb(crate::theme::muted())).child(
                             crate::i18n::pick(
                                 lang,
-                                "Enter 写回 · Esc 取消",
-                                "Enter writes back · Esc cancels",
+                                "Enter 确认 · Esc 取消",
+                                "Enter confirms · Esc cancels",
                             ),
-                        )),
+                        ));
+                prompt_layer = Some(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top(px(40.0))
+                        .flex()
+                        .justify_center()
+                        .child(dialog)
+                        .into_any_element(),
                 );
             }
         }
@@ -1924,7 +1942,7 @@ impl Render for PseudoView {
                 .overflow_hidden()
                 .child(list.size_full()),
         );
-        if let Some(layer) = comment_layer {
+        if let Some(layer) = prompt_layer {
             body = body.child(layer);
         }
         // IDA's pseudocode context menu: copy the selection (or the cursor row
@@ -2405,6 +2423,63 @@ mod tests {
             assert!(
                 view.read(cx).prompt.is_none(),
                 "N on a type keyword does nothing"
+            );
+        })
+        .unwrap();
+    }
+
+    /// `N` / `V` use the same top-anchored quick-input card as the listing's
+    /// `G` prompt, floating over the code instead of pushing the rows down.
+    #[gpui_kit::test]
+    fn rename_prompt_is_a_top_anchored_card_like_the_goto_prompt(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            let row_before = window.find(("pseudo-row", 0usize)).bounds();
+            window.press("n", cx);
+            window.render_frame(cx);
+            let card = window.find("pseudo-prompt-dialog").bounds();
+            let root = window.bounds();
+            assert_eq!(card.size.width, px(560.0));
+            assert!(
+                card.size.height >= px(34.0),
+                "the card keeps the quick-input minimum height: {card:?}"
+            );
+            assert_eq!(
+                card.origin.y.as_f32(),
+                root.origin.y.as_f32() + 40.0,
+                "the rename card sits at the listing's G/N prompt anchor"
+            );
+            assert!(
+                (card.center().x.as_f32() - root.center().x.as_f32()).abs() < 0.01,
+                "the card is horizontally centred: {card:?} vs {root:?}"
+            );
+            let row_after = window.find(("pseudo-row", 0usize)).bounds();
+            assert_eq!(
+                row_after.origin.y, row_before.origin.y,
+                "the floating card must not push the pseudocode rows down"
+            );
+            assert!(
+                row_after.origin.y.as_f32() < card.origin.y.as_f32(),
+                "rows start above the top-anchored card: row {row_after:?}, card {card:?}"
+            );
+            window.press("escape", cx);
+            assert!(view.read(cx).prompt.is_none());
+
+            // `V`'s stack-slot rename uses the same presentation.
+            window.render_frame(cx);
+            window.click(("pseudo-row", 4usize), cx);
+            window.press("v", cx);
+            window.render_frame(cx);
+            let slot_card = window.find("pseudo-prompt-dialog").bounds();
+            assert_eq!(slot_card, card);
+            assert_eq!(
+                view.read(cx).prompt.as_ref().map(|prompt| prompt.kind),
+                Some(PromptKind::Var(0x30))
             );
         })
         .unwrap();
