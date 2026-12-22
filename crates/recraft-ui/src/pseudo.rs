@@ -2,7 +2,8 @@
 // Copyright (c) 2026 ReCraft contributors
 
 //! Pseudo-C pane (ADR-017 C3): line-number gutter, syntax colouring, row cursor,
-//! `/` for the trailing comment and `V` for a stack-variable rename.
+//! `/` for the trailing comment, `V` for a stack-variable rename, `N` for
+//! renaming any displayed variable and matching-bracket highlighting.
 //!
 //! The pane owns its cursor so the same widget can later host stack-variable
 //! renames (C5). Commands go through the shell like every other edit.
@@ -227,19 +228,22 @@ impl Row {
         selected: Option<&str>,
         wash: gpui_kit::Hsla,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        self.highlights_with_marks(selected, wash, None, wash)
+        self.highlights_with_marks(selected, wash, None, wash, &[], wash)
     }
 
-    /// Token colours plus the two background washes the pane can paint: the
-    /// occurrences of a clicked variable and the user's character selection.
-    /// The selection wins where they overlap, because it is the text `Ctrl+C`
-    /// copies. All boundaries are split into non-overlapping styled runs.
+    /// Token colours plus the background washes the pane can paint: the
+    /// occurrences of a clicked variable, the matching bracket pair and the
+    /// user's character selection. The selection wins where they overlap,
+    /// because it is the text `Ctrl+C` copies, then the bracket pair, then the
+    /// variable occurrences. All boundaries are split into non-overlapping runs.
     fn highlights_with_marks(
         &self,
         selected: Option<&str>,
         wash: gpui_kit::Hsla,
         text_selection: Option<Range<usize>>,
         text_wash: gpui_kit::Hsla,
+        brackets: &[Range<usize>],
+        bracket_wash: gpui_kit::Hsla,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
         let occurrences = selected
             .map(|name| self.variable_occurrences(name))
@@ -249,7 +253,15 @@ impl Row {
             let end = clamp_boundary(&self.text, range.end);
             (start < end).then_some(start..end)
         });
-        if occurrences.is_empty() && text_selection.is_none() {
+        let brackets: Vec<Range<usize>> = brackets
+            .iter()
+            .filter_map(|range| {
+                let start = clamp_boundary(&self.text, range.start);
+                let end = clamp_boundary(&self.text, range.end);
+                (start < end).then_some(start..end)
+            })
+            .collect();
+        if occurrences.is_empty() && text_selection.is_none() && brackets.is_empty() {
             return self.highlights();
         }
         let mut boundaries: Vec<usize> = self
@@ -262,6 +274,10 @@ impl Row {
                     .flat_map(|range| [range.start, range.end]),
             )
             .collect();
+        for range in &brackets {
+            boundaries.push(range.start);
+            boundaries.push(range.end);
+        }
         if let Some(range) = &text_selection {
             boundaries.push(range.start);
             boundaries.push(range.end);
@@ -287,7 +303,13 @@ impl Row {
                 .as_ref()
                 .is_some_and(|range| range.start <= start && end <= range.end)
                 .then_some(text_wash);
-            let background = selection_background.or(variable_background);
+            let bracket_background = brackets
+                .iter()
+                .any(|range| range.start <= start && end <= range.end)
+                .then_some(bracket_wash);
+            let background = selection_background
+                .or(bracket_background)
+                .or(variable_background);
             if color.is_some() || background.is_some() {
                 highlights.push((
                     start..end,
@@ -339,6 +361,57 @@ fn clamp_boundary(text: &str, byte: usize) -> usize {
         byte -= 1;
     }
     byte
+}
+
+/// Whether `ch` is one of the three bracket pairs the pseudo-C view matches.
+fn is_bracket(ch: char) -> bool {
+    matches!(ch, '(' | ')' | '[' | ']' | '{' | '}')
+}
+
+fn is_open_bracket(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '{')
+}
+
+fn brackets_pair(open: char, close: char) -> bool {
+    matches!((open, close), ('(', ')') | ('[', ']') | ('{', '}'))
+}
+
+/// The bracket character starting at `byte`, only when it is real code rather
+/// than part of a comment or quoted literal.
+fn bracket_at(row: &Row, byte: usize) -> Option<char> {
+    let ch = row.text.get(byte..)?.chars().next()?;
+    if !is_bracket(ch) || row.in_literal_or_comment(&(byte..byte + ch.len_utf8())) {
+        return None;
+    }
+    Some(ch)
+}
+
+/// Background wash for the matching bracket pair, kept distinct from the
+/// variable-selection accent wash and the text-selection colour.
+fn bracket_wash() -> gpui_kit::Hsla {
+    let mut wash: gpui_kit::Hsla = rgb(crate::theme::success()).into();
+    wash.a = 0.34;
+    wash
+}
+
+/// The bracket cells of `pair` that fall on displayed row `ix`.
+fn bracket_ranges_on_row(
+    pair: Option<(TextPos, TextPos)>,
+    ix: usize,
+    text: &str,
+) -> Vec<Range<usize>> {
+    let Some((open, close)) = pair else {
+        return Vec::new();
+    };
+    [open, close]
+        .into_iter()
+        .filter(|position| position.row == ix)
+        .filter_map(|position| {
+            let byte = clamp_boundary(text, position.byte);
+            let ch = text[byte..].chars().next()?;
+            is_bracket(ch).then_some(byte..byte + ch.len_utf8())
+        })
+        .collect()
 }
 
 /// The part of one displayed row covered by the character selection, if any.
@@ -1066,6 +1139,94 @@ impl PseudoView {
         row.first_selectable_variable(&self.locals)
     }
 
+    /// The matching bracket pair when the collapsed text caret sits on a
+    /// bracket (or directly after it). Brackets in comments, string literals and
+    /// character literals are ignored, and a match may span several rows.
+    fn bracket_match(&self) -> Option<(TextPos, TextPos)> {
+        let selection = self.text_selection?;
+        let (start, end) = selection.ordered();
+        if start != end || start.row != self.cursor {
+            return None;
+        }
+        let row = self.shown_row(start.row)?;
+        let byte = clamp_boundary(&row.text, start.byte);
+        let candidate = bracket_at(row, byte).map(|ch| (byte, ch)).or_else(|| {
+            let previous = row.text[..byte]
+                .char_indices()
+                .next_back()
+                .map(|(index, _)| index)?;
+            bracket_at(row, previous).map(|ch| (previous, ch))
+        });
+        let (byte, ch) = candidate?;
+        let origin = TextPos {
+            row: start.row,
+            byte,
+        };
+        if is_open_bracket(ch) {
+            let close = self.scan_brackets(origin, ch, true)?;
+            Some((origin, close))
+        } else {
+            let open = self.scan_brackets(origin, ch, false)?;
+            Some((open, origin))
+        }
+    }
+
+    /// Walk rows in `forward` (opening bracket) or reverse (closing bracket)
+    /// order with a nesting stack, so mixed `()[]{}` pairs only match when they
+    /// properly nest.
+    fn scan_brackets(&self, origin: TextPos, ch: char, forward: bool) -> Option<TextPos> {
+        let mut stack = vec![ch];
+        let row_range: Box<dyn Iterator<Item = usize>> = if forward {
+            Box::new(origin.row..self.display.len())
+        } else {
+            Box::new((0..=origin.row).rev())
+        };
+        for row_ix in row_range {
+            let Some(row) = self.shown_row(row_ix) else {
+                continue;
+            };
+            let chars: Vec<(usize, char)> = row.text.char_indices().collect();
+            let chars: Box<dyn Iterator<Item = (usize, char)>> = if forward {
+                Box::new(chars.into_iter())
+            } else {
+                Box::new(chars.into_iter().rev())
+            };
+            for (index, ch) in chars {
+                if row_ix == origin.row
+                    && ((forward && index <= origin.byte) || (!forward && index >= origin.byte))
+                {
+                    continue;
+                }
+                if !is_bracket(ch) {
+                    continue;
+                }
+                if row.in_literal_or_comment(&(index..index + ch.len_utf8())) {
+                    continue;
+                }
+                if forward == is_open_bracket(ch) {
+                    stack.push(ch);
+                    continue;
+                }
+                let opener = stack.pop()?;
+                let pair = if forward {
+                    brackets_pair(opener, ch)
+                } else {
+                    brackets_pair(ch, opener)
+                };
+                if !pair {
+                    return None;
+                }
+                if stack.is_empty() {
+                    return Some(TextPos {
+                        row: row_ix,
+                        byte: index,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// Drop the character selection and any in-progress drag.
     fn clear_text_selection(&mut self) {
         self.text_selection = None;
@@ -1151,10 +1312,12 @@ impl Render for PseudoView {
         let lang_ix = lang.code_u8() as usize;
         let selected = self.selected_var.clone();
         let text_selection = self.text_selection;
+        let brackets = self.bracket_match();
         let locals = Rc::new(self.locals.clone());
         let mut wash: gpui_kit::Hsla = rgb(crate::theme::accent()).into();
         wash.a = 0.26;
         let text_wash: gpui_kit::Hsla = rgb(crate::theme::listing().sel_bg).into();
+        let bracket_wash = bracket_wash();
         let list = uniform_list("pseudo-lines", count, move |range, _window, _cx| {
             let mut out = Vec::with_capacity(range.len());
             for ix in range {
@@ -1164,12 +1327,15 @@ impl Render for PseudoView {
                     Slot::Folded => &folded[lang_ix],
                 };
                 let number = format!("{:>width$}", ix + 1, width = digits);
+                let bracket_ranges = bracket_ranges_on_row(brackets, ix, &row.text);
                 let text =
                     StyledText::new(row.text.clone()).with_highlights(row.highlights_with_marks(
                         selected.as_deref(),
                         wash,
                         selection_range_on_row(text_selection, ix, &row.text),
                         text_wash,
+                        &bracket_ranges,
+                        bracket_wash,
                     ));
                 // `StyledText` fills its layout during prepaint; cloning the
                 // handle here lets the row's pointer handlers hit-test the exact
@@ -2244,6 +2410,301 @@ mod tests {
         .unwrap();
     }
 
+    fn bracket_rows() -> Vec<(u64, String)> {
+        vec![
+            (0x140001000, "int main(int argc) {".to_owned()),
+            (0x140001004, "    if ((v1[2] + 1) > 0) {".to_owned()),
+            (0x140001008, "        puts(\"})]\"); // )".to_owned()),
+            (0x14000100c, "        v2 = (v1 + (3));".to_owned()),
+            (0x140001010, "    }".to_owned()),
+            (0x140001014, "}".to_owned()),
+        ]
+    }
+
+    fn caret_at(view: &mut Entity<PseudoView>, cx: &mut TestAppContext, row: usize, byte: usize) {
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.cursor = row;
+                let pos = TextPos { row, byte };
+                view.text_selection = Some(TextSelection {
+                    anchor: pos,
+                    head: pos,
+                });
+                view.selected_var = None;
+                cx.notify();
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn matching_brackets_span_rows_and_ignore_comments_and_literals(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let rows = bracket_rows();
+        let (handle, view) = open_rows(cx, rows.clone());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let row1 = &rows[1].1;
+        let first_paren = row1.find('(').unwrap();
+        let second_paren = row1[first_paren + 1..].find('(').unwrap() + first_paren + 1;
+        let outer_close = row1.rfind(')').unwrap();
+        let inner_close = row1.find(')').unwrap();
+        let open_bracket = row1.find('[').unwrap();
+        let close_bracket = row1.find(']').unwrap();
+        let open_brace = row1.rfind('{').unwrap();
+        let close_brace = rows[4].1.rfind('}').unwrap();
+
+        // Nested parentheses: the outer opener matches the outer closer and the
+        // inner opener matches the inner closer, not just any `)`.
+        caret_at(&mut view.clone(), cx, 1, first_paren);
+        let pair = cx.update(|cx| view.read(cx).bracket_match());
+        assert_eq!(
+            pair,
+            Some((
+                TextPos {
+                    row: 1,
+                    byte: first_paren
+                },
+                TextPos {
+                    row: 1,
+                    byte: outer_close
+                }
+            ))
+        );
+        let browse =
+            |view: &mut Entity<PseudoView>, cx: &mut TestAppContext, row: usize, byte: usize| {
+                cx.update(|cx| {
+                    view.update(cx, |view, cx| {
+                        view.cursor = row;
+                        let pos = TextPos { row, byte };
+                        view.text_selection = Some(TextSelection {
+                            anchor: pos,
+                            head: pos,
+                        });
+                        view.selected_var = None;
+                        cx.notify();
+                    });
+                });
+                cx.update(|cx| view.read(cx).bracket_match())
+            };
+        assert_eq!(
+            browse(&mut view.clone(), cx, 1, second_paren),
+            Some((
+                TextPos {
+                    row: 1,
+                    byte: second_paren
+                },
+                TextPos {
+                    row: 1,
+                    byte: inner_close
+                }
+            ))
+        );
+        assert_eq!(
+            browse(&mut view.clone(), cx, 1, open_bracket),
+            Some((
+                TextPos {
+                    row: 1,
+                    byte: open_bracket
+                },
+                TextPos {
+                    row: 1,
+                    byte: close_bracket
+                }
+            ))
+        );
+        // A `{` and its `}` on different rows match in both directions.
+        assert_eq!(
+            browse(&mut view.clone(), cx, 1, open_brace),
+            Some((
+                TextPos {
+                    row: 1,
+                    byte: open_brace
+                },
+                TextPos {
+                    row: 4,
+                    byte: close_brace
+                }
+            ))
+        );
+        assert_eq!(
+            browse(&mut view.clone(), cx, 4, close_brace + 1),
+            Some((
+                TextPos {
+                    row: 1,
+                    byte: open_brace
+                },
+                TextPos {
+                    row: 4,
+                    byte: close_brace
+                }
+            )),
+            "the caret just after a closing brace still matches it"
+        );
+
+        // The `}` inside `"})]"` and the `)` after `//` are not code brackets.
+        let row2 = &rows[2].1;
+        let literal_brace = row2.find('}').unwrap();
+        let comment_paren = row2.rfind(')').unwrap();
+        assert_eq!(browse(&mut view.clone(), cx, 2, literal_brace), None);
+        assert_eq!(browse(&mut view.clone(), cx, 2, comment_paren), None);
+
+        // A dragged (non-collapsed) selection has no matching-bracket highlight.
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.cursor = 1;
+                view.text_selection = Some(TextSelection {
+                    anchor: TextPos { row: 1, byte: 4 },
+                    head: TextPos {
+                        row: 1,
+                        byte: first_paren + 1,
+                    },
+                });
+                cx.notify();
+            });
+        });
+        assert_eq!(
+            cx.update(|cx| view.read(cx).bracket_match()),
+            None,
+            "dragging selects text instead of highlighting one bracket pair"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn bracket_highlight_is_painted_on_both_brackets_and_keeps_syntax_colours(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, bracket_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        let open_brace = bracket_rows()[1].1.rfind('{').unwrap() as f32;
+        let offset =
+            |column: f32| gpui_kit::point(px(10.0) + px(12.0) * 0.6 * (column + 0.5), px(8.0));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.click_at(("pseudo-code", 1usize), offset(open_brace), cx);
+            assert_eq!(view.read(cx).cursor, 1);
+            let pair = view.read(cx).bracket_match().expect("clicked `{` matches");
+            assert_eq!(pair.0.row, 1);
+            assert_eq!(pair.0.byte, open_brace as usize);
+            assert_eq!(pair.1.row, 4);
+            assert_eq!(pair.1.byte, bracket_rows()[4].1.rfind('}').unwrap());
+            assert_eq!(
+                bracket_ranges_on_row(Some(pair), 1, &bracket_rows()[1].1),
+                vec![open_brace as usize..open_brace as usize + 1]
+            );
+            assert_eq!(
+                bracket_ranges_on_row(Some(pair), 4, &bracket_rows()[4].1),
+                vec![4..5]
+            );
+            assert!(bracket_ranges_on_row(Some(pair), 2, &bracket_rows()[2].1).is_empty());
+            window.press("down", cx);
+            assert_eq!(
+                view.read(cx).bracket_match(),
+                None,
+                "moving the row cursor clears the text caret and bracket pair"
+            );
+        })
+        .unwrap();
+
+        let bracket = bracket_wash();
+        let variable = selection_wash();
+        let row = Row::new(0x140001008, "    v5 = (v5 + 1);");
+        let open = row.text.find('(').unwrap();
+        let close = row.text.rfind(')').unwrap();
+        let ranges = [open..open + 1, close..close + 1];
+        let highlights =
+            row.highlights_with_marks(Some("v5"), variable, None, variable, &ranges, bracket);
+        for range in &ranges {
+            let style = highlights
+                .iter()
+                .find(|(candidate, _)| candidate == range)
+                .map(|(_, style)| style)
+                .expect("the bracket cell is highlighted");
+            assert_eq!(style.background_color, Some(bracket));
+        }
+        let variable_styles: Vec<_> = highlights
+            .iter()
+            .filter(|(range, _)| &row.text[range.clone()] == "v5")
+            .collect();
+        assert_eq!(variable_styles.len(), 2);
+        assert!(
+            variable_styles
+                .iter()
+                .all(|(_, style)| style.background_color == Some(variable)),
+            "variable occurrences keep their own wash"
+        );
+        // The text selection outranks the bracket wash when they overlap.
+        let selected = Some(open..open + 1);
+        let selected_wash: gpui_kit::Hsla = rgb(crate::theme::listing().sel_bg).into();
+        let highlights = row.highlights_with_marks(
+            Some("v5"),
+            variable,
+            selected,
+            selected_wash,
+            &ranges,
+            bracket,
+        );
+        let style = highlights
+            .iter()
+            .find(|(range, _)| *range == (open..open + 1))
+            .map(|(_, style)| style)
+            .unwrap();
+        assert_eq!(style.background_color, Some(selected_wash));
+    }
+
+    #[gpui_kit::test]
+    fn mismatched_or_unmatched_brackets_do_not_highlight(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(
+            cx,
+            vec![
+                (0x140001000, "void f(void) {".to_owned()),
+                (0x140001004, "    (a[1)] ;".to_owned()),
+                (0x140001008, "    if (x {".to_owned()),
+                (0x14000100c, "    ch = '}';".to_owned()),
+                (0x140001010, "    /* ( */ x = 1;".to_owned()),
+            ],
+        );
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let rows = view.read_with(cx, |view, _| {
+            (0..view.display.len())
+                .filter_map(|ix| view.shown_row(ix).map(|row| row.text.to_string()))
+                .collect::<Vec<_>>()
+        });
+        let set = |cx: &mut TestAppContext, row: usize, byte: usize| {
+            cx.update(|cx| {
+                view.update(cx, |view, cx| {
+                    view.cursor = row;
+                    let pos = TextPos { row, byte };
+                    view.text_selection = Some(TextSelection {
+                        anchor: pos,
+                        head: pos,
+                    });
+                    cx.notify();
+                });
+            });
+            cx.update(|cx| view.read(cx).bracket_match())
+        };
+        let mismatched = rows[1].find('(').unwrap();
+        assert_eq!(set(cx, 1, mismatched), None, "( ... ] is not a pair");
+        let unmatched = rows[2].find('(').unwrap();
+        assert_eq!(set(cx, 2, unmatched), None, "no closer on any later row");
+        let brace_in_char = rows[3].find('}').unwrap();
+        assert_eq!(set(cx, 3, brace_in_char), None, "character literal");
+        let paren_in_block_comment = rows[4].find('(').unwrap();
+        assert_eq!(set(cx, 4, paren_in_block_comment), None, "block comment");
+    }
+
     #[gpui_kit::test]
     fn rows_draw_a_line_number_gutter_without_an_address_column(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2426,8 +2887,14 @@ mod tests {
         let row = Row::new(0x140001008, "  v5 = 0x20; // note".to_owned());
         let variable_wash = selection_wash();
         let text_wash: gpui_kit::Hsla = rgb(crate::theme::listing().sel_bg).into();
-        let highlights =
-            row.highlights_with_marks(Some("v5"), variable_wash, Some(2..11), text_wash);
+        let highlights = row.highlights_with_marks(
+            Some("v5"),
+            variable_wash,
+            Some(2..11),
+            text_wash,
+            &[],
+            variable_wash,
+        );
         let selected: Vec<_> = highlights
             .iter()
             .filter(|(_, style)| style.background_color == Some(text_wash))
