@@ -3,6 +3,7 @@
 | 文档 | 内容 |
 |---|---|
 | [DESIGN.md](DESIGN.md) | 总体设计（架构、存储、反编译阶梯、质量门禁、AI、里程碑） |
+| [DEVELOPMENT.md](DEVELOPMENT.md) | 开发与构建：架构图、界面能力、CLI 示例、语料与打包 |
 | [M0.md](M0.md) / [M0-REPORT.md](M0-REPORT.md) | 里程碑 M0 计划与验收报告 |
 | [M1.md](M1.md) | 函数发现、字符串/xref、运行时符号、CLI/UI |
 | [M2.md](M2.md) | 反编译 L1/L2、IR 语义、类型、MCP、已知限制 |
