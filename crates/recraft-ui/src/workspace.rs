@@ -202,6 +202,15 @@ pub struct AiState {
     /// Ask the provider for its reasoning pass and display the streamed thinking.
     pub thinking: bool,
 }
+
+impl AiState {
+    /// Whether the assistant bubble at `index` is still receiving streamed
+    /// deltas. Only that bubble lacks a whole-answer copy action; earlier
+    /// settled answers keep theirs while a follow-up streams.
+    pub(crate) fn message_is_streaming(&self, index: usize) -> bool {
+        self.streaming && index + 1 == self.messages.len()
+    }
+}
 /// One Output line. Both languages are kept, so switching language re-renders the
 /// log instead of leaving lines behind in the language they were written in.
 #[derive(Clone, Debug, PartialEq, Eq)]

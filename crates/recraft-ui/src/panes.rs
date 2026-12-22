@@ -18,11 +18,12 @@ use gpui_kit::component::scroll::{
     ScrollableElement as _, Scrollbar, ScrollbarHandle as _, ScrollbarMode,
 };
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, Entity, EntityInputHandler, EventEmitter,
     FocusHandle, Focusable, IntoElement, ListHorizontalSizingBehavior, MouseButton, Pixels, Render,
-    Subscription, TestSupportExt, UTF16Selection, UniformListScrollHandle, Window, div, rgb,
+    Subscription, Task, TestSupportExt, UTF16Selection, UniformListScrollHandle, Window, div, rgb,
     uniform_list,
 };
 
@@ -145,6 +146,10 @@ pub struct PaneView {
     /// Window activation and prompt-focus observers for `ai_caret`, installed on
     /// the first paint (construction has no window).
     ai_caret_subscriptions: Vec<Subscription>,
+    /// Per-answer copy-success feedback. It lives with the pane like DSH's
+    /// per-message action state: one second of check-mark feedback without a
+    /// transcript log entry.
+    ai_copy: AiCopyFeedback,
     /// Scroll of the Functions list. IDA keeps the function-name column at the
     /// left and scrolls the later columns sideways when the pane is too narrow
     /// for all of them; the name column never absorbs the squeeze.
@@ -158,6 +163,35 @@ pub struct PaneView {
     ime_marked: Option<String>,
     /// Which inline editor the composition belongs to.
     ime_owner: Option<PaneEdit>,
+}
+
+/// How long a copied answer shows its check mark and "copied" tooltip, matching
+/// DSH's message copy action.
+const AI_COPY_FEEDBACK_DURATION: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// Copy feedback for every answer currently showing a check mark.
+#[derive(Default)]
+struct AiCopyFeedback {
+    copied: std::collections::HashMap<usize, AiCopiedAnswer>,
+    next_token: u64,
+    /// Keep each reset timer alive until it fires; finished tasks are pruned on
+    /// the next copy.
+    tasks: Vec<Task<()>>,
+}
+
+struct AiCopiedAnswer {
+    /// The text that produced the check mark. If the message at this index is
+    /// replaced (new chat, retry) the old feedback no longer applies.
+    text: String,
+    token: u64,
+}
+
+impl AiCopyFeedback {
+    fn is_copied(&self, index: usize, text: &str) -> bool {
+        self.copied
+            .get(&index)
+            .is_some_and(|entry| entry.text == text)
+    }
 }
 
 /// The inline editors a pane renders itself; the IME handler routes committed
@@ -195,6 +229,7 @@ impl PaneView {
             ai_input_scroll: gpui_kit::ScrollHandle::new(),
             ai_caret: CaretBlink::new(),
             ai_caret_subscriptions: Vec::new(),
+            ai_copy: AiCopyFeedback::default(),
             functions_scroll: UniformListScrollHandle::new(),
             last_function_cursor: None,
             lang_cell,
@@ -205,6 +240,38 @@ impl PaneView {
 
     pub fn kind(&self) -> Pane {
         self.kind
+    }
+
+    /// Copy one finalized answer and keep its check-mark feedback for one
+    /// second. A click while that check mark is showing is ignored, as in DSH.
+    fn copy_ai_answer(&mut self, index: usize, text: String, cx: &mut Context<Self>) {
+        if self.ai_copy.is_copied(index, &text) {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.ai_copy.next_token = self.ai_copy.next_token.wrapping_add(1);
+        let token = self.ai_copy.next_token;
+        self.ai_copy
+            .copied
+            .insert(index, AiCopiedAnswer { text, token });
+        self.ai_copy.tasks.retain(|task| !task.is_ready());
+        self.ai_copy.tasks.push(cx.spawn(async move |pane, cx| {
+            cx.background_executor()
+                .timer(AI_COPY_FEEDBACK_DURATION)
+                .await;
+            let _ = pane.update(cx, |pane, cx| {
+                if pane
+                    .ai_copy
+                    .copied
+                    .get(&index)
+                    .is_some_and(|entry| entry.token == token)
+                {
+                    pane.ai_copy.copied.remove(&index);
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     /// Hand the keyboard to the view this pane shows, the way a click inside it would.
@@ -1752,6 +1819,7 @@ impl Render for PaneView {
             }
             Pane::Ai => ai_pane(
                 &workspace.ai,
+                &self.ai_copy,
                 &self.ai_input,
                 lang,
                 workspace.has_session(),
@@ -3326,47 +3394,81 @@ fn ai_message_colors(
     }
 }
 
-/// One-click whole-answer copy. Partial selections keep using the Markdown view's
-/// native text selection + Ctrl+C; this copies the complete original answer verbatim
-/// (including Markdown markers) so formatting can be pasted elsewhere.
+/// One-click whole-answer copy, styled after DSH's message actions: a quiet
+/// icon-only button under the answer, a hover wash, and a one-second check mark
+/// with a "copied" tooltip. Partial selections still use the Markdown view's
+/// native text selection + Ctrl+C; this copies the complete original answer
+/// verbatim (including Markdown markers) so formatting can be pasted elsewhere.
 fn ai_copy_answer_button(
     index: usize,
     text: String,
-    workspace: Entity<Workspace>,
+    copied: bool,
+    hover_reveal: Option<gpui_kit::SharedString>,
+    view: Entity<PaneView>,
     lang: crate::i18n::Lang,
     palette: crate::theme::Palette,
 ) -> AnyElement {
-    let label = crate::i18n::pick(lang, "复制", "Copy");
-    let accessible = crate::i18n::pick(lang, "复制 AI 回答", "Copy AI answer");
-    div()
+    let tooltip_label = crate::i18n::pick(
+        lang,
+        if copied { "已复制" } else { "复制" },
+        if copied { "Copied" } else { "Copy" },
+    )
+    .to_owned();
+    let accessible = crate::i18n::pick(
+        lang,
+        if copied {
+            "已复制 AI 回答"
+        } else {
+            "复制 AI 回答"
+        },
+        if copied {
+            "Copied AI answer"
+        } else {
+            "Copy AI answer"
+        },
+    );
+    let mut button = div()
         .id(("ai-copy", index))
         .test_support()
+        .role(gpui_kit::Role::Button)
         .aria_label(accessible)
-        .h(px(18.0))
-        .px(px(5.0))
+        .size(px(24.0))
+        .flex_none()
+        .ml(px(-5.0))
+        .mt(px(2.0))
         .flex()
         .items_center()
+        .justify_center()
         .rounded_sm()
-        .border_1()
-        .border_color(rgb(palette.border))
-        .bg(rgb(palette.surface_2))
-        .text_size(px(10.0))
         .text_color(rgb(palette.muted))
         .cursor_pointer()
         .hover(move |style| {
             style
-                .bg(rgb(palette.selection))
+                .bg(rgb(palette.surface_2))
                 .text_color(rgb(palette.text))
         })
-        .child(label)
+        .tooltip(move |window, cx| Tooltip::new(tooltip_label.clone()).build(window, cx))
+        .child(
+            Icon::new(if copied {
+                IconName::Check
+            } else {
+                IconName::Copy
+            })
+            .size(px(14.0)),
+        )
         .on_click(move |_event, _window, cx: &mut gpui_kit::App| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            workspace.update(cx, |workspace, cx| {
-                workspace.push_log("已复制 AI 回答", "Copied AI answer");
-                cx.notify();
+            view.update(cx, |pane, cx| {
+                pane.copy_ai_answer(index, text.clone(), cx);
             });
-        })
-        .into_any_element()
+        });
+    if let Some(group) = hover_reveal {
+        // DSH keeps the latest answer's actions visible and reveals older
+        // answers' actions on hover; opacity keeps the layout stable.
+        button = button
+            .opacity(0.0)
+            .group_hover(group, |style| style.opacity(1.0));
+    }
+    button.into_any_element()
 }
 
 /// Font size of the AI prompt text, matching the pane's body text.
@@ -3542,6 +3644,7 @@ fn ai_open_settings_prompt(lang: crate::i18n::Lang, workspace: Entity<Workspace>
 #[allow(clippy::too_many_arguments)]
 fn ai_pane(
     state: &crate::workspace::AiState,
+    copy_feedback: &AiCopyFeedback,
     input: &TextInput,
     lang: crate::i18n::Lang,
     has_project: bool,
@@ -3753,7 +3856,7 @@ fn ai_pane(
             gpui_kit::base::SelectableText::new(("ai-message", index), message.text.clone())
                 .into_any_element()
         };
-        let mut label_column = div()
+        let label_column = div()
             .w(px(34.0))
             .flex_none()
             .flex()
@@ -3761,34 +3864,49 @@ fn ai_pane(
             .items_start()
             .gap_1()
             .child(div().text_color(rgb(colors.label)).child(label));
-        if message.role == AiRole::Assistant && !message.text.is_empty() {
-            label_column = label_column.child(ai_copy_answer_button(
+        let has_copy = message.role == AiRole::Assistant
+            && !message.text.is_empty()
+            && !state.message_is_streaming(index);
+        let reveal_on_hover = has_copy && index + 1 < state.messages.len();
+        let row_group: gpui_kit::SharedString = format!("ai-copy-row-{index}").into();
+        let mut content_column = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .text_color(rgb(colors.text))
+            .child(
+                div()
+                    .id(("ai-message-body", index))
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .child(body),
+            );
+        if has_copy {
+            content_column = content_column.child(ai_copy_answer_button(
                 index,
                 message.text.clone(),
-                workspace.clone(),
+                copy_feedback.is_copied(index, &message.text),
+                reveal_on_hover.then(|| row_group.clone()),
+                view.clone(),
                 lang,
                 palette,
             ));
         }
-        list = list.child(
-            div()
-                .id(("ai-message-row", index))
-                .test_support()
-                .flex()
-                .flex_shrink_0()
-                .gap_2()
-                .text_size(px(11.5))
-                .child(label_column)
-                .child(
-                    div()
-                        .id(("ai-message-body", index))
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(rgb(colors.text))
-                        .child(body),
-                ),
-        );
+        let mut row = div()
+            .id(("ai-message-row", index))
+            .test_support()
+            .flex()
+            .flex_shrink_0()
+            .gap_2()
+            .text_size(px(11.5));
+        if reveal_on_hover {
+            row = row.group(row_group);
+        }
+        list = list.child(row.child(label_column).child(content_column));
     }
 
     let focus = state.focus.clone();
@@ -4268,6 +4386,7 @@ pub(crate) fn show_count(lang: crate::i18n::Lang, shown: usize, total: usize) ->
 mod tests {
     use super::*;
     use gpui_kit::TestAppContext;
+    use gpui_kit::test::TestQueryExt as _;
     use gpui_kit::test::TestWindowExt;
     use std::sync::atomic::Ordering;
 
@@ -4751,8 +4870,10 @@ mod tests {
         .unwrap();
     }
 
-    /// Every non-empty AI answer gets its own copy button, copying that complete
-    /// answer verbatim while user messages have no such button.
+    /// Every finalized non-empty AI answer gets its own DSH-style icon button
+    /// under the answer. Copying keeps the complete Markdown verbatim, shows a
+    /// one-second check mark without writing to the Output log, and ignores a
+    /// second click while that check mark is already showing.
     #[gpui_kit::test]
     fn ai_answer_copy_button_copies_the_whole_matching_markdown(cx: &mut TestAppContext) {
         use crate::workspace::{AiMessage, AiRole};
@@ -4785,7 +4906,8 @@ mod tests {
             });
         });
         let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
-        cx.update_window(handle.into(), |_, window, cx| {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        vcx.update(|window, cx| {
             window.render_frame(cx);
             assert!(
                 window.try_find(("ai-copy", 0usize)).is_none(),
@@ -4793,31 +4915,173 @@ mod tests {
             );
             assert!(window.try_find(("ai-copy", 1usize)).is_some());
             assert!(window.try_find(("ai-copy", 2usize)).is_some());
+            let first_button = window.find(("ai-copy", 1usize)).bounds();
+            let first_body = window.find(("ai-message-body", 1usize)).bounds();
+            assert_eq!(
+                first_button.size,
+                gpui_kit::size(px(24.0), px(24.0)),
+                "the copy action is a compact icon button, not a labelled pill"
+            );
+            assert!(
+                first_button.origin.y >= first_body.origin.y + first_body.size.height,
+                "the copy action sits below the answer body: button {first_button:?}, body {first_body:?}"
+            );
+            assert_eq!(
+                window.find_all_by_label("复制 AI 回答").len(),
+                2,
+                "both settled answers start with the copy label"
+            );
 
             cx.write_to_clipboard(ClipboardItem::new_string("previous".to_owned()));
+        });
+        // Earlier answers reveal their copy action on hover, as in DSH.
+        let first_position =
+            vcx.update(|window, _| window.find(("ai-copy", 1usize)).bounds().center());
+        vcx.simulate_mouse_move(first_position, None, gpui_kit::Modifiers::none());
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
             window.click(("ai-copy", 1usize), cx);
             assert_eq!(
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some(first.clone()),
                 "copying the first answer keeps its Markdown formatting"
             );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find_all_by_label("已复制 AI 回答").len(),
+                1,
+                "the clicked answer switches to the copied label"
+            );
+            assert_eq!(
+                window.find_all_by_label("复制 AI 回答").len(),
+                1,
+                "the other answer keeps its copy label"
+            );
+
+            // DSH ignores another click while the check mark is active.
+            cx.write_to_clipboard(ClipboardItem::new_string("keep".to_owned()));
+            window.click(("ai-copy", 1usize), cx);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("keep".to_owned()),
+                "a click during the check-mark window must not overwrite the clipboard"
+            );
+
             window.click(("ai-copy", 2usize), cx);
             assert_eq!(
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some(second.clone()),
                 "the second button copies the second answer, not the first"
             );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find_all_by_label("已复制 AI 回答").len(),
+                2,
+                "each answer keeps its own copy feedback"
+            );
+            assert!(
+                window.find_all_by_label("复制 AI 回答").is_empty(),
+                "both copied answers now show the copied label"
+            );
             let log_zh = workspace.read(cx).log_rows(crate::i18n::Lang::Zh);
             let log_en = workspace.read(cx).log_rows(crate::i18n::Lang::En);
             assert!(
-                log_zh
+                !log_zh
                     .iter()
                     .any(|(_, line)| line.contains("已复制 AI 回答"))
             );
             assert!(
-                log_en
+                !log_en
                     .iter()
                     .any(|(_, line)| line.contains("Copied AI answer"))
+            );
+        });
+
+        advance_pane_clock(&mut vcx.cx, std::time::Duration::from_millis(999));
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find_all_by_label("已复制 AI 回答").len(),
+                2,
+                "the check mark and copied label last a full second"
+            );
+        });
+
+        advance_pane_clock(&mut vcx.cx, std::time::Duration::from_millis(1));
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.find_all_by_label("已复制 AI 回答").is_empty(),
+                "the copied feedback clears after one second"
+            );
+            assert_eq!(
+                window.find_all_by_label("复制 AI 回答").len(),
+                2,
+                "both buttons return to the copy label"
+            );
+        });
+    }
+
+    /// The streaming answer is not copyable until its final text arrives, while
+    /// an earlier settled answer keeps its copy action during the follow-up.
+    #[gpui_kit::test]
+    fn ai_copy_button_waits_for_the_streamed_answer_to_finish(cx: &mut TestAppContext) {
+        use crate::workspace::{AiEvent, AiMessage, AiRole, AiStatus};
+
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let (tx, rx) = std::sync::mpsc::channel();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.ai.status = AiStatus::Ready;
+                workspace.ai.messages = vec![
+                    AiMessage {
+                        role: AiRole::User,
+                        text: "旧问题".to_owned(),
+                        open: false,
+                    },
+                    AiMessage {
+                        role: AiRole::Assistant,
+                        text: "旧回答".to_owned(),
+                        open: false,
+                    },
+                    AiMessage {
+                        role: AiRole::User,
+                        text: "新问题".to_owned(),
+                        open: false,
+                    },
+                ];
+                workspace.ai.busy = true;
+                workspace.ai.status = AiStatus::Thinking;
+                workspace.ai.events = Some(rx);
+                cx.notify();
+            });
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Ai);
+        let handle = handle.into();
+
+        tx.send(AiEvent::Delta("流式片段".to_owned())).unwrap();
+        cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.poll_ai(cx)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(("ai-copy", 1usize)).is_some(),
+                "an earlier settled answer keeps its copy action while a follow-up streams"
+            );
+            assert!(
+                window.try_find(("ai-copy", 3usize)).is_none(),
+                "a streaming answer has no whole-answer copy action yet"
+            );
+        })
+        .unwrap();
+
+        tx.send(AiEvent::Answer("最终回答".to_owned())).unwrap();
+        cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.poll_ai(cx)));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(("ai-copy", 3usize)).is_some(),
+                "the copy action appears once the answer is finalized"
             );
         })
         .unwrap();
