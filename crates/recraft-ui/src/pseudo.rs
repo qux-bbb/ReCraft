@@ -16,9 +16,9 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Bounds, Context, EntityInputHandler, Focusable, HighlightStyle, IntoElement, MouseButton,
-    Pixels, SharedString, StyledText, TestSupportExt, TextAlign, UTF16Selection,
-    UniformListScrollHandle, Window, div, rgb, uniform_list,
+    Bounds, ClipboardItem, Context, EntityInputHandler, Focusable, HighlightStyle, IntoElement,
+    MouseButton, MouseMoveEvent, Pixels, SharedString, StyledText, TestSupportExt, TextAlign,
+    UTF16Selection, UniformListScrollHandle, Window, div, rgb, uniform_list,
 };
 
 use recraft_common::Address;
@@ -179,16 +179,35 @@ impl Row {
     /// occurrence of that variable. Syntax spans and selection ranges may touch
     /// (e.g. an uppercased renamed local is painted as a symbol), so split both
     /// at every boundary into non-overlapping styled runs.
+    #[cfg(test)]
     fn highlights_with_selection(
         &self,
         selected: Option<&str>,
         wash: gpui_kit::Hsla,
     ) -> Vec<(Range<usize>, HighlightStyle)> {
-        let Some(name) = selected else {
-            return self.highlights();
-        };
-        let occurrences = self.variable_occurrences(name);
-        if occurrences.is_empty() {
+        self.highlights_with_marks(selected, wash, None, wash)
+    }
+
+    /// Token colours plus the two background washes the pane can paint: the
+    /// occurrences of a clicked variable and the user's character selection.
+    /// The selection wins where they overlap, because it is the text `Ctrl+C`
+    /// copies. All boundaries are split into non-overlapping styled runs.
+    fn highlights_with_marks(
+        &self,
+        selected: Option<&str>,
+        wash: gpui_kit::Hsla,
+        text_selection: Option<Range<usize>>,
+        text_wash: gpui_kit::Hsla,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let occurrences = selected
+            .map(|name| self.variable_occurrences(name))
+            .unwrap_or_default();
+        let text_selection = text_selection.and_then(|range| {
+            let start = clamp_boundary(&self.text, range.start);
+            let end = clamp_boundary(&self.text, range.end);
+            (start < end).then_some(start..end)
+        });
+        if occurrences.is_empty() && text_selection.is_none() {
             return self.highlights();
         }
         let mut boundaries: Vec<usize> = self
@@ -201,6 +220,10 @@ impl Row {
                     .flat_map(|range| [range.start, range.end]),
             )
             .collect();
+        if let Some(range) = &text_selection {
+            boundaries.push(range.start);
+            boundaries.push(range.end);
+        }
         boundaries.sort_unstable();
         boundaries.dedup();
         let mut highlights = Vec::new();
@@ -214,10 +237,15 @@ impl Row {
                 .iter()
                 .find(|span| span.start <= start && end <= span.end)
                 .map(|span| rgb(span.kind.color()).into());
-            let background = occurrences
+            let variable_background = occurrences
                 .iter()
                 .any(|range| range.start <= start && end <= range.end)
                 .then_some(wash);
+            let selection_background = text_selection
+                .as_ref()
+                .is_some_and(|range| range.start <= start && end <= range.end)
+                .then_some(text_wash);
+            let background = selection_background.or(variable_background);
             if color.is_some() || background.is_some() {
                 highlights.push((
                     start..end,
@@ -230,6 +258,148 @@ impl Row {
             }
         }
         highlights
+    }
+}
+
+/// A caret position in the pseudocode body: the displayed row and a UTF-8 byte
+/// offset into that row's text. Display rows include the folded placeholder, so
+/// the selection is cleared whenever folding or a new body changes that table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TextPos {
+    row: usize,
+    byte: usize,
+}
+
+/// The user's character selection: `anchor` is where the drag or Shift-click
+/// started, `head` is the moving end. An empty selection (anchor == head) is a
+/// caret; `Ctrl+C` then copies the cursor row like the listing does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextSelection {
+    anchor: TextPos,
+    head: TextPos,
+}
+
+impl TextSelection {
+    /// Start and end in reading order, independent of drag direction.
+    fn ordered(self) -> (TextPos, TextPos) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+}
+
+/// Clamp a byte offset to a character boundary of `text`.
+fn clamp_boundary(text: &str, byte: usize) -> usize {
+    let mut byte = byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    byte
+}
+
+/// The part of one displayed row covered by the character selection, if any.
+fn selection_range_on_row(
+    selection: Option<TextSelection>,
+    row: usize,
+    text: &str,
+) -> Option<Range<usize>> {
+    let (start, end) = selection?.ordered();
+    if start == end || row < start.row || row > end.row {
+        return None;
+    }
+    let from = if row == start.row {
+        clamp_boundary(text, start.byte)
+    } else {
+        0
+    };
+    let to = if row == end.row {
+        clamp_boundary(text, end.byte)
+    } else {
+        text.len()
+    };
+    (from < to).then_some(from..to)
+}
+
+/// Keep a pointer inside the text's vertical band. The row centers the glyphs,
+/// so a drag near the top or bottom edge of the 19 px row can sit outside the
+/// glyph box; the horizontal position should still pick the right character.
+fn clamp_to_text_bounds(
+    layout: &gpui_kit::TextLayout,
+    position: gpui_kit::Point<Pixels>,
+) -> gpui_kit::Point<Pixels> {
+    let bounds = layout.bounds();
+    gpui_kit::point(
+        position.x,
+        position.y.clamp(bounds.top(), bounds.bottom() - px(1.0)),
+    )
+}
+
+/// Byte index of the glyph under the pointer. This is what variable lookup
+/// wants: clicking any part of `v2` must identify the whole token.
+fn glyph_byte_at(
+    layout: &gpui_kit::TextLayout,
+    text: &str,
+    position: gpui_kit::Point<Pixels>,
+) -> usize {
+    let position = clamp_to_text_bounds(layout, position);
+    match layout.index_for_position(position) {
+        Ok(index) | Err(index) => clamp_boundary(text, index),
+    }
+}
+
+/// Byte offset of the caret nearest the pointer, snapping to the nearer glyph
+/// edge. Text selection uses this so dragging to the middle of a character
+/// includes it when moving right, just like a text editor.
+fn caret_byte_at(
+    layout: &gpui_kit::TextLayout,
+    text: &str,
+    position: gpui_kit::Point<Pixels>,
+) -> usize {
+    let position = clamp_to_text_bounds(layout, position);
+    let raw = glyph_byte_at(layout, text, position);
+    if raw >= text.len() {
+        return text.len();
+    }
+    let Some(ch) = text[raw..].chars().next() else {
+        return text.len();
+    };
+    let next = raw + ch.len_utf8();
+    let (Some(start), Some(end)) = (
+        layout.position_for_index(raw),
+        layout.position_for_index(next),
+    ) else {
+        return raw;
+    };
+    if position.x > (start.x + end.x) / 2.0 {
+        next
+    } else {
+        raw
+    }
+}
+
+/// Word under the pointer for a double click: a whole identifier when there is
+/// one, otherwise the single character (the previous one at end of row).
+fn word_range_at(text: &str, byte: usize) -> Range<usize> {
+    let byte = clamp_boundary(text, byte);
+    if let Some(range) = identifier_ranges(text)
+        .into_iter()
+        .find(|range| range.start <= byte && byte < range.end)
+    {
+        return range;
+    }
+    if byte < text.len() {
+        let end = byte + text[byte..].chars().next().map_or(0, char::len_utf8);
+        byte..end
+    } else if byte > 0 {
+        let start = text[..byte]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+        start..byte
+    } else {
+        0..0
     }
 }
 
@@ -348,13 +518,6 @@ fn identifier_ranges(text: &str) -> Vec<Range<usize>> {
         }
     }
     ranges
-}
-
-/// Byte index of the `column`-th character (clamped to the end).
-fn byte_at_column(text: &str, column: usize) -> usize {
-    text.char_indices()
-        .nth(column)
-        .map_or(text.len(), |(index, _)| index)
 }
 
 /// Whether the token at `start` is a struct/class member access (`x.f` / `x->f`).
@@ -554,6 +717,11 @@ pub struct PseudoView {
     ime_marked: Option<String>,
     /// The variable whose occurrences are highlighted; set by clicking its name.
     selected_var: Option<String>,
+    /// Character selection in the code area. Rows are display indices, so it is
+    /// dropped whenever folding or a new body rebuilds that table.
+    text_selection: Option<TextSelection>,
+    /// True from a left-button press inside the code until the button is released.
+    text_dragging: bool,
     /// Parameters and declared locals of the current function.
     locals: HashSet<String>,
     pending: Vec<Command>,
@@ -590,6 +758,8 @@ impl PseudoView {
             prompt: None,
             ime_marked: None,
             selected_var: None,
+            text_selection: None,
+            text_dragging: false,
             locals: HashSet::new(),
             pending: Vec::new(),
             lang_cell,
@@ -623,6 +793,8 @@ impl PseudoView {
         self.comments = comments;
         self.locals = locals;
         self.selected_var = None;
+        self.text_selection = None;
+        self.text_dragging = false;
         self.declarations = declarations.as_ref().map(|(_, range)| range.clone());
         self.function = declarations.as_ref().map(|(function, _)| *function);
         self.folded = std::sync::Arc::new(match &self.declarations {
@@ -692,6 +864,8 @@ impl PseudoView {
             return;
         }
         let current = self.display.get(self.cursor).copied();
+        self.text_selection = None;
+        self.text_dragging = false;
         if collapsed {
             self.collapsed.insert(function);
         } else {
@@ -805,12 +979,71 @@ impl PseudoView {
     fn open_prompt(&mut self, kind: PromptKind, prefill: String) {
         if let Some((addr, _)) = self.cursor_row() {
             self.ime_marked = None;
+            self.text_selection = None;
+            self.text_dragging = false;
             self.prompt = Some(PromptState {
                 addr,
                 kind,
                 text: prefill,
             });
         }
+    }
+
+    /// Drop the character selection and any in-progress drag.
+    fn clear_text_selection(&mut self) {
+        self.text_selection = None;
+        self.text_dragging = false;
+    }
+
+    /// The selected pseudocode text, or `None` when the selection is empty.
+    /// Gutter line numbers are not part of the text and never copied.
+    fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.text_selection?.ordered();
+        if start == end {
+            return None;
+        }
+        let mut out = String::new();
+        for ix in start.row..=end.row {
+            // Every row in the range contributes a line, even when it is empty:
+            // joining with '\n' must not collapse blank lines.
+            if ix > start.row {
+                out.push('\n');
+            }
+            let Some(row) = self.shown_row(ix) else {
+                continue;
+            };
+            if let Some(range) = selection_range_on_row(self.text_selection, ix, &row.text) {
+                out.push_str(&row.text[range]);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// What `Ctrl+C` puts on the clipboard: the character selection when there
+    /// is one, otherwise the cursor row (the same fallback as the listing).
+    fn copy_text(&self) -> String {
+        self.selected_text()
+            .or_else(|| self.cursor_row().map(|(_, text)| text))
+            .unwrap_or_default()
+    }
+
+    /// `Ctrl+A`: select every displayed code row, from the start of the first
+    /// row to the end of the last one. The gutter stays out of the selection.
+    fn select_all_text(&mut self) {
+        let Some(last) = self.display.len().checked_sub(1) else {
+            self.clear_text_selection();
+            return;
+        };
+        let end = self.shown_row(last).map(|row| row.text.len()).unwrap_or(0);
+        self.selected_var = None;
+        self.text_selection = Some(TextSelection {
+            anchor: TextPos { row: 0, byte: 0 },
+            head: TextPos {
+                row: last,
+                byte: end,
+            },
+        });
+        self.text_dragging = false;
     }
 }
 
@@ -840,9 +1073,11 @@ impl Render for PseudoView {
         let entity = cx.entity();
         let lang_ix = lang.code_u8() as usize;
         let selected = self.selected_var.clone();
+        let text_selection = self.text_selection;
         let locals = Rc::new(self.locals.clone());
         let mut wash: gpui_kit::Hsla = rgb(crate::theme::accent()).into();
         wash.a = 0.26;
+        let text_wash: gpui_kit::Hsla = rgb(crate::theme::listing().sel_bg).into();
         let list = uniform_list("pseudo-lines", count, move |range, _window, _cx| {
             let mut out = Vec::with_capacity(range.len());
             for ix in range {
@@ -852,14 +1087,28 @@ impl Render for PseudoView {
                     Slot::Folded => &folded[lang_ix],
                 };
                 let number = format!("{:>width$}", ix + 1, width = digits);
-                let text = StyledText::new(row.text.clone())
-                    .with_highlights(row.highlights_with_selection(selected.as_deref(), wash));
+                let text =
+                    StyledText::new(row.text.clone()).with_highlights(row.highlights_with_marks(
+                        selected.as_deref(),
+                        wash,
+                        selection_range_on_row(text_selection, ix, &row.text),
+                        text_wash,
+                    ));
+                // `StyledText` fills its layout during prepaint; cloning the
+                // handle here lets the row's pointer handlers hit-test the exact
+                // glyphs that were painted (including fallback fonts and CJK).
+                let layout = text.layout().clone();
+                let row_text = row.text.clone();
                 let addr = row.addr;
                 let this = entity.clone();
+                let move_this = entity.clone();
+                let up_entity = entity.clone();
                 let row_focus = focus.clone();
                 let code_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
                 let pointer_bounds = code_bounds.clone();
                 let row_locals = locals.clone();
+                let pointer_layout = layout.clone();
+                let pointer_text = row_text.clone();
                 let mut line = div()
                     .id(("pseudo-row", ix))
                     .test_support()
@@ -879,22 +1128,81 @@ impl Render for PseudoView {
                         window.focus(&row_focus, cx);
                         this.update(cx, |this, cx| {
                             this.move_cursor(ix);
-                            // Select the variable token under the pointer (if any);
-                            // every same-name occurrence in the function lights up.
-                            let selected = pointer_bounds.get().and_then(|bounds| {
-                                let x = event.position.x - (bounds.origin.x + px(10.0));
-                                if x < px(0.0) {
-                                    return None;
+                            let in_code = pointer_bounds
+                                .get()
+                                .is_some_and(|bounds| bounds.contains(&event.position));
+                            if event.modifiers.shift {
+                                // Shift+click extends from the existing anchor,
+                                // exactly like a drag that ends at this glyph.
+                                if in_code {
+                                    let caret =
+                                        caret_byte_at(&layout, row_text.as_ref(), event.position);
+                                    let pos = TextPos {
+                                        row: ix,
+                                        byte: caret,
+                                    };
+                                    let anchor = this
+                                        .text_selection
+                                        .map_or(pos, |selection| selection.anchor);
+                                    this.text_selection = Some(TextSelection { anchor, head: pos });
+                                    this.selected_var = None;
+                                    this.text_dragging = true;
+                                } else {
+                                    this.clear_text_selection();
                                 }
-                                let char_w = px(12.0).as_f32() * 0.55;
-                                let column = (x.as_f32() / char_w).floor() as usize;
-                                let row = this.shown_row(ix)?;
-                                let byte = byte_at_column(&row.text, column);
-                                row.selectable_variable_at(byte, &row_locals)
-                            });
-                            if this.selected_var != selected {
-                                this.selected_var = selected;
-                                cx.notify();
+                            } else {
+                                // Select the variable token under the pointer (if
+                                // any); every same-name occurrence in the function
+                                // lights up. A drag clears this again once it moves.
+                                let selected = if in_code {
+                                    let byte =
+                                        glyph_byte_at(&layout, row_text.as_ref(), event.position);
+                                    this.shown_row(ix).and_then(|row| {
+                                        row.selectable_variable_at(byte, &row_locals)
+                                    })
+                                } else {
+                                    None
+                                };
+                                if this.selected_var != selected {
+                                    this.selected_var = selected;
+                                }
+                                if in_code {
+                                    if event.click_count >= 2 {
+                                        let byte = glyph_byte_at(
+                                            &layout,
+                                            row_text.as_ref(),
+                                            event.position,
+                                        );
+                                        let word = word_range_at(row_text.as_ref(), byte);
+                                        this.text_selection = Some(TextSelection {
+                                            anchor: TextPos {
+                                                row: ix,
+                                                byte: word.start,
+                                            },
+                                            head: TextPos {
+                                                row: ix,
+                                                byte: word.end,
+                                            },
+                                        });
+                                    } else {
+                                        let caret = caret_byte_at(
+                                            &layout,
+                                            row_text.as_ref(),
+                                            event.position,
+                                        );
+                                        let pos = TextPos {
+                                            row: ix,
+                                            byte: caret,
+                                        };
+                                        this.text_selection = Some(TextSelection {
+                                            anchor: pos,
+                                            head: pos,
+                                        });
+                                    }
+                                    this.text_dragging = true;
+                                } else {
+                                    this.clear_text_selection();
+                                }
                             }
                             // A double click follows the item, like the listing:
                             // a string literal opens its data, anything else the
@@ -909,6 +1217,43 @@ impl Render for PseudoView {
                                 }
                             }
                             cx.notify();
+                        });
+                    })
+                    .on_mouse_move(move |event: &MouseMoveEvent, _window, cx| {
+                        move_this.update(cx, |this, cx| {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                // A release outside the pane never reaches a
+                                // row's mouse-up handler; the next unpressed
+                                // move over a row clears the stale drag.
+                                this.text_dragging = false;
+                                return;
+                            }
+                            if !this.text_dragging {
+                                return;
+                            }
+                            let Some(selection) = this.text_selection else {
+                                return;
+                            };
+                            let byte = caret_byte_at(
+                                &pointer_layout,
+                                pointer_text.as_ref(),
+                                event.position,
+                            );
+                            let head = TextPos { row: ix, byte };
+                            if selection.head == head {
+                                return;
+                            }
+                            this.text_selection = Some(TextSelection {
+                                anchor: selection.anchor,
+                                head,
+                            });
+                            this.selected_var = None;
+                            cx.notify();
+                        });
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_event, _window, cx| {
+                        up_entity.update(cx, |this, _| {
+                            this.text_dragging = false;
                         });
                     });
                 if ix == cursor {
@@ -1063,29 +1408,52 @@ impl Render for PseudoView {
                     let rows = this.display.len().saturating_sub(1);
                     let command = event.keystroke.modifiers.control;
                     match event.keystroke.key.as_str() {
-                        "escape" if this.selected_var.is_some() => this.selected_var = None,
+                        "escape"
+                            if this.selected_var.is_some() || this.text_selection.is_some() =>
+                        {
+                            this.selected_var = None;
+                            this.clear_text_selection();
+                        }
+                        // IDA copies the selected pseudocode text with `Ctrl+C`.
+                        // Without a selection the cursor row is copied, like the
+                        // listing's fallback.
+                        "c" if command => {
+                            let text = this.copy_text();
+                            if !text.is_empty() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            }
+                        }
+                        "a" if command => {
+                            this.select_all_text();
+                        }
                         "down" => {
                             this.selected_var = None;
+                            this.clear_text_selection();
                             this.move_cursor(this.cursor + 1);
                         }
                         "up" => {
                             this.selected_var = None;
+                            this.clear_text_selection();
                             this.move_cursor(this.cursor.saturating_sub(1));
                         }
                         "pagedown" => {
                             this.selected_var = None;
+                            this.clear_text_selection();
                             this.move_cursor(this.cursor + 20);
                         }
                         "pageup" => {
                             this.selected_var = None;
+                            this.clear_text_selection();
                             this.move_cursor(this.cursor.saturating_sub(20));
                         }
                         "home" => {
                             this.selected_var = None;
+                            this.clear_text_selection();
                             this.move_cursor(0);
                         }
                         "end" => {
                             this.selected_var = None;
+                            this.clear_text_selection();
                             this.move_cursor(rows);
                         }
                         // IDA's numpad `-`/`+`: the numpad keys arrive as plain
@@ -1288,30 +1656,43 @@ impl Render for PseudoView {
         if let Some(layer) = comment_layer {
             body = body.child(layer);
         }
-        // IDA's pseudocode context menu: one declarations entry, whose wording
+        // IDA's pseudocode context menu: copy the selection (or the cursor row
+        // when nothing is selected), plus the declarations entry whose wording
         // follows the current state (Collapse vs Uncollapse declarations).
-        if self.declarations.is_some() {
-            let menu_entity = cx.entity();
-            let menu_label = if collapsed_now {
+        let menu_entity = cx.entity();
+        let copy_label = crate::i18n::pick(lang, "复制", "Copy");
+        let fold = self.declarations.is_some().then(|| {
+            let label = if collapsed_now {
                 crate::i18n::pick(lang, "展开局部变量声明", "Expand local declarations")
             } else {
                 crate::i18n::pick(lang, "折叠局部变量声明", "Collapse local declarations")
             };
-            let target = !collapsed_now;
-            body.context_menu(move |menu, _window, _cx| {
-                let menu_entity = menu_entity.clone();
+            (label, !collapsed_now)
+        });
+        body.context_menu(move |menu, _window, _cx| {
+            let copy_entity = menu_entity.clone();
+            let menu = menu.item(PopupMenuItem::new(copy_label).on_click(
+                move |_event, _window, cx| {
+                    let text = copy_entity.read(cx).copy_text();
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                },
+            ));
+            if let Some((menu_label, target)) = fold {
+                let fold_entity = menu_entity.clone();
                 menu.item(
                     PopupMenuItem::new(menu_label).on_click(move |_event, _window, cx| {
-                        menu_entity.update(cx, |this, cx| {
+                        fold_entity.update(cx, |this, cx| {
                             this.set_local_declarations_collapsed(target, cx);
                         });
                     }),
                 )
-            })
-            .into_any_element()
-        } else {
-            body.into_any_element()
-        }
+            } else {
+                menu
+            }
+        })
+        .into_any_element()
     }
 }
 
@@ -1804,6 +2185,36 @@ mod tests {
         // An empty row has nothing to colour and must not be a special case.
         assert!(Row::new(0, String::new()).spans.is_empty());
         assert!(Row::new(0, String::new()).highlights().is_empty());
+    }
+
+    #[test]
+    fn text_selection_paints_a_wash_and_keeps_syntax_colours() {
+        let row = Row::new(0x140001008, "  v5 = 0x20; // note".to_owned());
+        let variable_wash = selection_wash();
+        let text_wash: gpui_kit::Hsla = rgb(crate::theme::listing().sel_bg).into();
+        let highlights =
+            row.highlights_with_marks(Some("v5"), variable_wash, Some(2..11), text_wash);
+        let selected: Vec<_> = highlights
+            .iter()
+            .filter(|(_, style)| style.background_color == Some(text_wash))
+            .map(|(range, _)| range.clone())
+            .collect();
+        assert_eq!(selected, vec![2..4, 4..7, 7..11]);
+        let number = highlights
+            .iter()
+            .find(|(range, _)| *range == (7..11))
+            .expect("the numeric literal keeps its syntax run");
+        assert_eq!(
+            number.1.color,
+            Some(rgb(syntax::Kind::Number.color()).into())
+        );
+        assert_eq!(number.1.background_color, Some(text_wash));
+        // Text outside the selection keeps its comment colour and no wash.
+        let comment = highlights
+            .iter()
+            .find(|(range, _)| *range == (13..20))
+            .expect("the trailing comment is still coloured");
+        assert_eq!(comment.1.background_color, None);
     }
 
     /// A realistic L2 body: header comment, signature, register and stack locals
@@ -2633,7 +3044,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (handle, view) = open_rows(cx, declarative_rows());
         let column_offset =
-            |column: f32| gpui_kit::point(px(10.0) + px(12.0) * 0.55 * (column + 0.5), px(8.0));
+            |column: f32| gpui_kit::point(px(10.0) + px(12.0) * 0.6 * (column + 0.5), px(8.0));
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             // Row 6: `    v2 = (uint32)v1;` — click the `v2` token at column 4.
@@ -2706,6 +3117,231 @@ mod tests {
             });
         });
         assert_eq!(cx.update(|cx| view.read(cx).selected_var.clone()), None);
+    }
+
+    fn code_bounds(window: &mut gpui_kit::Window, ix: usize) -> Bounds<Pixels> {
+        window.find(("pseudo-code", ix)).bounds()
+    }
+
+    /// Horizontal position inside a row's code box at `column` characters
+    /// (the rendered 12 px monospace glyphs advance 7.2 px; the code box has
+    /// 10 px left padding).
+    fn code_x(bounds: Bounds<Pixels>, column: f32) -> Pixels {
+        bounds.origin.x + px(10.0 + column * 7.2)
+    }
+
+    fn clipboard_text(cx: &mut gpui_kit::App) -> String {
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+    }
+
+    #[gpui_kit::test]
+    fn dragging_selects_text_and_ctrl_c_copies_it(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = code_bounds(window, 1);
+            let y = bounds.center().y;
+            window.drag(
+                gpui_kit::point(code_x(bounds, 2.4), y),
+                gpui_kit::point(code_x(bounds, 8.4), y),
+                cx,
+            );
+            assert_eq!(
+                view.read(cx).selected_text().as_deref(),
+                Some("var_30"),
+                "dragging across the token selects exactly its glyphs"
+            );
+            window.press("ctrl-c", cx);
+            assert_eq!(clipboard_text(cx), "var_30");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn dragging_across_rows_selects_and_copies_the_whole_range(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let first = code_bounds(window, 0);
+            let second = code_bounds(window, 1);
+            window.drag(
+                gpui_kit::point(first.origin.x + px(1.0), first.center().y),
+                gpui_kit::point(second.right() - px(1.0), second.center().y),
+                cx,
+            );
+            let expected = "int main(int argc)\n  var_30 = 0;";
+            assert_eq!(
+                view.read(cx).selected_text().as_deref(),
+                Some(expected),
+                "a drag that crosses a row boundary keeps both rows"
+            );
+            window.press("ctrl-c", cx);
+            assert_eq!(clipboard_text(cx), expected);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_a_selects_all_code_rows_and_ctrl_c_copies_them(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("ctrl-a", cx);
+            let expected = concat!(
+                "int main(int argc)\n",
+                "  var_30 = 0;\n",
+                "  return arg1->field_8 ? arg1->field_8 : \"Unknown exception\";"
+            );
+            assert_eq!(view.read(cx).selected_text().as_deref(), Some(expected));
+            window.press("ctrl-c", cx);
+            assert_eq!(clipboard_text(cx), expected);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_c_without_a_text_selection_copies_the_cursor_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.click(("pseudo-row", 2usize), cx);
+            assert_eq!(view.read(cx).cursor, 2);
+            assert_eq!(view.read(cx).selected_text(), None);
+            window.press("ctrl-c", cx);
+            assert_eq!(
+                clipboard_text(cx),
+                "  return arg1->field_8 ? arg1->field_8 : \"Unknown exception\";"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn shift_click_extends_the_text_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = code_bounds(window, 1);
+            let offset =
+                |column: f32| gpui_kit::point(px(10.0 + column * 7.2), bounds.size.height / 2.0);
+            window.click_at(("pseudo-code", 1usize), offset(2.4), cx);
+            assert_eq!(view.read(cx).selected_text(), None);
+            let shift = gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            window.click_with_options(
+                ("pseudo-code", 1usize),
+                gpui_kit::test::ClickOptions::new()
+                    .with_offset(offset(8.4))
+                    .with_modifiers(shift),
+                cx,
+            );
+            assert_eq!(view.read(cx).selected_text().as_deref(), Some("var_30"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn folding_or_replacing_the_body_clears_the_text_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let selection = || TextSelection {
+            anchor: TextPos { row: 0, byte: 0 },
+            head: TextPos { row: 0, byte: 4 },
+        };
+        cx.update(|cx| {
+            view.update(cx, |view, _| view.text_selection = Some(selection()));
+        });
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("-", cx);
+        })
+        .unwrap();
+        assert_eq!(cx.update(|cx| view.read(cx).text_selection), None);
+        cx.update(|cx| {
+            view.update(cx, |view, _| view.text_selection = Some(selection()));
+        });
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.replace(
+                    std::sync::Arc::new(declarative_rows()),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    "sub_140001000".to_owned(),
+                    cx,
+                );
+            });
+        });
+        assert_eq!(cx.update(|cx| view.read(cx).text_selection), None);
+    }
+
+    #[gpui_kit::test]
+    fn copying_a_selection_across_an_empty_row_keeps_the_blank_line(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open_rows(
+            cx,
+            vec![
+                (0x140001000, "a".to_owned()),
+                (0x140001001, String::new()),
+                (0x140001002, "b".to_owned()),
+            ],
+        );
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.text_selection = Some(TextSelection {
+                    anchor: TextPos { row: 0, byte: 0 },
+                    head: TextPos { row: 2, byte: 1 },
+                });
+            });
+        });
+        assert_eq!(
+            cx.update(|cx| view.read(cx).selected_text()),
+            Some("a\n\nb".to_owned())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn context_menu_copies_the_text_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, _view) = open(cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = code_bounds(window, 1);
+            let y = bounds.center().y;
+            window.drag(
+                gpui_kit::point(code_x(bounds, 2.4), y),
+                gpui_kit::point(code_x(bounds, 8.4), y),
+                cx,
+            );
+            window.right_click(("pseudo-code", 1usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("复制");
+            let id = item.path().last().cloned().expect("popup item path");
+            window.within("pseudo-body").click(id, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let copied = cx.update(clipboard_text);
+        assert_eq!(copied, "var_30");
     }
 }
 
