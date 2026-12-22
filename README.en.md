@@ -4,53 +4,22 @@
 
 [简体中文](README.md) | **English**
 
-> **Status: 0.4.0 (technical preview) is out** — this release makes gpui the only UI, reworks
-> disassembly, decompilation, cross-references and the AI assistant after IDA, and moves the
-> Windows installer from WiX MSI to Inno Setup (`setup.exe`) with Simplified Chinese and English
-> wizards; build artifacts are on [Releases](https://github.com/qux-bbb/ReCraft/releases). Import/analyze PE32/PE32+ and
-> ELF32/ELF64 (x64 + Win32 + i386 + x86-64), structured pseudo-C with signatures/ABI/types, rename/comment/prototype/
-> struct-type/stack-variable/string writes through a journaled command bus with undo, an MCP server
-> (read-only by default, `--write` enables the write tools), and provider-backed AI (one
-> read-only analysis agent shared by the GUI sidebar and `ai ask`, plus selection-aware
-> questions), 43 built-in CRT signatures and editable English/Chinese system prompts.
-> Quality gates: corpus semantic coverage **97.4%**, structured rate **100%**; notepad
-> **99.7%** coverage and **98.4%** structured (498/506); crackme **93.3%** (462/495),
-> Go **91.9%** (2,998/3,261); 1 GiB
-> sample: import ~4 s, analyze ~0.1 s, peak 3.7 MiB (debug). The builds are not code-signed
-> (SmartScreen will warn) — verify them against `SHA256SUMS.txt`. See
-> [`docs/M4.md`](docs/M4.md) for the preview checklist and [`docs/FAQ.md`](docs/FAQ.md).
+ReCraft is a binary reverse-engineering tool: disassemble and decompile PE32/PE32+,
+ELF32/ELF64 and ARM64 (AArch64), with a built-in MCP server and AI assistant.
 
-ReCraft is an AI-native reverse-engineering platform: a native desktop app that disassembles
-and decompiles PE32/PE32+, ELF32/ELF64 and ARM64 (AArch64) binaries, with an MCP server and
-LLM assistance built in from day one.
 
-It is an independent, clean-room implementation. It is **not** affiliated with Hex-Rays or
-IDA Pro, and does not use IDA's SDK, database format, or signature libraries.
+## Screenshots
 
-## Why ReCraft
+Screenshots are from the current GPUI build, using the crackme sample from this repository.
 
-- **Native, not Electron**: Rust + gpui desktop app; no webview, no Python runtime.
-- **Decompiler in the open**: LIR → SSA-lite → structured pseudo-C; every token maps back
-  to an instruction address; golden snapshots guard every change.
-- **AI that reads, never silently writes**: the agent only has read-only tools; the names and
-  comments it suggests are prose, and writes go through the same journaled command bus as
-  manual edits (undoable).
-- **AI needs a configured provider**: the analysis agent calls the model you configure, with
-  prompts redacted + budgeted and no result cache.
-- **MCP-native**: OpenCode and other agents can query functions, pseudocode, xrefs,
-  strings, imports and call graphs through an MCP server; `--write` also renames, comments
-  and sets prototypes, each step undoable.
-- **Honest engineering**: documented limitations, measured quality gates, reproducible
-  corpus (MSVC, no CRT, linker map as ground truth).
+| Disassembly | Decompiler |
+| --- | --- |
+| [![Disassembly view](docs/images/readme/en/disassembly.png)](docs/images/readme/en/disassembly.png) | [![Decompiler view](docs/images/readme/en/decompile.png)](docs/images/readme/en/decompile.png) |
 
-| | ReCraft | IDA Pro | Ghidra |
-|---|---|---|---|
-| Price / license | AGPL-3.0-only | commercial | Apache-2.0 |
-| UI | native Rust/gpui | native | Java/Swing |
-| Decompiler | self-built (readable, not compilable) | Hex-Rays (mature) | mature |
-| MCP / AI assist | built in (provider-backed) | plugins/add-ons | plugins |
-| 1 GiB sample gate | ✅ automated | ✅ | ✅ |
-| IDA plugin ecosystem | ❌ | ✅ | ❌ |
+| Graph overview | Strings |
+| --- | --- |
+| [![Graph overview](docs/images/readme/en/graph.png)](docs/images/readme/en/graph.png) | [![Strings view](docs/images/readme/en/strings.png)](docs/images/readme/en/strings.png) |
+
 
 ## Installing (from a Release)
 
@@ -58,74 +27,14 @@ The release page ships two packages (Windows x64, unsigned preview) plus a check
 **setup.exe installer** (recommended) and **portable zip**. (Releases up to 0.3.0 shipped an
 MSI; uninstall that first before installing the setup.exe described here.)
 
-1. **Open [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)** and pick the newest
-   version (currently `v0.4.0`) from the Assets list.
-2. **Download what you need** (both packages contain the GUI and `recraft-cli.exe`; there is no
-   standalone exe asset):
-   - `recraft-v0.4.0-windows-x64-setup.exe` (~16.4 MiB) — Inno Setup installer for
-     `%ProgramFiles%\ReCraft`; one setup carries both the Simplified Chinese and English wizards and
-     lets you choose the install folder, PATH, desktop shortcut and context-menu entry;
-   - `recraft-v0.4.0-windows-x64.zip` (~21.4 MiB) — unzip and run; no registry writes, no admin;
-   - `SHA256SUMS.txt` — SHA-256 for both packages; verify before running anything.
-3. **Verify the download**:
-   ```powershell
-   Get-FileHash .\recraft-v0.4.0-windows-x64-setup.exe -Algorithm SHA256
-   # compare with the matching line in SHA256SUMS.txt; if it differs, do not run it
-   ```
-4. **Install** (pick one):
-   - **setup.exe**: double-click → on the SmartScreen prompt **More info → Run anyway** → accept the
-     one UAC prompt → **Select Language** (preselected from the system UI language) → Welcome →
-     **Select Destination Location** (default `%ProgramFiles%\ReCraft`) → **Select Additional
-     Tasks** (PATH / desktop shortcut / context menu, all checked) → install → the finish page can
-     launch it.
-   - **zip**: unzip anywhere (e.g. `D:\Tools\ReCraft`) and run `recraft.exe`; the CLI is the
-     `recraft-cli.exe` next to it — add that folder to PATH yourself if you want it everywhere.
-5. **Verify the install**: the Start menu shows a **ReCraft** folder with **ReCraft** and
-   **ReCraft CLI**; check the version in a terminal:
-   ```powershell
-   recraft-cli --version   # only on PATH if you kept that option; otherwise use the full path
-   ```
-   The zip build just runs `recraft.exe` from the unzipped folder. Both accept a PE/ELF sample
-   dragged onto the window (the context menu only comes with the installer).
-6. **Uninstall**: Settings → Apps → Installed apps → ReCraft → Uninstall (silent:
-   `"%ProgramFiles%\ReCraft\unins000.exe" /VERYSILENT`; for the zip, delete the folder). Uninstall
-   removes the install folder, Start-menu/desktop shortcuts, the PATH entry and the HKLM
-   registrations, but **leaves** `%LOCALAPPDATA%\ReCraft` (`gpui-state.json`: window size,
-   layout, theme, zoom, recent projects and each project's last-viewed function); delete that
-   folder by hand for a clean slate.
+**Open [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)** and go to the latest
+release's Assets list.
 
-> **Upgrading from the old MSI**: releases up to 0.3.0 shipped a WiX MSI. Uninstall it from
-> Installed apps before running this setup; the two use separate uninstall registrations and setup
-> does not take over the old MSI. Uninstalling first avoids two overlapping registrations.
-
-The wizard's **Select Additional Tasks** page has three check boxes, all optional:
-
-- **Add recraft-cli to the system PATH** (checked by default) — makes `recraft-cli` runnable in any
-  terminal; clear it to leave the machine PATH alone. For silent installs use
-  `/TASKS="addtopath,desktopicon,contextmenu"` to select tasks, `/TASKS=""` for none, or
-  `/MERGETASKS="!addtopath"` to clear just PATH.
-- **Create a desktop shortcut** (checked by default) — puts a ReCraft icon on the desktop; clear it
-  to skip it. The Start-menu shortcuts are always created.
-- **Add "Open with ReCraft" to the file context menu** (checked by default) — right-clicking any
-  file in Explorer adds **Open with ReCraft**, which opens the PE/ELF sample or `.rcraft` project
-  straight away; clear it to skip the entry. On Windows 11 the classic entry is under **Show more
-  options** (Shift+F10).
-
-Without the PATH option the CLI is still reachable: the Start menu's **ReCraft CLI** entry opens a
-prompt in the install folder, and `recraft-cli.exe` is registered under App Paths like the GUI, so
-`Win+R` → `recraft-cli` works. The installer also registers ReCraft in Settings → Default apps
-(Capabilities/RegisteredApplications); the final `.rcraft` default is still the user's choice.
-
-Preview builds are **not code-signed** (a deliberate decision; see
-[`docs/RELEASE.md`](docs/RELEASE.md)), so SmartScreen shows "Unknown publisher" — bypass it as in
-step 4; `SHA256SUMS.txt` is the integrity reference.
-
-The installer is **multilingual**: it opens with a language selection (Simplified Chinese / English,
-preselected from the system UI language) and one `setup.exe` carries both; silent installs pin one
-with `/LANG=chinesesimplified` or `/LANG=english`. The wizard strings and language files live in
-`packaging/inno/` (the Chinese translation is
-`packaging/inno/languages/ChineseSimplified.isl`), and packaging no longer needs a per-language
-rebuild.
+**Download what you need** (both packages contain the GUI and `recraft-cli.exe`; there is no
+standalone exe asset):
+   - `recraft-v*-windows-x64-setup.exe` — Inno Setup installer, installs to
+     `%ProgramFiles%\ReCraft`; the install folder is selectable
+   - `recraft-v*-windows-x64.zip` — unzip and run
 
 ## Documents
 
@@ -133,20 +42,6 @@ rebuild.
 [`docs/DESIGN.md`](docs/DESIGN.md), then [`docs/FAQ.md`](docs/FAQ.md) and
 [`docs/ROADMAP.md`](docs/ROADMAP.md). The icon concept and usage rules are documented in
 [`docs/ICON.md`](docs/ICON.md).
-
-## Goals (v1)
-
-- **PE x64 + Win32 x86 + ELF32/ELF64 (i386 / x86-64)** static analysis. ARM64 / firmware later.
-- **Self-built decompiler** (LIR → SSA → structured C-like pseudocode). Readable output,
-  not guaranteed compilable — every token maps back to its instruction address.
-- **Scales to 1 GB samples**, stays interactive (paged storage, background analysis).
-- **Malware-triage first**: strings, imports, cross-references, API behaviour tagging,
-  "find `main`", "follow the network callback".
-- **MCP-native AI**: one read-only **analysis agent** (the same implementation in the GUI
-  sidebar and `recraft-cli ai ask`); the model calls 13 query tools itself and answers. It never
-  writes — renames/comments still go through manual edits or the MCP write tools.
-- **Native gpui UI**, dense IDA-like layout, modern look, Simplified Chinese by default
-  (switchable to English).
 
 ## Architecture
 
@@ -217,11 +112,13 @@ colouring, drag selection and `Ctrl+C`, `Shift+wheel` horizontal scroll), pseudo
 functions/strings/names/segments/imports/exports/output panes, the xref window (`X` /
 `Ctrl+J`), `G`/`N`/`;` quick input, the `Ctrl+P` command palette, a graph view (layered
 layout, wheel pan, `Ctrl+wheel` zoom), hex, the AI sidebar and the MCP panel. It also
-accepts dropped executables and projects, re-analyses from the Options menu,
-edits/hides/marks strings, toggles listing and pseudocode with Tab, and zooms the whole UI
-with `Ctrl+=`/`Ctrl+-`/`Ctrl+0`. Window size, zoom, language, theme, the dock layout and each
-project's last-viewed function persist in `%LOCALAPPDATA%\ReCraft\gpui-state.json`. Reopening a
-project brings the Functions, Disassembly and Decompiler views back to that function.
+accepts dropped executables and projects, re-analyses from the Options menu (disabled
+without a project; right-clicking the analysis indicator at the bottom-left of the status
+bar also re-analyses or cancels analysis), edits/hides/marks strings, toggles listing and
+pseudocode with Tab, and zooms the whole UI with `Ctrl+=`/`Ctrl+-`/`Ctrl+0`. Window size,
+zoom, language, theme, the dock layout and each project's last-viewed function persist in
+`%LOCALAPPDATA%\ReCraft\gpui-state.json`. Reopening a project brings the Functions,
+Disassembly and Decompiler views back to that function.
 
 First import a binary from the command line (read-only commands such as `strings`,
 `funcs`, `decompile`, `search` or `callgraph` also accept a PE path directly and
@@ -329,65 +226,8 @@ Inno Setup pass `-NoInstaller` and get the zip only; CI uses `-RequireInstaller`
 [`docs/RELEASE.md`](docs/RELEASE.md) for the release checklist; CI uploads the zip (package job),
 setup.exe (installer job) and checksums as artifacts.
 
-### Installing
-
-Which package to grab, verification, wizard options and uninstall are in
-[Installing (from a Release)](#installing-from-a-release) above.
-
-### Demo
-
-```powershell
-# 9-step CLI walkthrough, then open the GUI
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/demo.ps1 -Keep
-```
-
-The full 10-minute script (CLI + GUI + MCP client + local LLM) is in
-[`docs/DEMO.md`](docs/DEMO.md).
-
-The UI is rendered by gpui-kit directly (no webview); the wgpu/DX12 crash on an Intel UHD
-driver during the framework spike, and the egui measurements, are recorded in
-[`docs/adr/ADR-002-ui-framework.md`](docs/adr/ADR-002-ui-framework.md); the migration
-decision is [ADR-019](docs/adr/ADR-019-retire-egui.md).
-
-### MCP server
-
-Model Context Protocol tools over stdio (read-only by default; `--write` adds the
-journaled write tools): `list_functions`, `get_disassembly`, `get_pseudocode` (L0/L1/L2),
-`xrefs_to/from`, `list_strings`, `list_imports`, `list_exports`, `get_metadata`,
-`callgraph`, `search_bytes`, `function_summary`, `find_api_callers`, plus project
-resources; `--write` adds `rename`/`set_comment`/`set_prototype`/`apply_type`/
-`define_function`/`define_struct`/`batch`/`undo`. The server is not tied to one project:
-`open_program` imports a PE/ELF on the spot (the database defaults to
-`%LOCALAPPDATA%\ReCraft\projects`), `list_instances`/`use_instance` switch between open
-samples, and `save_project` writes a copy of the project file. Instance tools may only
-access allowed folders (the per-user projects folder, the seed project's folder, and
-extra `--allow-dir DIR` directories); imports are capped at 1 GiB.
-
-```powershell
-cargo run -p recraft-cli -- serve-mcp notepad.rcraft   # open one project up front
-cargo run -p recraft-cli -- serve-mcp --allow-dir C:\samples  # empty registry; samples allowed
-# newline-delimited JSON-RPC 2.0 on stdin/stdout; see docs/MCP.md
-```
-
-### AI assist
-
-One feature only: the **analysis agent**. The model calls read-only tools itself — functions,
-pseudo-C, xrefs, strings, API callers — and answers. The GUI sidebar and the CLI run the same
-implementation, tools and budget:
-
-```powershell
-cargo run -p recraft-cli -- ai ask notepad.rcraft "which functions touch the registry?"
-cargo run -p recraft-cli -- ai ask notepad.rcraft "who parses the command line?" --json
-cargo run -p recraft-cli -- ai provider        # resolved provider settings, never secrets
-```
-
-Open the AI pane's Settings button, or Options → AI settings…, for a separate window: choose the
-built-in DeepSeek / OpenCode Go provider or a custom OpenAI-compatible endpoint, edit the model,
-API key (show/hide, copy, clear; sealed for the current user and remembered per provider) and max
-tokens, and edit the system prompt. Save writes `%LOCALAPPDATA%\ReCraft\ai-settings.json`; the CLI
-reads the same settings (file first, falling back to `RECRAFT_AI_*` environment variables when no
-file exists). The agent is read-only; renames/comments still go through manual edits or the MCP
-write tools.
+Installation (which package to grab, verification, wizard options and uninstall) is
+described in [Installing (from a Release)](#installing-from-a-release) above.
 
 ## Contributing
 

@@ -4,116 +4,34 @@
 
 **简体中文** | [English](README.en.md)
 
-> **状态：0.4.0（技术预览）已发布** —— 这一版把 gpui 版扶正为唯一界面，按 IDA 的交互重做
-> 反汇编、反编译、交叉引用与 AI 助手，并把 Windows 安装包从 WiX MSI 换成同时带中英文向导的
-> Inno Setup（setup.exe），发布包见 [Releases](https://github.com/qux-bbb/ReCraft/releases)。
-> 支持导入/分析 PE32/PE32+（x64 + Win32）、ELF32/ELF64（i386 + x86-64）与
-> **ARM64（ELF/PE，AArch64）**；带签名、ABI 和类型的结构化伪 C（“带签名”指函数签名，不是代码签名）；通过带撤销的
-> 日志命令总线执行重命名/注释/原型/结构体类型/栈变量命名/字符串编辑；MCP 服务器（默认只读，
-> `--write` 开写工具）；AI 辅助（只读分析助手：GUI 侧栏与 `ai ask` 同一实现，可附带选中内容
-> 追问），内置 CRT 签名 43 条，系统提示词中英文可改。
-> 质量门禁：语料语义覆盖率 **97.4%**、结构化率 **100%**；真实样本 notepad 覆盖率
-> **99.7%**、结构化 **98.4%**（498/506）；crackme **93.3%**（462/495）、Go
-> **91.9%**（2,998/3,261）；1 GiB 样本：导入约 4 秒，
-> 分析约 0.1 秒，峰值 3.7 MiB（debug）。发布包未签名（SmartScreen 会提示“未知发布者”），
-> 请用 `SHA256SUMS.txt` 校验；预览清单见 [`docs/M4.md`](docs/M4.md)，
-> 常见问题见 [`docs/FAQ.md`](docs/FAQ.md)。
+ReCraft 是一个 二进制逆向工具：反汇编与反编译 PE32/PE32+、ELF32/ELF64 与
+ARM64（AArch64），内置 MCP 服务器和 AI 助手。
 
-ReCraft 是一个 AI 原生的二进制逆向工程平台：反汇编与反编译 PE32/PE32+、ELF32/ELF64 与
-ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
 
-它是独立的净室实现，**与 Hex-Rays / IDA Pro 没有关联**，不使用 IDA 的 SDK、数据库格式或
-签名库。
+## 截图
 
-## 为什么选择 ReCraft
+界面截图来自当前 GPUI 版本，示例工程为仓库中的 crackme 样本。
 
-- **原生，不是 Electron**：Rust + gpui 桌面应用；没有 webview，也没有 Python 运行时。
-- **反编译器完全公开**：LIR → SSA-lite → 结构化伪 C；每个 token 都能映射回指令地址；
-  每一处改动都有黄金快照守护。
-- **AI 只读，绝不静默写入**：助手只有只读工具，给出的改名/注释只是正文建议；写库与手工
-  修改走同一条日志命令总线（可撤销）。
-- **AI 需先配置 provider**：只有配好端点/模型/密钥才会向模型发请求，发送前脱敏并受
-  token 预算限制；每次提问都重新走一遍，不做结果缓存。
-- **MCP 原生**：OpenCode 等 agent 可以通过 MCP 服务器查询函数、伪代码、
-  交叉引用、字符串、导入和调用图；`--write` 还能直接重命名、写注释和原型（每步可 undo）。
-- **诚实的工程**：记录已知限制，量化质量门禁，使用可复现语料（MSVC、无 CRT，
-  链接器 map 作为基准）。
+| 反汇编 | 反编译 |
+| --- | --- |
+| [![反汇编视图](docs/images/readme/zh/disassembly.png)](docs/images/readme/zh/disassembly.png) | [![反编译视图](docs/images/readme/zh/decompile.png)](docs/images/readme/zh/decompile.png) |
 
-| | ReCraft | IDA Pro | Ghidra |
-|---|---|---|---|
-| 价格 / 许可 | AGPL-3.0-only | 商业 | Apache-2.0 |
-| 界面 | 原生 Rust/gpui | 原生 | Java/Swing |
-| 反编译器 | 自研（可读，不保证可编译） | Hex-Rays（成熟） | 成熟 |
-| MCP / AI 辅助 | 内置 | 插件/附加组件 | 插件 |
-| 1 GiB 样本门禁 | ✅ 自动化 | ✅ | ✅ |
-| IDA 插件生态 | ❌ | ✅ | ❌ |
+| 图形概览 | 字符串 |
+| --- | --- |
+| [![图形概览](docs/images/readme/zh/graph.png)](docs/images/readme/zh/graph.png) | [![字符串视图](docs/images/readme/zh/strings.png)](docs/images/readme/zh/strings.png) |
+
 
 ## 安装（从 Release 下载）
 
 发布页提供两个包（Windows x64，未签名预览版）和一个校验文件：**安装版 setup.exe**（推荐）与
 **便携 zip**。（0.3.0 及更早的 Release 附件是 MSI；装本节的 setup.exe 前先卸载旧 MSI。）
 
-1. **打开 [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)**，进最新一版
-   （当前 `v0.4.0`）的 Assets 列表。
-2. **按用途下载**（GUI 与命令行 `recraft-cli.exe` 两个包都含，没有单独的 exe 附件）：
-   - `recraft-v0.4.0-windows-x64-setup.exe`（约 16.4 MiB）——Inno Setup 安装程序，装到
-     `%ProgramFiles%\ReCraft`；一个安装包同时带简体中文与英文向导，安装时可选择目录、
-     PATH/桌面快捷方式/右键菜单；
-   - `recraft-v0.4.0-windows-x64.zip`（约 21.4 MiB）——解压即用，不写注册表、不需要管理员；
-   - `SHA256SUMS.txt`——上面两个包的 SHA-256，运行前先校验。
-3. **校验下载**：
-   ```powershell
-   Get-FileHash .\recraft-v0.4.0-windows-x64-setup.exe -Algorithm SHA256
-   # 与 SHA256SUMS.txt 里对应行比较；不一致就不要运行
-   ```
-4. **安装**（二选一）：
-   - **setup.exe**：双击 → SmartScreen 提示时 **更多信息 → 仍要运行** → 同意一次 UAC →
-     **选择语言**（默认跟随系统，可切 English）→ 欢迎页 → **选择安装位置**（默认
-     `%ProgramFiles%\ReCraft`）→ **附加任务**（PATH/桌面快捷方式/右键菜单，默认全勾）→
-     安装 → 完成页可勾选立即启动。
-   - **zip**：解压到任意目录（例如 `D:\Tools\ReCraft`），运行其中的 `recraft.exe`；命令行用
-     同目录的 `recraft-cli.exe`，想随处调用就自己把该目录加进 PATH。
-5. **验证安装**：装完后开始菜单出现 **ReCraft** 文件夹（含 **ReCraft** 与 **ReCraft 命令行**），
-   终端里确认版本：
-   ```powershell
-   recraft-cli --version   # 勾了 PATH 才能在任意终端直接用，否则用完整路径
-   ```
-   zip 版直接运行解压目录里的 `recraft.exe`；两种装法都可以把 PE/ELF 样本拖进窗口打开
-   （右键菜单只有安装版会加）。
-6. **卸载**：设置 → 应用 → 已安装的应用 → ReCraft → 卸载（静默：
-   `"%ProgramFiles%\ReCraft\unins000.exe" /VERYSILENT`；zip 版直接删目录）。卸载会删除安装
-    目录、开始菜单/桌面快捷方式、PATH 条目和 HKLM 注册项，但**不会删除**
-    `%LOCALAPPDATA%\ReCraft`（`gpui-state.json` 里的窗口尺寸、布局、主题、缩放、最近项目与各工程上次查看的函数）；
-    要彻底清理，卸载后手动删除该目录即可。
+**打开 [Releases](https://github.com/qux-bbb/ReCraft/releases/latest)**，进最新一版的 Assets 列表。
 
-> **从旧版 MSI 升级**：0.3.0 及更早发布的是 WiX MSI。装本安装包前先在“已安装的应用”里卸载
-> 旧 MSI，两者使用不同的卸载登记，setup 不会自动接管旧 MSI；先卸再装可避免两套登记和文件归属
-> 混在一起。
-
-向导的**附加任务**页有三个复选框，都可以不选：
-
-- **将 recraft-cli 加入系统 PATH**（默认勾选）：装完可以在任意终端直接运行 `recraft-cli`；
-  不想改系统 PATH 就取消勾选。静默安装用 `/TASKS="addtopath,desktopicon,contextmenu"` 选择
-  需要的任务，`/TASKS=""` 全不选，`/MERGETASKS="!addtopath"` 只关掉 PATH。
-- **创建桌面快捷方式**（默认勾选）：在桌面建一个 ReCraft 图标；不想建就取消勾选。开始菜单
-  快捷方式始终会建。
-- **在文件右键菜单中添加“用 ReCraft 打开”**（默认勾选）：在资源管理器里右键任意文件多出
-  **用 ReCraft 打开**，直接打开 PE/ELF 样本或 `.rcraft` 工程；不想加就取消勾选。Windows 11
-  的经典菜单项在 **显示更多选项**（Shift+F10）里。
-
-不勾 PATH 也能用：开始菜单的 **ReCraft 命令行**打开即位于安装目录；`recraft-cli.exe` 和 GUI
-一样注册了 App Paths，`Win+R` 输入 `recraft-cli` 也能启动。安装包还会把 ReCraft 登记到
-“设置 → 默认应用”的列表里（Capabilities/RegisteredApplications），`.rcraft` 的最终默认项仍由
-用户和系统选择决定。
-
-预览二进制**没有代码签名**（刻意决定：2026-11-14 起签名不在计划内，见
-[`docs/RELEASE.md`](docs/RELEASE.md)），所以 SmartScreen 会提示“未知发布者”，按第 4 步
-绕过；完整性凭据就是 `SHA256SUMS.txt`。
-
-安装包是**多语言**的：启动时先选语言（简体中文 / English），默认跟随系统 UI 语言，两种语言
-共用同一个 `setup.exe`；静默安装用 `/LANG=chinesesimplified` 或 `/LANG=english`。向导文案与
-语言文件在 `packaging/inno/`（中文翻译见 `packaging/inno/languages/ChineseSimplified.isl`），
-打包不再需要按语言重打。
+**按用途下载**（GUI 与命令行 `recraft-cli.exe` 两个包都含，没有单独的 exe 附件）：
+   - `recraft-v*-windows-x64-setup.exe`——Inno Setup 安装程序，装到
+     `%ProgramFiles%\ReCraft`；安装时可选择目录
+   - `recraft-v*-windows-x64.zip`——解压即用
 
 ## 文档
 
@@ -122,17 +40,6 @@ ARM64（AArch64），从第一天就内置 MCP 服务器和 LLM 辅助。
 [`docs/ROADMAP.md`](docs/ROADMAP.md)。图标概念与规范见
 [`docs/ICON.md`](docs/ICON.md)。
 
-## 目标（v1）
-
-- **PE x64 + Win32 x86 + ELF32/ELF64（i386 / x86-64）** 静态分析。ARM64 / 固件稍后支持。
-- **自研反编译器**（LIR → SSA → 结构化类 C 伪代码）。输出可读，不保证可编译——
-  每个 token 都能映射回指令地址。
-- **可扩展到 1 GB 样本**并保持交互流畅（分页存储、后台分析）。
-- **恶意样本初筛优先**：字符串、导入、交叉引用、API 行为标记、“查找 `main`”、
-  “跟踪网络回调”。
-- **MCP 原生 AI**：一个只读的**分析助手**（GUI 侧栏与 `recraft-cli ai ask` 同一套实现），
-  模型自己调 13 个查询工具取证后作答；它只读，不写库，改名/注释仍走手工或 MCP 写工具。
-- **原生 gpui 界面**，紧凑的 IDA 风格布局，现代观感，默认简体中文（可切英文）。
 
 ## 架构
 
@@ -307,56 +214,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-setup.ps1
 安装（下载哪个包、校验、向导选项、卸载）见上面的
 [安装（从 Release 下载）](#安装从-release-下载) 一节。
 
-### 演示
-
-```powershell
-# 9-step CLI walkthrough, then open the GUI
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/demo.ps1 -Keep
-```
-
-完整的 10 分钟脚本（CLI + GUI + MCP 客户端 + 本地 LLM）见
-[`docs/DEMO.md`](docs/DEMO.md)。
-
-UI 由 gpui-kit 直接渲染（不需要 webview）；选型阶段 wgpu/DX12 在 Intel UHD 驱动上的崩溃记录与
-egui 的测量数据见 [`docs/adr/ADR-002-ui-framework.md`](docs/adr/ADR-002-ui-framework.md)，
-迁移结论见 [ADR-019](docs/adr/ADR-019-retire-egui.md)。
-
-### MCP 服务器
-
-通过 stdio 或 HTTP（有状态 MCP 会话）提供 Model Context Protocol 工具（默认只读，
-`--write` 再开写工具）：`list_functions`、`get_disassembly`、`get_pseudocode`（L0/L1/L2）、
-`xrefs_to/from`、`list_strings`、`list_imports`、`list_exports`、`get_metadata`、`callgraph`、
-`search_bytes`、`function_summary`、`find_api_callers`，以及项目资源；`--write`
-提供 `rename`/`set_comment`/`set_prototype`/`apply_type`/`define_function`/
-`define_struct`/`batch`/`undo`（写工具支持 `expected_previous` 乐观并发检查）。
-服务器不绑定单个项目：`open_program` 现场导入 PE/ELF（数据库默认落在
-`%LOCALAPPDATA%\ReCraft\projects`）、`list_instances`/`use_instance` 在多个已打开样本间
-切换、`save_project` 把项目文件另存一份。实例工具只能访问允许目录（默认用户项目目录与启动时
-预打开项目所在目录，其他目录用 `--allow-dir DIR` 显式加入），导入上限 1 GiB：
-
-```powershell
-cargo run -p recraft-cli -- serve-mcp --allow-dir C:\samples  # 空注册表，允许 samples 目录（推荐）
-cargo run -p recraft-cli -- serve-mcp --write          # 另加写工具
-cargo run -p recraft-cli -- serve-mcp notepad.rcraft   # 可选：预开一个项目
-# newline-delimited JSON-RPC 2.0 on stdin/stdout; see docs/MCP.md
-```
-
-### AI 辅助
-
-只有一个功能：**分析助手**——模型自己调用只读工具（函数、伪代码、xref、字符串、API 调用者）
-取证后作答。GUI 侧栏和 CLI 是同一套实现、同一组工具与预算：
-
-```powershell
-cargo run -p recraft-cli -- ai ask notepad.rcraft "哪些函数在操作注册表？"
-cargo run -p recraft-cli -- ai ask notepad.rcraft "谁解析命令行？" --json
-cargo run -p recraft-cli -- ai provider        # 解析后的 provider 配置（不含密钥）
-```
-
-在 AI 面板工具栏点「设置」，或菜单「选项 → AI 设置…」，在独立窗口里配置 provider：内置
-DeepSeek / OpenCode Go 或自定义 OpenAI 兼容端点、模型、API 密钥（可显示/隐藏、复制、清除；
-按当前用户加密保存并按 provider 分别记住）和最大 token，也可以编辑系统提示词。保存后写入
-`%LOCALAPPDATA%\ReCraft\ai-settings.json`；CLI 也读取这份设置（文件优先，无文件时回退
-`RECRAFT_AI_*` 环境变量）。助手只读，不改库；改名/注释仍走手工或 MCP 写工具。
 
 ## 贡献
 
