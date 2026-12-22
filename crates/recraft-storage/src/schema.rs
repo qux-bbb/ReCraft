@@ -13,7 +13,7 @@ use recraft_common::{Error, Result};
 use rusqlite::{Connection, OptionalExtension};
 
 /// Current schema version. Stored in `meta.schema_version`.
-pub const CURRENT_VERSION: i64 = 5;
+pub const CURRENT_VERSION: i64 = 6;
 
 /// DDL for schema version 1.
 ///
@@ -134,6 +134,16 @@ CREATE TABLE IF NOT EXISTS var (
     type_id   INTEGER NOT NULL DEFAULT 0,
     kind      INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (func_id, stack_off)
+);
+
+-- User-given names for recovered local variables and parameters (`v1`, `arg1`).
+-- The original generated identifier stays the key, so the printer can apply the alias
+-- after every local-recovery pass without losing it across re-analysis.
+CREATE TABLE IF NOT EXISTS local_var (
+    func_id  INTEGER NOT NULL,
+    original TEXT    NOT NULL,
+    name     TEXT    NOT NULL,
+    PRIMARY KEY (func_id, original)
 );
 
 CREATE TABLE IF NOT EXISTS patch (
@@ -278,9 +288,9 @@ pub fn initialize(conn: &Connection) -> Result<i64> {
 ///
 /// All DDL is additive and idempotent; v2 added the `prototype` table, v3 user struct
 /// layouts + per-argument type bindings, v4 provenance (`origin`) and batch grouping on the
-/// journal, v5 the string overrides (`string_override`). Columns cannot be added by
-/// re-running `CREATE TABLE IF NOT EXISTS`, so a table that predates v4 gets an explicit
-/// `ALTER TABLE` here.
+/// journal, v5 the string overrides (`string_override`), v6 the recovered-local aliases
+/// (`local_var`). Columns cannot be added by re-running `CREATE TABLE IF NOT EXISTS`, so a
+/// table that predates v4 gets an explicit `ALTER TABLE` here.
 fn migrate(conn: &Connection, from: i64) -> Result<()> {
     conn.execute_batch(SCHEMA_V1).map_err(db_err)?;
     if from < 4 {
@@ -374,6 +384,24 @@ mod tests {
         assert_eq!(schema_version(&conn).unwrap(), Some(CURRENT_VERSION));
         conn.execute(
             "INSERT INTO string_override(addr, text) VALUES (1, 'x')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn version_5_gains_the_local_variable_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_V1).unwrap();
+        // Simulate a v5 project: no `local_var` table yet.
+        conn.execute_batch("DROP TABLE local_var;").unwrap();
+        set_schema_version(&conn, 5).unwrap();
+
+        initialize(&conn).unwrap();
+
+        assert_eq!(schema_version(&conn).unwrap(), Some(CURRENT_VERSION));
+        conn.execute(
+            "INSERT INTO local_var(func_id, original, name) VALUES (1, 'v1', 'count')",
             [],
         )
         .unwrap();

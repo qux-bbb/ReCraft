@@ -1555,6 +1555,81 @@ mod tests {
         );
     }
 
+    /// A user-named recovered local/parameter replaces the generated identifier in L2
+    /// only; clearing the alias restores `arg1`/`v1`, and L1 is untouched.
+    #[test]
+    fn a_user_named_local_variable_changes_only_the_l2_text() {
+        let Some((mut session, _dir)) = real_crackme_elf() else {
+            return;
+        };
+        let main = session
+            .functions()
+            .unwrap()
+            .into_iter()
+            .find(|function| session.name_at(function.start).unwrap().as_deref() == Some("main"))
+            .expect("main is in .symtab")
+            .start;
+        let pseudo = pseudocode_l2(&session, main).unwrap();
+        let text = pseudo.text();
+        let original = crate::declared_locals(&pseudo.lines)
+            .into_iter()
+            .find(|name| {
+                (name.starts_with('v') && name[1..].chars().all(|ch| ch.is_ascii_digit()))
+                    || (name.starts_with("arg") && name[3..].chars().all(|ch| ch.is_ascii_digit()))
+            })
+            .expect("main has a declared local or parameter");
+        let renamed = "renamed_local";
+        assert!(!text.contains(renamed), "{text}");
+
+        session
+            .execute(recraft_core::Command::RenameLocalVar {
+                func: main,
+                original: original.clone(),
+                name: Some(renamed.to_owned()),
+            })
+            .unwrap();
+        assert_eq!(
+            session.local_var_names(main).unwrap().get(&original),
+            Some(&renamed.to_owned()),
+            "the command stored the alias for {original}"
+        );
+        let l2 = pseudocode_l2(&session, main).unwrap().text();
+        assert!(
+            l2.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .any(|token| token == renamed),
+            "the alias for {original:?} is printed in L2:\n{l2}"
+        );
+        assert!(
+            !l2.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .any(|token| token == original),
+            "the generated name {original} is gone from L2:\n{l2}"
+        );
+        let l1 = pseudocode_l1(&session, main).unwrap().text();
+        assert!(
+            !l1.contains(renamed),
+            "L1 stays the register-level golden form:\n{l1}"
+        );
+
+        session
+            .execute(recraft_core::Command::RenameLocalVar {
+                func: main,
+                original: original.clone(),
+                name: None,
+            })
+            .unwrap();
+        assert_eq!(pseudocode_l2(&session, main).unwrap().text(), text);
+        assert!(
+            session
+                .execute(recraft_core::Command::RenameLocalVar {
+                    func: main,
+                    original: original.clone(),
+                    name: Some("v9".to_owned()),
+                })
+                .is_err(),
+            "a generated-looking local name is refused"
+        );
+    }
+
     /// Find the first stack-slot token (`var_20` / `var_n8`) in rendered pseudo-C.
     fn first_stack_slot(text: &str) -> Option<(i64, String)> {
         for token in text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {

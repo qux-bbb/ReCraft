@@ -167,6 +167,63 @@ fn validate_var_name(name: &str) -> Result<()> {
             "{name:?} looks like a generated symbol; use a plain C identifier"
         )));
     }
+    // Recovered locals are named `v1`, `v2`, … by the decompiler. A user name with
+    // the same shape would silently collide with a generated local on the next render.
+    if let Some(digits) = name.strip_prefix('v')
+        && !digits.is_empty()
+        && digits.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return Err(Error::internal(format!(
+            "{name:?} looks like a generated local; use a plain C identifier"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a variable name already carried by another local of the same function.
+///
+/// Stack-slot names (`var`) and recovered-local aliases (`local_var`) share one
+/// namespace in the pseudo-C body, so a name from one table must not shadow a
+/// different variable in the other.
+fn validate_var_name_unused(
+    conn: &Connection,
+    func: Address,
+    name: &str,
+    stack_offset: Option<i64>,
+    local_original: Option<&str>,
+) -> Result<()> {
+    let stack_owner: Option<i64> = conn
+        .query_row(
+            "SELECT v.stack_off FROM var AS v JOIN func AS f ON f.id = v.func_id
+             WHERE f.start = ?1 AND v.name = ?2",
+            params![func.get() as i64, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if let Some(owner) = stack_owner
+        && stack_offset != Some(owner)
+    {
+        return Err(Error::internal(format!(
+            "variable name {name:?} is already used by this function"
+        )));
+    }
+    let local_owner: Option<String> = conn
+        .query_row(
+            "SELECT l.original FROM local_var AS l JOIN func AS f ON f.id = l.func_id
+             WHERE f.start = ?1 AND l.name = ?2",
+            params![func.get() as i64, name],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    if let Some(owner) = local_owner
+        && local_original != Some(owner.as_str())
+    {
+        return Err(Error::internal(format!(
+            "variable name {name:?} is already used by this function"
+        )));
+    }
     Ok(())
 }
 
@@ -355,6 +412,14 @@ pub enum Command {
         offset: i64,
         name: Option<String>,
     },
+    /// Name (or clear) a recovered local / parameter (`v1`, `arg1`, …) in the function at
+    /// `func`. `original` is the generated identifier the decompiler prints before any
+    /// user alias; clearing restores it. L2 prints `name` instead of `original`.
+    RenameLocalVar {
+        func: Address,
+        original: String,
+        name: Option<String>,
+    },
     /// Bind a struct layout to a function argument slot (`0` = first argument).
     ApplyType {
         func: Address,
@@ -377,6 +442,7 @@ impl Command {
             Command::DefineString { .. } => "define_string",
             Command::DeleteString { .. } => "delete_string",
             Command::RenameVar { .. } => "var",
+            Command::RenameLocalVar { .. } => "local_var",
             Command::DefineStruct { .. } => "define_struct",
             Command::DeleteStruct { .. } => "delete_struct",
             Command::ApplyType { .. } => "apply_type",
@@ -391,6 +457,7 @@ impl Command {
             | Command::SetPrototype { addr, .. }
             | Command::SetString { addr, .. }
             | Command::RenameVar { func: addr, .. }
+            | Command::RenameLocalVar { func: addr, .. }
             | Command::ApplyType { func: addr, .. } => {
                 vec![AddressRange::new(*addr, Address::new(addr.get() + 1))]
             }
@@ -456,6 +523,11 @@ impl Command {
                 func: *func,
                 offset: *offset,
                 name: session.var_name(*func, *offset)?,
+            }),
+            Command::RenameLocalVar { func, original, .. } => Ok(Command::RenameLocalVar {
+                func: *func,
+                original: original.clone(),
+                name: session.local_var_name(*func, original)?,
             }),
             Command::DefineStruct { def } => match session.struct_def(&def.name)? {
                 Some(previous) => Ok(Command::DefineStruct { def: previous }),
@@ -768,6 +840,7 @@ pub(crate) fn apply(
             match name {
                 Some(name) => {
                     validate_var_name(name)?;
+                    validate_var_name_unused(conn, *func, name, Some(*offset), None)?;
                     conn.execute(
                         "INSERT INTO var(func_id, stack_off, name, type_id, kind)
                          VALUES (?1, ?2, ?3, 0, 0)
@@ -780,6 +853,46 @@ pub(crate) fn apply(
                     conn.execute(
                         "DELETE FROM var WHERE func_id = ?1 AND stack_off = ?2",
                         params![function_id, offset],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+        }
+        Command::RenameLocalVar {
+            func,
+            original,
+            name,
+        } => {
+            let function_id: Option<i64> = conn
+                .query_row(
+                    "SELECT id FROM func WHERE start = ?1",
+                    [func.get() as i64],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some(function_id) = function_id else {
+                return Err(Error::internal(format!(
+                    "no function starts at {:#x}",
+                    func.get()
+                )));
+            };
+            match name {
+                Some(name) => {
+                    validate_var_name(name)?;
+                    validate_var_name_unused(conn, *func, name, None, Some(original))?;
+                    conn.execute(
+                        "INSERT INTO local_var(func_id, original, name)
+                         VALUES (?1, ?2, ?3)
+                         ON CONFLICT(func_id, original) DO UPDATE SET name = excluded.name",
+                        params![function_id, original, name],
+                    )
+                    .map_err(db_err)?;
+                }
+                None => {
+                    conn.execute(
+                        "DELETE FROM local_var WHERE func_id = ?1 AND original = ?2",
+                        params![function_id, original],
                     )
                     .map_err(db_err)?;
                 }

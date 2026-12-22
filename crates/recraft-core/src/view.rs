@@ -73,6 +73,12 @@ pub trait SessionView {
         std::collections::BTreeMap::new()
     }
 
+    /// User names for recovered locals / parameters, keyed by their generated name
+    /// (`v1`, `arg1`, …). The L2 renderer prints the alias instead of the original.
+    fn local_var_names(&self, _func: Address) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::new()
+    }
+
     fn segment_containing(&self, addr: Address) -> Option<&Segment> {
         self.segments()
             .iter()

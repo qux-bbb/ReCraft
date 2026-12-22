@@ -52,6 +52,14 @@ pub enum Command {
     Trailing(Address, String),
     /// Rename the stack variable at `offset` in the function owning `Address`.
     VarName(Address, i64, String),
+    /// Rename the variable currently shown as `from` in the function owning `Address`
+    /// (`N`). The workspace resolves the displayed name to a stack slot or a
+    /// recovered-local alias before executing the command.
+    RenameVariable {
+        addr: Address,
+        from: String,
+        to: String,
+    },
     /// IDA's Tab from the pseudocode view: go back to the listing.
     FocusListing,
     /// `X`: list the references to `target` (a string's data or a name the row
@@ -161,6 +169,18 @@ impl Row {
         let range = identifier_ranges(code)
             .into_iter()
             .find(|range| range.start <= byte && byte < range.end)?;
+        self.selectable_variable_in(range, locals)
+    }
+
+    /// Whether the identifier at `range` is a renameable variable: a known local
+    /// or parameter, or a plain uncoloured identifier (never a keyword, type,
+    /// register, symbol, member access, comment or literal).
+    fn selectable_variable_in(
+        &self,
+        range: Range<usize>,
+        locals: &HashSet<String>,
+    ) -> Option<String> {
+        let code = &self.text[..self.code_end()];
         if preceded_by_member_access(code, range.start) || self.in_literal_or_comment(&range) {
             return None;
         }
@@ -173,6 +193,28 @@ impl Row {
             .iter()
             .any(|span| span.start < range.end && range.start < span.end);
         (!coloured).then(|| name.to_owned())
+    }
+
+    /// Variable token under a caret byte, including the token ending right at
+    /// the caret (the caret drawn after the variable's last glyph).
+    fn rename_variable_at(&self, byte: usize, locals: &HashSet<String>) -> Option<String> {
+        let code = &self.text[..self.code_end()];
+        let ranges = identifier_ranges(code);
+        let range = ranges
+            .iter()
+            .find(|range| range.start <= byte && byte < range.end)
+            .cloned()
+            .or_else(|| ranges.into_iter().find(|range| range.end == byte))?;
+        self.selectable_variable_in(range, locals)
+    }
+
+    /// First renameable variable on the row, for keyboard-only `N` (the pane's
+    /// cursor is a row until the user clicks or drags inside the text).
+    fn first_selectable_variable(&self, locals: &HashSet<String>) -> Option<String> {
+        let code = &self.text[..self.code_end()];
+        identifier_ranges(code)
+            .into_iter()
+            .find_map(|range| self.selectable_variable_in(range, locals))
     }
 
     /// Token colours plus, while `selected` is set, a background on every
@@ -985,8 +1027,43 @@ impl PseudoView {
                 addr,
                 kind,
                 text: prefill,
+                from: None,
             });
         }
+    }
+
+    /// Open `N`'s rename bar for the displayed variable `from`, keeping the cursor
+    /// row's address so the workspace can find the owning function.
+    fn open_rename_prompt(&mut self, from: String) {
+        if let Some((addr, _)) = self.cursor_row() {
+            self.ime_marked = None;
+            self.clear_text_selection();
+            self.selected_var = Some(from.clone());
+            self.prompt = Some(PromptState {
+                addr,
+                kind: PromptKind::RenameVar,
+                text: from.clone(),
+                from: Some(from),
+            });
+        }
+    }
+
+    /// The variable `N` should rename: the clicked/selected variable first, then
+    /// the identifier at an explicit text caret, and finally the first variable on
+    /// the cursor row when the user navigated with the keyboard only.
+    fn rename_target(&self) -> Option<String> {
+        if let Some(name) = self.selected_var.as_deref().filter(|name| !name.is_empty()) {
+            return Some(name.to_owned());
+        }
+        let row = self.shown_row(self.cursor)?;
+        if let Some(selection) = self.text_selection {
+            let (start, end) = selection.ordered();
+            if start == end && start.row == self.cursor {
+                return row.rename_variable_at(start.byte, &self.locals);
+            }
+            return None;
+        }
+        row.first_selectable_variable(&self.locals)
     }
 
     /// Drop the character selection and any in-progress drag.
@@ -1389,9 +1466,22 @@ impl Render for PseudoView {
                                         PromptKind::Comment => this
                                             .pending
                                             .push(Command::Trailing(prompt.addr, prompt.text)),
-                                        PromptKind::Var(offset) => this.pending.push(
-                                            Command::VarName(prompt.addr, offset, prompt.text),
-                                        ),
+                                        PromptKind::Var(offset) => {
+                                            this.pending.push(Command::VarName(
+                                                prompt.addr,
+                                                offset,
+                                                prompt.text.trim().to_owned(),
+                                            ))
+                                        }
+                                        PromptKind::RenameVar => {
+                                            this.pending.push(Command::RenameVariable {
+                                                addr: prompt.addr,
+                                                from: prompt
+                                                    .from
+                                                    .unwrap_or_else(|| prompt.text.clone()),
+                                                to: prompt.text.trim().to_owned(),
+                                            })
+                                        }
                                     }
                                 }
                             }
@@ -1480,6 +1570,13 @@ impl Render for PseudoView {
                                 this.open_prompt(PromptKind::Var(offset), token);
                             }
                         }
+                        // IDA's `N` renames the variable under the cursor (a
+                        // parameter, a recovered local or a stack slot).
+                        "n" if !command => {
+                            if let Some(from) = this.rename_target() {
+                                this.open_rename_prompt(from);
+                            }
+                        }
                         // IDA's `X`: look up the string literal on this row first;
                         // a row without one asks about its own instruction, the way
                         // the listing's cursor does.
@@ -1536,6 +1633,14 @@ impl Render for PseudoView {
                     format!("栈变量 var_{offset:X} @ {:016X}", prompt.addr.0),
                     format!("Stack slot var_{offset:X} @ {:016X}", prompt.addr.0),
                 ),
+                PromptKind::RenameVar => {
+                    let from = prompt.from.as_deref().unwrap_or(&prompt.text);
+                    crate::i18n::pick_owned(
+                        lang,
+                        format!("变量 {from} @ {:016X}", prompt.addr.0),
+                        format!("Variable {from} @ {:016X}", prompt.addr.0),
+                    )
+                }
             };
             let text = &prompt.text;
             let preview = self.ime_marked.as_deref().unwrap_or("");
@@ -1669,6 +1774,7 @@ impl Render for PseudoView {
             };
             (label, !collapsed_now)
         });
+        let rename_target = self.rename_target();
         body.context_menu(move |menu, _window, _cx| {
             let copy_entity = menu_entity.clone();
             let menu = menu.item(PopupMenuItem::new(copy_label).on_click(
@@ -1679,6 +1785,25 @@ impl Render for PseudoView {
                     }
                 },
             ));
+            let menu = if let Some(target) = rename_target.as_ref() {
+                let target = target.clone();
+                let rename_entity = menu_entity.clone();
+                menu.item(
+                    PopupMenuItem::new(crate::i18n::pick(
+                        lang,
+                        "重命名变量…  N",
+                        "Rename variable…  N",
+                    ))
+                    .on_click(move |_event, _window, cx| {
+                        rename_entity.update(cx, |this, cx| {
+                            this.open_rename_prompt(target.clone());
+                            cx.notify();
+                        });
+                    }),
+                )
+            } else {
+                menu
+            };
             if let Some((menu_label, target)) = fold {
                 let fold_entity = menu_entity.clone();
                 menu.item(
@@ -1893,6 +2018,7 @@ mod tests {
                     addr: Address(0x140001008),
                     kind: PromptKind::Comment,
                     text: "loop counter".to_owned(),
+                    from: None,
                 });
                 cx.notify();
             })
@@ -2008,6 +2134,114 @@ mod tests {
                 "count".to_owned()
             )]
         );
+    }
+
+    #[test]
+    fn variable_lookup_prefers_the_token_under_the_caret_and_accepts_the_end_boundary() {
+        let row = Row::new(0x140001004, "    v2 = (uint32)v1;");
+        let locals: HashSet<String> = ["v2".to_owned(), "v1".to_owned()].into_iter().collect();
+        assert_eq!(row.rename_variable_at(4, &locals).as_deref(), Some("v2"));
+        assert_eq!(
+            row.rename_variable_at(6, &locals).as_deref(),
+            Some("v2"),
+            "the caret after the last glyph still names the token"
+        );
+        assert_eq!(row.rename_variable_at(17, &locals).as_deref(), Some("v1"));
+        assert_eq!(row.rename_variable_at(19, &locals).as_deref(), Some("v1"));
+        assert_eq!(
+            row.rename_variable_at(10, &locals),
+            None,
+            "uint32 is a type"
+        );
+        assert_eq!(
+            row.first_selectable_variable(&locals).as_deref(),
+            Some("v2")
+        );
+        let annotated = Row::with_comment(0x140001004, "    v2 = 1;  // v1", Some(13));
+        assert_eq!(annotated.rename_variable_at(16, &locals), None);
+        let member = Row::new(0x140001004, "    v2 = arg1->field;");
+        assert_eq!(
+            member.first_selectable_variable(&locals).as_deref(),
+            Some("v2")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn n_renames_the_cursor_row_variable_and_enter_emits_the_command(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("n", cx);
+        })
+        .unwrap();
+        let prompt = cx
+            .update(|cx| view.read(cx).prompt.clone())
+            .expect("N opens the rename bar");
+        assert_eq!(prompt.kind, PromptKind::RenameVar);
+        assert_eq!(prompt.from.as_deref(), Some("v2"));
+        assert_eq!(
+            prompt.text, "v2",
+            "the bar is prefilled with the current name"
+        );
+        assert_eq!(prompt.addr, Address(0x140001004));
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                if let Some(prompt) = view.prompt.as_mut() {
+                    prompt.text = "total".to_owned();
+                }
+                cx.notify();
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::RenameVariable {
+                addr: Address(0x140001004),
+                from: "v2".to_owned(),
+                to: "total".to_owned(),
+            }]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn n_uses_the_clicked_variable_and_ignores_a_clicked_keyword(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        let column_offset =
+            |column: f32| gpui_kit::point(px(10.0) + px(12.0) * 0.6 * (column + 0.5), px(8.0));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            // Row 6: `    v2 = (uint32)v1;` — click `v1`.
+            window.click_at(("pseudo-code", 6usize), column_offset(18.0), cx);
+            assert_eq!(view.read(cx).selected_var.as_deref(), Some("v1"));
+            window.press("n", cx);
+            let prompt = view.read(cx).prompt.clone().expect("N opens rename on v1");
+            assert_eq!(prompt.from.as_deref(), Some("v1"));
+            assert_eq!(prompt.text, "v1");
+            window.press("escape", cx);
+            assert!(view.read(cx).prompt.is_none());
+
+            // A keyword is not a variable; N must not silently fall back to some
+            // other token on the row after the user deliberately clicked here.
+            window.click_at(("pseudo-code", 6usize), column_offset(12.0), cx);
+            assert_eq!(view.read(cx).selected_var, None);
+            window.press("n", cx);
+            assert!(
+                view.read(cx).prompt.is_none(),
+                "N on a type keyword does nothing"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -3352,6 +3586,8 @@ pub enum PromptKind {
     Comment,
     /// Stack variable at `offset` (from a `var_XX` token in the row).
     Var(i64),
+    /// `N`: rename the variable displayed as `PromptState::from`.
+    RenameVar,
 }
 
 #[derive(Clone, Debug)]
@@ -3359,6 +3595,8 @@ pub struct PromptState {
     pub addr: Address,
     pub kind: PromptKind,
     pub text: String,
+    /// Displayed variable name for [`PromptKind::RenameVar`].
+    pub from: Option<String>,
 }
 
 /// Offset of the first `var_XX` token in `text` (hex, like the listing prints it).

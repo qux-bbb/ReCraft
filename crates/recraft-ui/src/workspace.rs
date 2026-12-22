@@ -1459,6 +1459,64 @@ impl Workspace {
                         );
                     }
                 }
+                crate::pseudo::Command::RenameVariable { addr, from, to } => {
+                    let Some(session) = self.session.as_ref() else {
+                        continue;
+                    };
+                    let func = session.functions().ok().and_then(|functions| {
+                        functions
+                            .into_iter()
+                            .find(|function| addr.0 >= function.start.0 && addr.0 < function.end.0)
+                            .map(|function| function.start)
+                    });
+                    let Some(func) = func else {
+                        continue;
+                    };
+                    let name = (!to.is_empty()).then(|| to.clone());
+                    let stack_names = session.var_names(func).unwrap_or_default();
+                    let stack_offset = stack_names
+                        .iter()
+                        .find(|(_, current)| **current == from)
+                        .map(|(offset, _)| *offset)
+                        .or_else(|| parse_var_slot_token(&from));
+                    if let Some(offset) = stack_offset {
+                        if name.as_deref() == stack_names.get(&offset).map(String::as_str) {
+                            continue;
+                        }
+                        self.push_log(
+                            format!("变量 {from} 改名为 {to}"),
+                            format!("Renamed variable {from} to {to}"),
+                        );
+                        self.edit(cx, recraft_core::Command::RenameVar { func, offset, name });
+                    } else {
+                        let local_names = session.local_var_names(func).unwrap_or_default();
+                        let original = local_names
+                            .iter()
+                            .find(|(_, current)| **current == from)
+                            .map(|(original, _)| original.clone())
+                            .or_else(|| local_names.contains_key(&from).then(|| from.clone()))
+                            .unwrap_or_else(|| from.clone());
+                        let current = local_names
+                            .get(&original)
+                            .cloned()
+                            .unwrap_or_else(|| original.clone());
+                        if name.as_deref().unwrap_or(&original) == current {
+                            continue;
+                        }
+                        self.push_log(
+                            format!("变量 {from} 改名为 {to}"),
+                            format!("Renamed variable {from} to {to}"),
+                        );
+                        self.edit(
+                            cx,
+                            recraft_core::Command::RenameLocalVar {
+                                func,
+                                original,
+                                name,
+                            },
+                        );
+                    }
+                }
                 crate::pseudo::Command::Trailing(addr, text) => {
                     self.push_log(
                         format!("行尾注释 {:016X}", addr.0),
@@ -2772,6 +2830,24 @@ fn step_history(history: &mut [Address], ix: &mut usize, forward: bool) -> Optio
 ///
 /// `pseudocode_l2` falls back to the raw listing when the function is not in
 /// the analysed set, so this always yields something to show.
+/// Stack-slot offset named by a generated `var_<hex>` / `var_n<hex>` token.
+///
+/// The `n` form is the printer's negative offset below the frame pointer; the
+/// decompiler's `apply_user_var_names` uses the same spelling.
+fn parse_var_slot_token(token: &str) -> Option<i64> {
+    if let Some(hex) = token.strip_prefix("var_n") {
+        if !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return i64::from_str_radix(hex, 16).ok().map(|offset| -offset);
+        }
+        return None;
+    }
+    let hex = token.strip_prefix("var_")?;
+    if hex.is_empty() || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    i64::from_str_radix(hex, 16).ok()
+}
+
 fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
     let function_start = session
         .functions()
@@ -3845,6 +3921,159 @@ mod tests {
             log.iter().any(|(_, line)| line.contains("先打开一个工程")),
             "the log should point at the welcome page: {log:?}"
         );
+    }
+
+    /// `N`'s command resolves a displayed local name to its generated identifier,
+    /// writes through the core command bus, and undo restores the listing.
+    #[gpui_kit::test]
+    fn decompile_rename_command_renames_recovered_locals_and_undoes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        fn is_token(text: &str, token: &str) -> bool {
+            text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .any(|part| part == token)
+        }
+        fn declared_generated_local(rows: &[(u64, String)]) -> Option<String> {
+            rows.iter().find_map(|(_, line)| {
+                let code = line.split("//").next()?.trim();
+                if !code.ends_with(';') || code.contains('=') || code.contains('(') {
+                    return None;
+                }
+                let declarator = code.trim_end_matches(';').split('[').next()?.trim();
+                let name = declarator.split_whitespace().last()?;
+                let digits = name.strip_prefix('v')?;
+                (!digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()))
+                    .then(|| name.to_owned())
+            })
+        }
+
+        let project = analyzed_corpus_project("decompile-rename");
+        let (func, original) = {
+            let mut session = Session::open(&project).expect("open corpus project");
+            let functions = session.functions().expect("functions");
+            let found = functions.into_iter().find_map(|function| {
+                let (rows, _, _) = pseudo_for(&mut session, function.start, Lang::Zh);
+                declared_generated_local(&rows).map(|name| (function.start, name))
+            });
+            let Some(found) = found else {
+                let _ = std::fs::remove_file(&project);
+                return;
+            };
+            found
+        };
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| workspace.jump_to(func, cx));
+        let texts = |cx: &mut TestAppContext| -> Vec<String> {
+            cx.update(|cx| {
+                workspace
+                    .read(cx)
+                    .pseudo_view
+                    .read_with(cx, |view, _| view.display_texts_for_test())
+            })
+        };
+        assert!(
+            texts(cx).iter().any(|line| is_token(line, &original)),
+            "the generated local is displayed before the rename"
+        );
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::RenameVariable {
+                    addr: func,
+                    from: original.clone(),
+                    to: "total_count".to_owned(),
+                });
+            });
+            workspace.handle_commands(cx);
+        });
+        let renamed = texts(cx);
+        assert!(
+            renamed.iter().any(|line| is_token(line, "total_count")),
+            "the alias is rendered after the edit: {renamed:?}"
+        );
+        assert!(
+            !renamed.iter().any(|line| is_token(line, &original)),
+            "the generated local is replaced everywhere: {renamed:?}"
+        );
+
+        // Renaming the displayed alias again must update the same underlying alias.
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::RenameVariable {
+                    addr: func,
+                    from: "total_count".to_owned(),
+                    to: "running_total".to_owned(),
+                });
+            });
+            workspace.handle_commands(cx);
+        });
+        let twice = texts(cx);
+        assert!(
+            twice.iter().any(|line| is_token(line, "running_total")),
+            "{twice:?}"
+        );
+        assert!(
+            !twice.iter().any(|line| is_token(line, "total_count")),
+            "{twice:?}"
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        let restored = texts(cx);
+        assert!(
+            restored.iter().any(|line| is_token(line, &original)),
+            "undo restores the generated local: {restored:?}"
+        );
+
+        // A stack-slot token uses the same `N` command but is resolved to the
+        // existing `RenameVar` bus command instead of a local alias.
+        let stack_slot = restored.iter().find_map(|line| {
+            line.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+                .find(|token| {
+                    token.strip_prefix("var_").is_some_and(|hex| {
+                        !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+                    })
+                })
+                .map(str::to_owned)
+        });
+        if let Some(slot) = stack_slot {
+            workspace.update(cx, |workspace, cx| {
+                workspace.pseudo_view.update(cx, |view, _| {
+                    view.push_for_test(crate::pseudo::Command::RenameVariable {
+                        addr: func,
+                        from: slot.clone(),
+                        to: "stack_buffer".to_owned(),
+                    });
+                });
+                workspace.handle_commands(cx);
+            });
+            let renamed_stack = texts(cx);
+            assert!(
+                renamed_stack
+                    .iter()
+                    .any(|line| is_token(line, "stack_buffer")),
+                "{renamed_stack:?}"
+            );
+            assert!(
+                !renamed_stack.iter().any(|line| is_token(line, &slot)),
+                "{renamed_stack:?}"
+            );
+            workspace.update(cx, |workspace, cx| workspace.undo(cx));
+            assert!(
+                texts(cx).iter().any(|line| is_token(line, &slot)),
+                "undo restores the stack slot"
+            );
+        }
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[test]
+    fn stack_slot_tokens_use_the_printer_spelling() {
+        assert_eq!(parse_var_slot_token("var_30"), Some(0x30));
+        assert_eq!(parse_var_slot_token("var_n8"), Some(-8));
+        assert_eq!(parse_var_slot_token("var_n10"), Some(-0x10));
+        assert_eq!(parse_var_slot_token("var_"), None);
+        assert_eq!(parse_var_slot_token("var_xyz"), None);
+        assert_eq!(parse_var_slot_token("count"), None);
     }
 
     /// The decompiler's literal table is what makes `X` on a string work: the row

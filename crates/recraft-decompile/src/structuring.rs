@@ -67,10 +67,89 @@ fn apply_user_var_names(lines: &mut [PseudoLine], session: &dyn SessionView, fun
                 format!("var_{offset:x}")
             };
             if line.text.contains(&slot) {
-                line.text = replace_token(&line.text, &slot, name);
+                line.text = replace_identifier_code(&line.text, &slot, name);
             }
         }
     }
+}
+
+/// Print the user's names for recovered locals and parameters (`v1`, `arg1`, …).
+///
+/// Runs last, after cloning plans and every structural pass, so the analysis keeps
+/// seeing the generated names it reasons about and only the rendered L2 text changes.
+/// The mapping is keyed by the generated identifier, which makes the alias survive a
+/// re-analysis; a later rename edits the same row instead of stacking aliases.
+fn apply_user_local_names(lines: &mut [PseudoLine], session: &dyn SessionView, func: Address) {
+    let names = session.local_var_names(func);
+    if names.is_empty() {
+        return;
+    }
+    for line in lines.iter_mut() {
+        for (original, name) in &names {
+            if line.text.contains(original.as_str()) {
+                line.text = replace_identifier_code(&line.text, original, name);
+            }
+        }
+    }
+}
+
+/// Replace whole identifier tokens in rendered C, leaving comments, string literals
+/// and character literals untouched. The decompiler prints `// rax` storage notes and
+/// user comments on the same rows as code, so a variable rename must not rewrite them.
+fn replace_identifier_code(text: &str, token: &str, replacement: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            out.push_str(&text[index..]);
+            break;
+        }
+        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            let end = text[index + 2..]
+                .find("*/")
+                .map_or(bytes.len(), |offset| index + 2 + offset + 2);
+            out.push_str(&text[index..end]);
+            index = end;
+            continue;
+        }
+        if matches!(bytes[index], b'"' | b'\'') {
+            let quote = bytes[index];
+            let start = index;
+            index += 1;
+            while index < bytes.len() {
+                match bytes[index] {
+                    b'\\' => index = (index + 2).min(bytes.len()),
+                    byte if byte == quote => {
+                        index += 1;
+                        break;
+                    }
+                    _ => index += 1,
+                }
+            }
+            out.push_str(&text[start..index]);
+            continue;
+        }
+        if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            if &text[start..index] == token {
+                out.push_str(replacement);
+            } else {
+                out.push_str(&text[start..index]);
+            }
+            continue;
+        }
+        let ch = text[index..].chars().next().expect("index is in bounds");
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
 }
 
 /// Frame size from the prologue: `push rbp; mov rbp, rsp; sub rsp, N` → `N`.
@@ -1383,6 +1462,9 @@ fn structure_once(
     } else {
         None
     };
+    if info.is_some() {
+        apply_user_local_names(&mut lines, session, start);
+    }
     Ok((
         Pseudocode {
             func_start: start,
@@ -17790,5 +17872,30 @@ mod tests {
         let before = joined(&lines);
         drop_trailing_dead_tail_after_top_level_return(&mut lines);
         assert_eq!(joined(&lines), before);
+    }
+
+    #[test]
+    fn identifier_replacement_skips_comments_and_quoted_literals() {
+        assert_eq!(
+            replace_identifier_code(
+                "    v1 = v2 + v10; // v1 'v1' \"v1\" /* v1 */",
+                "v1",
+                "count"
+            ),
+            "    count = v2 + v10; // v1 'v1' \"v1\" /* v1 */"
+        );
+        assert_eq!(
+            replace_identifier_code("    v1 = '\\''; v1++; /* v1 */", "v1", "n"),
+            "    n = '\\''; n++; /* v1 */"
+        );
+        // Identifiers after non-ASCII text (CJK comment) still round-trip.
+        assert_eq!(
+            replace_identifier_code("    x = 1; // 中文 v1", "v1", "count"),
+            "    x = 1; // 中文 v1"
+        );
+        assert_eq!(
+            replace_identifier_code("    var_20.field = 1;", "var_20", "buffer"),
+            "    buffer.field = 1;"
+        );
     }
 }

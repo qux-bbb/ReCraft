@@ -1438,6 +1438,44 @@ impl Session {
         Ok(names)
     }
 
+    /// The user's name for the recovered local originally printed as `original`
+    /// (`v1`, `arg1`, …) in `func`, if any.
+    pub fn local_var_name(&self, func: Address, original: &str) -> Result<Option<String>> {
+        self.project
+            .conn()
+            .query_row(
+                "SELECT l.name FROM local_var AS l JOIN func AS f ON f.id = l.func_id
+                 WHERE f.start = ?1 AND l.original = ?2",
+                params![func.get() as i64, original],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(command::db_err)
+    }
+
+    /// Every recovered-local alias of `func`, keyed by the generated name (`v1`, `arg1`).
+    pub fn local_var_names(&self, func: Address) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self
+            .project
+            .conn()
+            .prepare(
+                "SELECT l.original, l.name FROM local_var AS l JOIN func AS f ON f.id = l.func_id
+                 WHERE f.start = ?1 ORDER BY l.original",
+            )
+            .map_err(command::db_err)?;
+        let rows = stmt
+            .query_map([func.get() as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(command::db_err)?;
+        let mut names = BTreeMap::new();
+        for row in rows {
+            let (original, name) = row.map_err(command::db_err)?;
+            names.insert(original, name);
+        }
+        Ok(names)
+    }
+
     /// Cross-references pointing *to* `addr`.
     pub fn xrefs_to(&self, addr: Address) -> Result<Vec<XrefEntry>> {
         let mut stmt = self
@@ -2459,6 +2497,10 @@ impl SessionView for Session {
 
     fn var_names(&self, func: Address) -> BTreeMap<i64, String> {
         Session::var_names(self, func).unwrap_or_default()
+    }
+
+    fn local_var_names(&self, func: Address) -> BTreeMap<String, String> {
+        Session::local_var_names(self, func).unwrap_or_default()
     }
 }
 
@@ -4064,6 +4106,149 @@ mod tests {
             })
             .unwrap();
         assert!(reopened.var_name(entry, -8).unwrap().is_none());
+    }
+
+    #[test]
+    fn local_variable_names_roundtrip_undo_and_persist() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let entry = session.entry_point();
+        session
+            .execute(Command::DefineFunc {
+                start: entry,
+                end: Address::new(entry.get() + 0x20),
+            })
+            .unwrap();
+        assert!(session.local_var_name(entry, "v1").unwrap().is_none());
+
+        session
+            .execute(Command::RenameLocalVar {
+                func: entry,
+                original: "v1".to_owned(),
+                name: Some("count".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(
+            session.local_var_name(entry, "v1").unwrap().as_deref(),
+            Some("count")
+        );
+        assert_eq!(
+            session
+                .local_var_names(entry)
+                .unwrap()
+                .get("v1")
+                .map(String::as_str),
+            Some("count")
+        );
+
+        // New names follow the variable rules and must stay unique in the function.
+        for bad in ["", "var_8", "arg2", "v2", "return"] {
+            assert!(
+                session
+                    .execute(Command::RenameLocalVar {
+                        func: entry,
+                        original: "v2".to_owned(),
+                        name: Some(bad.to_owned()),
+                    })
+                    .is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(
+            session
+                .execute(Command::RenameLocalVar {
+                    func: entry,
+                    original: "v2".to_owned(),
+                    name: Some("count".to_owned()),
+                })
+                .is_err(),
+            "two locals may not share one displayed name"
+        );
+        // Stack-slot names share the same namespace as recovered locals.
+        session
+            .execute(Command::RenameVar {
+                func: entry,
+                offset: 0x30,
+                name: Some("buffer".to_owned()),
+            })
+            .unwrap();
+        assert!(
+            session
+                .execute(Command::RenameLocalVar {
+                    func: entry,
+                    original: "v2".to_owned(),
+                    name: Some("buffer".to_owned()),
+                })
+                .is_err()
+        );
+        assert!(
+            session
+                .execute(Command::RenameVar {
+                    func: entry,
+                    offset: 0x30,
+                    name: Some("count".to_owned()),
+                })
+                .is_err()
+        );
+
+        // A second alias replaces the first on the same generated identifier.
+        session
+            .execute(Command::RenameLocalVar {
+                func: entry,
+                original: "v1".to_owned(),
+                name: Some("total".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(
+            session
+                .local_var_names(entry)
+                .unwrap()
+                .get("v1")
+                .map(String::as_str),
+            Some("total")
+        );
+
+        session.undo().unwrap();
+        assert_eq!(
+            session.local_var_name(entry, "v1").unwrap().as_deref(),
+            Some("count")
+        );
+        session.undo().unwrap();
+        assert_eq!(
+            session.var_name(entry, 0x30).unwrap(),
+            None,
+            "the intervening stack rename is undone in order"
+        );
+        session.undo().unwrap();
+        assert!(session.local_var_name(entry, "v1").unwrap().is_none());
+        session.redo().unwrap();
+        assert_eq!(
+            session.local_var_name(entry, "v1").unwrap().as_deref(),
+            Some("count")
+        );
+
+        let path = session.path().to_path_buf();
+        drop(session);
+        let mut reopened = Session::open(&path).unwrap();
+        assert_eq!(
+            reopened
+                .local_var_names(entry)
+                .unwrap()
+                .get("v1")
+                .map(String::as_str),
+            Some("count"),
+            "the alias is user data and survives a reopen"
+        );
+        reopened
+            .execute(Command::RenameLocalVar {
+                func: entry,
+                original: "v1".to_owned(),
+                name: None,
+            })
+            .unwrap();
+        assert!(reopened.local_var_name(entry, "v1").unwrap().is_none());
     }
 
     #[test]
