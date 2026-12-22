@@ -1096,11 +1096,13 @@ impl PseudoView {
             self.ime_marked = None;
             self.text_selection = None;
             self.text_dragging = false;
+            let select_all = kind.is_rename() && !prefill.is_empty();
             self.prompt = Some(PromptState {
                 addr,
                 kind,
                 text: prefill,
                 from: None,
+                select_all,
             });
         }
     }
@@ -1116,6 +1118,7 @@ impl PseudoView {
                 addr,
                 kind: PromptKind::RenameVar,
                 text: from.clone(),
+                select_all: !from.is_empty(),
                 from: Some(from),
             });
         }
@@ -1651,8 +1654,34 @@ impl Render for PseudoView {
                                     }
                                 }
                             }
+                            "a" if command && prompt.kind.is_rename() => {
+                                // IDA's rename dialog: Ctrl+A selects the whole name.
+                                this.ime_marked = None;
+                                prompt.select_all = !prompt.text.is_empty();
+                                this.prompt = Some(prompt);
+                            }
                             "backspace" => {
-                                prompt.text.pop();
+                                if prompt.select_all {
+                                    prompt.text.clear();
+                                    prompt.select_all = false;
+                                    this.ime_marked = None;
+                                } else {
+                                    prompt.text.pop();
+                                }
+                                this.prompt = Some(prompt);
+                            }
+                            "delete" if prompt.select_all => {
+                                prompt.text.clear();
+                                prompt.select_all = false;
+                                this.ime_marked = None;
+                                this.prompt = Some(prompt);
+                            }
+                            // An editor caret is only modelled at the end of the
+                            // name; moving right/End after a full selection
+                            // collapses it there so the next character appends.
+                            "right" | "end" if prompt.select_all && prompt.kind.is_rename() => {
+                                this.ime_marked = None;
+                                prompt.select_all = false;
                                 this.prompt = Some(prompt);
                             }
                             // Printable text arrives through the IME/input handler.
@@ -1882,6 +1911,16 @@ impl Render for PseudoView {
                         .into_any_element(),
                 );
             } else {
+                let mut field_text = StyledText::new(format!("{text}{preview}▌"));
+                if prompt.select_all && prompt.kind.is_rename() && !text.is_empty() {
+                    field_text = field_text.with_highlights(vec![(
+                        0..text.len(),
+                        HighlightStyle {
+                            background_color: Some(rgb(crate::theme::listing().sel_bg).into()),
+                            ..Default::default()
+                        },
+                    )]);
+                }
                 let dialog =
                     div()
                         .id("pseudo-prompt-dialog")
@@ -1907,7 +1946,7 @@ impl Render for PseudoView {
                                 .relative()
                                 .whitespace_nowrap()
                                 .text_color(rgb(crate::theme::text()))
-                                .child(format!("{text}{preview}▌"))
+                                .child(field_text)
                                 .child(crate::ime::input_overlay(
                                     vec![self.focus.clone()],
                                     cx.entity(),
@@ -2023,12 +2062,37 @@ impl PseudoView {
         composing: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(base) = self.ime_base() else {
+        let Some(prompt) = self.prompt.as_ref() else {
             return;
         };
-        let new_base = crate::ime::apply(&base, &mut self.ime_marked, range, text, composing);
+        let had_selection = prompt.select_all && prompt.kind.is_rename();
+        if had_selection && composing && text.is_empty() {
+            // Cancelling an IME composition while the old name is selected
+            // leaves that selection intact.
+            return;
+        }
+        let mut base = prompt.text.clone();
+        let mut effective = range;
+        if had_selection {
+            if composing {
+                // Typing through an IME replaces the selected name: start the
+                // composition preview on an empty committed buffer.
+                base.clear();
+                self.ime_marked = None;
+                effective = None;
+            } else {
+                let full = 0..crate::ime::utf16_len(&base, self.ime_marked.as_deref());
+                if effective.is_none() || effective == Some(0..full.end) {
+                    effective = Some(full);
+                }
+            }
+        }
+        let new_base = crate::ime::apply(&base, &mut self.ime_marked, effective, text, composing);
         if let Some(prompt) = self.prompt.as_mut() {
             prompt.text = new_base;
+            if had_selection {
+                prompt.select_all = false;
+            }
         }
         cx.notify();
     }
@@ -2058,6 +2122,17 @@ impl EntityInputHandler for PseudoView {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         let text = self.ime_text()?;
+        if self
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.select_all && prompt.kind.is_rename())
+        {
+            let end = text.encode_utf16().count();
+            return Some(UTF16Selection {
+                range: 0..end,
+                reversed: false,
+            });
+        }
         Some(crate::ime::selection_at_end(&text, None))
     }
 
@@ -2203,6 +2278,7 @@ mod tests {
                     kind: PromptKind::Comment,
                     text: "loop counter".to_owned(),
                     from: None,
+                    select_all: false,
                 });
                 cx.notify();
             })
@@ -2393,6 +2469,118 @@ mod tests {
                 to: "total".to_owned(),
             }]
         );
+    }
+
+    /// Rename prompts open with the old name selected so typing replaces it;
+    /// `Ctrl+A` selects it again, and Backspace deletes the whole selection.
+    #[gpui_kit::test]
+    fn rename_prompt_selects_all_by_default_and_ctrl_a_reselects(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("n", cx);
+            window.render_frame(cx);
+            let prompt = view.read(cx).prompt.clone().expect("rename card");
+            assert_eq!(prompt.text, "v2");
+            assert!(prompt.select_all, "the old name starts selected");
+
+            // Typing straight over the selection replaces the whole old name.
+            window.input("total", cx);
+            let prompt = view.read(cx).prompt.clone().expect("rename card");
+            assert_eq!(prompt.text, "total");
+            assert!(!prompt.select_all);
+
+            window.press("ctrl-a", cx);
+            assert!(
+                view.read(cx).prompt.as_ref().unwrap().select_all,
+                "Ctrl+A selects the whole name again"
+            );
+            window.input("next", cx);
+            assert_eq!(
+                view.read(cx)
+                    .prompt
+                    .as_ref()
+                    .map(|prompt| prompt.text.clone()),
+                Some("next".to_owned())
+            );
+            assert!(!view.read(cx).prompt.as_ref().unwrap().select_all);
+
+            // Backspace with a full selection clears the name, not just one glyph.
+            window.press("ctrl-a", cx);
+            window.press("backspace", cx);
+            let prompt = view.read(cx).prompt.clone().expect("rename card");
+            assert_eq!(prompt.text, "");
+            assert!(!prompt.select_all);
+            window.input("final", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::RenameVariable {
+                addr: Address(0x140001004),
+                from: "v2".to_owned(),
+                to: "final".to_owned(),
+            }]
+        );
+    }
+
+    /// Starting an IME composition over the default selection replaces the old
+    /// name instead of appending the preedit after it.
+    #[gpui_kit::test]
+    fn ime_composition_replaces_the_selected_old_name(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("n", cx);
+            window.render_frame(cx);
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(600.0), px(24.0)),
+            };
+            let mut input = gpui_kit::test::TestInput::new(
+                gpui_kit::ElementInputHandler::new(bounds, view.clone()),
+                window,
+            );
+            input.compose_text(None, "zhu", None, cx);
+            assert_eq!(view.read(cx).ime_marked.as_deref(), Some("zhu"));
+            assert_eq!(
+                view.read(cx)
+                    .prompt
+                    .as_ref()
+                    .map(|prompt| prompt.text.clone()),
+                Some(String::new()),
+                "the selected name is replaced by the composition preview"
+            );
+            assert!(!view.read(cx).prompt.as_ref().unwrap().select_all);
+            input.commit_text("中文", cx);
+            assert_eq!(view.read(cx).ime_marked, None);
+            assert_eq!(
+                view.read(cx)
+                    .prompt
+                    .as_ref()
+                    .map(|prompt| prompt.text.clone()),
+                Some("中文".to_owned())
+            );
+            window.input("名", cx);
+            assert_eq!(
+                view.read(cx)
+                    .prompt
+                    .as_ref()
+                    .map(|prompt| prompt.text.clone()),
+                Some("中文名".to_owned())
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -4132,6 +4320,14 @@ pub enum PromptKind {
     RenameVar,
 }
 
+impl PromptKind {
+    /// Rename prompts edit an existing name, so they start with the whole name
+    /// selected and support Ctrl+A, the way IDA's rename dialogs do.
+    fn is_rename(self) -> bool {
+        matches!(self, PromptKind::Var(_) | PromptKind::RenameVar)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PromptState {
     pub addr: Address,
@@ -4139,6 +4335,9 @@ pub struct PromptState {
     pub text: String,
     /// Displayed variable name for [`PromptKind::RenameVar`].
     pub from: Option<String>,
+    /// Whether the whole committed text is selected. Rename prompts open with
+    /// this set so typing replaces the old name; `Ctrl+A` selects it again.
+    pub select_all: bool,
 }
 
 /// Offset of the first `var_XX` token in `text` (hex, like the listing prints it).
