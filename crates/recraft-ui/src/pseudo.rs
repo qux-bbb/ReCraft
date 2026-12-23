@@ -40,6 +40,15 @@ const FOLD_W: f32 = 12.0;
 /// they sit under; the glyphs themselves are laid out by `StyledText`.
 const CODE_CHAR_W: f32 = 6.6;
 
+/// Indent guides sit halfway into their four-space level instead of touching
+/// the first glyph. A guide on the text edge reads like a stray cursor next to
+/// every indented line; centring it in the whitespace keeps it a background cue.
+const GUIDE_INSET_CHARS: f32 = 2.0;
+
+fn indent_guide_left(column: usize) -> f32 {
+    10.0 + (column as f32 - GUIDE_INSET_CHARS) * CODE_CHAR_W
+}
+
 /// The single row IDA leaves behind when the local declarations are collapsed.
 const COLLAPSED_ZH: &str = "    // [局部变量声明已折叠，按 + 展开]";
 const COLLAPSED_EN: &str = "    // [COLLAPSED LOCAL DECLARATIONS. PRESS + TO EXPAND]";
@@ -2181,7 +2190,7 @@ impl Render for PseudoView {
                             .children(guide_columns.into_iter().map(|column| {
                                 div()
                                     .absolute()
-                                    .left(px(10.0 + column as f32 * CODE_CHAR_W))
+                                    .left(px(indent_guide_left(column)))
                                     .top_0()
                                     .bottom_0()
                                     .w(px(1.0))
@@ -3944,6 +3953,20 @@ mod tests {
         assert_eq!(indent_guide_columns(&blocks, 14, 16), vec![4, 8, 12, 16]);
         // A comment continuation aligned far to the right does not add guides.
         assert_eq!(indent_guide_columns(&blocks, 3, 60), vec![4, 8]);
+    }
+
+    #[test]
+    fn indent_guides_sit_in_the_middle_of_the_four_space_indent() {
+        // One indentation level starts at column 4; its guide sits two cells
+        // in, leaving a clear gap before the first glyph instead of reading as
+        // a text underline at the glyph's edge.
+        assert!(((indent_guide_left(4)) - (10.0 + 2.0 * CODE_CHAR_W)).abs() < 1e-4);
+        assert!(((indent_guide_left(8)) - (10.0 + 6.0 * CODE_CHAR_W)).abs() < 1e-4);
+        let text_edge = 10.0 + 4.0 * CODE_CHAR_W;
+        assert!(
+            indent_guide_left(4) + CODE_CHAR_W < text_edge,
+            "the guide stays at least one cell left of the text column"
+        );
     }
 
     fn open_rows(
