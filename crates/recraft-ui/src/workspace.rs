@@ -937,6 +937,13 @@ impl Workspace {
                 view.set_local_declarations_collapsed(true, cx);
             });
         }
+        // Screenshot hook: also show a folded if/loop statement on the decompile
+        // tab (keyword + "...") next to the regular listing.
+        if std::env::var("RECRAFT_GPUI_COLLAPSE_STATEMENT").is_ok() {
+            workspace.pseudo_view.update(cx, |view, cx| {
+                view.collapse_first_statement_for_screenshot(cx);
+            });
+        }
         // Screenshot hook: show the cross-reference window for the first row.
         if std::env::var("RECRAFT_GPUI_XREF").is_ok() {
             workspace.show_xrefs(

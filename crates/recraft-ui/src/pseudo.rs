@@ -36,6 +36,10 @@ pub const ROW_H: f32 = 19.0;
 /// Space the gutter reserves left of the line number for the fold toggle.
 const FOLD_W: f32 = 12.0;
 
+/// Advance of one 12 px Consolas cell. Indent guides line up with the spaces
+/// they sit under; the glyphs themselves are laid out by `StyledText`.
+const CODE_CHAR_W: f32 = 6.6;
+
 /// The single row IDA leaves behind when the local declarations are collapsed.
 const COLLAPSED_ZH: &str = "    // [局部变量声明已折叠，按 + 展开]";
 const COLLAPSED_EN: &str = "    // [COLLAPSED LOCAL DECLARATIONS. PRESS + TO EXPAND]";
@@ -518,12 +522,270 @@ fn word_range_at(text: &str, byte: usize) -> Range<usize> {
     }
 }
 
-/// One displayed row: a decompiled row, or the line that stands in for the
-/// collapsed local-variable declarations.
+/// One displayed row: a decompiled row, the line that stands in for the
+/// collapsed local-variable declarations, or the one-line summary of a
+/// collapsed statement/block. The payload of [`Slot::Collapsed`] indexes
+/// [`PseudoView::blocks`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
     Row(usize),
     Folded,
+    Collapsed(usize),
+}
+
+/// The source line number an editor shows for this visible row. Folding only
+/// removes rows; it never renumbers the remaining code.
+fn slot_line_number(
+    slot: Slot,
+    display_index: usize,
+    blocks: &[FoldBlock],
+    declaration_line: Option<usize>,
+) -> usize {
+    match slot {
+        Slot::Row(raw) => raw + 1,
+        Slot::Collapsed(block) => blocks
+            .get(block)
+            .map_or(display_index + 1, |block| block.header + 1),
+        Slot::Folded => declaration_line.unwrap_or(display_index) + 1,
+    }
+}
+
+/// Stable identity of a foldable block. Decompiler output is replaced as a
+/// whole when the function is refreshed (rename, comment, language switch), so
+/// byte offsets would drift with the text. The decompiler row number and the
+/// function key survive those refreshes; `ordinal` keeps two blocks that start
+/// on one decompiler row apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct FoldKey {
+    function: u64,
+    raw_row: usize,
+    ordinal: usize,
+}
+
+/// What kind of compound statement a brace-delimited fold block is. The kind
+/// chooses the context-menu wording; every variant folds the same way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockKind {
+    Function,
+    If,
+    Else,
+    Loop,
+    Switch,
+    Do,
+    Block,
+}
+
+/// A foldable brace-delimited block. Collapsing it hides rows `header + 1` up
+/// to and including `end` and leaves a one-line summary at `header`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FoldBlock {
+    key: FoldKey,
+    /// Raw (merged-comment) row that carries the block's opening brace.
+    header: usize,
+    /// Leading spaces of the header, i.e. the block's indentation level.
+    header_indent: usize,
+    /// Byte offset of that `{` in the header row.
+    open_byte: usize,
+    /// Last row hidden by the fold, inclusive.
+    end: usize,
+    kind: BlockKind,
+}
+
+/// Which fold a gutter box, key press or context-menu entry acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FoldTarget {
+    Declarations,
+    Block(usize),
+}
+
+/// IDA's context-menu wording for a collapsed/expanded block. A function body
+/// and a plain brace block read differently from a control-flow statement.
+fn block_fold_label(kind: BlockKind, collapsed: bool, lang: crate::i18n::Lang) -> &'static str {
+    use crate::i18n::pick;
+    match (kind, collapsed) {
+        (BlockKind::Function, false) => pick(lang, "折叠函数体", "Collapse function body"),
+        (BlockKind::Function, true) => pick(lang, "展开函数体", "Expand function body"),
+        (BlockKind::Block, false) => pick(lang, "折叠代码块", "Collapse block"),
+        (BlockKind::Block, true) => pick(lang, "展开代码块", "Expand block"),
+        (_, false) => pick(lang, "折叠语句", "Collapse statement"),
+        (_, true) => pick(lang, "展开语句", "Expand statement"),
+    }
+}
+
+fn starts_with_keyword(text: &str, keyword: &str) -> bool {
+    text.strip_prefix(keyword).is_some_and(|rest| {
+        !rest
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+    })
+}
+
+fn leading_word(text: &str) -> &str {
+    let text = text.trim_start();
+    let end = text
+        .char_indices()
+        .find(|(_, ch)| !(ch.is_alphanumeric() || *ch == '_'))
+        .map_or(text.len(), |(index, _)| index);
+    &text[..end]
+}
+
+/// Classify a statement header from the code before its opening brace. An
+/// `else`/`else if` header starts with the `}` that closes the previous branch.
+fn block_kind(header: &str) -> BlockKind {
+    let trimmed = header.trim();
+    let after_close = trimmed
+        .strip_prefix('}')
+        .map_or(trimmed, |rest| rest.trim_start());
+    match leading_word(after_close) {
+        "if" => BlockKind::If,
+        "else" => BlockKind::Else,
+        "for" | "while" => BlockKind::Loop,
+        "switch" => BlockKind::Switch,
+        "do" => BlockKind::Do,
+        _ if trimmed.ends_with(')') && !trimmed.starts_with('}') => BlockKind::Function,
+        _ => BlockKind::Block,
+    }
+}
+
+/// A matched pair of braces in code (never in comments or string/character
+/// literals).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BracePair {
+    open_row: usize,
+    open_byte: usize,
+    close_row: usize,
+    close_byte: usize,
+}
+
+fn brace_pairs(rows: &[Row]) -> Vec<BracePair> {
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut pairs = Vec::new();
+    for (row_ix, row) in rows.iter().enumerate() {
+        for (byte, ch) in row.text.char_indices() {
+            if ch != '{' && ch != '}' {
+                continue;
+            }
+            if row.in_literal_or_comment(&(byte..byte + 1)) {
+                continue;
+            }
+            if ch == '{' {
+                stack.push((row_ix, byte));
+            } else if let Some((open_row, open_byte)) = stack.pop() {
+                pairs.push(BracePair {
+                    open_row,
+                    open_byte,
+                    close_row: row_ix,
+                    close_byte: byte,
+                });
+            }
+        }
+    }
+    pairs
+}
+
+/// Every foldable compound statement in `rows`.
+///
+/// A decompiler block header ends with its `{` (a trailing pseudo comment is
+/// allowed) and its closing `}` starts the close row. That excludes braces in
+/// initialisers or one-line constructs. An `if` fold covers the whole
+/// if/else-if/else chain; an `else` header starts its own inner fold, so
+/// collapsing an `else` branch leaves the then-branch visible.
+fn fold_blocks(rows: &[Row], owners: &[Option<usize>], function_key: u64) -> Vec<FoldBlock> {
+    let mut pairs: Vec<BracePair> = brace_pairs(rows)
+        .into_iter()
+        .filter(|pair| {
+            if pair.open_row >= pair.close_row {
+                return false;
+            }
+            let open_row = &rows[pair.open_row];
+            let open_code = &open_row.text[..open_row.code_end()];
+            if !open_code
+                .get(pair.open_byte + 1..)
+                .is_some_and(|tail| tail.trim().is_empty())
+            {
+                return false;
+            }
+            let close_row = &rows[pair.close_row];
+            let close_code = &close_row.text[..close_row.code_end()];
+            close_code
+                .get(..pair.close_byte)
+                .is_some_and(|head| head.trim().is_empty())
+        })
+        .collect();
+    pairs.sort_by_key(|pair| pair.open_row);
+    let mut open_at = BTreeMap::new();
+    for (index, pair) in pairs.iter().enumerate() {
+        open_at.insert(pair.open_row, index);
+    }
+
+    let mut blocks = Vec::new();
+    let mut ordinals: BTreeMap<usize, usize> = BTreeMap::new();
+    for pair in &pairs {
+        let mut end = pair.close_row;
+        let mut close_byte = pair.close_byte;
+        // `} else {` and `} else if (...) {` both close the previous branch and
+        // open the next one on the row that ends the previous fold's brace pair.
+        for _ in 0..=pairs.len() {
+            let close_row = &rows[end];
+            let code = &close_row.text[..close_row.code_end()];
+            let Some(after) = code.get(close_byte + 1..) else {
+                break;
+            };
+            if !starts_with_keyword(after.trim_start(), "else") {
+                break;
+            }
+            let Some(&next_index) = open_at.get(&end) else {
+                break;
+            };
+            let next = pairs[next_index];
+            end = next.close_row;
+            close_byte = next.close_byte;
+        }
+        let header = pair.open_row;
+        let raw_row = owners.get(header).copied().flatten().unwrap_or(header);
+        let ordinal = ordinals.entry(raw_row).or_insert(0);
+        let kind = block_kind(&rows[header].text[..pair.open_byte]);
+        let header_indent = rows[header]
+            .text
+            .chars()
+            .take_while(|ch| *ch == ' ')
+            .count();
+        blocks.push(FoldBlock {
+            key: FoldKey {
+                function: function_key,
+                raw_row,
+                ordinal: *ordinal,
+            },
+            header,
+            header_indent,
+            open_byte: pair.open_byte,
+            end,
+            kind,
+        });
+        *ordinal += 1;
+    }
+    blocks.sort_by_key(|block| block.header);
+    blocks
+}
+
+/// Indent-guide columns (in character cells) for a row inside `blocks`.
+///
+/// Every enclosing block contributes a guide at the indentation its body should
+/// have. Guides deeper than the row's own leading whitespace are skipped, so a
+/// closing brace or a `} else {` row only carries the guides of blocks that are
+/// still open around it. Comment continuation rows can be indented far to the
+/// right without inventing extra guides.
+fn indent_guide_columns(blocks: &[FoldBlock], row: usize, own_indent: usize) -> Vec<usize> {
+    let mut columns: Vec<usize> = blocks
+        .iter()
+        .filter(|block| block.header < row && row <= block.end)
+        .map(|block| block.header_indent + 4)
+        .filter(|column| *column <= own_indent)
+        .collect();
+    columns.sort_unstable();
+    columns.dedup();
+    columns
 }
 
 /// One row after the user's pseudo comments have been laid into the body.
@@ -810,6 +1072,17 @@ pub struct PseudoView {
     display: std::sync::Arc<Vec<Slot>>,
     /// Raw row range of the current function's local declarations.
     declarations: Option<Range<usize>>,
+    /// Every foldable brace-delimited block of the current body, sorted by
+    /// header row. Declarations are folded separately.
+    blocks: Vec<FoldBlock>,
+    /// Index into [`Self::blocks`] for each raw row that opens a block.
+    block_by_header: Vec<Option<usize>>,
+    /// One-line `keyword ...` summary for each block, parallel to `blocks`.
+    summaries: std::sync::Arc<Vec<Row>>,
+    /// Blocks the user has folded. The keys use decompiler row numbers so a
+    /// rename or comment refresh keeps the fold state, like the declarations'
+    /// per-function set above.
+    collapsed_blocks: HashSet<FoldKey>,
     /// The current function's key: its signature address. Collapsed state is kept
     /// per function, like IDA's per-database fold state, so visiting another
     /// function and coming back leaves the declarations as the user left them.
@@ -862,6 +1135,10 @@ impl PseudoView {
             comments: BTreeMap::new(),
             display: std::sync::Arc::new(Vec::new()),
             declarations: None,
+            blocks: Vec::new(),
+            block_by_header: Vec::new(),
+            summaries: std::sync::Arc::new(Vec::new()),
+            collapsed_blocks: HashSet::new(),
             function: None,
             collapsed: std::collections::HashSet::new(),
             folded: std::sync::Arc::new(Vec::new()),
@@ -911,7 +1188,19 @@ impl PseudoView {
         self.text_selection = None;
         self.text_dragging = false;
         self.declarations = declarations.as_ref().map(|(_, range)| range.clone());
-        self.function = declarations.as_ref().map(|(function, _)| *function);
+        // A function with locals is keyed by its signature address; one
+        // without declarations still needs a stable key for its block folds.
+        self.function = declarations
+            .as_ref()
+            .map(|(function, _)| *function)
+            .or_else(|| rows.first().map(|(address, _)| *address));
+        self.blocks = self.function.map_or_else(Vec::new, |function| {
+            fold_blocks(&self.rows, &self.owners, function)
+        });
+        self.block_by_header = vec![None; self.rows.len()];
+        for (index, block) in self.blocks.iter().enumerate() {
+            self.block_by_header[block.header] = Some(index);
+        }
         self.folded = std::sync::Arc::new(match &self.declarations {
             Some(_) => vec![
                 Row::new(declaration_addr, COLLAPSED_ZH),
@@ -937,31 +1226,284 @@ impl PseudoView {
 
     /// Rebuild the visible-row table from the raw rows and the fold state.
     fn rebuild_display(&mut self) {
-        let mut display = Vec::with_capacity(self.rows.len());
-        match (&self.declarations, self.is_collapsed()) {
-            (Some(range), true) => {
-                let mut placeholder = false;
-                for (index, owner) in self.owners.iter().enumerate() {
-                    let visible = match owner {
-                        Some(raw) => *raw < range.start || *raw >= range.end,
-                        None => true,
-                    };
-                    if !visible {
-                        continue;
-                    }
-                    if !placeholder && owner.is_none_or(|raw| raw >= range.end) {
-                        display.push(Slot::Folded);
-                        placeholder = true;
-                    }
-                    display.push(Slot::Row(index));
-                }
-                if !placeholder {
-                    display.push(Slot::Folded);
-                }
-            }
-            _ => display.extend((0..self.rows.len()).map(Slot::Row)),
+        // Collapsed statements are one line: keyword/condition + " ...". The
+        // trailing pseudo comment stays attached, just like on an expanded row.
+        let mut summaries = Vec::with_capacity(self.blocks.len());
+        for block in &self.blocks {
+            let row = &self.rows[block.header];
+            let before = row.text[..block.open_byte].trim_end();
+            let mut text = String::with_capacity(row.text.len() + 4);
+            text.push_str(before);
+            text.push_str(" ...");
+            let comment_from = row.comment_from.map(|from| {
+                let at = text.len() + 2;
+                text.push_str("  ");
+                text.push_str(&row.text[from..]);
+                at
+            });
+            summaries.push(Row::with_comment(row.addr, text, comment_from));
         }
+        self.summaries = std::sync::Arc::new(summaries);
+
+        let mut hidden = vec![false; self.rows.len()];
+        let mut collapsed_headers = vec![None; self.rows.len()];
+        for (index, block) in self.blocks.iter().enumerate() {
+            if !self.collapsed_blocks.contains(&block.key) {
+                continue;
+            }
+            if let Some(header) = collapsed_headers.get_mut(block.header) {
+                *header = Some(index);
+            }
+            for flag in hidden
+                .iter_mut()
+                .take(block.end.saturating_add(1))
+                .skip(block.header.saturating_add(1))
+            {
+                *flag = true;
+            }
+        }
+        let display = self.compose_display(&hidden, &collapsed_headers);
         self.display = std::sync::Arc::new(display);
+    }
+
+    /// Lay the declaration placeholder and the collapsed statement summaries
+    /// into the visible rows. Declaration rows stay hidden even when an
+    /// enclosing function fold has already hidden the placeholder itself.
+    fn compose_display(&self, hidden: &[bool], collapsed_headers: &[Option<usize>]) -> Vec<Slot> {
+        let mut display = Vec::with_capacity(self.rows.len());
+        let declarations_collapsed = self.is_collapsed();
+        let placeholder_hidden = self
+            .declaration_placeholder_row()
+            .is_some_and(|row| hidden.get(row).copied().unwrap_or(false));
+        let mut placeholder = false;
+        for index in 0..self.rows.len() {
+            let owner = self.owners.get(index).copied().flatten();
+            if declarations_collapsed
+                && owner.is_some_and(|raw| {
+                    self.declarations
+                        .as_ref()
+                        .is_some_and(|range| range.contains(&raw))
+                })
+            {
+                continue;
+            }
+            if hidden.get(index).copied().unwrap_or(false) {
+                continue;
+            }
+            if declarations_collapsed
+                && !placeholder
+                && !placeholder_hidden
+                && owner.is_none_or(|raw| {
+                    self.declarations
+                        .as_ref()
+                        .is_some_and(|range| raw >= range.end)
+                })
+            {
+                display.push(Slot::Folded);
+                placeholder = true;
+            }
+            if let Some(block) = collapsed_headers.get(index).copied().flatten() {
+                display.push(Slot::Collapsed(block));
+            } else {
+                display.push(Slot::Row(index));
+            }
+        }
+        if declarations_collapsed && !placeholder && !placeholder_hidden {
+            display.push(Slot::Folded);
+        }
+        display
+    }
+
+    /// Merged row index where the declarations placeholder stands. Continuation
+    /// rows of comments above the declarations shift this away from the raw
+    /// decompiler range start.
+    fn declaration_placeholder_row(&self) -> Option<usize> {
+        let range = self.declarations.as_ref()?;
+        self.owners
+            .iter()
+            .position(|owner| owner.is_some_and(|raw| range.contains(&raw)))
+    }
+
+    /// Where the cursor should sit after folding rebuilt the visible rows.
+    /// Keep the same source row when it is still visible; if it was folded
+    /// away, land on the summary that now hides it (or the declarations
+    /// placeholder). Expanding from a summary returns to its first row.
+    fn resolve_previous_slot(&self, previous: Slot) -> Option<usize> {
+        match previous {
+            Slot::Row(raw) => {
+                if let Some(position) = self
+                    .display
+                    .iter()
+                    .position(|slot| matches!(slot, Slot::Row(index) if *index == raw))
+                {
+                    return Some(position);
+                }
+                if let Some(position) = self.display.iter().position(|slot| match slot {
+                    Slot::Collapsed(block) => self
+                        .blocks
+                        .get(*block)
+                        .is_some_and(|block| block.header <= raw && raw <= block.end),
+                    _ => false,
+                }) {
+                    return Some(position);
+                }
+                if self.is_collapsed()
+                    && self
+                        .owners
+                        .get(raw)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|owner| {
+                            self.declarations
+                                .as_ref()
+                                .is_some_and(|range| range.contains(&owner))
+                        })
+                {
+                    return self.display.iter().position(|slot| *slot == Slot::Folded);
+                }
+                None
+            }
+            Slot::Folded => {
+                if let Some(position) = self.display.iter().position(|slot| *slot == Slot::Folded) {
+                    return Some(position);
+                }
+                let raw = self.declaration_placeholder_row()?;
+                self.display.iter().position(|slot| match slot {
+                    Slot::Row(index) => *index == raw,
+                    Slot::Collapsed(block) => self
+                        .blocks
+                        .get(*block)
+                        .is_some_and(|block| block.header <= raw && raw <= block.end),
+                    Slot::Folded => false,
+                })
+            }
+            Slot::Collapsed(block) => {
+                let header = self.blocks.get(block)?.header;
+                if let Some(position) = self
+                    .display
+                    .iter()
+                    .position(|slot| matches!(slot, Slot::Collapsed(index) if *index == block))
+                {
+                    return Some(position);
+                }
+                if let Some(position) = self
+                    .display
+                    .iter()
+                    .position(|slot| matches!(slot, Slot::Row(index) if *index == header))
+                {
+                    return Some(position);
+                }
+                self.display.iter().position(|slot| match slot {
+                    Slot::Collapsed(outer) => self
+                        .blocks
+                        .get(*outer)
+                        .is_some_and(|block| block.header <= header && header <= block.end),
+                    _ => false,
+                })
+            }
+        }
+    }
+
+    fn restore_cursor(&mut self, previous: Option<Slot>) {
+        if let Some(position) = previous.and_then(|slot| self.resolve_previous_slot(slot)) {
+            self.cursor = position;
+        }
+        self.cursor = self.cursor.min(self.display.len().saturating_sub(1));
+        self.scroll_to_cursor();
+    }
+
+    fn is_block_collapsed(&self, block: usize) -> bool {
+        self.blocks
+            .get(block)
+            .is_some_and(|block| self.collapsed_blocks.contains(&block.key))
+    }
+
+    /// Collapse or expand a brace-delimited block. The fold is remembered by
+    /// its stable key, and the cursor follows the same source row as the
+    /// declarations fold does.
+    fn set_block_collapsed(&mut self, block: usize, collapsed: bool, cx: &mut Context<Self>) {
+        let Some(key) = self.blocks.get(block).map(|block| block.key) else {
+            return;
+        };
+        if self.collapsed_blocks.contains(&key) == collapsed {
+            return;
+        }
+        let previous = self.display.get(self.cursor).copied();
+        self.text_selection = None;
+        self.text_dragging = false;
+        if collapsed {
+            self.collapsed_blocks.insert(key);
+        } else {
+            self.collapsed_blocks.remove(&key);
+        }
+        self.rebuild_display();
+        self.restore_cursor(previous);
+        cx.notify();
+    }
+
+    fn toggle_fold(&mut self, target: FoldTarget, cx: &mut Context<Self>) {
+        match target {
+            FoldTarget::Declarations => {
+                let collapsed = self.is_collapsed();
+                self.set_local_declarations_collapsed(!collapsed, cx);
+            }
+            FoldTarget::Block(block) => {
+                let collapsed = self.is_block_collapsed(block);
+                self.set_block_collapsed(block, !collapsed, cx);
+            }
+        }
+    }
+
+    /// Screenshot hook: fold the first statement block after the function
+    /// signature so a captured frame shows the collapsed presentation without
+    /// injecting a key press. Declarations are not a block and are left alone.
+    pub fn collapse_first_statement_for_screenshot(&mut self, cx: &mut Context<Self>) {
+        if let Some(block) = self
+            .blocks
+            .iter()
+            .position(|block| block.kind != BlockKind::Function)
+        {
+            self.set_block_collapsed(block, true, cx);
+        }
+    }
+
+    fn block_at_header(&self, raw: usize) -> Option<usize> {
+        self.block_by_header.get(raw).copied().flatten()
+    }
+
+    /// The innermost block whose brace pair contains `raw`. `raw` may be the
+    /// closing row. The outermost function block is skipped for keyboard `-`,
+    /// so plain function-level statements keep the declarations shortcut.
+    fn enclosing_block(&self, raw: usize, include_function: bool) -> Option<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.header < raw && raw <= block.end)
+            .filter(|(_, block)| include_function || block.kind != BlockKind::Function)
+            .max_by_key(|(_, block)| block.header)
+            .map(|(index, _)| index)
+    }
+
+    /// Statement `-` should fold: the block starting on the cursor row, or the
+    /// innermost block containing the cursor row.
+    fn block_to_collapse_at_cursor(&self) -> Option<usize> {
+        match *self.display.get(self.cursor)? {
+            Slot::Row(raw) => self
+                .block_at_header(raw)
+                .or_else(|| self.enclosing_block(raw, false)),
+            Slot::Folded | Slot::Collapsed(_) => None,
+        }
+    }
+
+    /// The block whose context-menu fold action applies at the cursor.
+    fn block_for_menu(&self) -> Option<usize> {
+        match *self.display.get(self.cursor)? {
+            Slot::Collapsed(block) => Some(block),
+            Slot::Folded => None,
+            Slot::Row(raw) => self
+                .block_at_header(raw)
+                .or_else(|| self.enclosing_block(raw, true)),
+        }
     }
 
     /// Collapse or expand the current function's local declarations, the way
@@ -972,7 +1514,7 @@ impl PseudoView {
     /// cursor inside the declarations lands on (or starts from) the single
     /// placeholder row. The fold state is remembered per function.
     pub fn set_local_declarations_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
-        let (Some(range), Some(function)) = (self.declarations.clone(), self.function) else {
+        let (Some(_), Some(function)) = (self.declarations.clone(), self.function) else {
             return;
         };
         if self.is_collapsed() == collapsed {
@@ -987,26 +1529,7 @@ impl PseudoView {
             self.collapsed.remove(&function);
         }
         self.rebuild_display();
-        // Keep the cursor on the same presentation row. A row hidden with the
-        // declarations lands on the placeholder; expanding from the placeholder
-        // returns to the first declaration.
-        let fallback = match current {
-            Some(Slot::Folded) if !collapsed => self
-                .owners
-                .iter()
-                .position(|owner| *owner == Some(range.start)),
-            Some(Slot::Row(index)) => self
-                .display
-                .iter()
-                .position(|slot| *slot == Slot::Row(index))
-                .or_else(|| self.display.iter().position(|slot| *slot == Slot::Folded)),
-            _ => None,
-        };
-        if let Some(cursor) = fallback {
-            self.cursor = cursor;
-        }
-        self.cursor = self.cursor.min(self.display.len().saturating_sub(1));
-        self.scroll_to_cursor();
+        self.restore_cursor(current);
         cx.notify();
     }
 
@@ -1036,14 +1559,15 @@ impl PseudoView {
         Some((Address(row.addr), row.text.to_string()))
     }
 
-    /// The row painted at display index `ix`: a decompiled row, or the
-    /// placeholder that stands in for the folded declarations.
+    /// The row painted at display index `ix`: a decompiled row, the placeholder
+    /// that stands in for the folded declarations, or a folded block's summary.
     fn shown_row(&self, ix: usize) -> Option<&Row> {
         match *self.display.get(ix)? {
             Slot::Row(raw) => self.rows.get(raw),
             Slot::Folded => self
                 .folded
                 .get(crate::i18n::lang_of(&self.lang_cell).code_u8() as usize),
+            Slot::Collapsed(block) => self.summaries.get(block),
         }
     }
 
@@ -1057,7 +1581,7 @@ impl PseudoView {
         let start = self.declarations.as_ref()?.start;
         self.display.iter().position(|slot| match *slot {
             Slot::Row(index) => self.owners.get(index).copied().flatten() == Some(start),
-            Slot::Folded => false,
+            Slot::Folded | Slot::Collapsed(_) => false,
         })
     }
 
@@ -1297,9 +1821,12 @@ impl Render for PseudoView {
         let rows = self.rows.clone();
         let display = self.display.clone();
         let folded = self.folded.clone();
+        let summaries = self.summaries.clone();
+        let blocks = self.blocks.clone();
+        let block_by_header = self.block_by_header.clone();
+        let declaration_line = self.declaration_placeholder_row();
         let count = display.len();
         let cursor = self.cursor;
-        let collapsed_now = self.is_collapsed();
         // The fold toggle sits on the first declaration row when expanded and on
         // the placeholder when collapsed; either may have moved down from the raw
         // row index because comment rows precede it.
@@ -1307,8 +1834,9 @@ impl Render for PseudoView {
         // Fixed gutter width for the whole body: the numbers stay put while the
         // code clips at the pane edge, and two digits keep small functions from
         // producing a gutter narrower than their neighbours. The fold box keeps
-        // its own column in every row so the numbers stay aligned.
-        let digits = count.max(1).to_string().len().max(2);
+        // its own column in every row so the numbers stay aligned. The width is
+        // based on the full body, so folding never changes the gutter width.
+        let digits = rows.len().max(1).to_string().len().max(2);
         let gutter_w = digits as f32 * DIGIT_W + FOLD_W;
         let focus = self.focus.clone();
         let entity = cx.entity();
@@ -1328,28 +1856,61 @@ impl Render for PseudoView {
                 let row = match slot {
                     Slot::Row(raw) => &rows[raw],
                     Slot::Folded => &folded[lang_ix],
+                    Slot::Collapsed(block) => &summaries[block],
                 };
-                let number = format!("{:>width$}", ix + 1, width = digits);
+                // Editor line numbers belong to the source row, not the folded
+                // view: hiding a block leaves the numbers on either side
+                // unchanged instead of renumbering the rest of the function.
+                let line_number = slot_line_number(slot, ix, &blocks, declaration_line);
+                let number = format!("{line_number:>width$}", width = digits);
                 let bracket_ranges = bracket_ranges_on_row(brackets, ix, &row.text);
-                let text =
-                    StyledText::new(row.text.clone()).with_highlights(row.highlights_with_marks(
-                        selected.as_deref(),
-                        wash,
-                        selection_range_on_row(text_selection, ix, &row.text),
-                        text_wash,
-                        &bracket_ranges,
-                        bracket_wash,
-                    ));
+                let mut highlights = row.highlights_with_marks(
+                    selected.as_deref(),
+                    wash,
+                    selection_range_on_row(text_selection, ix, &row.text),
+                    text_wash,
+                    &bracket_ranges,
+                    bracket_wash,
+                );
+                if let Slot::Collapsed(block) = slot {
+                    // Dim the ellipsis so the summary reads as folded code, not
+                    // as a literal `...` expression written by the decompiler.
+                    let header = &rows[blocks[block].header];
+                    let prefix = header.text[..blocks[block].open_byte].trim_end();
+                    let start = prefix.len() + 1;
+                    if row.text.get(start..start + 3) == Some("...") {
+                        highlights.push((
+                            start..start + 3,
+                            HighlightStyle {
+                                color: Some(rgb(crate::theme::muted()).into()),
+                                ..Default::default()
+                            },
+                        ));
+                        highlights.sort_by_key(|(range, _)| range.start);
+                    }
+                }
+                let text = StyledText::new(row.text.clone()).with_highlights(highlights);
                 // `StyledText` fills its layout during prepaint; cloning the
                 // handle here lets the row's pointer handlers hit-test the exact
                 // glyphs that were painted (including fallback fonts and CJK).
                 let layout = text.layout().clone();
                 let row_text = row.text.clone();
                 let addr = row.addr;
+                // Guides come from the block structure, so a comment aligned far
+                // to the right cannot invent guides of its own.
+                let guide_source_row = match slot {
+                    Slot::Row(raw) => raw,
+                    Slot::Collapsed(block) => blocks[block].header,
+                    Slot::Folded => declaration_line.unwrap_or(usize::MAX),
+                };
+                let own_indent = row.text.chars().take_while(|ch| *ch == ' ').count();
+                let guide_columns = indent_guide_columns(&blocks, guide_source_row, own_indent);
                 let this = entity.clone();
                 let move_this = entity.clone();
                 let up_entity = entity.clone();
                 let row_focus = focus.clone();
+                let right_entity = entity.clone();
+                let right_focus = focus.clone();
                 let code_bounds: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
                 let pointer_bounds = code_bounds.clone();
                 let row_locals = locals.clone();
@@ -1465,6 +2026,16 @@ impl Render for PseudoView {
                             cx.notify();
                         });
                     })
+                    // Editors move the caret to the row under a right click; the
+                    // deferred context-menu builder reads the cursor state this
+                    // updates, so Copy/Rename/Fold act on the row the user picked.
+                    .on_mouse_down(MouseButton::Right, move |_event, window, cx| {
+                        window.focus(&right_focus, cx);
+                        right_entity.update(cx, |this, cx| {
+                            this.move_cursor(ix);
+                            cx.notify();
+                        });
+                    })
                     .on_mouse_move(move |event: &MouseMoveEvent, _window, cx| {
                         move_this.update(cx, |this, cx| {
                             if event.pressed_button != Some(MouseButton::Left) {
@@ -1507,46 +2078,62 @@ impl Render for PseudoView {
                 } else {
                     line = line.hover(|style| style.bg(rgb(crate::theme::listing().alt)));
                 }
-                let fold_control: gpui_kit::AnyElement = if fold_ix == Some(ix) {
-                    let fold_focus = focus.clone();
-                    let fold_entity = entity.clone();
-                    div()
-                        .id(("pseudo-fold", ix))
-                        .test_support()
-                        .w(px(FOLD_W - 3.0))
-                        .h(px(11.0))
-                        .mr(px(3.0))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(2.0))
-                        .border_1()
-                        .border_color(rgb(crate::theme::muted()))
-                        .text_size(px(9.0))
-                        .line_height(px(9.0))
-                        .text_color(rgb(crate::theme::muted()))
-                        .cursor_pointer()
-                        .hover(|style| {
-                            style
-                                .border_color(rgb(crate::theme::accent()))
-                                .text_color(rgb(crate::theme::accent()))
-                                .bg(rgb(crate::theme::surface_2()))
-                        })
-                        .child(if collapsed_now { "+" } else { "-" })
-                        .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
-                            // A fold box toggles; it must not also move the row
-                            // cursor or reach the pane's focus handler.
-                            cx.stop_propagation();
-                            window.focus(&fold_focus, cx);
-                            fold_entity.update(cx, |this, cx| {
-                                this.set_local_declarations_collapsed(!collapsed_now, cx);
-                            });
-                        })
-                        .into_any_element()
-                } else {
-                    div().w(px(FOLD_W)).flex_none().into_any_element()
+                // Every foldable statement carries a box in the gutter, like an
+                // editor's folding gutter; declarations keep their existing box.
+                let fold_toggle: Option<(bool, FoldTarget)> = match slot {
+                    Slot::Folded => Some((true, FoldTarget::Declarations)),
+                    Slot::Collapsed(block) => Some((true, FoldTarget::Block(block))),
+                    Slot::Row(raw) => {
+                        if fold_ix == Some(ix) {
+                            Some((false, FoldTarget::Declarations))
+                        } else if let Some(Some(block)) = block_by_header.get(raw) {
+                            Some((false, FoldTarget::Block(*block)))
+                        } else {
+                            None
+                        }
+                    }
                 };
+                let fold_control: gpui_kit::AnyElement =
+                    if let Some((collapsed, target)) = fold_toggle {
+                        let fold_focus = focus.clone();
+                        let fold_entity = entity.clone();
+                        div()
+                            .id(("pseudo-fold", ix))
+                            .test_support()
+                            .w(px(FOLD_W - 3.0))
+                            .h(px(11.0))
+                            .mr(px(3.0))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(2.0))
+                            .border_1()
+                            .border_color(rgb(crate::theme::muted()))
+                            .text_size(px(9.0))
+                            .line_height(px(9.0))
+                            .text_color(rgb(crate::theme::muted()))
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style
+                                    .border_color(rgb(crate::theme::accent()))
+                                    .text_color(rgb(crate::theme::accent()))
+                                    .bg(rgb(crate::theme::surface_2()))
+                            })
+                            .child(if collapsed { "+" } else { "-" })
+                            .on_mouse_down(MouseButton::Left, move |_event, window, cx| {
+                                // A fold box toggles; it must not also move the row
+                                // cursor or reach the pane's focus handler.
+                                cx.stop_propagation();
+                                window.focus(&fold_focus, cx);
+                                fold_entity.update(cx, |this, cx| {
+                                    this.toggle_fold(target, cx);
+                                });
+                            })
+                            .into_any_element()
+                    } else {
+                        div().w(px(FOLD_W)).flex_none().into_any_element()
+                    };
                 out.push(
                     line.child(
                         // The address the row maps back to stays available on the
@@ -1559,7 +2146,11 @@ impl Render for PseudoView {
                             .flex_none()
                             .items_center()
                             .justify_end()
-                            .text_color(rgb(crate::theme::listing().line_number))
+                            .text_color(if ix == cursor {
+                                rgb(crate::theme::accent())
+                            } else {
+                                rgb(crate::theme::listing().line_number)
+                            })
                             .tooltip(move |window, cx| {
                                 Tooltip::new(format!("{addr:016X}")).build(window, cx)
                             })
@@ -1578,11 +2169,25 @@ impl Render for PseudoView {
                             .test_support()
                             .flex_1()
                             .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .relative()
                             .pl(px(10.0))
                             .text_color(rgb(crate::theme::text()))
                             .on_prepaint(move |bounds, _, _| {
                                 bounds_sink.set(Some(bounds));
                             })
+                            .children(guide_columns.into_iter().map(|column| {
+                                div()
+                                    .absolute()
+                                    .left(px(10.0 + column as f32 * CODE_CHAR_W))
+                                    .top_0()
+                                    .bottom_0()
+                                    .w(px(1.0))
+                                    .bg(rgb(crate::theme::border()))
+                                    .into_any_element()
+                            }))
                             .child(text)
                     }),
                 );
@@ -1743,12 +2348,26 @@ impl Render for PseudoView {
                         }
                         // IDA's numpad `-`/`+`: the numpad keys arrive as plain
                         // "-" and "+" here, so the main-row keys work too.
-                        // Ctrl+`-`/`+` stays bound to the shell's zoom.
+                        // Ctrl+`-`/`+` stays bound to the shell's zoom. `-`
+                        // collapses the current/innermost statement; at function
+                        // level (or inside the declarations) it keeps the old
+                        // shortcut for the declarations block. `+` expands the
+                        // collapsed summary under the cursor, else declarations.
                         "-" if !command => {
-                            this.set_local_declarations_collapsed(true, cx);
+                            if let Some(block) = this.block_to_collapse_at_cursor() {
+                                this.set_block_collapsed(block, true, cx);
+                            } else {
+                                this.set_local_declarations_collapsed(true, cx);
+                            }
                         }
                         "+" if !command => {
-                            this.set_local_declarations_collapsed(false, cx);
+                            if let Some(Slot::Collapsed(block)) =
+                                this.display.get(this.cursor).copied()
+                            {
+                                this.set_block_collapsed(block, false, cx);
+                            } else {
+                                this.set_local_declarations_collapsed(false, cx);
+                            }
                         }
                         "/" => {
                             let prefill = this
@@ -1985,20 +2604,26 @@ impl Render for PseudoView {
             body = body.child(layer);
         }
         // IDA's pseudocode context menu: copy the selection (or the cursor row
-        // when nothing is selected), plus the declarations entry whose wording
-        // follows the current state (Collapse vs Uncollapse declarations).
+        // when nothing is selected), rename, and the fold entries. The menu is
+        // built after the right-click moved the cursor, so the entries act on
+        // the row the user picked, not the row that was current before it.
         let menu_entity = cx.entity();
         let copy_label = crate::i18n::pick(lang, "复制", "Copy");
-        let fold = self.declarations.is_some().then(|| {
-            let label = if collapsed_now {
-                crate::i18n::pick(lang, "展开局部变量声明", "Expand local declarations")
-            } else {
-                crate::i18n::pick(lang, "折叠局部变量声明", "Collapse local declarations")
+        body.context_menu(move |menu, _window, cx| {
+            let (rename_target, declarations_collapsed, block_menu) = {
+                let view = menu_entity.read(cx);
+                (
+                    view.rename_target(),
+                    view.declarations.as_ref().map(|_| view.is_collapsed()),
+                    view.block_for_menu().map(|block| {
+                        (
+                            block,
+                            view.is_block_collapsed(block),
+                            view.blocks[block].kind,
+                        )
+                    }),
+                )
             };
-            (label, !collapsed_now)
-        });
-        let rename_target = self.rename_target();
-        body.context_menu(move |menu, _window, _cx| {
             let copy_entity = menu_entity.clone();
             let menu = menu.item(PopupMenuItem::new(copy_label).on_click(
                 move |_event, _window, cx| {
@@ -2027,12 +2652,30 @@ impl Render for PseudoView {
             } else {
                 menu
             };
-            if let Some((menu_label, target)) = fold {
+            let menu = if let Some(collapsed) = declarations_collapsed {
+                let menu_label = if collapsed {
+                    crate::i18n::pick(lang, "展开局部变量声明", "Expand local declarations")
+                } else {
+                    crate::i18n::pick(lang, "折叠局部变量声明", "Collapse local declarations")
+                };
                 let fold_entity = menu_entity.clone();
                 menu.item(
                     PopupMenuItem::new(menu_label).on_click(move |_event, _window, cx| {
                         fold_entity.update(cx, |this, cx| {
-                            this.set_local_declarations_collapsed(target, cx);
+                            this.set_local_declarations_collapsed(!collapsed, cx);
+                        });
+                    }),
+                )
+            } else {
+                menu
+            };
+            if let Some((block, collapsed, kind)) = block_menu {
+                let menu_label = block_fold_label(kind, collapsed, lang);
+                let fold_entity = menu_entity.clone();
+                menu.item(
+                    PopupMenuItem::new(menu_label).on_click(move |_event, _window, cx| {
+                        fold_entity.update(cx, |this, cx| {
+                            this.set_block_collapsed(block, !collapsed, cx);
                         });
                     }),
                 )
@@ -3209,6 +3852,100 @@ mod tests {
         ]
     }
 
+    /// A nested body for the statement-folding tests: an if/else-if/else chain,
+    /// a while loop, a do-while, a switch with a case block, and braces inside
+    /// a string and a comment that must never become fold regions.
+    fn branching_rows() -> Vec<(u64, String)> {
+        [
+            "// braces in comments { are not code",
+            "int64 sub_140001000(void *arg1) {",
+            "    if (arg1 != 0) {",
+            "        puts(\"}{\");",
+            "        while (arg1 != 0) {",
+            "            arg1 = arg1 - 1;",
+            "        }",
+            "    } else if (arg1 == 0) {",
+            "        do {",
+            "            arg1 = 1;",
+            "        } while (arg1 == 0);",
+            "    } else {",
+            "        switch (arg1) {",
+            "            case 0: {",
+            "                arg1 = 2;",
+            "                break;",
+            "            }",
+            "        }",
+            "    }",
+            "    return 0;",
+            "}",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| (0x140001000 + index as u64 * 4, text.to_owned()))
+        .collect()
+    }
+
+    #[test]
+    fn fold_blocks_cover_control_flow_and_skip_braces_in_strings_and_comments() {
+        let rows: Vec<Row> = branching_rows()
+            .iter()
+            .map(|(address, text)| Row::new(*address, text.clone()))
+            .collect();
+        let owners: Vec<Option<usize>> = (0..rows.len()).map(Some).collect();
+        let blocks = fold_blocks(&rows, &owners, 0x140001000);
+        let shape: Vec<(usize, BlockKind, usize)> = blocks
+            .iter()
+            .map(|block| (block.header, block.kind, block.end))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (1, BlockKind::Function, 20),
+                (2, BlockKind::If, 18),
+                (4, BlockKind::Loop, 6),
+                (7, BlockKind::Else, 18),
+                (8, BlockKind::Do, 10),
+                (11, BlockKind::Else, 18),
+                (12, BlockKind::Switch, 17),
+                (13, BlockKind::Block, 16),
+            ],
+            "if/else chains, loops, switch/case and the function body all fold"
+        );
+        assert!(
+            blocks.iter().all(|block| block.key.raw_row == block.header),
+            "the keys use decompiler row numbers, not display positions"
+        );
+        assert!(
+            blocks.iter().all(|block| {
+                !rows[block.header].text.contains("puts")
+                    && !rows[block.header].text.contains("braces in comments")
+            }),
+            "braces in literals and comments never start a fold"
+        );
+    }
+
+    #[test]
+    fn indent_guides_follow_enclosing_blocks_and_not_comment_alignment() {
+        let rows: Vec<Row> = branching_rows()
+            .iter()
+            .map(|(address, text)| Row::new(*address, text.clone()))
+            .collect();
+        let owners: Vec<Option<usize>> = (0..rows.len()).map(Some).collect();
+        let blocks = fold_blocks(&rows, &owners, 0x140001000);
+        // Inside if -> if body: the function and if guides.
+        assert_eq!(indent_guide_columns(&blocks, 3, 8), vec![4, 8]);
+        // Inside the while body: function, if, while.
+        assert_eq!(indent_guide_columns(&blocks, 5, 12), vec![4, 8, 12]);
+        // The closing brace of while only reaches back to if's body indent.
+        assert_eq!(indent_guide_columns(&blocks, 6, 8), vec![4, 8]);
+        // `} else {` closes earlier branches, so only the function guide reaches it.
+        assert_eq!(indent_guide_columns(&blocks, 11, 4), vec![4]);
+        // A switch case body carries all four enclosing levels.
+        assert_eq!(indent_guide_columns(&blocks, 14, 16), vec![4, 8, 12, 16]);
+        // A comment continuation aligned far to the right does not add guides.
+        assert_eq!(indent_guide_columns(&blocks, 3, 60), vec![4, 8]);
+    }
+
     fn open_rows(
         cx: &mut TestAppContext,
         rows: Vec<(u64, String)>,
@@ -3900,6 +4637,326 @@ mod tests {
         })
         .unwrap();
         cx.update(|cx| assert!(!view.read(cx).is_collapsed()));
+    }
+
+    #[gpui_kit::test]
+    fn statement_fold_collapses_the_whole_if_chain_to_keyword_and_ellipsis(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, branching_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        // Cursor inside the then-branch, not on its header: `-` picks the
+        // innermost statement that encloses the cursor.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 3));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("-", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                let block = view
+                    .blocks
+                    .iter()
+                    .position(|block| block.header == 2)
+                    .expect("the if statement is foldable");
+                assert!(view.is_block_collapsed(block));
+                assert_eq!(view.cursor, 2, "the cursor lands on the folded if");
+                assert_eq!(
+                    view.cursor_row().expect("summary row").1,
+                    "    if (arg1 != 0) ..."
+                );
+                assert_eq!(
+                    view.display_texts_for_test(),
+                    vec![
+                        "// braces in comments { are not code",
+                        "int64 sub_140001000(void *arg1) {",
+                        "    if (arg1 != 0) ...",
+                        "    return 0;",
+                        "}",
+                    ],
+                    "the whole if/else-if/else chain folds into one line"
+                );
+                let line_numbers: Vec<usize> = (0..view.display.len())
+                    .map(|index| {
+                        slot_line_number(
+                            view.display[index],
+                            index,
+                            &view.blocks,
+                            view.declaration_placeholder_row(),
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    line_numbers,
+                    vec![1, 2, 3, 20, 21],
+                    "folding hides rows without renumbering the remaining code"
+                );
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("+", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.display.len(), 21);
+                assert_eq!(view.cursor, 2);
+                assert_eq!(
+                    view.cursor_row().expect("expanded if").1,
+                    "    if (arg1 != 0) {"
+                );
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn minus_folds_the_innermost_loop_branch_or_case_under_the_cursor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, branching_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // Inside the do-while body: the do statement folds, not the outer if.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 9));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("-", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                let block = view
+                    .blocks
+                    .iter()
+                    .position(|block| block.header == 8)
+                    .expect("the do statement is foldable");
+                assert!(view.is_block_collapsed(block));
+                assert_eq!(view.display.len(), 19);
+                assert_eq!(view.cursor, 8);
+                assert_eq!(view.cursor_row().expect("do summary").1, "        do ...");
+                let texts = view.display_texts_for_test();
+                assert!(!texts.iter().any(|text| text.contains("} while")));
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("+", cx);
+        })
+        .unwrap();
+
+        // The final `} else {` starts its own fold: collapsing it hides the
+        // switch branch while leaving the earlier branches readable.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 11));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("-", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                let block = view
+                    .blocks
+                    .iter()
+                    .position(|block| block.header == 11)
+                    .expect("the else branch is foldable");
+                assert!(view.is_block_collapsed(block));
+                assert_eq!(view.display.len(), 14);
+                assert_eq!(view.cursor, 11);
+                assert_eq!(view.cursor_row().expect("else summary").1, "    } else ...");
+                let texts = view.display_texts_for_test();
+                assert!(texts.iter().any(|text| text.contains("puts")));
+                assert!(!texts.iter().any(|text| text.contains("switch")));
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("+", cx);
+        })
+        .unwrap();
+
+        // Cursor in the switch's case body: the case block is the innermost
+        // fold, so the switch header and other cases stay visible.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 14));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("-", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                let block = view
+                    .blocks
+                    .iter()
+                    .position(|block| block.header == 13)
+                    .expect("the case block is foldable");
+                assert!(view.is_block_collapsed(block));
+                assert_eq!(view.display.len(), 18);
+                assert_eq!(
+                    view.cursor_row().expect("case summary").1,
+                    "            case 0: ..."
+                );
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn fold_boxes_and_the_context_menu_toggle_statements(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, branching_rows());
+        // Put the cursor on the return statement, outside the if chain.
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 19));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("pseudo-fold", 2usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                let block = view
+                    .blocks
+                    .iter()
+                    .position(|block| block.header == 2)
+                    .unwrap();
+                assert!(view.is_block_collapsed(block));
+                assert_eq!(
+                    view.cursor_row().expect("cursor still on return").1,
+                    "    return 0;"
+                );
+                assert_eq!(view.cursor, 3, "the visible return row moved up");
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click(("pseudo-fold", 2usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.display.len(), 21);
+                assert_eq!(
+                    view.cursor_row().expect("cursor still on return").1,
+                    "    return 0;"
+                );
+                assert_eq!(view.cursor, 19);
+            });
+        });
+
+        // Right-click moves the cursor to the clicked row; the deferred menu
+        // builder then offers the fold for that statement, not the old cursor.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.right_click(("pseudo-code", 3usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("折叠语句");
+            let id = item.path().last().cloned().expect("popup item path");
+            window.within("pseudo-body").click(id, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.display_texts_for_test()[2], "    if (arg1 != 0) ...");
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.right_click(("pseudo-code", 2usize), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("展开语句");
+            let id = item.path().last().cloned().expect("popup item path");
+            window.within("pseudo-body").click(id, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.display.len(), 21);
+                assert_eq!(
+                    view.display_texts_for_test()[5],
+                    "            arg1 = arg1 - 1;"
+                );
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn folded_statements_survive_refresh_and_are_remembered_per_function(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open_rows(cx, branching_rows());
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                let block = view
+                    .blocks
+                    .iter()
+                    .position(|block| block.header == 2)
+                    .unwrap();
+                view.set_block_collapsed(block, true, cx);
+            });
+        });
+        let mut renamed = branching_rows();
+        renamed[2].1 = "    if (very_long_argument_name != 0) {".to_owned();
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.replace(
+                    std::sync::Arc::new(renamed.clone()),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    "sub_140001000".to_owned(),
+                    cx,
+                );
+                let texts = view.display_texts_for_test();
+                assert_eq!(texts.len(), 5);
+                assert_eq!(texts[2], "    if (very_long_argument_name != 0) ...");
+                assert!(
+                    view.collapsed_blocks.contains(&view.blocks[1].key),
+                    "the fold key is the decompiler row, not a byte offset"
+                );
+            });
+        });
+        let mut other = branching_rows();
+        for (address, _) in &mut other {
+            *address += 0x1000;
+        }
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.replace(
+                    std::sync::Arc::new(other),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    "sub_140002000".to_owned(),
+                    cx,
+                );
+                assert_eq!(view.display.len(), 21);
+                assert!(
+                    view.display.iter().all(|slot| matches!(slot, Slot::Row(_))),
+                    "a different function starts fully expanded"
+                );
+                view.replace(
+                    std::sync::Arc::new(renamed),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    "sub_140001000".to_owned(),
+                    cx,
+                );
+                assert_eq!(view.display.len(), 5);
+                assert_eq!(
+                    view.display_texts_for_test()[2],
+                    "    if (very_long_argument_name != 0) ..."
+                );
+            });
+        });
     }
 
     /// Pseudo-C prompt: pinyin preedit stays separate from the committed comment,
