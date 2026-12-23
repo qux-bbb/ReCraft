@@ -36,17 +36,16 @@ pub const ROW_H: f32 = 19.0;
 /// Space the gutter reserves left of the line number for the fold toggle.
 const FOLD_W: f32 = 12.0;
 
-/// Advance of one 12 px Consolas cell. Indent guides line up with the spaces
-/// they sit under; the glyphs themselves are laid out by `StyledText`.
+/// Advance of one 12 px Consolas cell. Indent guides line up with the
+/// indentation columns; the glyphs themselves are laid out by `StyledText`.
 const CODE_CHAR_W: f32 = 6.6;
 
-/// Indent guides sit halfway into their four-space level instead of touching
-/// the first glyph. A guide on the text edge reads like a stray cursor next to
-/// every indented line; centring it in the whitespace keeps it a background cue.
-const GUIDE_INSET_CHARS: f32 = 2.0;
-
+/// Horizontal offset of a guide on indentation column `column` inside the
+/// code cell. Like Winc's editor (and VS Code), guides mark their block's
+/// header indentation: the function-body guide sits at column 0, the for-body
+/// guide at column 4, and so on, one indent step left of the block contents.
 fn indent_guide_left(column: usize) -> f32 {
-    10.0 + (column as f32 - GUIDE_INSET_CHARS) * CODE_CHAR_W
+    10.0 + column as f32 * CODE_CHAR_W
 }
 
 /// The single row IDA leaves behind when the local declarations are collapsed.
@@ -780,17 +779,19 @@ fn fold_blocks(rows: &[Row], owners: &[Option<usize>], function_key: u64) -> Vec
 
 /// Indent-guide columns (in character cells) for a row inside `blocks`.
 ///
-/// Every enclosing block contributes a guide at the indentation its body should
-/// have. Guides deeper than the row's own leading whitespace are skipped, so a
-/// closing brace or a `} else {` row only carries the guides of blocks that are
-/// still open around it. Comment continuation rows can be indented far to the
-/// right without inventing extra guides.
+/// Every enclosing block contributes a guide at its header's indentation, the
+/// way Winc's editor does: a function body gets a guide at column 0, a `for`
+/// body one at column 4, and so on, each one indent step left of the contents.
+/// Only rows indented deeper than that header carry it, so a closing brace, a
+/// header, or a `} else {` row at the same level does not get a guide drawn
+/// through its first glyph. Comment continuation rows are aligned far to the
+/// right but can only inherit the guides of their enclosing blocks.
 fn indent_guide_columns(blocks: &[FoldBlock], row: usize, own_indent: usize) -> Vec<usize> {
     let mut columns: Vec<usize> = blocks
         .iter()
         .filter(|block| block.header < row && row <= block.end)
-        .map(|block| block.header_indent + 4)
-        .filter(|column| *column <= own_indent)
+        .map(|block| block.header_indent)
+        .filter(|column| *column < own_indent)
         .collect();
     columns.sort_unstable();
     columns.dedup();
@@ -2194,7 +2195,7 @@ impl Render for PseudoView {
                                     .top_0()
                                     .bottom_0()
                                     .w(px(1.0))
-                                    .bg(rgb(crate::theme::border()))
+                                    .bg(rgb(crate::theme::guide()))
                                     .into_any_element()
                             }))
                             .child(text)
@@ -3941,32 +3942,30 @@ mod tests {
             .collect();
         let owners: Vec<Option<usize>> = (0..rows.len()).map(Some).collect();
         let blocks = fold_blocks(&rows, &owners, 0x140001000);
-        // Inside if -> if body: the function and if guides.
-        assert_eq!(indent_guide_columns(&blocks, 3, 8), vec![4, 8]);
-        // Inside the while body: function, if, while.
-        assert_eq!(indent_guide_columns(&blocks, 5, 12), vec![4, 8, 12]);
-        // The closing brace of while only reaches back to if's body indent.
-        assert_eq!(indent_guide_columns(&blocks, 6, 8), vec![4, 8]);
-        // `} else {` closes earlier branches, so only the function guide reaches it.
-        assert_eq!(indent_guide_columns(&blocks, 11, 4), vec![4]);
-        // A switch case body carries all four enclosing levels.
-        assert_eq!(indent_guide_columns(&blocks, 14, 16), vec![4, 8, 12, 16]);
+        // A body row marks each enclosing block at that block's header column:
+        // function body (0) and if body (4).
+        assert_eq!(indent_guide_columns(&blocks, 3, 8), vec![0, 4]);
+        // Inside the while body: function (0), if (4), while (8).
+        assert_eq!(indent_guide_columns(&blocks, 5, 12), vec![0, 4, 8]);
+        // The closing brace of while is at the while header's column, so that
+        // block's guide stops before it; the enclosing blocks remain.
+        assert_eq!(indent_guide_columns(&blocks, 6, 8), vec![0, 4]);
+        // `} else {` sits at the if header's column, so only the function guide.
+        assert_eq!(indent_guide_columns(&blocks, 11, 4), vec![0]);
+        // A switch case body carries all four enclosing header columns.
+        assert_eq!(indent_guide_columns(&blocks, 14, 16), vec![0, 4, 8, 12]);
         // A comment continuation aligned far to the right does not add guides.
-        assert_eq!(indent_guide_columns(&blocks, 3, 60), vec![4, 8]);
+        assert_eq!(indent_guide_columns(&blocks, 3, 60), vec![0, 4]);
     }
 
     #[test]
-    fn indent_guides_sit_in_the_middle_of_the_four_space_indent() {
-        // One indentation level starts at column 4; its guide sits two cells
-        // in, leaving a clear gap before the first glyph instead of reading as
-        // a text underline at the glyph's edge.
-        assert!(((indent_guide_left(4)) - (10.0 + 2.0 * CODE_CHAR_W)).abs() < 1e-4);
-        assert!(((indent_guide_left(8)) - (10.0 + 6.0 * CODE_CHAR_W)).abs() < 1e-4);
-        let text_edge = 10.0 + 4.0 * CODE_CHAR_W;
-        assert!(
-            indent_guide_left(4) + CODE_CHAR_W < text_edge,
-            "the guide stays at least one cell left of the text column"
-        );
+    fn indent_guides_sit_on_their_block_header_column_like_winc() {
+        // A guide at column 0 sits at the code cell's left edge, one full
+        // four-space indent left of a function body's contents at column 4.
+        assert!((indent_guide_left(0) - 10.0).abs() < 1e-4);
+        assert!((indent_guide_left(4) - (10.0 + 4.0 * CODE_CHAR_W)).abs() < 1e-4);
+        assert!((indent_guide_left(4) - indent_guide_left(0) - 4.0 * CODE_CHAR_W).abs() < 1e-4);
+        assert!((indent_guide_left(8) - indent_guide_left(4) - 4.0 * CODE_CHAR_W).abs() < 1e-4);
     }
 
     fn open_rows(

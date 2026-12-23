@@ -78,6 +78,9 @@ pub struct Palette {
     pub accent: u32,
     /// Row selection wash: dark tint on light, light tint on dark.
     pub selection: u32,
+    /// Indent-guide hairlines in code panes: one step dimmer than the pane
+    /// border so they read as background structure, not as text underlines.
+    pub guide: u32,
     #[allow(dead_code)]
     pub danger: u32,
     #[allow(dead_code)]
@@ -95,6 +98,7 @@ pub const DARK: Palette = Palette {
     muted: 0x98a2b3,
     accent: 0x40cde0,
     selection: 0x1d3a4a,
+    guide: 0x232830,
     danger: 0xf87171,
     success: 0x4ade80,
 };
@@ -111,6 +115,7 @@ pub const LIGHT: Palette = Palette {
     muted: 0x5c6672,
     accent: 0x0d7fa8,
     selection: 0xd3e9f3,
+    guide: 0xe2e4e7,
     danger: 0xb42318,
     success: 0x1a7f37,
 };
@@ -168,6 +173,10 @@ pub fn selection() -> u32 {
     palette().selection
 }
 
+pub fn guide() -> u32 {
+    palette().guide
+}
+
 #[allow(dead_code)] // used once more panels/adoption lands
 pub fn danger() -> u32 {
     palette().danger
@@ -189,6 +198,9 @@ mod tests {
         assert_eq!(ThemeKind::Light.code(), "light");
         assert_ne!(DARK.surface_0, LIGHT.surface_0);
         assert_ne!(DARK.text, LIGHT.text);
+        assert_ne!(DARK.guide, LIGHT.guide);
+        assert_ne!(DARK.guide, DARK.border, "guides stay subtler than borders");
+        assert_ne!(LIGHT.guide, LIGHT.border);
     }
 }
 
