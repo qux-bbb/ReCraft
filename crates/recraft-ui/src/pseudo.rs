@@ -18,8 +18,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Bounds, ClipboardItem, Context, EntityInputHandler, Focusable, HighlightStyle, IntoElement,
-    MouseButton, MouseMoveEvent, Pixels, SharedString, StyledText, TestSupportExt, TextAlign,
-    UTF16Selection, UniformListScrollHandle, Window, div, rgb, uniform_list,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, SharedString, StyledText, TestSupportExt,
+    TextAlign, UTF16Selection, UniformListScrollHandle, Window, div, rgb, uniform_list,
 };
 
 use recraft_common::Address;
@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::disasm::{XrefRow, XrefView};
 use crate::metrics::px;
 use crate::syntax;
 
@@ -118,6 +119,12 @@ pub enum Command {
     XrefsTo { target: XrefTarget, anchor: Address },
     /// `Ctrl+J`: list the references the cursor row's instruction makes.
     XrefsFrom(Address),
+    /// Follow a row of the decompiler's cross-reference window: stay in the
+    /// decompile view where the target has a pseudo-C row, else fall back to
+    /// the listing for data.
+    XrefFollow(Address),
+    /// Follow a local variable's use row to its exact pseudocode row.
+    FollowXrefRow { addr: Address, row: usize },
     /// Double-click: follow `addr` in the listing.
     Follow(Address),
 }
@@ -1288,6 +1295,9 @@ pub struct PseudoView {
     ime_marked: Option<String>,
     /// The variable whose occurrences are highlighted; set by clicking its name.
     selected_var: Option<String>,
+    /// The cross-reference window opened from this view's `X` / `Ctrl+J`
+    /// (IDA's `xrefs to …` popup over the pseudocode).
+    xref: Option<XrefView>,
     /// Character selection in the code area. Rows are display indices, so it is
     /// dropped whenever folding or a new body rebuilds that table.
     text_selection: Option<TextSelection>,
@@ -1333,6 +1343,7 @@ impl PseudoView {
             prompt: None,
             ime_marked: None,
             selected_var: None,
+            xref: None,
             text_selection: None,
             text_dragging: false,
             locals: HashSet::new(),
@@ -1368,6 +1379,7 @@ impl PseudoView {
         self.comments = comments;
         self.locals = locals;
         self.selected_var = None;
+        self.xref = None;
         self.text_selection = None;
         self.text_dragging = false;
         self.declarations = declarations.as_ref().map(|(_, range)| range.clone());
@@ -1797,6 +1809,31 @@ impl PseudoView {
     /// Signature address of the function on screen (the key folded state uses).
     pub fn function_start(&self) -> Option<Address> {
         self.function.map(Address::new)
+    }
+
+    /// Show the cross-reference window IDA opens with `X` / `Ctrl+J` over
+    /// the pseudocode. The cursor starts on the reference the caret was on.
+    pub fn show_xrefs(&mut self, title: String, rows: Vec<XrefRow>) {
+        let cursor = rows.iter().position(|row| row.current).unwrap_or_default();
+        self.xref = Some(XrefView {
+            title,
+            rows,
+            cursor,
+        });
+    }
+
+    pub fn close_xref(&mut self) {
+        self.xref = None;
+    }
+
+    #[cfg(test)]
+    pub fn has_xrefs(&self) -> bool {
+        self.xref.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn xref_rows_for_test(&self) -> Option<&[XrefRow]> {
+        self.xref.as_ref().map(|xref| xref.rows.as_slice())
     }
 
     /// Rows of this decompiled function that mention local `name`, in reading
@@ -2705,8 +2742,63 @@ impl Render for PseudoView {
                         cx.notify();
                         return;
                     }
-                    let rows = this.display.len().saturating_sub(1);
                     let command = event.keystroke.modifiers.control;
+                    // The cross-reference window owns the keys while it is open.
+                    if this.xref.is_some() {
+                        let key = event.keystroke.key.as_str();
+                        match key {
+                            "escape" => {
+                                this.xref = None;
+                                cx.notify();
+                                return;
+                            }
+                            "down" | "up" | "home" | "end" => {
+                                if let Some(xref) = this.xref.as_mut() {
+                                    let last = xref.rows.len().saturating_sub(1);
+                                    xref.cursor = match key {
+                                        "down" => (xref.cursor + 1).min(last),
+                                        "up" => xref.cursor.saturating_sub(1),
+                                        "home" => 0,
+                                        _ => last,
+                                    };
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            "enter" => {
+                                let follow = this
+                                    .xref
+                                    .as_ref()
+                                    .and_then(|xref| xref.current())
+                                    .map(|row| (Address(row.addr), row.pseudo_row));
+                                if let Some((addr, pseudo_row)) = follow {
+                                    this.xref = None;
+                                    this.pending.push(match pseudo_row {
+                                        Some(row) => Command::FollowXrefRow { addr, row },
+                                        None => Command::XrefFollow(addr),
+                                    });
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            // IDA copies the selected row with `Ctrl+C`.
+                            "c" if command => {
+                                let lang = crate::i18n::lang_of(&this.lang_cell);
+                                let text = this
+                                    .xref
+                                    .as_ref()
+                                    .and_then(|xref| xref.current())
+                                    .map(|row| crate::disasm::xref_row_text(row, lang));
+                                if let Some(text) = text {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                }
+                                cx.notify();
+                                return;
+                            }
+                            _ => return,
+                        }
+                    }
+                    let rows = this.display.len().saturating_sub(1);
                     match event.keystroke.key.as_str() {
                         "escape"
                             if this.selected_var.is_some() || this.text_selection.is_some() =>
@@ -3014,6 +3106,11 @@ impl Render for PseudoView {
         if let Some(layer) = prompt_layer {
             body = body.child(layer);
         }
+        // Cross-reference window (IDA's `xrefs to …` / `xrefs from …`) sits
+        // over the pseudocode so `X` never switches away from this view.
+        if let Some(xref) = self.xref.as_ref() {
+            body = body.child(pseudo_xref_panel(xref, lang, cx));
+        }
         // IDA's pseudocode context menu: copy the selection (or the cursor row
         // when nothing is selected), rename, and the fold entries. The menu is
         // built after the right-click moved the cursor, so the entries act on
@@ -3096,6 +3193,253 @@ impl Render for PseudoView {
         })
         .into_any_element()
     }
+}
+
+/// Render the cross-reference window as an overlay on the pseudocode.
+///
+/// This is the same window the listing draws for its own `X`, but it belongs
+/// to the decompile view: keys navigate the list and Enter/double-click follow
+/// a row without ever leaving the decompile tab.
+fn pseudo_xref_panel(
+    xref: &XrefView,
+    lang: crate::i18n::Lang,
+    cx: &mut Context<PseudoView>,
+) -> gpui_kit::AnyElement {
+    let listing = crate::theme::listing();
+    let gutter_w = 14.0;
+    let dir_w = 46.0;
+    let type_w = 28.0;
+    let addr_w = 180.0;
+    let mut panel = div()
+        .id("pseudo-xref-panel")
+        .test_support()
+        // The window is a floating box, so it has to take the mouse itself:
+        // clicks select rows, double clicks follow, and the box background
+        // never reaches the pseudocode rows underneath.
+        .block_mouse_except_scroll()
+        .absolute()
+        .right_2()
+        .top_2()
+        .w(px(640.0))
+        .max_h(px(460.0))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(crate::theme::surface_2()))
+        .border_1()
+        .border_color(rgb(crate::theme::border_strong()))
+        .rounded_md()
+        .text_size(px(12.0))
+        .font_family("Consolas")
+        .child(
+            div()
+                .h(px(24.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .border_b_1()
+                .border_color(rgb(crate::theme::border()))
+                .text_color(rgb(crate::theme::accent()))
+                .child(div().flex_1().min_w_0().child(xref.title.clone()))
+                .child(
+                    div()
+                        .id(("xref-close", 0usize))
+                        .test_support()
+                        .w(px(18.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .text_size(px(13.0))
+                        .text_color(rgb(crate::theme::muted()))
+                        .cursor_pointer()
+                        .hover(|style| {
+                            style
+                                .bg(rgb(crate::theme::surface_1()))
+                                .text_color(rgb(crate::theme::text()))
+                        })
+                        .child("×")
+                        .on_click(cx.listener(|this, _event, _window, cx| {
+                            this.xref = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .h(px(18.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .bg(rgb(crate::theme::surface_1()))
+                .border_b_1()
+                .border_color(rgb(crate::theme::border()))
+                .text_size(px(10.5))
+                .text_color(rgb(crate::theme::muted()))
+                .child(div().w(px(gutter_w)))
+                .child(
+                    div()
+                        .w(px(dir_w))
+                        .child(crate::i18n::pick(lang, "方向", "Direction")),
+                )
+                .child(
+                    div()
+                        .w(px(type_w))
+                        .pl(px(4.0))
+                        .child(crate::i18n::pick(lang, "类型", "Type")),
+                )
+                .child(
+                    div()
+                        .w(px(addr_w))
+                        .pl(px(6.0))
+                        .child(crate::i18n::pick(lang, "地址", "Address")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pl(px(6.0))
+                        .child(crate::i18n::pick(lang, "文本", "Text")),
+                ),
+        );
+    if xref.rows.is_empty() {
+        panel = panel.child(
+            div()
+                .p_2()
+                .text_color(rgb(crate::theme::muted()))
+                .child(crate::i18n::pick(lang, "没有引用", "No cross references")),
+        );
+    }
+    for (slot, row) in xref.rows.iter().enumerate() {
+        let addr = row.addr;
+        let kind_name = row.kind_name;
+        let direction = if row.current {
+            crate::i18n::pick(lang, "当前", "current")
+        } else if row.up {
+            crate::i18n::pick(lang, "向上", "Up")
+        } else {
+            crate::i18n::pick(lang, "向下", "Down")
+        };
+        let selected = slot == xref.cursor;
+        let bg = if selected {
+            rgb(crate::theme::selection())
+        } else {
+            rgb(crate::theme::surface_2())
+        };
+        panel = panel.child(
+            div()
+                .id(("xref-row", slot))
+                .test_support()
+                .h(px(18.0))
+                .px_2()
+                .flex()
+                .items_center()
+                .bg(bg)
+                .whitespace_nowrap()
+                .text_color(rgb(crate::theme::text()))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(crate::theme::surface_1())))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
+                        if event.click_count >= 2 {
+                            let pseudo_row = this
+                                .xref
+                                .as_ref()
+                                .and_then(|xref| xref.rows.get(slot))
+                                .and_then(|row| row.pseudo_row);
+                            this.xref = None;
+                            this.pending.push(match pseudo_row {
+                                Some(row) => Command::FollowXrefRow {
+                                    addr: Address(addr),
+                                    row,
+                                },
+                                None => Command::XrefFollow(Address(addr)),
+                            });
+                        } else if let Some(xref) = this.xref.as_mut() {
+                            xref.cursor = slot;
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(gutter_w))
+                        .flex_none()
+                        .text_color(rgb(crate::theme::accent()))
+                        .child(if row.current { "▶" } else { "" }),
+                )
+                .child(
+                    div()
+                        .id(("xref-dir", slot))
+                        .test_support()
+                        .w(px(dir_w))
+                        .flex_none()
+                        .text_color(rgb(crate::theme::muted()))
+                        .child(direction),
+                )
+                .child(
+                    div()
+                        .id(("xref-kind", slot))
+                        .test_support()
+                        .w(px(type_w))
+                        .pl(px(4.0))
+                        .flex_none()
+                        .text_color(rgb(crate::theme::text()))
+                        .tooltip(move |window, cx| Tooltip::new(kind_name).build(window, cx))
+                        .child(row.kind.to_string()),
+                )
+                .child(
+                    div()
+                        .id(("xref-addr", slot))
+                        .test_support()
+                        .w(px(addr_w))
+                        .pl(px(6.0))
+                        .flex_none()
+                        .overflow_hidden()
+                        .text_color(rgb(listing.addr))
+                        .child(row.label.clone()),
+                )
+                .child(
+                    div()
+                        .id(("xref-text", slot))
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .pl(px(6.0))
+                        .overflow_hidden()
+                        .child(row.text.clone()),
+                ),
+        );
+    }
+    let position = if xref.rows.is_empty() {
+        0
+    } else {
+        xref.cursor + 1
+    };
+    panel
+        .child(
+            div()
+                .h(px(20.0))
+                .px_2()
+                .border_t_1()
+                .border_color(rgb(crate::theme::border()))
+                .text_size(px(11.0))
+                .text_color(rgb(crate::theme::muted()))
+                .child(crate::i18n::pick_owned(
+                    lang,
+                    format!(
+                        "行 {position} / {} · ↑↓ 选择 · Enter/双击 跟随 · Ctrl+C 复制 · Esc 关闭",
+                        xref.rows.len()
+                    ),
+                    format!(
+                        "Line {position} of {} · ↑↓ select · Enter/double-click follow · Ctrl+C copy · Esc close",
+                        xref.rows.len()
+                    ),
+                )),
+        )
+        .into_any_element()
 }
 
 impl Focusable for PseudoView {
@@ -4207,6 +4551,163 @@ mod tests {
             vec![Command::XrefsTo {
                 target: XrefTarget::Local("v1".to_owned()),
                 anchor: Address(0x140001004),
+            }]
+        );
+    }
+
+    fn overlay_xref_rows() -> Vec<XrefRow> {
+        vec![
+            XrefRow {
+                addr: 0x140001000,
+                pseudo_row: None,
+                up: true,
+                kind: 'p',
+                kind_name: "call",
+                label: "sub_140001000".to_owned(),
+                text: "call sub_1400012dc".to_owned(),
+                current: false,
+            },
+            XrefRow {
+                addr: 0x140001004,
+                pseudo_row: Some(6),
+                up: false,
+                kind: 'w',
+                kind_name: "write",
+                label: "sub_140001004".to_owned(),
+                text: "v2 = (uint32)v1;".to_owned(),
+                current: true,
+            },
+        ]
+    }
+
+    /// The decompile view hosts IDA's xref window itself: the same four
+    /// columns, and while it is open keys move its cursor (not the pseudocode),
+    /// `Ctrl+C` copies the selected row and `Enter` follows it.
+    #[gpui_kit::test]
+    fn xref_window_over_pseudocode_owns_keys_and_follows_its_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.show_xrefs("交叉引用 v1".to_owned(), overlay_xref_rows())
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            let dir = window.find(("xref-dir", 0usize)).bounds();
+            let kind = window.find(("xref-kind", 0usize)).bounds();
+            let addr = window.find(("xref-addr", 0usize)).bounds();
+            let text = window.find(("xref-text", 0usize)).bounds();
+            assert!(dir.origin.x < kind.origin.x, "{dir:?} vs {kind:?}");
+            assert!(
+                kind.origin.x + kind.size.width <= addr.origin.x,
+                "{kind:?} vs {addr:?}"
+            );
+            assert!(
+                addr.origin.x + addr.size.width <= text.origin.x,
+                "{addr:?} vs {text:?}"
+            );
+            window.press("up", cx);
+            assert_eq!(
+                view.read(cx).cursor,
+                0,
+                "the pseudocode row cursor stays put"
+            );
+            assert_eq!(view.read(cx).xref.as_ref().map(|xref| xref.cursor), Some(0));
+            window.press("down", cx);
+            assert_eq!(view.read(cx).cursor, 0);
+            assert_eq!(view.read(cx).xref.as_ref().map(|xref| xref.cursor), Some(1));
+            window.press("ctrl-c", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        assert!(
+            copied.starts_with("当前\tw\tsub_140001004\t") && copied.contains("v2 = (uint32)v1;"),
+            "clipboard was {copied:?}"
+        );
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::FollowXrefRow {
+                addr: Address(0x140001004),
+                row: 6,
+            }]
+        );
+        assert!(!cx.update(|cx| view.read(cx).has_xrefs()));
+
+        // A code-reference row (no local row index) follows its address; Esc
+        // closes the window without emitting anything.
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                let mut rows = overlay_xref_rows();
+                rows[1].pseudo_row = None;
+                view.show_xrefs("交叉引用 sub_1400012dc".to_owned(), rows);
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("escape", cx);
+            assert!(!view.read(cx).has_xrefs());
+        })
+        .unwrap();
+        assert!(
+            cx.update(|cx| view.update(cx, |view, _| view.take_commands()))
+                .is_empty()
+        );
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                let mut rows = overlay_xref_rows();
+                rows[1].pseudo_row = None;
+                view.show_xrefs("交叉引用 sub_1400012dc".to_owned(), rows);
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::XrefFollow(Address(0x140001004))]);
+    }
+
+    /// Clicking selects a row of the pseudocode's xref window and a double
+    /// click follows it, just like the listing's overlay.
+    #[gpui_kit::test]
+    fn xref_window_over_pseudocode_click_selects_and_double_click_follows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.show_xrefs("交叉引用 v1".to_owned(), overlay_xref_rows())
+            })
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.click(("xref-row", 0usize), cx);
+            assert_eq!(view.read(cx).xref.as_ref().map(|xref| xref.cursor), Some(0));
+            assert_eq!(
+                view.read(cx).cursor,
+                0,
+                "the click does not select a pseudocode row"
+            );
+            window.double_click(("xref-row", 1usize), cx);
+            assert!(!view.read(cx).has_xrefs());
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::FollowXrefRow {
+                addr: Address(0x140001004),
+                row: 6,
             }]
         );
     }

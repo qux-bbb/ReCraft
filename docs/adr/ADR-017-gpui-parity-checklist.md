@@ -36,7 +36,7 @@
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
 | C7 | 数据定义（ApplyData/DataOp） | ✅ | ✅ | 列表内裸 `U` 是 IDA 的 Undefine：按 listing 边界覆盖当前/选区完整项，字符串同时从 Strings 隐藏，函数记录保留；`Session::undefine_listing_items` 把字节命令与隐藏命令放进一个可一次撤销、完整重做的批次。命令面板与右键的「取消定义」走同一路径，独立的取消函数不再占用 `U`；`A` 标为字符串见 E7。测试 `bare_u_undefines_the_cursor_or_whole_selection`、`u_keeps_filtering_an_open_palette`、`u_undefines_whole_items_keeps_functions_and_is_one_undo`、`u_hides_strings_and_undo_restores_the_item_and_override` |
 | C8 | 结构体视图与新建 | ✅ | ✅ | 只读渲染 + 「新建结构体」表单（五槽位、添加字段、Enter 保存）；测试 `struct_rows_flatten_structs_and_fields`、`struct_draft_validates_and_builds_fields`；截图 `spike/gpui-structform.png` |
-| C9 | 反编译视图内查交叉引用（`X` / `Ctrl+J` / 双击字符串） | ✅ | ✅ | `X` 与 IDA 一样先解析文本光标下的名字：局部变量（参数、声明块、改名栈变量）列出本函数的使用行（`define`/`write`/`read`/`offset`），函数/全局量/导入名/自动名/`0x…` 地址按地址查 `xrefs to`，字符串字面量经 `literals` 表换成数据地址；空白、标点、关键字、类型、寄存器仍按行地址查，未知标识符只提示状态栏。反编译来源的引用跟随（Enter/双击）回到反编译视图：同函数移光标、跨函数切函数并覆盖语句、折叠块自动展开，局部变量按行身份定位（声明行与签名共用地址），只有数据目标退回反汇编。`Ctrl+J` 查该行自己的引用，双击字符串跟到数据；测试 `x_reflects_the_identifier_under_the_caret`、`clicking_a_local_then_x_queries_that_local`、`x_resolves_globals_addresses_literals_and_unknown_fields`、`local_xrefs_mark_definition_writes_reads_and_address_taking`、`select_address_covers_a_statement_and_expands_a_folded_block`、`xref_follow_on_a_local_use_carries_the_exact_pseudocode_row`、`local_xrefs_list_code_uses_and_follow_back_to_the_decompiler`、`following_a_decompile_xref_into_another_function_stays_in_the_decompiler`、`x_on_an_unknown_identifier_reports_it_instead_of_opening_an_empty_window`；界面说明见 `docs/DESIGN.md` §8.2；截图 `spike/gpui-pseudo-xref.png`（旧：按行字面量/行地址） |
+| C9 | 反编译视图内查交叉引用（`X` / `Ctrl+J` / 双击字符串） | ✅ | ✅ | `X` 与 IDA 一样先解析文本光标下的名字：局部变量（参数、声明块、改名栈变量）列出本函数的使用行（`define`/`write`/`read`/`offset`），函数/全局量/导入名/自动名/`0x…` 地址按地址查 `xrefs to`，字符串字面量经 `literals` 表换成数据地址；空白、标点、关键字、类型、寄存器仍按行地址查，未知标识符只提示状态栏。**交叉引用窗直接叠在反编译视图上，按 `X` 不切到反汇编页**：窗口期间按键归窗口（↑↓/Home/End 移窗内光标、Enter/双击跟随、`Ctrl+C` 复制行、Esc/× 关闭），伪代码行光标与选区不动；跟随代码引用留在反编译视图（同函数移光标、跨函数切函数并覆盖语句、折叠块自动展开、局部变量按行身份定位），只有数据目标退回反汇编。来源为反汇编的 `X` 仍把窗放在反汇编页并关闭另一边浮窗。`Ctrl+J` 查该行自己的引用，双击字符串跟到数据；测试 `xref_window_over_pseudocode_owns_keys_and_follows_its_row`、`xref_window_over_pseudocode_click_selects_and_double_click_follows`、`x_reflects_the_identifier_under_the_caret`、`clicking_a_local_then_x_queries_that_local`、`x_resolves_globals_addresses_literals_and_unknown_fields`、`local_xrefs_mark_definition_writes_reads_and_address_taking`、`select_address_covers_a_statement_and_expands_a_folded_block`、`xref_follow_on_a_local_use_carries_the_exact_pseudocode_row`、`local_xrefs_list_code_uses_and_follow_back_to_the_decompiler`、`following_a_decompile_xref_into_another_function_stays_in_the_decompiler`、`x_on_an_unknown_identifier_reports_it_instead_of_opening_an_empty_window`、`a_decompile_xref_command_fills_the_xref_window`；界面说明见 `docs/DESIGN.md` §8.2；截图 `spike/gpui-pseudo-xref.png`（旧：按行字面量/行地址） |
 
 ### D. 视图选项
 
@@ -392,3 +392,35 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
   `following_a_decompile_xref_into_another_function_stays_in_the_decompiler`（跨函数仍停在
   反编译并选覆盖调用点的语句；数据退回反汇编）、
   `x_on_an_unknown_identifier_reports_it_instead_of_opening_an_empty_window`。
+
+## 2026-12-23 补充（十三）：反编译页按 `X` 不再切到反汇编页
+
+- 实机现象：在反编译窗口按 `X`，交叉引用窗口虽然出来了，但主区被切到反汇编页签。原因是
+  浮窗只画在 `DisasmView` 上，`open_pseudo_xrefs` / 反编译 `Ctrl+J` 只能把
+  `focus_request` 指向 `Pane::View` 让浮窗可见；这不是 IDA 的行为（伪代码窗口保持在前，
+  `xrefs to …` 浮窗压在它上面）。
+- 修法：`PseudoView` 现在也有同一份 `XrefView` 状态，并渲染同样的四列浮窗
+  （`pseudo_xref_panel`：方向/类型/地址/文本、当前引用 `▶`、空表提示、底部行号提示与
+  `×` 关闭）。窗口打开期间由它接管按键：↑↓/Home/End 只移动窗内光标，Enter/双击按当前行
+  发 `Command::FollowXrefRow { addr, row }`（局部变量行）或 `Command::XrefFollow(addr)`
+  （代码/数据目标），`Ctrl+C` 用 `disasm::xref_row_text` 复制制表符四列，Esc/× 关闭；
+  下面的伪代码行光标、变量高亮与文本选区不动。`PseudoView::replace` 会清掉旧浮窗，避免
+  换函数/重新分析后残留。
+- 路由：`Workspace::show_xrefs` 按 `XrefRequest.origin` 把浮窗交给对应视图——
+  `Decompile` 清掉反汇编浮窗并调用 `PseudoView::show_xrefs`，同时让 `focus_request`
+  指向 `Pane::Pseudo`；`Listing` 反向清掉反编译浮窗，浮窗仍画在反汇编页。`open_pseudo_xrefs`
+  与反编译 `Ctrl+J` 改请求 `Pane::Pseudo`；新的 `pseudo::Command::XrefFollow` /
+  `FollowXrefRow` 直接走已有的 `follow_decompiled` / `follow_decompiled_row`（代码引用留在
+  反编译，数据回退反汇编）。`Xrefs` 镜像页签的 `workspace.xrefs` 不变。
+- 验收：`pseudo::tests::xref_window_over_pseudocode_owns_keys_and_follows_its_row`
+  （四列布局、窗口打开时 ↑ 不动伪代码行光标、↓ 只移窗内光标、Ctrl+C 复制四列、Enter
+  发 FollowXrefRow、无行号的 XrefFollow、Esc 不产生命令）、
+  `xref_window_over_pseudocode_click_selects_and_double_click_follows`（点击只选窗内行、
+  双击跟随）、`workspace::tests::a_decompile_xref_command_fills_the_xref_window`
+  （`focus_request == Pseudo`、伪代码视图有浮窗且反汇编没有）、
+  `local_xrefs_list_code_uses_and_follow_back_to_the_decompiler` 与
+  `following_a_decompile_xref_into_another_function_stays_in_the_decompiler`（改走伪代码浮窗
+  命令后仍正确跟随）、`x_on_an_unknown_identifier_reports_it_instead_of_opening_an_empty_window`；
+  完整 `cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`、
+  `cargo build -p recraft-ui -p recraft-cli` 与 `scripts/smoke-ui.ps1`（debug 二进制 +
+  notepad 夹具）通过。

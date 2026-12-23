@@ -1565,7 +1565,22 @@ impl Workspace {
                         },
                         cx,
                     );
-                    self.focus_request = Some(crate::panes::Pane::View);
+                    self.focus_request = Some(crate::panes::Pane::Pseudo);
+                    cx.notify();
+                }
+                crate::pseudo::Command::XrefFollow(addr) => {
+                    self.push_log(
+                        format!("跳转到 {:016X}", addr.0),
+                        format!("Jump to {:016X}", addr.0),
+                    );
+                    self.follow_decompiled(addr, cx);
+                }
+                crate::pseudo::Command::FollowXrefRow { addr, row } => {
+                    self.push_log(
+                        format!("跳转到 {:016X}", addr.0),
+                        format!("Jump to {:016X}", addr.0),
+                    );
+                    self.follow_decompiled_row(addr, row, cx);
                     cx.notify();
                 }
                 crate::pseudo::Command::Follow(addr) => {
@@ -2620,9 +2635,9 @@ impl Workspace {
             format!("Cross references {label}"),
         );
         self.show_xrefs(request, cx);
-        // The xref window is an overlay of the listing, so asking from the
-        // decompile pane must raise the listing as well.
-        self.focus_request = Some(crate::panes::Pane::View);
+        // The xref window is an overlay of the decompile view itself, so `X`
+        // stays right here instead of switching to the listing.
+        self.focus_request = Some(crate::panes::Pane::Pseudo);
         cx.notify();
     }
 
@@ -2862,11 +2877,29 @@ impl Workspace {
         );
         self.xrefs = pane;
         self.xrefs_title = title.clone();
+        let origin = request.origin;
         self.xrefs_query = Some(request);
-        self.disasm.update(cx, |disasm, cx| {
-            disasm.show_xrefs(title, rows);
-            cx.notify();
-        });
+        if origin == XrefOrigin::Decompile {
+            // `X` asked in the decompile view: draw the overlay there so the
+            // decompile tab stays in front (IDA does not jump to disassembly).
+            self.disasm.update(cx, |disasm, cx| {
+                disasm.close_xref();
+                cx.notify();
+            });
+            self.pseudo_view.update(cx, |pseudo, cx| {
+                pseudo.show_xrefs(title, rows);
+                cx.notify();
+            });
+        } else {
+            self.pseudo_view.update(cx, |pseudo, cx| {
+                pseudo.close_xref();
+                cx.notify();
+            });
+            self.disasm.update(cx, |disasm, cx| {
+                disasm.show_xrefs(title, rows);
+                cx.notify();
+            });
+        }
     }
 
     /// Show `addr` as the first row (side-pane click, `G`, xref follow).
@@ -4345,7 +4378,7 @@ mod tests {
     }
 
     /// `X` raised from the decompile pane must reach the workspace and open the
-    /// xref window, not just sit in the pane's command queue.
+    /// xref window over the decompile view itself — not switch to the listing.
     #[gpui_kit::test]
     fn a_decompile_xref_command_fills_the_xref_window(cx: &mut TestAppContext) {
         let path = std::path::Path::new("../../.tmp/notepad.rcraft");
@@ -4355,8 +4388,22 @@ mod tests {
         cx.update(gpui_kit::init);
         let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(path, cx)));
         let data = Address::new(0x14002a7c0);
-        let (count, title, focus) = cx.update(|cx| {
+        let (count, title, focus, pseudo_has_xrefs, disasm_has_xrefs) = cx.update(|cx| {
             workspace.update(cx, |workspace, cx| {
+                // Precondition: a listing-origin overlay is open. The decompile
+                // `X` replaces it instead of stacking a second stale window.
+                workspace.show_xrefs(
+                    XrefRequest {
+                        addr: data,
+                        incoming: true,
+                        origin: XrefOrigin::Listing,
+                        anchor: None,
+                        name: None,
+                        local: None,
+                    },
+                    cx,
+                );
+                assert!(workspace.disasm.read(cx).has_xrefs());
                 workspace.pseudo_view.update(cx, |view, _| {
                     view.push_for_test(crate::pseudo::Command::XrefsTo {
                         target: crate::pseudo::XrefTarget::Literal(data),
@@ -4368,6 +4415,8 @@ mod tests {
                     workspace.xrefs.len(),
                     workspace.xrefs_title.clone(),
                     workspace.focus_request,
+                    workspace.pseudo_view.read(cx).has_xrefs(),
+                    workspace.disasm.read(cx).has_xrefs(),
                 )
             })
         });
@@ -4375,9 +4424,14 @@ mod tests {
         assert!(title.contains("14002A7C0"), "title names the data: {title}");
         assert_eq!(
             focus,
-            Some(crate::panes::Pane::View),
-            "the xref overlay lives in the listing pane"
+            Some(crate::panes::Pane::Pseudo),
+            "X stays on the decompile tab"
         );
+        assert!(
+            pseudo_has_xrefs,
+            "the xref overlay belongs to the decompile view"
+        );
+        assert!(!disasm_has_xrefs, "the listing does not steal the overlay");
     }
 
     /// `X` on a local variable lists the decompiled function's own uses with
@@ -4407,7 +4461,7 @@ mod tests {
                 );
                 let lines: Vec<String> = ws.xrefs.iter().map(|(_, line)| line.clone()).collect();
                 let rows = ws
-                    .disasm
+                    .pseudo_view
                     .read(cx)
                     .xref_rows_for_test()
                     .expect("the xref window is open")
@@ -4417,8 +4471,8 @@ mod tests {
         });
         assert_eq!(
             focus_after_x,
-            Some(crate::panes::Pane::View),
-            "the xref overlay lives on the listing"
+            Some(crate::panes::Pane::Pseudo),
+            "the xref overlay stays on the decompile view"
         );
         assert!(title.contains("var_30"), "title names the local: {title:?}");
         assert_eq!(rows.len(), 2, "declaration + address-taken use: {rows:?}");
@@ -4443,8 +4497,8 @@ mod tests {
 
         let (focus_after_follow, cursor) = cx.update(|cx| {
             workspace.update(cx, |ws, cx| {
-                ws.disasm.update(cx, |view, _| {
-                    view.push_for_test(crate::disasm::Command::FollowPseudoRow {
+                ws.pseudo_view.update(cx, |view, _| {
+                    view.push_for_test(crate::pseudo::Command::FollowXrefRow {
                         addr: Address(decl.addr),
                         row: decl.pseudo_row.expect("local row"),
                     });
@@ -4497,7 +4551,7 @@ mod tests {
                     cx,
                 );
                 let rows = ws
-                    .disasm
+                    .pseudo_view
                     .read(cx)
                     .xref_rows_for_test()
                     .expect("the xref window is open");
@@ -4511,13 +4565,13 @@ mod tests {
         });
         assert_eq!(
             focus_after_x,
-            Some(crate::panes::Pane::View),
-            "X from the decompiler raises the listing overlay"
+            Some(crate::panes::Pane::Pseudo),
+            "X from the decompiler keeps the decompile tab in front"
         );
         let (focus, title, cursor, expected) = cx.update(|cx| {
             workspace.update(cx, |ws, cx| {
-                ws.disasm.update(cx, |view, _| {
-                    view.push_for_test(crate::disasm::Command::Follow(Address(site)));
+                ws.pseudo_view.update(cx, |view, _| {
+                    view.push_for_test(crate::pseudo::Command::XrefFollow(Address(site)));
                 });
                 ws.handle_commands(cx);
                 let expected = ws
@@ -4550,8 +4604,8 @@ mod tests {
         let (focus, anchor) = cx.update(|cx| {
             workspace.update(cx, |ws, cx| {
                 ws.open_pseudo_xrefs(crate::pseudo::XrefTarget::Literal(data), Address(site), cx);
-                ws.disasm.update(cx, |view, _| {
-                    view.push_for_test(crate::disasm::Command::Follow(data));
+                ws.pseudo_view.update(cx, |view, _| {
+                    view.push_for_test(crate::pseudo::Command::XrefFollow(data));
                 });
                 ws.handle_commands(cx);
                 (ws.focus_request, ws.anchor)
@@ -4588,7 +4642,7 @@ mod tests {
                 );
                 (
                     ws.status.clone(),
-                    ws.disasm.read(cx).has_xrefs(),
+                    ws.disasm.read(cx).has_xrefs() || ws.pseudo_view.read(cx).has_xrefs(),
                     ws.focus_request,
                 )
             })
