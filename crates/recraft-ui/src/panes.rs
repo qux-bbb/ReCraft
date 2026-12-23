@@ -3005,6 +3005,61 @@ pub(crate) fn mcp_panel_body(
         },
     );
 
+    // --- 可选目录限制 ---------------------------------------------------------
+    let allow_dirs = settings.allow_dirs.clone();
+    let add_dir_ws = workspace.clone();
+    let add_dir_button = mcp_button(
+        "mcp-add-dir",
+        t("限制到目录…", "Restrict to folder…").to_owned(),
+        true,
+        false,
+        move |cx| {
+            let dialog = cx
+                .background_executor()
+                .spawn(async move { rfd::FileDialog::new().pick_folder() });
+            let workspace = add_dir_ws.clone();
+            cx.spawn(async move |cx| {
+                let Some(dir) = dialog.await else {
+                    return;
+                };
+                cx.update(|cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.mcp_add_allowed_dir(dir, cx);
+                    });
+                });
+            })
+            .detach();
+        },
+    );
+    let clear_dir_ws = workspace.clone();
+    let clear_dirs_button = mcp_button(
+        "mcp-clear-dirs",
+        t("取消目录限制", "Remove directory restriction").to_owned(),
+        !allow_dirs.is_empty(),
+        false,
+        move |cx| {
+            clear_dir_ws.update(cx, |workspace, cx| {
+                workspace.mcp_clear_allowed_dirs(cx);
+            });
+        },
+    );
+    let allow_dirs_note = if allow_dirs.is_empty() {
+        t(
+            "默认不限制可访问目录（open_program / save_project 可访问进程有权限的任意路径）。",
+            "Unrestricted by default: open_program and save_project can use any path the process can access.",
+        )
+        .to_owned()
+    } else {
+        format!(
+            "{} {}",
+            t(
+                "仅允许访问用户项目目录及：",
+                "Restricted to the per-user projects folder and:"
+            ),
+            allow_dirs.join(" ; ")
+        )
+    };
+
     let save_ws = workspace.clone();
     let save_text = snippet.clone();
     let save_button = mcp_button(
@@ -3224,9 +3279,11 @@ pub(crate) fn mcp_panel_body(
             "Off by default, the server is read-only. On also registers rename/set_comment/…, whose edits go through the same command bus as this window and can be undone; it takes effect on the next start.",
         )
         .to_owned()))
+        .child(div().flex().gap_2().child(add_dir_button).child(clear_dirs_button))
+        .child(hint(allow_dirs_note))
         .child(hint(t(
-            "open_program 和 save_project 可访问进程有权限读写的任意目录；导入的程序大小上限为 1 GiB。",
-            "open_program and save_project can access any folder the process can; imported programs are capped at 1 GiB.",
+            "目录限制改动下次启动生效；导入的程序大小上限为 1 GiB。",
+            "Directory restriction changes take effect on the next start; imported programs are capped at 1 GiB.",
         )
         .to_owned()))
         .when(running, |this| {

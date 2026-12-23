@@ -93,9 +93,12 @@ mod schema;
 mod write;
 
 pub use catalog_zh::{catalog_localized, description_zh};
+pub use http::{
+    serve_http, serve_http_listener_until, serve_http_listener_until_with_dirs,
+    serve_http_with_allowed_dirs, serve_http_writable,
+};
 #[cfg(test)]
-pub(crate) use http::serve_http_listener_mode;
-pub use http::{serve_http, serve_http_listener_until, serve_http_writable};
+pub(crate) use http::{serve_http_listener_mode, serve_http_listener_mode_with_dirs};
 pub(crate) use instances::is_instance_tool;
 pub use schema::catalog;
 pub(crate) use schema::tools;
@@ -142,6 +145,12 @@ pub struct McpServer {
     /// Where `open_program` puts imported projects and `save_project` copies them by default
     /// (the per-user ReCraft folder unless a caller overrides it).
     projects_dir: PathBuf,
+    /// Directories instance tools may use when [`McpServer::restricted`] is set. The
+    /// per-user projects folder and the seed project's folder are always part of this list.
+    allowed_roots: Vec<PathBuf>,
+    /// `false` by default: instance tools may use any path the process can access. Passing
+    /// `--allow-dir` or adding a folder in the MCP panel turns the allow-list on.
+    restricted: bool,
 }
 
 impl McpServer {
@@ -173,6 +182,9 @@ impl McpServer {
     /// Start with no project open: the client calls `open_program` to add one.
     pub fn empty(write: bool) -> Self {
         let projects_dir = instances::user_project_dir();
+        let allowed_roots = vec![
+            instances::normalize_candidate(&projects_dir).unwrap_or_else(|| projects_dir.clone()),
+        ];
         McpServer {
             instances: Vec::new(),
             active: None,
@@ -181,12 +193,40 @@ impl McpServer {
             subscriptions: BTreeSet::new(),
             pending: Vec::new(),
             projects_dir,
+            allowed_roots,
+            restricted: false,
         }
     }
 
     /// Put imported projects somewhere other than the per-user ReCraft folder.
     pub fn with_projects_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        let old = instances::normalize_candidate(&self.projects_dir);
         self.projects_dir = dir.into();
+        let new = instances::normalize_candidate(&self.projects_dir)
+            .unwrap_or_else(|| self.projects_dir.clone());
+        if let Some(old) = old {
+            self.allowed_roots.retain(|root| root != &old);
+        }
+        if !self.allowed_roots.contains(&new) {
+            self.allowed_roots.push(new);
+        }
+        self
+    }
+
+    /// Turn on the directory allow-list and add `dirs` to it. Without a call to this method
+    /// (or with an empty slice) instance tools stay unrestricted. The per-user projects
+    /// folder and the seed project's folder, if any, remain allowed while restricted.
+    pub fn restrict_to_dirs(mut self, dirs: &[PathBuf]) -> Self {
+        for dir in dirs {
+            if let Some(root) = instances::normalize_candidate(dir)
+                && !self.allowed_roots.contains(&root)
+            {
+                self.allowed_roots.push(root);
+            }
+        }
+        if !dirs.is_empty() {
+            self.restricted = true;
+        }
         self
     }
 
@@ -196,6 +236,15 @@ impl McpServer {
         // distinguishable in the audit trail and in `undo` results.
         instance.session.set_origin("mcp");
         let projects_dir = instances::user_project_dir();
+        let mut allowed_roots = vec![
+            instances::normalize_candidate(&projects_dir).unwrap_or_else(|| projects_dir.clone()),
+        ];
+        if let Some(parent) = path.parent()
+            && let Some(root) = instances::normalize_candidate(parent)
+            && !allowed_roots.contains(&root)
+        {
+            allowed_roots.push(root);
+        }
         Ok(McpServer {
             instances: vec![instance],
             active: Some(0),
@@ -204,6 +253,8 @@ impl McpServer {
             subscriptions: BTreeSet::new(),
             pending: Vec::new(),
             projects_dir,
+            allowed_roots,
+            restricted: false,
         })
     }
 
@@ -823,6 +874,68 @@ mod tests {
             .0,
             404
         );
+    }
+
+    #[test]
+    fn http_directory_restriction_limits_new_sessions() {
+        let Some(project) = notepad_project_path() else {
+            return;
+        };
+        let allowed = project.parent().unwrap().to_path_buf();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = "restricted";
+        std::thread::spawn(move || {
+            let _ = serve_http_listener_mode_with_dirs(
+                listener,
+                None,
+                token.to_owned(),
+                false,
+                &[allowed],
+            );
+        });
+        let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let (status, body, head) = http_request_with(addr, "/mcp", Some(token), &[], initialize);
+        assert_eq!(status, 200, "{body}");
+        let session = session_id(&head).expect("initialize must return a session id");
+
+        let outside = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "open_program", "arguments": {"path": "C:/Windows/System32/notepad.exe"}}
+        })
+        .to_string();
+        let (status, body, _) = http_request_with(
+            addr,
+            "/mcp",
+            Some(token),
+            &[("Mcp-Session-Id", session.as_str())],
+            &outside,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            body.contains("outside the MCP server's allowed directories"),
+            "{body}"
+        );
+
+        // The project inside the configured folder still opens in the same session.
+        let inside = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "open_program", "arguments": {"path": project.to_string_lossy()}}
+        })
+        .to_string();
+        let (status, body, _) = http_request_with(
+            addr,
+            "/mcp",
+            Some(token),
+            &[("Mcp-Session-Id", session.as_str())],
+            &inside,
+        );
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.contains("\"isError\":true"), "{body}");
     }
 
     #[test]
@@ -2169,6 +2282,76 @@ mod tests {
         assert_eq!(opened["project"], target.display().to_string(), "{opened}");
         let listed = tool_json(&mut server, "list_instances", json!({}));
         assert_eq!(listed["count"], 2, "{listed}");
+    }
+
+    #[test]
+    fn instance_tools_respect_an_opt_in_directory_restriction() {
+        let inside = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let projects = inside.path().join("projects");
+        let project = projects.join("inside.rcraft");
+        if !analysed_project(&project) {
+            return;
+        }
+        let extra = inside.path().join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let user_projects = inside.path().join("user-projects");
+        let allow_list = [extra.clone()];
+        let mut server = McpServer::open(&project)
+            .unwrap()
+            .with_projects_dir(&user_projects)
+            .restrict_to_dirs(&allow_list);
+
+        let sample = outside.path().join("sample.exe");
+        let error = tool_error(
+            &mut server,
+            "open_program",
+            json!({"path": sample.display().to_string()}),
+        );
+        assert!(
+            error.contains("outside the MCP server's allowed directories"),
+            "{error}"
+        );
+
+        let target = outside.path().join("copy.rcraft");
+        let error = tool_error(
+            &mut server,
+            "save_project",
+            json!({"path": target.display().to_string()}),
+        );
+        assert!(
+            error.contains("outside the MCP server's allowed directories"),
+            "{error}"
+        );
+        assert!(
+            !target.exists(),
+            "a refused save must not create the target"
+        );
+
+        // An explicitly allowed extra folder works for both instance tools.
+        let allowed_target = extra.join("allowed-copy.rcraft");
+        let saved = tool_json(
+            &mut server,
+            "save_project",
+            json!({"path": allowed_target.display().to_string()}),
+        );
+        assert_eq!(saved["copied"], true, "{saved}");
+        assert!(allowed_target.is_file(), "{}", allowed_target.display());
+        let opened = tool_json(
+            &mut server,
+            "open_program",
+            json!({"path": allowed_target.display().to_string()}),
+        );
+        assert_eq!(opened["id"], "allowed-copy", "{opened}");
+        assert_eq!(opened["imported"], false, "{opened}");
+
+        // The default projects folder remains writable while restricted, even after
+        // `with_projects_dir` moved it.
+        let default_saved = tool_json(&mut server, "save_project", json!({}));
+        assert_eq!(default_saved["copied"], true, "{default_saved}");
+        let default_path = PathBuf::from(default_saved["path"].as_str().unwrap());
+        assert!(default_path.starts_with(&user_projects), "{default_saved}");
+        assert!(default_path.is_file(), "{}", default_path.display());
     }
 
     #[test]

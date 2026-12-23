@@ -34,8 +34,10 @@ regression (plus PE/ELF fixtures and loader tests) that runs in CI. Full
   explicit user action.
 - The built-in AI assistant has read-only tools only. Its rename/comment suggestions are
   text proposals; a human applies them through the command bus.
-- MCP instance tools (`open_program`, `save_project`) can read programs from and write
-  projects to any path the server process can access; there is no per-directory allow-list.
+- MCP instance tools (`open_program`, `save_project`) are unrestricted by default and can
+  read programs from and write projects to any path the server process can access. Operators
+  can opt into a directory allow-list with `--allow-dir` (CLI) or the MCP panel (GUI); while
+  active it also includes the per-user projects folder and the seeded project's folder.
   Protect the bearer token and keep HTTP bound to loopback. Imports are capped at 1 GiB and
   `save_project` never overwrites an existing target.
 - MCP write tools are off by default. Passing `--write` or enabling "Allow write tools" in

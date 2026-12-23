@@ -54,7 +54,9 @@ DCO），不需要 CLA，也不做版权转让。
 
 有。`recraft-cli serve-mcp`（不跟项目）通过 stdio 提供反汇编、伪代码、xrefs、字符串、导入/导出、
 镜像元数据、调用图、字节搜索、函数摘要等只读工具与项目资源，客户端用 `open_program` 打开
-PE/ELF/`.rcraft`（路径不受目录白名单限制，只需服务器进程有权访问；导入上限 1 GiB）；加 `--write` 后再提供 `rename`、`set_comment`、`set_prototype`、`apply_type`、
+PE/ELF/`.rcraft`（默认不限制可访问目录，只需服务器进程有权访问；导入上限 1 GiB。需要收紧时
+可重复传 `--allow-dir DIR` 或在 MCP 面板添加限制目录，启用后只允许用户项目目录、预打开项目
+目录和这些目录）；加 `--write` 后再提供 `rename`、`set_comment`、`set_prototype`、`apply_type`、
 `define_function`、`define_struct`、`batch`、`undo` 写工具（走命令总线，每步可撤销，支持
 `expected_previous` 乐观并发检查）。带项目启动（`serve-mcp <project>`）仍可用，只是把该项目
 预打开。HTTP 形态（`--http`）同样支持空注册表与会话内 `open_program`。

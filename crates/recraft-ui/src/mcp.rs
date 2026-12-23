@@ -53,6 +53,10 @@ pub struct Settings {
     /// Register the journaled write tools (`rename`, `set_comment`, …) as well.
     #[serde(default)]
     pub write: bool,
+    /// Folders instance tools are restricted to (empty, the default: unrestricted).
+    /// The per-user projects folder stays accessible while a restriction is active.
+    #[serde(default)]
+    pub allow_dirs: Vec<String>,
     #[serde(default)]
     pub token: String,
 }
@@ -65,6 +69,7 @@ impl Default for Settings {
             standard_port: true,
             auto_start: false,
             write: false,
+            allow_dirs: Vec::new(),
             token: new_token(),
         }
     }
@@ -323,23 +328,22 @@ mod tests {
             port: 9001,
             auto_start: true,
             write: true,
+            allow_dirs: vec!["C:\\samples".to_owned()],
             ..Settings::default()
         };
         let json = serde_json::to_string(&settings).expect("serialize");
         let loaded: Settings = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(loaded.effective_port(), 9001);
         assert!(loaded.auto_start && loaded.write);
+        assert_eq!(loaded.allow_dirs, ["C:\\samples"]);
         assert_eq!(loaded.token, settings.token);
         let empty: Settings = serde_json::from_str("{}").expect("defaults");
         assert!(empty.standard_port);
         assert_eq!(empty.effective_port(), STANDARD_PORT);
         assert!(!empty.auto_start && !empty.write);
-
-        // Older state files may still contain the removed directory allow-list; loading
-        // them must keep working instead of losing the whole MCP configuration.
-        let legacy: Settings = serde_json::from_str(r#"{"allow_dirs":["C:\\samples"]}"#)
-            .expect("legacy allow_dirs field is ignored");
-        assert!(legacy.standard_port);
-        assert!(legacy.token.is_empty());
+        assert!(
+            empty.allow_dirs.is_empty(),
+            "older state without allow_dirs loads as unrestricted"
+        );
     }
 }

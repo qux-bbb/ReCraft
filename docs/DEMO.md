@@ -199,11 +199,13 @@ $ recraft-cli ai ask demo.rcraft "哪些函数在操作注册表？"
 
 ## 对接 MCP 客户端
 
-OpenCode 作客户端（自己拉起 `serve-mcp`，一次配置后用 `open_program` 直接打开程序，路径不受
-目录白名单限制，只需服务器进程有权访问）：
+OpenCode 作客户端（自己拉起 `serve-mcp`，一次配置后用 `open_program` 直接打开程序；默认不
+限制可访问目录，只需服务器进程有权访问）：
 
 ```powershell
 opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp
+# 需要目录白名单（只允许 C:\samples 与用户项目目录）时加 --allow-dir：
+opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --allow-dir C:\samples
 # 需要写工具时加 --write：
 opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --write
 ```

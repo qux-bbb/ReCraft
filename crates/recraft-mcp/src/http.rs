@@ -33,15 +33,33 @@ use crate::{McpServer, SUPPORTED_PROTOCOL_VERSIONS, bearer_matches};
 /// Without `project` the server starts with no open project; the client calls
 /// `open_program` to add one.
 pub fn serve_http(project: Option<&Path>, bind: &str, token: &str) -> Result<()> {
-    serve_http_mode(project, bind, token, false)
+    serve_http_mode(project, bind, token, false, &[])
 }
 
 /// Same as [`serve_http`], with `--write` enabling the journaled write tools.
 pub fn serve_http_writable(project: Option<&Path>, bind: &str, token: &str) -> Result<()> {
-    serve_http_mode(project, bind, token, true)
+    serve_http_mode(project, bind, token, true, &[])
 }
 
-fn serve_http_mode(project: Option<&Path>, bind: &str, token: &str, write: bool) -> Result<()> {
+/// HTTP server that restricts instance tools to `allowed_dirs` plus the default project
+/// folders. Passing an empty list keeps the default unrestricted access.
+pub fn serve_http_with_allowed_dirs(
+    project: Option<&Path>,
+    bind: &str,
+    token: &str,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+) -> Result<()> {
+    serve_http_mode(project, bind, token, write, allowed_dirs)
+}
+
+fn serve_http_mode(
+    project: Option<&Path>,
+    bind: &str,
+    token: &str,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+) -> Result<()> {
     let listener = TcpListener::bind(bind).map_err(Error::from)?;
     let local = listener.local_addr().map_err(Error::from)?;
     if !local.ip().is_loopback() {
@@ -53,11 +71,12 @@ fn serve_http_mode(project: Option<&Path>, bind: &str, token: &str, write: bool)
     eprintln!(
         "[mcp] http listening on http://{local}/mcp ({mode}, stateful sessions, bearer token required)"
     );
-    serve_http_listener_mode(
+    serve_http_listener_mode_with_dirs(
         listener,
         project.map(Path::to_path_buf),
         token.to_owned(),
         write,
+        allowed_dirs,
     )
 }
 
@@ -74,7 +93,20 @@ pub fn serve_http_listener_until(
     write: bool,
     shutdown: Arc<AtomicBool>,
 ) -> Result<()> {
-    let state = http_state(project, token, write)?;
+    serve_http_listener_until_with_dirs(listener, project, token, write, &[], shutdown)
+}
+
+/// Hosted listener with an optional directory restriction for instance tools.
+/// An empty `allowed_dirs` leaves access unrestricted.
+pub fn serve_http_listener_until_with_dirs(
+    listener: TcpListener,
+    project: Option<&Path>,
+    token: &str,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    let state = http_state(project, token, write, allowed_dirs)?;
     listener.set_nonblocking(true).map_err(Error::from)?;
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
@@ -169,14 +201,19 @@ struct HttpState {
     seed: Option<PathBuf>,
     token: String,
     write: bool,
+    allowed_dirs: Vec<PathBuf>,
 }
 
 impl HttpState {
     fn new_server(&self) -> Result<McpServer> {
-        match &self.seed {
+        let mut server = match &self.seed {
             Some(path) => McpServer::open_http(path, self.write),
             None => Ok(McpServer::empty_http(self.write)),
+        }?;
+        if !self.allowed_dirs.is_empty() {
+            server = server.restrict_to_dirs(&self.allowed_dirs);
         }
+        Ok(server)
     }
 
     /// Drop sessions that have not been used recently.
@@ -251,13 +288,25 @@ impl HttpState {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn serve_http_listener_mode(
     listener: TcpListener,
     project: Option<PathBuf>,
     token: String,
     write: bool,
 ) -> Result<()> {
-    let state = http_state_owned(project, token, write)?;
+    serve_http_listener_mode_with_dirs(listener, project, token, write, &[])
+}
+
+/// Test/CLI listener with an optional directory restriction for instance tools.
+pub(crate) fn serve_http_listener_mode_with_dirs(
+    listener: TcpListener,
+    project: Option<PathBuf>,
+    token: String,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+) -> Result<()> {
+    let state = http_state_owned(project, token, write, allowed_dirs)?;
     for stream in listener.incoming() {
         let Ok(stream) = stream else {
             continue;
@@ -280,14 +329,25 @@ pub(crate) fn serve_http_listener_mode(
 
 /// Build the shared state, failing fast when a seeded project cannot be opened at all
 /// instead of answering 500 on every `initialize`.
-fn http_state(project: Option<&Path>, token: &str, write: bool) -> Result<Arc<HttpState>> {
-    http_state_owned(project.map(Path::to_path_buf), token.to_owned(), write)
+fn http_state(
+    project: Option<&Path>,
+    token: &str,
+    write: bool,
+    allowed_dirs: &[PathBuf],
+) -> Result<Arc<HttpState>> {
+    http_state_owned(
+        project.map(Path::to_path_buf),
+        token.to_owned(),
+        write,
+        allowed_dirs,
+    )
 }
 
 fn http_state_owned(
     project: Option<PathBuf>,
     token: String,
     write: bool,
+    allowed_dirs: &[PathBuf],
 ) -> Result<Arc<HttpState>> {
     if let Some(project) = &project {
         drop(McpServer::open_http(project, write)?);
@@ -297,6 +357,7 @@ fn http_state_owned(
         seed: project,
         token,
         write,
+        allowed_dirs: allowed_dirs.to_vec(),
     }))
 }
 

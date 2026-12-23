@@ -43,7 +43,7 @@ fn instance_tools() -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "open_program",
-            "description": "Import a PE/ELF binary (up to 1 GiB) into a new project, or open an existing .rcraft project, and make it the active instance. A fresh import runs function discovery, xrefs and string extraction. Without `project`, the database goes to the per-user ReCraft folder (`%LOCALAPPDATA%\\ReCraft\\projects` on Windows), named after the binary so reopening the same program reuses the user's names and comments. `path` and `project` may be any paths the server process can access. `analyze: true` re-runs discovery on a project that is already open on disk. Calling it again for an already-open project just switches to that instance.",
+            "description": "Import a PE/ELF binary (up to 1 GiB) into a new project, or open an existing .rcraft project, and make it the active instance. A fresh import runs function discovery, xrefs and string extraction. Without `project`, the database goes to the per-user ReCraft folder (`%LOCALAPPDATA%\\ReCraft\\projects` on Windows), named after the binary so reopening the same program reuses the user's names and comments. `path` and `project` may be any paths the server process can access unless the server was started with a directory allow-list (`--allow-dir` or the MCP panel), in which case they must stay inside the allowed folders. `analyze: true` re-runs discovery on a project that is already open on disk. Calling it again for an already-open project just switches to that instance.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -72,7 +72,7 @@ fn instance_tools() -> Vec<Value> {
         }),
         json!({
             "name": "save_project",
-            "description": "Checkpoint the project database (flush the WAL) and, when `path` names a different file, write a consistent copy of the project there (SQLite VACUUM INTO). Defaults to the per-user ReCraft folder. `path` may be any path the server process can access and must not already exist; the open project is never modified by the copy.",
+            "description": "Checkpoint the project database (flush the WAL) and, when `path` names a different file, write a consistent copy of the project there (SQLite VACUUM INTO). Defaults to the per-user ReCraft folder. `path` may be any path the server process can access (or must stay inside the configured allowed folders when a directory allow-list is active) and must not already exist; the open project is never modified by the copy.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
