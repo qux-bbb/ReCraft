@@ -604,13 +604,13 @@ fn is_identifier(token: &str) -> bool {
     let mut chars = token.chars();
     chars
         .next()
-        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
-        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_alphanumeric() || ch == '_')
 }
 
 /// Whole identifier tokens (letters, digits and `_`, not starting with a digit)
-/// with their byte ranges. Unlike [`is_identifier`] this accepts non-ASCII
-/// names too, since a variable can be renamed through the UI's IME input.
+/// with their byte ranges. Accepts non-ASCII names too, matching
+/// [`is_identifier`], since a variable can be renamed through the UI's IME input.
 fn identifier_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start: Option<usize> = None;
@@ -3966,6 +3966,106 @@ mod tests {
         for col in ["uint64", "uint32", "void", "sub_140001000", "rax", "rbx"] {
             assert!(!names.contains(col), "{col} is not a local: {names:?}");
         }
+    }
+
+    fn chinese_rows() -> Vec<(u64, String)> {
+        vec![
+            (0x140001000, "int64 sub_140001000(void* 参数) {".to_owned()),
+            (
+                0x140001000,
+                "    uint64 计数;                                    // rbx".to_owned(),
+            ),
+            (
+                0x140001000,
+                "    uint32 索引;                                    // rax".to_owned(),
+            ),
+            (
+                0x140001000,
+                "    uint8 缓冲区[0x28];                           // [rsp+30h]".to_owned(),
+            ),
+            (0x140001000, "    计数 = 0;".to_owned()),
+            (0x140001004, "    索引 = (uint32)计数;".to_owned()),
+            (0x140001008, "    return 索引;".to_owned()),
+            (0x14000100c, "}".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn unicode_variable_declarations_and_uses_parse_like_ascii_ones() {
+        let rows = chinese_rows();
+        let (_, range) = local_declarations(&rows).expect("Chinese declarations still parse");
+        assert_eq!(range, 1..4);
+        let names = local_variable_names(&rows, Some(range));
+        for expected in ["参数", "计数", "索引", "缓冲区"] {
+            assert!(names.contains(expected), "missing {expected}: {names:?}");
+        }
+        assert!(is_declaration("    uint64 计数;"));
+        assert!(is_declaration("    uint8 缓冲区[0x28];"));
+        assert!(!is_declaration("    计数 = 0;"));
+        let row = Row::new(0x140001004, "    索引 = (uint32)计数;");
+        assert_eq!(row.variable_occurrences("计数").len(), 1);
+        assert_eq!(
+            &row.text[row.variable_occurrences("计数")[0].clone()],
+            "计数"
+        );
+        let locals: HashSet<String> = names;
+        assert_eq!(row.rename_variable_at(4, &locals).as_deref(), Some("索引"));
+    }
+
+    #[gpui_kit::test]
+    fn chinese_variables_stay_foldable_and_renamable(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, chinese_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(true, cx);
+            })
+        });
+        assert!(cx.update(|cx| view.read(cx).is_collapsed()));
+        assert!(
+            cx.update(|cx| view.read(cx).display_texts_for_test())
+                .iter()
+                .any(|text| text.contains("局部变量声明已折叠")),
+            "the folded placeholder replaces Chinese declarations too"
+        );
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_local_declarations_collapsed(false, cx);
+                view.cursor = 4;
+            })
+        });
+        assert!(!cx.update(|cx| view.read(cx).is_collapsed()));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("n", cx);
+            window.render_frame(cx);
+            let prompt = view.read(cx).prompt.clone().expect("rename card on 计数");
+            assert_eq!(prompt.kind, PromptKind::RenameVar);
+            assert_eq!(prompt.from.as_deref(), Some("计数"));
+            assert_eq!(prompt.text, "计数");
+            assert!(prompt.select_all);
+            window.input("总数", cx);
+            assert_eq!(
+                view.read(cx)
+                    .prompt
+                    .as_ref()
+                    .map(|prompt| prompt.text.clone()),
+                Some("总数".to_owned())
+            );
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::RenameVariable {
+                addr: Address(0x140001000),
+                from: "计数".to_owned(),
+                to: "总数".to_owned(),
+            }]
+        );
     }
 
     #[test]

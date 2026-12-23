@@ -1630,6 +1630,87 @@ mod tests {
         );
     }
 
+    /// Unicode variable aliases (typed through the UI's IME) render in L2 for both
+    /// recovered locals and stack slots, can be renamed again, and clear cleanly.
+    #[test]
+    fn chinese_variable_aliases_render_in_l2_and_restore() {
+        let Some((mut session, _dir)) = real_crackme_elf() else {
+            return;
+        };
+        let main = session
+            .functions()
+            .unwrap()
+            .into_iter()
+            .find(|function| session.name_at(function.start).unwrap().as_deref() == Some("main"))
+            .expect("main is in .symtab")
+            .start;
+        let has_token = |text: &str, name: &str| {
+            text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .any(|token| token == name)
+        };
+        let pseudo = pseudocode_l2(&session, main).unwrap();
+        let text = pseudo.text();
+        let original = crate::declared_locals(&pseudo.lines)
+            .into_iter()
+            .find(|name| {
+                (name.starts_with('v') && name[1..].chars().all(|ch| ch.is_ascii_digit()))
+                    || (name.starts_with("arg") && name[3..].chars().all(|ch| ch.is_ascii_digit()))
+            })
+            .expect("main has a declared local or parameter");
+
+        session
+            .execute(recraft_core::Command::RenameLocalVar {
+                func: main,
+                original: original.clone(),
+                name: Some("计数值".to_owned()),
+            })
+            .unwrap();
+        let l2 = pseudocode_l2(&session, main).unwrap().text();
+        assert!(has_token(&l2, "计数值"), "{l2}");
+        assert!(!has_token(&l2, &original), "{l2}");
+
+        // Renaming the displayed Chinese alias updates the same underlying alias.
+        session
+            .execute(recraft_core::Command::RenameLocalVar {
+                func: main,
+                original: original.clone(),
+                name: Some("总数2".to_owned()),
+            })
+            .unwrap();
+        let l2 = pseudocode_l2(&session, main).unwrap().text();
+        assert!(has_token(&l2, "总数2"), "{l2}");
+        assert!(!has_token(&l2, "计数值"), "{l2}");
+        session
+            .execute(recraft_core::Command::RenameLocalVar {
+                func: main,
+                original: original.clone(),
+                name: None,
+            })
+            .unwrap();
+        assert_eq!(pseudocode_l2(&session, main).unwrap().text(), text);
+
+        if let Some((offset, slot)) = first_stack_slot(&text) {
+            session
+                .execute(recraft_core::Command::RenameVar {
+                    func: main,
+                    offset,
+                    name: Some("缓冲区".to_owned()),
+                })
+                .unwrap();
+            let l2 = pseudocode_l2(&session, main).unwrap().text();
+            assert!(has_token(&l2, "缓冲区"), "{l2}");
+            assert!(!has_token(&l2, &slot), "{l2}");
+            session
+                .execute(recraft_core::Command::RenameVar {
+                    func: main,
+                    offset,
+                    name: None,
+                })
+                .unwrap();
+            assert_eq!(pseudocode_l2(&session, main).unwrap().text(), text);
+        }
+    }
+
     /// Find the first stack-slot token (`var_20` / `var_n8`) in rendered pseudo-C.
     fn first_stack_slot(text: &str) -> Option<(i64, String)> {
         for token in text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {

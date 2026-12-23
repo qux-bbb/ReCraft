@@ -3929,7 +3929,7 @@ mod tests {
     fn decompile_rename_command_renames_recovered_locals_and_undoes(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         fn is_token(text: &str, token: &str) -> bool {
-            text.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
                 .any(|part| part == token)
         }
         fn declared_generated_local(rows: &[(u64, String)]) -> Option<String> {
@@ -4022,6 +4022,53 @@ mod tests {
         assert!(
             restored.iter().any(|line| is_token(line, &original)),
             "undo restores the generated local: {restored:?}"
+        );
+
+        // Unicode names entered through the IME flow through the same command bus
+        // and can be renamed again using the displayed Chinese alias.
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::RenameVariable {
+                    addr: func,
+                    from: original.clone(),
+                    to: "计数值".to_owned(),
+                });
+            });
+            workspace.handle_commands(cx);
+        });
+        let chinese = texts(cx);
+        assert!(
+            chinese.iter().any(|line| is_token(line, "计数值")),
+            "the Chinese alias is rendered: {chinese:?}"
+        );
+        assert!(
+            !chinese.iter().any(|line| is_token(line, &original)),
+            "the generated local is replaced by the Chinese alias: {chinese:?}"
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::RenameVariable {
+                    addr: func,
+                    from: "计数值".to_owned(),
+                    to: "总数2".to_owned(),
+                });
+            });
+            workspace.handle_commands(cx);
+        });
+        let chinese_twice = texts(cx);
+        assert!(
+            chinese_twice.iter().any(|line| is_token(line, "总数2")),
+            "{chinese_twice:?}"
+        );
+        assert!(
+            !chinese_twice.iter().any(|line| is_token(line, "计数值")),
+            "{chinese_twice:?}"
+        );
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        assert!(
+            texts(cx).iter().any(|line| is_token(line, &original)),
+            "undo restores the generated local after Chinese renames"
         );
 
         // A stack-slot token uses the same `N` command but is resolved to the

@@ -4252,6 +4252,94 @@ mod tests {
     }
 
     #[test]
+    fn chinese_variable_names_are_accepted_for_locals_and_stack_slots() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let entry = session.entry_point();
+        session
+            .execute(Command::DefineFunc {
+                start: entry,
+                end: Address::new(entry.get() + 0x20),
+            })
+            .unwrap();
+
+        for name in ["计数", "总数2", "缓冲区_1", "参数"] {
+            let original = if name == "总数2" { "v2" } else { "v1" };
+            session
+                .execute(Command::RenameLocalVar {
+                    func: entry,
+                    original: original.to_owned(),
+                    name: Some(name.to_owned()),
+                })
+                .unwrap();
+            assert_eq!(
+                session.local_var_name(entry, original).unwrap().as_deref(),
+                Some(name)
+            );
+        }
+        // Unicode names share the same uniqueness namespace and still reject
+        // invalid leading characters, whitespace, punctuation and reserved words.
+        for bad in ["2计数", "计数 器", "计数-器", "计/数", "return", "var_缓冲"] {
+            assert!(
+                session
+                    .execute(Command::RenameLocalVar {
+                        func: entry,
+                        original: "v3".to_owned(),
+                        name: Some(bad.to_owned()),
+                    })
+                    .is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(
+            session
+                .execute(Command::RenameLocalVar {
+                    func: entry,
+                    original: "v3".to_owned(),
+                    name: Some("总数2".to_owned()),
+                })
+                .is_err(),
+            "another local already has that Unicode name"
+        );
+
+        session
+            .execute(Command::RenameVar {
+                func: entry,
+                offset: 0x30,
+                name: Some("缓冲区".to_owned()),
+            })
+            .unwrap();
+        assert_eq!(
+            session.var_name(entry, 0x30).unwrap().as_deref(),
+            Some("缓冲区")
+        );
+        assert!(
+            session
+                .execute(Command::RenameLocalVar {
+                    func: entry,
+                    original: "v3".to_owned(),
+                    name: Some("缓冲区".to_owned()),
+                })
+                .is_err(),
+            "a local may not collide with a Unicode stack-slot name"
+        );
+
+        let path = session.path().to_path_buf();
+        drop(session);
+        let reopened = Session::open(&path).unwrap();
+        assert_eq!(
+            reopened.local_var_name(entry, "v1").unwrap().as_deref(),
+            Some("参数")
+        );
+        assert_eq!(
+            reopened.var_name(entry, 0x30).unwrap().as_deref(),
+            Some("缓冲区")
+        );
+    }
+
+    #[test]
     fn code_data_flags_roundtrip_with_undo() {
         let dir = TempDir::new().unwrap();
         let Some(mut session) = fixture(&dir) else {

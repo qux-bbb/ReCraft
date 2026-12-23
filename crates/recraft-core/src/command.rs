@@ -155,10 +155,37 @@ fn validate_identifier(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a stack-variable name: a C identifier that does not shadow the generated slot
-/// syntax (`var_20`) or a symbol prefix the listing already uses.
+/// Validate a variable (stack slot or recovered local/parameter) name.
+///
+/// Unlike symbol names, which must stay portable ASCII C identifiers for the listing and
+/// cross-references, pseudocode variables may use Unicode letters and digits: IDA-style
+/// local renames arrive through the UI's IME input. The name still has to look like one
+/// identifier (letters/underscore then letters/digits/underscore), must not be a C reserved
+/// word, and must not shadow the generated slot/local syntax (`var_20`, `arg1`, `v1`).
 fn validate_var_name(name: &str) -> Result<()> {
-    validate_identifier(name)?;
+    if name.is_empty() {
+        return Err(Error::internal("variable name must not be empty"));
+    }
+    let count = name.chars().count();
+    if count > 64 {
+        return Err(Error::internal(format!(
+            "variable name has {count} characters; the limit is 64"
+        )));
+    }
+    let mut chars = name.chars();
+    let first = chars.next().expect("name checked non-empty");
+    if !(first.is_alphabetic() || first == '_')
+        || !chars.all(|ch| ch.is_alphanumeric() || ch == '_')
+    {
+        return Err(Error::internal(format!(
+            "{name:?} is not a valid variable name (use letters, digits and underscore; Unicode letters are allowed)"
+        )));
+    }
+    if RESERVED_NAMES.contains(&name) {
+        return Err(Error::internal(format!(
+            "{name:?} is a reserved word and cannot be a variable name"
+        )));
+    }
     if ["var_", "sub_", "loc_", "arg"]
         .iter()
         .any(|prefix| name.starts_with(prefix))

@@ -130,13 +130,19 @@ fn replace_identifier_code(text: &str, token: &str, replacement: &str) -> String
             out.push_str(&text[start..index]);
             continue;
         }
-        if bytes[index].is_ascii_alphabetic() || bytes[index] == b'_' {
+        let ch = text[index..].chars().next().expect("index is in bounds");
+        if ch.is_alphabetic() || ch == '_' {
+            // Scan the whole identifier, including non-ASCII letters/digits: a
+            // renamed variable such as `计v2` is one token and must never expose
+            // its ASCII suffix to a later alias pass.
             let start = index;
-            index += 1;
-            while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
-            {
-                index += 1;
+            index += ch.len_utf8();
+            while index < bytes.len() {
+                let ch = text[index..].chars().next().expect("index is in bounds");
+                if !(ch.is_alphanumeric() || ch == '_') {
+                    break;
+                }
+                index += ch.len_utf8();
             }
             if &text[start..index] == token {
                 out.push_str(replacement);
@@ -145,7 +151,6 @@ fn replace_identifier_code(text: &str, token: &str, replacement: &str) -> String
             }
             continue;
         }
-        let ch = text[index..].chars().next().expect("index is in bounds");
         out.push(ch);
         index += ch.len_utf8();
     }
@@ -17897,5 +17902,15 @@ mod tests {
             replace_identifier_code("    var_20.field = 1;", "var_20", "buffer"),
             "    buffer.field = 1;"
         );
+        // Unicode identifiers are one token: an ASCII suffix inside a Chinese
+        // variable name must not be replaced by another alias pass.
+        assert_eq!(
+            replace_identifier_code("    计数v1 = v1;", "v1", "count"),
+            "    计数v1 = count;"
+        );
+        let mut line = "    v1 = v2;".to_owned();
+        line = replace_identifier_code(&line, "v1", "计v2");
+        line = replace_identifier_code(&line, "v2", "总数");
+        assert_eq!(line, "    计v2 = 总数;");
     }
 }
