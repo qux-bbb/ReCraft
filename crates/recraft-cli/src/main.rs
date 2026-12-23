@@ -87,11 +87,10 @@ enum Commands {
         /// apply_type, define_function, undo).
         #[arg(long)]
         write: bool,
-        /// Extra directory the instance tools may read samples from / write
-        /// projects into (repeatable). Defaults to the per-user projects folder
-        /// and the seed project's folder.
-        #[arg(long = "allow-dir", value_name = "DIR")]
-        allow_dir: Vec<PathBuf>,
+        /// Deprecated, no effect: `open_program` and `save_project` can access
+        /// any path the process can. Kept so existing MCP client configs keep working.
+        #[arg(long = "allow-dir", value_name = "DIR", hide = true)]
+        _allow_dir: Vec<PathBuf>,
     },
     /// Execute a JSON batch script of edit commands.
     Batch {
@@ -564,7 +563,7 @@ fn run(cli: Cli) -> Result<()> {
             bind,
             token,
             write,
-            allow_dir,
+            ..
         } => {
             if http {
                 // Without a project the server starts empty; each MCP session calls
@@ -574,16 +573,14 @@ fn run(cli: Cli) -> Result<()> {
                     return Err(recraft_common::Error::internal("empty MCP token"));
                 }
                 eprintln!("[mcp] token: {token}");
-                recraft_mcp::serve_http_with_allowed_dirs(
-                    project.as_deref(),
-                    &bind,
-                    &token,
-                    write,
-                    &allow_dir,
-                )
+                if write {
+                    recraft_mcp::serve_http_writable(project.as_deref(), &bind, &token)
+                } else {
+                    recraft_mcp::serve_http(project.as_deref(), &bind, &token)
+                }
             } else {
                 // Without a project the client opens programs with the open_program tool.
-                let mut server = match project {
+                let server = match project {
                     Some(project) if write => recraft_mcp::McpServer::open_writable(&project)?,
                     Some(project) => recraft_mcp::McpServer::open(&project)?,
                     None => {
@@ -593,9 +590,6 @@ fn run(cli: Cli) -> Result<()> {
                         recraft_mcp::McpServer::empty(write)
                     }
                 };
-                for dir in allow_dir {
-                    server = server.allow_dir(dir);
-                }
                 server.serve_stdio()
             }
         }

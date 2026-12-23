@@ -73,9 +73,6 @@ impl McpServer {
             );
         };
         let source = PathBuf::from(raw);
-        if !path_allowed(&source, &self.allowed_roots) {
-            return Err(outside_allowed_dirs(&source));
-        }
         if !source.is_file() {
             return Err(format!("no such file: {}", source.display()));
         }
@@ -96,9 +93,6 @@ impl McpServer {
             None if is_project => source.clone(),
             None => default_project_path(&source, self.projects_dir()),
         };
-        if !path_allowed(&project, &self.allowed_roots) {
-            return Err(outside_allowed_dirs(&project));
-        }
         if let Some(index) = self
             .instances
             .iter()
@@ -167,9 +161,6 @@ impl McpServer {
                 .projects_dir()
                 .join(current.file_name().unwrap_or_default()),
         };
-        if !path_allowed(&target, &self.allowed_roots) {
-            return Err(outside_allowed_dirs(&target));
-        }
         let session = &self.instances[index].session;
         session
             .project()
@@ -287,41 +278,6 @@ fn import(source: &Path, project: &Path) -> Result<Session> {
 /// checked before allocating and the actual read is capped as well, so a file
 /// that grows between the two checks still cannot exceed the ceiling.
 const MAX_PROGRAM_BYTES: u64 = 1 << 30;
-
-/// Resolve symlinks for the existing part of `path`, and append missing tail
-/// components. Relative paths are resolved against the current directory.
-pub(crate) fn normalize_candidate(path: &Path) -> Option<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(path)
-    };
-    let mut missing = Vec::new();
-    let mut current = absolute.as_path();
-    loop {
-        if let Ok(mut canonical) = std::fs::canonicalize(current) {
-            for component in missing.iter().rev() {
-                canonical.push(component);
-            }
-            return Some(canonical);
-        }
-        missing.push(current.file_name()?.to_os_string());
-        current = current.parent()?;
-    }
-}
-
-/// Whether `path` resolves inside one of the configured roots.
-fn path_allowed(path: &Path, roots: &[PathBuf]) -> bool {
-    normalize_candidate(path)
-        .is_some_and(|candidate| roots.iter().any(|root| candidate.starts_with(root)))
-}
-
-fn outside_allowed_dirs(path: &Path) -> String {
-    format!(
-        "path is outside the MCP server's allowed directories: {} (configure --allow-dir or the MCP panel to allow it)",
-        path.display()
-    )
-}
 
 /// Function discovery, xrefs and strings — the same one-shot pass `recraft-cli analyze` runs.
 fn analyze_session(session: &mut Session) -> Result<()> {

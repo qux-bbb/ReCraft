@@ -99,8 +99,7 @@ pub fn description_zh(name: &str) -> Option<&'static str> {
             "把一个 PE/ELF 二进制（上限 1 GiB）导入新工程，或打开已有的 .rcraft 工程，并把它设为活动\
              实例。新导入会跑函数发现、交叉引用与字符串提取。不传 `project` 时数据库落在按用户的 ReCraft\
              目录（Windows 上是 `%LOCALAPPDATA%\\ReCraft\\projects`），以二进制名命名，所以再次打开同一\
-             程序会复用用户改过的名字与注释。`path` 与 `project` 都必须位于服务器允许的目录内：用户项目\
-             目录、启动时预打开项目所在目录，以及 `--allow-dir` 或 MCP 面板显式配置的目录。\
+             程序会复用用户改过的名字与注释。`path` 与 `project` 可以是服务器进程有权访问的任意路径。\
              `analyze: true` 会对已存在于磁盘上的工程重跑发现。对已打开的工程再调用一次只是切换到那个实例。"
         }
         "list_instances" => {
@@ -112,7 +111,7 @@ pub fn description_zh(name: &str) -> Option<&'static str> {
         }
         "save_project" => {
             "对工程数据库做检查点（flush WAL）；当 `path` 指向另一个文件时，在那里写一份一致的副本\
-             （SQLite VACUUM INTO）。默认写到按用户的 ReCraft 目录。`path` 必须在服务器允许的目录内且\
+             （SQLite VACUUM INTO）。默认写到按用户的 ReCraft 目录。`path` 可以是服务器进程有权访问的任意路径且\
              尚不存在，副本不会修改已打开的工程。"
         }
         "close_instance" => {

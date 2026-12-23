@@ -3005,57 +3005,6 @@ pub(crate) fn mcp_panel_body(
         },
     );
 
-    // --- 实例工具可访问的额外目录 ------------------------------------------
-    let allow_dirs = settings.allow_dirs.clone();
-    let add_dir_ws = workspace.clone();
-    let add_dir_button = mcp_button(
-        "mcp-add-dir",
-        t("添加允许目录…", "Add allowed folder…").to_owned(),
-        true,
-        false,
-        move |cx| {
-            let dialog = cx
-                .background_executor()
-                .spawn(async move { rfd::FileDialog::new().pick_folder() });
-            let workspace = add_dir_ws.clone();
-            cx.spawn(async move |cx| {
-                let Some(dir) = dialog.await else {
-                    return;
-                };
-                cx.update(|cx| {
-                    workspace.update(cx, |workspace, cx| {
-                        workspace.mcp_add_allowed_dir(dir, cx);
-                    });
-                });
-            })
-            .detach();
-        },
-    );
-    let clear_dir_ws = workspace.clone();
-    let clear_dirs_button = mcp_button(
-        "mcp-clear-dirs",
-        t("清空允许目录", "Clear allowed folders").to_owned(),
-        !allow_dirs.is_empty(),
-        false,
-        move |cx| {
-            clear_dir_ws.update(cx, |workspace, cx| {
-                workspace.mcp_clear_allowed_dirs(cx);
-            });
-        },
-    );
-    let allow_dirs_note = if allow_dirs.is_empty() {
-        t(
-            "默认仅允许用户项目目录（启动时指定的项目所在目录也会被允许）。",
-            "By default only the per-user projects folder is allowed (plus the seed project's folder).",
-        )
-        .to_owned()
-    } else {
-        format!(
-            "{} {}",
-            t("已允许目录：", "Allowed folders:"),
-            allow_dirs.join(" ; ")
-        )
-    };
     let save_ws = workspace.clone();
     let save_text = snippet.clone();
     let save_button = mcp_button(
@@ -3275,11 +3224,9 @@ pub(crate) fn mcp_panel_body(
             "Off by default, the server is read-only. On also registers rename/set_comment/…, whose edits go through the same command bus as this window and can be undone; it takes effect on the next start.",
         )
         .to_owned()))
-        .child(div().flex().gap_2().child(add_dir_button).child(clear_dirs_button))
-        .child(hint(allow_dirs_note))
         .child(hint(t(
-            "open_program 和 save_project 只能读取/写入上述目录，样本大小上限为 1 GiB；改动下次启动生效。",
-            "open_program and save_project can only read/write those folders; imported programs are capped at 1 GiB. Changes take effect on the next start.",
+            "open_program 和 save_project 可访问进程有权限读写的任意目录；导入的程序大小上限为 1 GiB。",
+            "open_program and save_project can access any folder the process can; imported programs are capped at 1 GiB.",
         )
         .to_owned()))
         .when(running, |this| {
