@@ -58,6 +58,43 @@ const COLLAPSED_EN: &str = "    // [COLLAPSED LOCAL DECLARATIONS. PRESS + TO EXP
 /// a little slack only widens the empty space left of it.
 const DIGIT_W: f32 = 8.0;
 
+/// What `X` resolved under the pseudocode caret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum XrefTarget {
+    /// The caret sits on whitespace, punctuation, a keyword, a type or a register
+    /// (or a string literal the decompiler did not record): keep the old behaviour
+    /// and list the statement address's own references.
+    Statement,
+    /// Keyboard-only row cursor found nothing the pane itself knows: let the
+    /// workspace resolve the row's first known symbol, else use its address.
+    Row,
+    /// An IDA-style auto name or a printed `0x…` address.
+    Symbol { name: String, addr: Address },
+    /// A quoted string literal: references to its data address.
+    Literal(Address),
+    /// A plain identifier the session resolves by name (a renamed function,
+    /// global or import).
+    Name(String),
+    /// A local variable or parameter of the function on screen: its references
+    /// are the uses inside this function, not address cross-references.
+    Local(String),
+    /// An identifier neither the pane nor the session knows.
+    Unknown(String),
+}
+
+/// One row of a local variable's cross-reference list: a row of the decompiled
+/// function that mentions the variable and IDA's use letter (`r`, `w`, `o`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalXrefRow {
+    pub addr: u64,
+    /// Index into the view's raw (comment-merged) rows: following the use lands
+    /// on exactly this line even when several declaration rows share an address.
+    pub row: usize,
+    pub kind: char,
+    pub kind_name: &'static str,
+    pub text: String,
+}
+
 /// Edits the pane raises; the workspace executes them against the session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -75,10 +112,10 @@ pub enum Command {
     },
     /// IDA's Tab from the pseudocode view: go back to the listing.
     FocusListing,
-    /// `X`: list the references to `target` (a string's data or a name the row
-    /// resolves). `anchor` is the row's statement address, so the window measures
-    /// Up/Down from the statement the user was reading.
-    XrefsTo { target: Address, anchor: Address },
+    /// `X`: list the references to the item under the caret. `anchor` is the
+    /// row's statement address, so the window measures Up/Down from the
+    /// statement the user was reading.
+    XrefsTo { target: XrefTarget, anchor: Address },
     /// `Ctrl+J`: list the references the cursor row's instruction makes.
     XrefsFrom(Address),
     /// Double-click: follow `addr` in the listing.
@@ -172,6 +209,56 @@ impl Row {
                     && !self.in_literal_or_comment(range)
             })
             .collect()
+    }
+
+    /// Byte offset of the first assignment operator in this row's code.
+    ///
+    /// Comparisons (`==`, `!=`, `<=`, `>=`) are not stores; a compound
+    /// assignment (`+=`, `|=`, …) still ends in a storing `=`.
+    fn assignment_position(&self) -> Option<usize> {
+        let bytes = self.text.as_bytes();
+        for index in 0..self.code_end() {
+            if bytes[index] != b'=' {
+                continue;
+            }
+            if self.in_literal_or_comment(&(index..index + 1)) {
+                continue;
+            }
+            if bytes.get(index + 1) == Some(&b'=') {
+                continue;
+            }
+            let previous = index.checked_sub(1).and_then(|at| bytes.get(at)).copied();
+            if matches!(previous, Some(b'=' | b'!' | b'<' | b'>')) {
+                continue;
+            }
+            return Some(index);
+        }
+        None
+    }
+
+    /// Type letter of this row's first mention of local `name`, as IDA's xrefs
+    /// dialog shows it: `w` when the row stores into it, `o` when it takes its
+    /// address, `r` when it reads it.
+    fn use_letter(&self, name: &str) -> char {
+        let Some(range) = self.variable_occurrences(name).into_iter().next() else {
+            return 'r';
+        };
+        let before = self.text[..range.start].trim_end();
+        if before.ends_with('&') {
+            return 'o';
+        }
+        let after = self.text[range.end..].trim_start();
+        if after.starts_with("++")
+            || after.starts_with("--")
+            || before.ends_with("++")
+            || before.ends_with("--")
+        {
+            return 'w';
+        }
+        match self.assignment_position() {
+            Some(operator) if range.start < operator => 'w',
+            _ => 'r',
+        }
     }
 
     /// The variable name under `byte`, if that token is a selectable variable:
@@ -913,6 +1000,92 @@ fn preceded_by_member_access(text: &str, start: usize) -> bool {
     before.ends_with('.') || before.ends_with("->")
 }
 
+/// Characters that can spell a symbol name in pseudo-C. `$`, `@` and `?` cover
+/// IDA-style names and MSVC decorations; Unicode letters cover user renames.
+fn is_xref_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '$' | '@' | '?')
+}
+
+/// Symbol-like tokens of a row's code (`v1`, `sub_140001000`, `0x140036648`),
+/// skipping string literals and comments.
+fn xref_token_ranges(row: &Row) -> Vec<Range<usize>> {
+    let code_end = row.code_end();
+    let code = &row.text[..code_end];
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for (index, ch) in code.char_indices() {
+        if is_xref_char(ch) {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(begin) = start.take() {
+            ranges.push(begin..index);
+        }
+    }
+    if let Some(begin) = start {
+        ranges.push(begin..code.len());
+    }
+    ranges.retain(|range| !row.in_literal_or_comment(range));
+    ranges
+}
+
+/// Whether `range` is a C keyword, a printed type or a register: none of them
+/// has cross-references, so `X` there keeps the statement-address fallback.
+fn row_is_keyword_type_or_register(row: &Row, range: &Range<usize>) -> bool {
+    row.spans.iter().any(|span| {
+        matches!(
+            span.kind,
+            syntax::Kind::Keyword | syntax::Kind::Type | syntax::Kind::Register
+        ) && span.start < range.end
+            && range.start < span.end
+    })
+}
+
+/// Inner text of the double-quoted string literal whose span contains the caret
+/// boundary `byte` (the caret right after the closing quote still counts).
+fn string_literal_at(row: &Row, byte: usize) -> Option<&str> {
+    row.spans.iter().find_map(|span| {
+        if span.kind != syntax::Kind::String {
+            return None;
+        }
+        let quoted = row.text.get(span.start..span.end)?;
+        if quoted.len() < 2 || !quoted.starts_with('"') || !quoted.ends_with('"') {
+            return None;
+        }
+        (byte > span.start && byte <= span.end).then_some(&quoted[1..quoted.len() - 1])
+    })
+}
+
+/// Address encoded in an IDA-style auto name, whatever item the prefix names:
+/// `sub_140001000`, `loc_1400010b9`, `qword_140036648`, `off_140034670`, …
+pub(crate) fn labelled_address(symbol: &str) -> Option<Address> {
+    const PREFIXES: [&str; 17] = [
+        "sub", "loc", "locret", "unk", "byte", "word", "dword", "qword", "xmmword", "ymmword",
+        "zmmword", "flt", "dbl", "off", "stru", "asc", "ord",
+    ];
+    let (prefix, hex) = symbol.split_once('_')?;
+    if !PREFIXES.contains(&prefix) {
+        return None;
+    }
+    if hex.is_empty() || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(hex, 16).ok().map(Address::new)
+}
+
+/// Address a numeric literal of the pseudo-C listing spells: `0x140036648`.
+/// Only that spelling counts — a bare decimal is a constant, never an address.
+pub(crate) fn pseudo_address_literal(text: &str) -> Option<Address> {
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?
+        .replace('_', "");
+    if hex.is_empty() || hex.len() > 16 || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(&hex, 16).ok().map(Address::new)
+}
+
 /// Names declared in the rows of the function's declaration block.
 fn declaration_name(text: &str) -> Option<String> {
     let code = text.split("//").next().unwrap_or(text).trim();
@@ -1602,14 +1775,242 @@ impl PseudoView {
         Some((Address(row.addr), row.code().to_owned()))
     }
 
-    /// Data address of the first quoted literal on `text`, if this body recorded it.
-    fn literal_address(&self, text: &str) -> Option<Address> {
-        let literal = first_string_literal(text)?;
-        let quoted = format!("\"{literal}\"");
-        self.literals
+    /// Data address of the first actual string-literal span on `row`, if this
+    /// body recorded it. Text inside comments and character literals is not a
+    /// string target.
+    fn row_literal_address(&self, row: &Row) -> Option<Address> {
+        row.spans
             .iter()
-            .find(|(known, _)| *known == quoted)
-            .map(|(_, addr)| *addr)
+            .filter(|span| span.kind == syntax::Kind::String)
+            .find_map(|span| {
+                let quoted = row.text.get(span.start..span.end)?;
+                if quoted.len() < 2 || !quoted.starts_with('"') || !quoted.ends_with('"') {
+                    return None;
+                }
+                self.literals
+                    .iter()
+                    .find(|(known, _)| *known == quoted)
+                    .map(|(_, addr)| *addr)
+            })
+    }
+
+    /// Signature address of the function on screen (the key folded state uses).
+    pub fn function_start(&self) -> Option<Address> {
+        self.function.map(Address::new)
+    }
+
+    /// Rows of this decompiled function that mention local `name`, in reading
+    /// order, each with IDA's use letter (`define`, `write`, `offset`, `read`).
+    pub fn local_xrefs(&self, name: &str) -> Vec<LocalXrefRow> {
+        let mut uses = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            if row.variable_occurrences(name).is_empty() {
+                continue;
+            }
+            let code = row.code();
+            let (kind, kind_name) =
+                if is_declaration(code) && declaration_name(code).as_deref() == Some(name) {
+                    ('w', "define")
+                } else {
+                    match row.use_letter(name) {
+                        'w' => ('w', "write"),
+                        'o' => ('o', "offset"),
+                        _ => ('r', "read"),
+                    }
+                };
+            uses.push(LocalXrefRow {
+                addr: row.addr,
+                row: index,
+                kind,
+                kind_name,
+                text: code.trim().to_owned(),
+            });
+        }
+        uses
+    }
+
+    /// Make the statement covering `addr` the cursor row, expanding whichever
+    /// folded block or declaration block hides it. Returns `false` when no row
+    /// of this body is at or before `addr`.
+    pub fn select_address(&mut self, addr: Address, cx: &mut Context<Self>) -> bool {
+        let raw = self
+            .rows
+            .iter()
+            .position(|row| row.addr == addr.0)
+            .or_else(|| self.rows.iter().rposition(|row| row.addr <= addr.0));
+        let Some(raw) = raw else {
+            return false;
+        };
+        self.reveal_raw_row(raw, cx)
+    }
+
+    /// Move the cursor to the raw row `raw` when it still starts at `addr`,
+    /// expanding folds that hide it. Local-variable xref rows use this exact
+    /// row identity because declaration rows share the function's address.
+    pub fn select_row(&mut self, raw: usize, addr: Address, cx: &mut Context<Self>) -> bool {
+        if self.rows.get(raw).is_none_or(|row| row.addr != addr.0) {
+            return false;
+        }
+        self.reveal_raw_row(raw, cx)
+    }
+
+    fn reveal_raw_row(&mut self, raw: usize, cx: &mut Context<Self>) -> bool {
+        let mut folded = false;
+        if self.is_collapsed()
+            && self
+                .declarations
+                .as_ref()
+                .is_some_and(|range| range.contains(&raw))
+            && let Some(function) = self.function
+            && self.collapsed.remove(&function)
+        {
+            folded = true;
+        }
+        let hidden_by: Vec<FoldKey> = self
+            .blocks
+            .iter()
+            .filter(|block| {
+                block.header < raw && raw <= block.end && self.collapsed_blocks.contains(&block.key)
+            })
+            .map(|block| block.key)
+            .collect();
+        for key in hidden_by {
+            self.collapsed_blocks.remove(&key);
+            folded = true;
+        }
+        if folded {
+            self.rebuild_display();
+        }
+        let Some(ix) = self
+            .display
+            .iter()
+            .position(|slot| matches!(slot, Slot::Row(index) if *index == raw))
+            .or_else(|| {
+                self.display.iter().position(|slot| {
+                    matches!(slot, Slot::Collapsed(block) if self
+                        .blocks
+                        .get(*block)
+                        .is_some_and(|block| block.header == raw))
+                })
+            })
+        else {
+            return false;
+        };
+        self.cursor = ix;
+        self.selected_var = None;
+        self.text_selection = None;
+        self.text_dragging = false;
+        self.scroll_to_cursor();
+        cx.notify();
+        true
+    }
+
+    /// What `X` should look up: the symbol under the text caret, or — for the
+    /// keyboard-only row cursor — the first literal/local/auto-name/address on
+    /// the row (plain names are left to the workspace's name table).
+    fn xref_target(&self) -> XrefTarget {
+        let Some(Slot::Row(_)) = self.display.get(self.cursor).copied() else {
+            return XrefTarget::Statement;
+        };
+        let Some(row) = self.rows_for_xref() else {
+            return XrefTarget::Statement;
+        };
+        let caret = self
+            .text_selection
+            .and_then(|selection| {
+                (selection.head.row == self.cursor).then_some(selection.head.byte)
+            })
+            .or_else(|| {
+                self.selected_var.as_ref().and_then(|name| {
+                    row.variable_occurrences(name)
+                        .first()
+                        .map(|range| range.start)
+                })
+            });
+        if let Some(byte) = caret {
+            return self.xref_at_byte(row, byte);
+        }
+        // The row cursor has no column; keep the old "literal on this row"
+        // priority, then the first local or address-like name in reading order.
+        if let Some(addr) = self.row_literal_address(row) {
+            return XrefTarget::Literal(addr);
+        }
+        for range in xref_token_ranges(row) {
+            if row_is_keyword_type_or_register(row, &range) {
+                continue;
+            }
+            let name = &row.text[range.clone()];
+            if !preceded_by_member_access(&row.text, range.start) && self.locals.contains(name) {
+                return XrefTarget::Local(name.to_owned());
+            }
+            if let Some(addr) = labelled_address(name) {
+                return XrefTarget::Symbol {
+                    name: name.to_owned(),
+                    addr,
+                };
+            }
+            if let Some(addr) = pseudo_address_literal(name) {
+                return XrefTarget::Symbol {
+                    name: name.to_owned(),
+                    addr,
+                };
+            }
+        }
+        XrefTarget::Row
+    }
+
+    fn rows_for_xref(&self) -> Option<&Row> {
+        match *self.display.get(self.cursor)? {
+            Slot::Row(raw) => self.rows.get(raw),
+            Slot::Folded | Slot::Collapsed(_) => None,
+        }
+    }
+
+    /// Resolve the symbol at the caret boundary `byte` of `row`.
+    fn xref_at_byte(&self, row: &Row, byte: usize) -> XrefTarget {
+        let byte = clamp_boundary(&row.text, byte);
+        if let Some(literal) = string_literal_at(row, byte) {
+            let quoted = format!("\"{literal}\"");
+            return self
+                .literals
+                .iter()
+                .find(|(known, _)| *known == quoted)
+                .map_or(XrefTarget::Statement, |(_, addr)| {
+                    XrefTarget::Literal(*addr)
+                });
+        }
+        let ranges = xref_token_ranges(row);
+        let range = ranges
+            .iter()
+            .find(|range| range.start <= byte && byte < range.end)
+            .cloned()
+            .or_else(|| ranges.into_iter().find(|range| range.end == byte));
+        let Some(range) = range else {
+            return XrefTarget::Statement;
+        };
+        if row_is_keyword_type_or_register(row, &range) {
+            return XrefTarget::Statement;
+        }
+        let name = &row.text[range.clone()];
+        if preceded_by_member_access(&row.text, range.start) {
+            return XrefTarget::Unknown(name.to_owned());
+        }
+        if self.locals.contains(name) {
+            return XrefTarget::Local(name.to_owned());
+        }
+        if let Some(addr) = labelled_address(name) {
+            return XrefTarget::Symbol {
+                name: name.to_owned(),
+                addr,
+            };
+        }
+        if let Some(addr) = pseudo_address_literal(name) {
+            return XrefTarget::Symbol {
+                name: name.to_owned(),
+                addr,
+            };
+        }
+        XrefTarget::Name(name.to_owned())
     }
 
     /// Keep the current row inside the viewport; the list only scrolls when the
@@ -2026,8 +2427,7 @@ impl Render for PseudoView {
                             // row's own address.
                             if event.click_count >= 2 {
                                 let target = this.shown_row(ix).map(|row| {
-                                    this.literal_address(row.code())
-                                        .unwrap_or(Address(row.addr))
+                                    this.row_literal_address(row).unwrap_or(Address(row.addr))
                                 });
                                 if let Some(target) = target {
                                     this.pending.push(Command::Follow(target));
@@ -2401,12 +2801,13 @@ impl Render for PseudoView {
                                 this.open_rename_prompt(from);
                             }
                         }
-                        // IDA's `X`: look up the string literal on this row first;
-                        // a row without one asks about its own instruction, the way
-                        // the listing's cursor does.
+                        // IDA's `X`: look up the item under the caret — a local
+                        // variable, a function/global name, a printed address or
+                        // a string literal. Without a text caret the row cursor
+                        // picks the first thing this pane can resolve.
                         "x" if !command => {
-                            if let Some((addr, text)) = this.cursor_code() {
-                                let target = this.literal_address(&text).unwrap_or(addr);
+                            if let Some((addr, _)) = this.cursor_code() {
+                                let target = this.xref_target();
                                 this.pending.push(Command::XrefsTo {
                                     target,
                                     anchor: addr,
@@ -3701,7 +4102,7 @@ mod tests {
         assert_eq!(
             commands,
             vec![Command::XrefsTo {
-                target: Address(0x140002000),
+                target: XrefTarget::Literal(Address(0x140002000)),
                 anchor: Address(0x140001008),
             }]
         );
@@ -3722,10 +4123,303 @@ mod tests {
         assert_eq!(
             commands,
             vec![Command::XrefsTo {
-                target: Address(0x140001000),
+                target: XrefTarget::Row,
                 anchor: Address(0x140001000),
             }]
         );
+    }
+
+    /// IDA's `X` asks about the name under the caret, not the first name on the
+    /// row: in `v2 = (uint32)v1;` the two locals are distinct targets.
+    #[gpui_kit::test]
+    fn x_reflects_the_identifier_under_the_caret(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let rows = declarative_rows();
+        let texts: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
+        let (handle, mut view) = open_rows_with(cx, rows, BTreeMap::new(), Vec::new());
+        let target = |view: &mut Entity<PseudoView>,
+                      cx: &mut TestAppContext,
+                      row: usize,
+                      needle: &str,
+                      extra: usize| {
+            let byte = texts[row].find(needle).expect("needle in row") + extra;
+            caret_at(view, cx, row, byte);
+            cx.update(|cx| view.update(cx, |view, _| view.xref_target()))
+        };
+        // Row 6 is `    v2 = (uint32)v1;`.
+        assert_eq!(
+            target(&mut view, cx, 6, "v2", 0),
+            XrefTarget::Local("v2".to_owned())
+        );
+        assert_eq!(
+            target(&mut view, cx, 6, "v1", 0),
+            XrefTarget::Local("v1".to_owned())
+        );
+        assert_eq!(
+            target(&mut view, cx, 6, "uint32", 1),
+            XrefTarget::Statement,
+            "a type name has no cross-references"
+        );
+        assert_eq!(target(&mut view, cx, 6, "=", 0), XrefTarget::Statement);
+        assert_eq!(target(&mut view, cx, 7, "return", 0), XrefTarget::Statement);
+        assert_eq!(
+            target(&mut view, cx, 1, "sub_140001000", 0),
+            XrefTarget::Symbol {
+                name: "sub_140001000".to_owned(),
+                addr: Address(0x140001000),
+            }
+        );
+        assert_eq!(
+            target(&mut view, cx, 1, "arg1", 1),
+            XrefTarget::Local("arg1".to_owned()),
+            "signature parameters are locals"
+        );
+        // The caret directly after a name still belongs to that name.
+        let end = texts[6].find("v2").expect("v2") + "v2".len();
+        caret_at(&mut view, cx, 6, end);
+        assert_eq!(
+            cx.update(|cx| view.update(cx, |view, _| view.xref_target())),
+            XrefTarget::Local("v2".to_owned())
+        );
+        let _ = handle;
+    }
+
+    /// The real pointer gesture: click `v1` in `v2 = (uint32)v1;`, then `X`
+    /// asks about `v1` even though `v2` appears first on the row.
+    #[gpui_kit::test]
+    fn clicking_a_local_then_x_queries_that_local(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        let column_offset =
+            |column: f32| gpui_kit::point(px(10.0) + px(12.0) * 0.6 * (column + 0.5), px(8.0));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.click_at(("pseudo-code", 6usize), column_offset(18.0), cx);
+            assert_eq!(view.read(cx).selected_var.as_deref(), Some("v1"));
+            window.press("x", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::XrefsTo {
+                target: XrefTarget::Local("v1".to_owned()),
+                anchor: Address(0x140001004),
+            }]
+        );
+    }
+
+    /// Globals and printed addresses resolve to their addresses, string
+    /// literals to their data, struct fields report as unknown, and comments
+    /// or keywords keep the statement-address fallback.
+    #[gpui_kit::test]
+    fn x_resolves_globals_addresses_literals_and_unknown_fields(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let rows = vec![
+            (
+                0x140001000u64,
+                "int64 sub_140001000(void* arg1) {".to_owned(),
+            ),
+            (0x140001000, "    uint64 v1;  // rax".to_owned()),
+            (0x140001004, "    v1 = qword_1400342d0;".to_owned()),
+            (0x140001008, "    v1 += *(u64*)(0x140036648);".to_owned()),
+            (0x14000100c, "    v1 = arg1->field_8;".to_owned()),
+            (
+                0x140001010,
+                "    return arg1->field_8 ? arg1->field_8 : \"Unknown exception\";".to_owned(),
+            ),
+            (
+                0x140001014,
+                "    // \"Unknown exception\" in a comment".to_owned(),
+            ),
+            (0x140001018, "    return 0;".to_owned()),
+        ];
+        let texts: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
+        let literals = vec![("\"Unknown exception\"".to_owned(), Address(0x140002000))];
+        let (handle, mut view) = open_rows_with(cx, rows, BTreeMap::new(), literals);
+        let target = |view: &mut Entity<PseudoView>,
+                      cx: &mut TestAppContext,
+                      row: usize,
+                      needle: &str,
+                      extra: usize| {
+            let byte = texts[row].find(needle).expect("needle in row") + extra;
+            caret_at(view, cx, row, byte);
+            cx.update(|cx| view.update(cx, |view, _| view.xref_target()))
+        };
+        assert_eq!(
+            target(&mut view, cx, 2, "qword_1400342d0", 0),
+            XrefTarget::Symbol {
+                name: "qword_1400342d0".to_owned(),
+                addr: Address(0x1400342d0),
+            }
+        );
+        assert_eq!(
+            target(&mut view, cx, 3, "0x140036648", 0),
+            XrefTarget::Symbol {
+                name: "0x140036648".to_owned(),
+                addr: Address(0x140036648),
+            }
+        );
+        assert_eq!(
+            target(&mut view, cx, 4, "field_8", 0),
+            XrefTarget::Unknown("field_8".to_owned()),
+            "struct fields are not symbols to look up"
+        );
+        assert_eq!(
+            target(&mut view, cx, 4, "arg1", 0),
+            XrefTarget::Local("arg1".to_owned())
+        );
+        assert_eq!(
+            target(&mut view, cx, 5, "Unknown exception", 0),
+            XrefTarget::Literal(Address(0x140002000))
+        );
+        assert_eq!(
+            target(&mut view, cx, 5, "arg1", 0),
+            XrefTarget::Local("arg1".to_owned())
+        );
+        assert_eq!(
+            target(&mut view, cx, 6, "Unknown exception", 0),
+            XrefTarget::Statement,
+            "the quoted text inside a comment is not a literal target"
+        );
+        assert_eq!(target(&mut view, cx, 7, "return", 0), XrefTarget::Statement);
+
+        // Keyboard-only row cursor: literal first (as before), then the first
+        // local/auto name/address; a comment or constant row falls back to the
+        // workspace's row heuristic.
+        let keyboard = |view: &Entity<PseudoView>, cx: &mut TestAppContext, row: usize| {
+            cx.update(|cx| {
+                view.update(cx, |view, _| {
+                    view.cursor = row;
+                    view.text_selection = None;
+                    view.selected_var = None;
+                })
+            });
+            cx.update(|cx| view.update(cx, |view, _| view.xref_target()))
+        };
+        assert_eq!(keyboard(&view, cx, 2), XrefTarget::Local("v1".to_owned()));
+        assert_eq!(
+            keyboard(&view, cx, 5),
+            XrefTarget::Literal(Address(0x140002000))
+        );
+        assert_eq!(keyboard(&view, cx, 6), XrefTarget::Row);
+        assert_eq!(keyboard(&view, cx, 7), XrefTarget::Row);
+        let _ = handle;
+    }
+
+    /// A local variable's xref list is the decompiled function's own uses:
+    /// declaration = define, store = write, `&v` = offset, other mentions = read.
+    /// Literals, comments and member accesses are not uses.
+    #[gpui_kit::test]
+    fn local_xrefs_mark_definition_writes_reads_and_address_taking(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let rows = vec![
+            (
+                0x140001000u64,
+                "int64 sub_140001000(void* arg1) {".to_owned(),
+            ),
+            (0x140001000, "    uint64 v1;  // rax".to_owned()),
+            (0x140001004, "    v1 = 0;".to_owned()),
+            (0x140001008, "    v1 += arg1;".to_owned()),
+            (0x14000100c, "    f(&v1);".to_owned()),
+            (0x140001010, "    if (v1 == 0) {".to_owned()),
+            (0x140001014, "        puts(\"v1 = 0\");".to_owned()),
+            (0x140001018, "    }".to_owned()),
+            (0x14000101c, "    return v1;".to_owned()),
+            (0x140001020, "}".to_owned()),
+        ];
+        let (_handle, view) = open_rows_with(cx, rows, BTreeMap::new(), Vec::new());
+        let uses = cx.update(|cx| view.read(cx).local_xrefs("v1"));
+        let shape: Vec<(u64, char, &str)> = uses
+            .iter()
+            .map(|used| (used.addr, used.kind, used.kind_name))
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                (0x140001000, 'w', "define"),
+                (0x140001004, 'w', "write"),
+                (0x140001008, 'w', "write"),
+                (0x14000100c, 'o', "offset"),
+                (0x140001010, 'r', "read"),
+                (0x14000101c, 'r', "read"),
+            ]
+        );
+        assert_eq!(uses[0].text, "uint64 v1;  // rax");
+        assert_eq!(uses[0].row, 1, "the declaration row, not the signature");
+        assert!(uses.iter().all(|used| !used.text.contains("puts(\"v1")));
+        assert!(cx.update(|cx| view.read(cx).local_xrefs("nope")).is_empty());
+
+        // The use-letter helper on its own: comparisons are reads, the first
+        // store on a line decides its letter, literals/comments never count.
+        let row = |text: &str| Row::new(0x1000, text.to_owned());
+        assert_eq!(row("    v1++;").use_letter("v1"), 'w');
+        assert_eq!(row("    if (v1 == 0) {").use_letter("v1"), 'r');
+        assert_eq!(row("    *p = v1;").use_letter("v1"), 'r');
+        assert_eq!(row("    s = \"v1 = 0\";").use_letter("v1"), 'r');
+        assert!(
+            row("    s = \"v1 = 0\";")
+                .variable_occurrences("v1")
+                .is_empty()
+        );
+        assert!(row("    // v1 = 0;").variable_occurrences("v1").is_empty());
+        assert!(row("    v1x = 0;").variable_occurrences("v1").is_empty());
+    }
+
+    /// Following a statement address covers the folded statement, and expands
+    /// a collapsed block when the target lies inside it. The exact-row entry
+    /// point picks a declaration row among rows sharing the function address.
+    #[gpui_kit::test]
+    fn select_address_covers_a_statement_and_expands_a_folded_block(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let rows = branching_rows();
+        let texts: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
+        let (handle, view) = open_rows_with(cx, rows, BTreeMap::new(), Vec::new());
+        let inner = "            arg1 = arg1 - 1;";
+        let raw = texts.iter().position(|text| text == inner).expect("row");
+        let addr = Address(0x140001000 + raw as u64 * 4);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.cursor = 1;
+                view.set_block_collapsed(0, true, cx);
+                assert!(
+                    view.display.len() < view.rows.len(),
+                    "the function body is folded"
+                );
+            })
+        });
+        let selected = cx.update(|cx| view.update(cx, |view, cx| view.select_address(addr, cx)));
+        assert!(selected, "the folded row is revealed");
+        cx.update(|cx| {
+            let view = view.read(cx);
+            assert_eq!(view.cursor_row(), Some((addr, inner.to_owned())));
+            assert!(!view.collapsed_blocks.contains(&view.blocks[0].key));
+            assert_eq!(view.text_selection, None);
+        });
+        // An address inside the statement selects the statement that covers it.
+        let selected = cx
+            .update(|cx| view.update(cx, |view, cx| view.select_address(Address(addr.0 + 2), cx)));
+        assert!(selected);
+        assert_eq!(
+            cx.update(|cx| view.read(cx).cursor_row().map(|(addr, _)| addr)),
+            Some(addr)
+        );
+        // Exact-row selection reaches a later declaration that shares the
+        // function start, which an address lookup would resolve to row 0.
+        let (decl_handle, decl_view) =
+            open_rows_with(cx, declarative_rows(), BTreeMap::new(), Vec::new());
+        let selected = cx.update(|cx| {
+            decl_view.update(cx, |view, cx| view.select_row(3, Address(0x140001000), cx))
+        });
+        assert!(selected);
+        let text = cx.update(|cx| decl_view.read(cx).cursor_row().map(|(_, text)| text));
+        assert!(
+            text.as_deref()
+                .is_some_and(|text| text.contains("uint32 v2;"))
+        );
+        let _ = (handle, decl_handle);
     }
 
     #[gpui_kit::test]
@@ -4401,7 +5095,7 @@ mod tests {
         assert_eq!(
             commands,
             vec![Command::XrefsTo {
-                target: body,
+                target: XrefTarget::Row,
                 anchor: body,
             }],
             "the quoted text inside the comment is not a literal target"
@@ -4424,7 +5118,7 @@ mod tests {
         assert_eq!(
             commands,
             vec![Command::XrefsTo {
-                target: orphan,
+                target: XrefTarget::Row,
                 anchor: orphan,
             }],
             "a comment-only row falls back to its own address"
@@ -5536,6 +6230,7 @@ pub fn var_offset(text: &str) -> Option<i64> {
 ///
 /// Escaped quotes (`\"`) stay part of the literal, so the slice still matches the
 /// quoted text the decompiler recorded for that string.
+#[cfg(test)]
 pub fn first_string_literal(text: &str) -> Option<&str> {
     let mut open: Option<usize> = None;
     let mut escaped = false;

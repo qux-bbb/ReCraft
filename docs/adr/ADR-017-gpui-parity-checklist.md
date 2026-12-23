@@ -36,7 +36,7 @@
 | C6 | 撤销 / 重做 | ✅ | ✅ | `Ctrl+Z`/`Ctrl+Y` + 命令面板两项；测试 `ctrl_z_and_ctrl_y_raise_undo_and_redo`；端到端 `undo_restores_a_rename_on_a_real_project`（真实工程改名后撤销回原名，`#[ignore]` 走本地夹具） |
 | C7 | 数据定义（ApplyData/DataOp） | ✅ | ✅ | 列表内裸 `U` 是 IDA 的 Undefine：按 listing 边界覆盖当前/选区完整项，字符串同时从 Strings 隐藏，函数记录保留；`Session::undefine_listing_items` 把字节命令与隐藏命令放进一个可一次撤销、完整重做的批次。命令面板与右键的「取消定义」走同一路径，独立的取消函数不再占用 `U`；`A` 标为字符串见 E7。测试 `bare_u_undefines_the_cursor_or_whole_selection`、`u_keeps_filtering_an_open_palette`、`u_undefines_whole_items_keeps_functions_and_is_one_undo`、`u_hides_strings_and_undo_restores_the_item_and_override` |
 | C8 | 结构体视图与新建 | ✅ | ✅ | 只读渲染 + 「新建结构体」表单（五槽位、添加字段、Enter 保存）；测试 `struct_rows_flatten_structs_and_fields`、`struct_draft_validates_and_builds_fields`；截图 `spike/gpui-structform.png` |
-| C9 | 反编译视图内查交叉引用（`X` / `Ctrl+J` / 双击字符串） | ✅ | ✅ | 光标行的字符串字面量经反编译器的 `literals` 表换成数据地址后查 `xrefs to …`；`Ctrl+J` 查该行自己的引用，双击跟到字符串数据；测试 `x_on_a_string_literal_raises_xrefs_to_its_data`、`ctrl_j_raises_xrefs_from_the_row`、`double_clicking_a_string_follows_its_data`；截图 `spike/gpui-pseudo-xref.png` |
+| C9 | 反编译视图内查交叉引用（`X` / `Ctrl+J` / 双击字符串） | ✅ | ✅ | `X` 与 IDA 一样先解析文本光标下的名字：局部变量（参数、声明块、改名栈变量）列出本函数的使用行（`define`/`write`/`read`/`offset`），函数/全局量/导入名/自动名/`0x…` 地址按地址查 `xrefs to`，字符串字面量经 `literals` 表换成数据地址；空白、标点、关键字、类型、寄存器仍按行地址查，未知标识符只提示状态栏。反编译来源的引用跟随（Enter/双击）回到反编译视图：同函数移光标、跨函数切函数并覆盖语句、折叠块自动展开，局部变量按行身份定位（声明行与签名共用地址），只有数据目标退回反汇编。`Ctrl+J` 查该行自己的引用，双击字符串跟到数据；测试 `x_reflects_the_identifier_under_the_caret`、`clicking_a_local_then_x_queries_that_local`、`x_resolves_globals_addresses_literals_and_unknown_fields`、`local_xrefs_mark_definition_writes_reads_and_address_taking`、`select_address_covers_a_statement_and_expands_a_folded_block`、`xref_follow_on_a_local_use_carries_the_exact_pseudocode_row`、`local_xrefs_list_code_uses_and_follow_back_to_the_decompiler`、`following_a_decompile_xref_into_another_function_stays_in_the_decompiler`、`x_on_an_unknown_identifier_reports_it_instead_of_opening_an_empty_window`；界面说明见 `docs/DESIGN.md` §8.2；截图 `spike/gpui-pseudo-xref.png`（旧：按行字面量/行地址） |
 
 ### D. 视图选项
 
@@ -358,3 +358,37 @@ gpui 之前只有「打开工程…」，选到 exe/dll 会打开失败。现已
   `make_string_item_refuses_non_strings_without_editing`；UI 的
   `bare_a_marks_the_cursor_or_whole_selection`、`a_keeps_filtering_an_open_palette` 及原隐藏恢复/
   无工程测试。
+
+## 2026-12-23 补充（十二）：反编译视图的 `X` 按光标下符号查交叉引用（C9）
+
+- 实机现象：在反编译页点击 `v1`、函数名或全局量后按 `X`，没有像 IDA / 旧 egui 版那样列出
+  该名字的引用。GPUI 迁移后的 `PseudoView` 只保留「当前行第一个字面量，否则行地址」两条路径，
+  `XrefOrigin::Decompile` 只用来拼标题；局部变量使用行、按名字解析、跟随回反编译视图都丢了。
+- 现在 `X` 先取文本光标下的 token（点击产生的折叠光标，或选区头；紧挨 token 末尾的边界也算），
+  依次解析：字符串字面量（按 `literals` 表换成数据地址）→ 局部变量（签名参数、声明块里的
+  `v1`/`var_XX`/改名后的栈变量，列出本函数用到它的行）→ 自动名（`sub_…`/`qword_…` 等 17 种
+  前缀）或 `0x…` 地址 → 交给会话名字表解析的普通标识符。空白、标点、关键字、类型、寄存器
+  保持旧的行地址回退；不在映射段里的地址、结构体字段和会话不认识的标识符只在状态栏提示
+  「`<名字>` 没有交叉引用」，不弹空窗口。纯键盘行游标没有文本光标时按行内字面量、局部变量、
+  自动名或地址的顺序取第一个，和 `N` 的行游标习惯一致。
+- 局部变量的引用窗口不查 `xref` 表：`PseudoView::local_xrefs` 遍历本函数行，用已有的变量
+  词法规则跳过字符串/注释/成员访问，按 IDA 类型字母给出 `define`（声明行）、`write`（首个
+  赋值运算符在名字后，含 `+=`/`++`）、`offset`（前面是 `&`）、`read`（其余）；方向箭头相对
+  按 `X` 时的语句地址。操作数展示伪代码行文本，不再显示指令。
+- 跟随规则恢复 egui 版：`Command::Follow`（代码/数据目标）先看 `xrefs_query.origin`，为
+  `Decompile` 时调用 `follow_decompiled`：目标在函数内就切回/停在反编译页并选覆盖该地址的
+  语句（`select_address` 精确命中优先，否则取地址不大于目标的最后一行），折叠块或折叠的声明
+  块会展开；跨函数经 `jump_to` 切到所属函数并压历史；数据目标没有伪代码行，退回反汇编。
+  局部变量使用行另有 `Command::FollowPseudoRow { addr, row }`：声明块多行与签名共用函数起始
+  地址，必须带行号才能落到被点到的那一行，`PseudoView::select_row` 还会校验该行地址未过期。
+- 验收：`pseudo::tests::x_reflects_the_identifier_under_the_caret`（`v2 = (uint32)v1;` 的
+  两个局部量、类型/关键字回退、函数名、参数、末尾边界）、`clicking_a_local_then_x_queries_that_local`
+  （真实点击 `v1` 后按 `X`）、`x_resolves_globals_addresses_literals_and_unknown_fields`、
+  `local_xrefs_mark_definition_writes_reads_and_address_taking`（含 `+=`/`++`/`==`/`&v`/
+  字符串与注释排除）、`select_address_covers_a_statement_and_expands_a_folded_block`、
+  `disasm::tests::xref_follow_on_a_local_use_carries_the_exact_pseudocode_row`、
+  `workspace::tests::local_xrefs_list_code_uses_and_follow_back_to_the_decompiler`（真实 notepad
+  夹具：`var_30` 的声明 + `&var_30`，跟随回声明行）、
+  `following_a_decompile_xref_into_another_function_stays_in_the_decompiler`（跨函数仍停在
+  反编译并选覆盖调用点的语句；数据退回反汇编）、
+  `x_on_an_unknown_identifier_reports_it_instead_of_opening_an_empty_window`。

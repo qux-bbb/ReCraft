@@ -4171,6 +4171,7 @@ mod tests {
                                 recraft_common::Address(0x1400_01008),
                             )),
                             name: None,
+                            local: None,
                         },
                         cx,
                     );

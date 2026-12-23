@@ -87,6 +87,9 @@ pub struct XrefRequest {
     pub anchor: Option<XrefAnchor>,
     /// Symbol the decompile view resolved (`puts`, `sub_140001170`); titles the window.
     pub name: Option<String>,
+    /// Local variable whose references are its uses in the decompiled function on
+    /// screen, not address cross-references.
+    pub local: Option<String>,
 }
 
 /// One row of the Strings pane: IDA's Strings window columns plus the decoded
@@ -953,6 +956,7 @@ impl Workspace {
                     origin: XrefOrigin::Listing,
                     anchor: Some(XrefAnchor::Instruction(start)),
                     name: None,
+                    local: None,
                 },
                 cx,
             );
@@ -1543,24 +1547,7 @@ impl Workspace {
                     cx.notify();
                 }
                 crate::pseudo::Command::XrefsTo { target, anchor } => {
-                    self.push_log(
-                        format!("交叉引用 {:016X}", target.0),
-                        format!("Cross references {:016X}", target.0),
-                    );
-                    self.show_xrefs(
-                        XrefRequest {
-                            addr: target,
-                            incoming: true,
-                            origin: XrefOrigin::Decompile,
-                            anchor: self.statement_anchor(anchor),
-                            name: None,
-                        },
-                        cx,
-                    );
-                    // The xref window is an overlay of the listing, so asking from
-                    // the decompile pane must raise the listing as well.
-                    self.focus_request = Some(crate::panes::Pane::View);
-                    cx.notify();
+                    self.open_pseudo_xrefs(target, anchor, cx);
                 }
                 crate::pseudo::Command::XrefsFrom(addr) => {
                     self.push_log(
@@ -1574,6 +1561,7 @@ impl Workspace {
                             origin: XrefOrigin::Decompile,
                             anchor: self.statement_anchor(addr),
                             name: None,
+                            local: None,
                         },
                         cx,
                     );
@@ -1602,6 +1590,7 @@ impl Workspace {
                             origin: XrefOrigin::Listing,
                             anchor: Some(XrefAnchor::Instruction(addr)),
                             name: None,
+                            local: None,
                         },
                         cx,
                     );
@@ -1618,6 +1607,7 @@ impl Workspace {
                             origin: XrefOrigin::Listing,
                             anchor: Some(XrefAnchor::Instruction(addr)),
                             name: None,
+                            local: None,
                         },
                         cx,
                     );
@@ -1690,7 +1680,31 @@ impl Workspace {
                 }
                 Command::Undo => self.undo(cx),
                 Command::Redo => self.redo(cx),
-                Command::Follow(addr) | Command::Goto(addr) => {
+                Command::Follow(addr) => {
+                    self.push_log(
+                        format!("跳转到 {:016X}", addr.0),
+                        format!("Jump to {:016X}", addr.0),
+                    );
+                    // A reference followed from the decompile view's X window
+                    // returns there (IDA keeps the pseudocode in front); only a
+                    // target with no pseudo-C row (data) stays in the listing.
+                    let origin = self
+                        .xrefs_query
+                        .as_ref()
+                        .map_or(XrefOrigin::Listing, |query| query.origin);
+                    match origin {
+                        XrefOrigin::Decompile => self.follow_decompiled(addr, cx),
+                        XrefOrigin::Listing => self.jump_to(addr, cx),
+                    }
+                }
+                Command::FollowPseudoRow { addr, row } => {
+                    self.push_log(
+                        format!("跳转到 {:016X}", addr.0),
+                        format!("Jump to {:016X}", addr.0),
+                    );
+                    self.follow_decompiled_row(addr, row, cx);
+                }
+                Command::Goto(addr) => {
                     self.push_log(
                         format!("跳转到 {:016X}", addr.0),
                         format!("Jump to {:016X}", addr.0),
@@ -2543,6 +2557,160 @@ impl Workspace {
         self.remember_current_function();
     }
 
+    /// Resolve what `X` found in the decompiled view and open IDA's xrefs window.
+    fn open_pseudo_xrefs(
+        &mut self,
+        target: crate::pseudo::XrefTarget,
+        anchor: Address,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::pseudo::XrefTarget;
+        let outcome: Result<XrefRequest, String> = {
+            let Some(session) = self.session.as_ref() else {
+                return;
+            };
+            let request =
+                |addr: Address, name: Option<String>, local: Option<String>| XrefRequest {
+                    addr,
+                    incoming: true,
+                    origin: XrefOrigin::Decompile,
+                    anchor: self.statement_anchor(anchor),
+                    name,
+                    local,
+                };
+            match target {
+                // The caret names nothing: ask about the row's own address.
+                XrefTarget::Statement => Ok(request(anchor, None, None)),
+                // A keyboard-only row cursor: keep the old heuristic of asking
+                // about the first symbol on the row the session knows, else the
+                // row address.
+                XrefTarget::Row => Ok(match pseudo_symbol_at(&self.pseudo, session, anchor) {
+                    Some((addr, name)) => request(addr, Some(name), None),
+                    None => request(anchor, None, None),
+                }),
+                XrefTarget::Literal(addr) => Ok(request(addr, None, None)),
+                XrefTarget::Symbol { name, addr } => {
+                    if session.segment_containing(addr).is_some() {
+                        Ok(request(addr, Some(name), None))
+                    } else {
+                        Err(name)
+                    }
+                }
+                XrefTarget::Name(name) => match session.addr_of_name(&name).ok().flatten() {
+                    Some(addr) => Ok(request(addr, Some(name), None)),
+                    None => Err(name),
+                },
+                XrefTarget::Local(name) => Ok(request(anchor, Some(name.clone()), Some(name))),
+                XrefTarget::Unknown(name) => Err(name),
+            }
+        };
+        let request = match outcome {
+            Ok(request) => request,
+            Err(name) => {
+                self.report_no_xrefs(&name, cx);
+                return;
+            }
+        };
+        let label = request
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("{:016X}", request.addr.0));
+        self.push_log(
+            format!("交叉引用 {label}"),
+            format!("Cross references {label}"),
+        );
+        self.show_xrefs(request, cx);
+        // The xref window is an overlay of the listing, so asking from the
+        // decompile pane must raise the listing as well.
+        self.focus_request = Some(crate::panes::Pane::View);
+        cx.notify();
+    }
+
+    /// `X` over an identifier nothing knows: say so on the status line instead
+    /// of opening an empty cross-reference window.
+    fn report_no_xrefs(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.status = pick_owned(
+            self.lang,
+            format!("{name} 没有交叉引用"),
+            format!("No cross references for {name}"),
+        );
+        cx.notify();
+    }
+
+    /// Follow a row of the xref window that was opened from the decompiled
+    /// view: stay in the pseudocode when the target has a pseudo-C row, move to
+    /// the function that owns it (with history), and fall back to the listing
+    /// only for data, which has no pseudo-C row of its own.
+    fn follow_decompiled(&mut self, addr: Address, cx: &mut Context<Self>) {
+        let function = self
+            .session
+            .as_ref()
+            .and_then(|session| session.functions().ok())
+            .and_then(|functions| {
+                functions
+                    .into_iter()
+                    .find(|function| addr.0 >= function.start.0 && addr.0 < function.end.0)
+            });
+        let Some(function) = function else {
+            // Data target: no pseudo-C row exists, so the listing is the right view.
+            self.jump_to(addr, cx);
+            self.focus_request = Some(crate::panes::Pane::View);
+            cx.notify();
+            return;
+        };
+        let same_function = self.pseudo_view.read(cx).function_start() == Some(function.start);
+        if !same_function {
+            self.jump_to(addr, cx);
+        }
+        let selected = self
+            .pseudo_view
+            .update(cx, |view, cx| view.select_address(addr, cx));
+        self.focus_request = Some(if selected {
+            crate::panes::Pane::Pseudo
+        } else {
+            // The function is in the pseudocode but the address has no row at or
+            // before it: the listing still shows the exact reference.
+            if same_function {
+                self.jump_to(addr, cx);
+            }
+            crate::panes::Pane::View
+        });
+        cx.notify();
+    }
+
+    /// Follow a local-variable use row to the exact pseudocode line that
+    /// produced it: declaration rows and the signature often share the
+    /// function's start address, so an address lookup alone would land on the
+    /// wrong row.
+    fn follow_decompiled_row(&mut self, addr: Address, row: usize, cx: &mut Context<Self>) {
+        let function = self
+            .session
+            .as_ref()
+            .and_then(|session| session.functions().ok())
+            .and_then(|functions| {
+                functions
+                    .into_iter()
+                    .find(|function| addr.0 >= function.start.0 && addr.0 < function.end.0)
+            });
+        let Some(function) = function else {
+            self.follow_decompiled(addr, cx);
+            return;
+        };
+        let same_function = self.pseudo_view.read(cx).function_start() == Some(function.start);
+        if !same_function {
+            self.jump_to(addr, cx);
+        }
+        if self
+            .pseudo_view
+            .update(cx, |view, cx| view.select_row(row, addr, cx))
+        {
+            self.focus_request = Some(crate::panes::Pane::Pseudo);
+            cx.notify();
+            return;
+        }
+        self.follow_decompiled(addr, cx);
+    }
+
     /// The decompile statement at `start`: the next larger row address (structured
     /// rows are not in address order, so the *next row* is not the next statement),
     /// else the end of the containing function.
@@ -2568,30 +2736,21 @@ impl Workspace {
     ///
     /// The listing's `X` asks about the *item under the cursor* (IDA's "xref to
     /// operand"): a string or global loaded by the instruction, or the callee of a
-    /// call, not the instruction's own address. The decompile view passes the name it
-    /// resolved; a row without one is looked up as the row's first known symbol.
+    /// call, not the instruction's own address. The decompile view has already
+    /// resolved what its caret names (`open_pseudo_xrefs`); this builds the rows.
+    /// A local variable has no address, so its rows are the uses inside the
+    /// decompiled function on screen, with IDA's `define`/`write`/`read`/`offset`
+    /// type letters.
     pub fn show_xrefs(&mut self, request: XrefRequest, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
         let mut target = request.addr;
-        let mut name = request.name.clone();
-        if request.incoming {
-            match request.origin {
-                XrefOrigin::Listing => target = operand_target(session, target),
-                XrefOrigin::Decompile if name.is_none() => {
-                    if let Some((resolved, symbol)) =
-                        pseudo_symbol_at(&self.pseudo, session, target)
-                    {
-                        target = resolved;
-                        name = Some(symbol);
-                    }
-                }
-                XrefOrigin::Decompile => {}
-            }
+        if request.incoming && request.local.is_none() && request.origin == XrefOrigin::Listing {
+            target = operand_target(session, target);
         }
         let functions = session.functions().unwrap_or_default();
-        let label = xref_title_name(session, &functions, target, name.as_deref());
+        let label = xref_title_name(session, &functions, target, request.name.as_deref());
         let title = if request.incoming {
             pick_owned(
                 self.lang,
@@ -2605,63 +2764,84 @@ impl Workspace {
                 format!("References out {label}"),
             )
         };
-        let entries = if request.incoming {
-            session.xrefs_to(target).unwrap_or_default()
-        } else {
-            session.xrefs_from(target).unwrap_or_default()
-        };
         let cursor_addr = request.anchor.map(XrefAnchor::address).unwrap_or(target);
-        let literal = if request.incoming {
-            session.string_at(target).ok().flatten()
-        } else {
-            None
-        };
-        let session = self.session.as_mut().expect("checked above");
-        let mut rows: Vec<crate::disasm::XrefRow> = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let site = if request.incoming {
-                entry.from
-            } else {
-                entry.to
-            };
-            let (kind, kind_name, mut text) = match session
-                .image()
-                .pdata_entries
-                .iter()
-                .find(|pdata| pdata.entry == site)
-                .copied()
-            {
-                Some(pdata) => ('o', "offset", runtime_function_text(session, pdata)),
-                None => {
-                    let letter = recraft_core::xref_letter(session, *entry).unwrap_or('?');
-                    let kind_name = match letter {
-                        'p' => "call",
-                        'j' => "jump",
-                        'o' => "offset",
-                        'w' => "write",
-                        'r' => "read",
-                        _ => "other",
-                    };
-                    (letter, kind_name, xref_site_text(session, site))
-                }
-            };
-            if let Some(literal) = &literal {
-                text.push_str("  ; ");
-                text.push_str(&quote_literal(literal, 64));
+        let mut rows: Vec<crate::disasm::XrefRow> = Vec::new();
+        if let Some(local) = request.local.as_deref() {
+            let uses = self.pseudo_view.read(cx).local_xrefs(local);
+            rows.reserve(uses.len());
+            for used in uses {
+                let site = Address::new(used.addr);
+                rows.push(crate::disasm::XrefRow {
+                    addr: used.addr,
+                    pseudo_row: Some(used.row),
+                    up: site < cursor_addr,
+                    kind: used.kind,
+                    kind_name: used.kind_name,
+                    label: recraft_core::site_label(session, &functions, site)
+                        .unwrap_or_else(|_| format!("{:016X}", site.0)),
+                    text: used.text,
+                    current: request.anchor.is_some_and(|anchor| anchor.matches(site)),
+                });
             }
-            rows.push(crate::disasm::XrefRow {
-                addr: site.0,
-                up: site < cursor_addr,
-                kind,
-                kind_name,
-                label: recraft_core::site_label(session, &functions, site)
-                    .unwrap_or_else(|_| format!("{:016X}", site.0)),
-                text,
-                current: request.incoming
-                    && request
-                        .anchor
-                        .is_some_and(|anchor| anchor.matches(entry.from)),
-            });
+        } else {
+            let entries = if request.incoming {
+                session.xrefs_to(target).unwrap_or_default()
+            } else {
+                session.xrefs_from(target).unwrap_or_default()
+            };
+            let literal = if request.incoming {
+                session.string_at(target).ok().flatten()
+            } else {
+                None
+            };
+            let session = self.session.as_mut().expect("checked above");
+            rows.reserve(entries.len());
+            for entry in &entries {
+                let site = if request.incoming {
+                    entry.from
+                } else {
+                    entry.to
+                };
+                let (kind, kind_name, mut text) = match session
+                    .image()
+                    .pdata_entries
+                    .iter()
+                    .find(|pdata| pdata.entry == site)
+                    .copied()
+                {
+                    Some(pdata) => ('o', "offset", runtime_function_text(session, pdata)),
+                    None => {
+                        let letter = recraft_core::xref_letter(session, *entry).unwrap_or('?');
+                        let kind_name = match letter {
+                            'p' => "call",
+                            'j' => "jump",
+                            'o' => "offset",
+                            'w' => "write",
+                            'r' => "read",
+                            _ => "other",
+                        };
+                        (letter, kind_name, xref_site_text(session, site))
+                    }
+                };
+                if let Some(literal) = &literal {
+                    text.push_str("  ; ");
+                    text.push_str(&quote_literal(literal, 64));
+                }
+                rows.push(crate::disasm::XrefRow {
+                    addr: site.0,
+                    pseudo_row: None,
+                    up: site < cursor_addr,
+                    kind,
+                    kind_name,
+                    label: recraft_core::site_label(session, &functions, site)
+                        .unwrap_or_else(|_| format!("{:016X}", site.0)),
+                    text,
+                    current: request.incoming
+                        && request
+                            .anchor
+                            .is_some_and(|anchor| anchor.matches(entry.from)),
+                });
+            }
         }
         let pane: Rows = Arc::new(
             rows.iter()
@@ -4179,7 +4359,7 @@ mod tests {
             workspace.update(cx, |workspace, cx| {
                 workspace.pseudo_view.update(cx, |view, _| {
                     view.push_for_test(crate::pseudo::Command::XrefsTo {
-                        target: data,
+                        target: crate::pseudo::XrefTarget::Literal(data),
                         anchor: data,
                     });
                 });
@@ -4198,6 +4378,227 @@ mod tests {
             Some(crate::panes::Pane::View),
             "the xref overlay lives in the listing pane"
         );
+    }
+
+    /// `X` on a local variable lists the decompiled function's own uses with
+    /// IDA's use letters; following such a row returns to the decompile pane on
+    /// exactly that line, even when its address is shared with the signature.
+    #[gpui_kit::test]
+    fn local_xrefs_list_code_uses_and_follow_back_to_the_decompiler(cx: &mut TestAppContext) {
+        let path = std::path::Path::new("../../.tmp/notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(path, cx)));
+        let (lines, rows, title, focus_after_x) = cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.jump_to(Address(0x140001008), cx);
+                let anchor = ws
+                    .pseudo
+                    .iter()
+                    .find(|(_, text)| text.contains("&var_30"))
+                    .map(|(addr, _)| Address(*addr))
+                    .expect("v5 = &var_30 row");
+                ws.open_pseudo_xrefs(
+                    crate::pseudo::XrefTarget::Local("var_30".to_owned()),
+                    anchor,
+                    cx,
+                );
+                let lines: Vec<String> = ws.xrefs.iter().map(|(_, line)| line.clone()).collect();
+                let rows = ws
+                    .disasm
+                    .read(cx)
+                    .xref_rows_for_test()
+                    .expect("the xref window is open")
+                    .to_vec();
+                (lines, rows, ws.xrefs_title.clone(), ws.focus_request)
+            })
+        });
+        assert_eq!(
+            focus_after_x,
+            Some(crate::panes::Pane::View),
+            "the xref overlay lives on the listing"
+        );
+        assert!(title.contains("var_30"), "title names the local: {title:?}");
+        assert_eq!(rows.len(), 2, "declaration + address-taken use: {rows:?}");
+        let decl = rows
+            .iter()
+            .find(|row| row.text.contains("var_30[0x28]"))
+            .expect("declaration row");
+        let offset = rows
+            .iter()
+            .find(|row| row.text.contains("&var_30"))
+            .expect("offset row");
+        assert_eq!((decl.kind, decl.kind_name), ('w', "define"));
+        assert_eq!((offset.kind, offset.kind_name), ('o', "offset"));
+        assert!(offset.current, "the statement X was asked from is current");
+        assert!(decl.pseudo_row.is_some(), "local rows carry the exact line");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with('▶') && line.contains("&var_30")),
+            "the offset use is marked current: {lines:?}"
+        );
+
+        let (focus_after_follow, cursor) = cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.disasm.update(cx, |view, _| {
+                    view.push_for_test(crate::disasm::Command::FollowPseudoRow {
+                        addr: Address(decl.addr),
+                        row: decl.pseudo_row.expect("local row"),
+                    });
+                });
+                ws.handle_commands(cx);
+                (ws.focus_request, ws.pseudo_view.read(cx).cursor_row())
+            })
+        });
+        assert_eq!(
+            focus_after_follow,
+            Some(crate::panes::Pane::Pseudo),
+            "following a decompile-origin xref returns to the pseudocode"
+        );
+        let (addr, text) = cursor.expect("pseudo cursor row");
+        assert_eq!(addr, Address(decl.addr));
+        assert!(
+            text.contains("var_30[0x28]"),
+            "the exact declaration row is selected, not the signature at the same address: {text:?}"
+        );
+    }
+
+    /// Following a code reference from another function switches the decompile
+    /// view to that function and selects the statement covering the call site;
+    /// a data target has no pseudo-C row and falls back to the listing.
+    #[gpui_kit::test]
+    fn following_a_decompile_xref_into_another_function_stays_in_the_decompiler(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::Path::new("../../.tmp/notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(path, cx)));
+        let (site, focus_after_x) = cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.jump_to(Address(0x140001008), cx);
+                let anchor = ws
+                    .pseudo
+                    .iter()
+                    .find(|(_, text)| text.contains("sub_1400012dc"))
+                    .map(|(addr, _)| Address(*addr))
+                    .expect("call row");
+                ws.open_pseudo_xrefs(
+                    crate::pseudo::XrefTarget::Symbol {
+                        name: "sub_1400012dc".to_owned(),
+                        addr: Address(0x1400012dc),
+                    },
+                    anchor,
+                    cx,
+                );
+                let rows = ws
+                    .disasm
+                    .read(cx)
+                    .xref_rows_for_test()
+                    .expect("the xref window is open");
+                let site = rows
+                    .iter()
+                    .map(|row| row.addr)
+                    .find(|addr| *addr >= 0x140001094 && *addr < 0x1400011b4)
+                    .expect("a call site in another function");
+                (site, ws.focus_request)
+            })
+        });
+        assert_eq!(
+            focus_after_x,
+            Some(crate::panes::Pane::View),
+            "X from the decompiler raises the listing overlay"
+        );
+        let (focus, title, cursor, expected) = cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.disasm.update(cx, |view, _| {
+                    view.push_for_test(crate::disasm::Command::Follow(Address(site)));
+                });
+                ws.handle_commands(cx);
+                let expected = ws
+                    .pseudo
+                    .iter()
+                    .map(|(addr, _)| *addr)
+                    .rposition(|addr| addr <= site)
+                    .map(|index| ws.pseudo[index].0);
+                (
+                    ws.focus_request,
+                    ws.pseudo_title.clone(),
+                    ws.pseudo_view.read(cx).cursor_row(),
+                    expected,
+                )
+            })
+        });
+        assert_eq!(focus, Some(crate::panes::Pane::Pseudo));
+        assert_eq!(
+            title, "sub_140001094",
+            "the owning function's body is shown"
+        );
+        let (addr, _) = cursor.expect("pseudo cursor row");
+        assert_eq!(
+            Some(addr.0),
+            expected,
+            "the cursor lands on the statement covering the call site {site:016X}"
+        );
+
+        let data = Address(0x14002a7c0);
+        let (focus, anchor) = cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_pseudo_xrefs(crate::pseudo::XrefTarget::Literal(data), Address(site), cx);
+                ws.disasm.update(cx, |view, _| {
+                    view.push_for_test(crate::disasm::Command::Follow(data));
+                });
+                ws.handle_commands(cx);
+                (ws.focus_request, ws.anchor)
+            })
+        });
+        assert_eq!(
+            focus,
+            Some(crate::panes::Pane::View),
+            "data has no pseudo-C row, so the listing shows it"
+        );
+        assert_eq!(anchor, data);
+    }
+
+    /// An identifier neither the pane nor the project's name table knows gets
+    /// a status-line message, not an empty xref window.
+    #[gpui_kit::test]
+    fn x_on_an_unknown_identifier_reports_it_instead_of_opening_an_empty_window(
+        cx: &mut TestAppContext,
+    ) {
+        let path = std::path::Path::new("../../.tmp/notepad.rcraft");
+        if !path.exists() {
+            return;
+        }
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(path, cx)));
+        let (status, has_xrefs, focus) = cx.update(|cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.jump_to(Address(0x140001008), cx);
+                let anchor = Address(0x140001008);
+                ws.open_pseudo_xrefs(
+                    crate::pseudo::XrefTarget::Unknown("field_8".to_owned()),
+                    anchor,
+                    cx,
+                );
+                (
+                    ws.status.clone(),
+                    ws.disasm.read(cx).has_xrefs(),
+                    ws.focus_request,
+                )
+            })
+        });
+        assert!(
+            status.contains("field_8"),
+            "the status line names the unresolved symbol: {status:?}"
+        );
+        assert!(!has_xrefs, "no empty cross-reference window is opened");
+        assert_eq!(focus, None, "the listing overlay is not raised");
     }
 
     /// End-to-end undo against a local project; ignored because CI has no fixture.
@@ -4707,10 +5108,16 @@ mod tests {
 
     #[test]
     fn auto_names_parse_back_to_addresses() {
-        assert_eq!(auto_name_address("sub_140001170"), Some(0x140001170));
-        assert_eq!(auto_name_address("locret_10"), Some(0x10));
-        assert_eq!(auto_name_address("main"), None);
-        assert_eq!(auto_name_address("sub_zz"), None);
+        assert_eq!(
+            crate::pseudo::labelled_address("sub_140001170").map(|addr| addr.0),
+            Some(0x140001170)
+        );
+        assert_eq!(
+            crate::pseudo::labelled_address("locret_10").map(|addr| addr.0),
+            Some(0x10)
+        );
+        assert_eq!(crate::pseudo::labelled_address("main"), None);
+        assert_eq!(crate::pseudo::labelled_address("sub_zz"), None);
     }
 
     #[test]
@@ -4778,6 +5185,7 @@ mod tests {
                         origin: XrefOrigin::Decompile,
                         anchor: None,
                         name: None,
+                        local: None,
                     },
                     cx,
                 );
@@ -5219,19 +5627,17 @@ fn pseudo_symbol_at(
         {
             return Some((found, token.to_owned()));
         }
-        if let Some(found) = auto_name_address(token) {
-            let found = Address(found);
-            if found != addr && session.segment_containing(found).is_some() {
-                return Some((found, token.to_owned()));
-            }
-        }
-        if let Some(hex) = token.strip_prefix("0x")
-            && let Ok(value) = u64::from_str_radix(hex, 16)
+        if let Some(found) = crate::pseudo::labelled_address(token)
+            && found != addr
+            && session.segment_containing(found).is_some()
         {
-            let found = Address(value);
-            if found != addr && session.segment_containing(found).is_some() {
-                return Some((found, token.to_owned()));
-            }
+            return Some((found, token.to_owned()));
+        }
+        if let Some(found) = crate::pseudo::pseudo_address_literal(token)
+            && found != addr
+            && session.segment_containing(found).is_some()
+        {
+            return Some((found, token.to_owned()));
         }
     }
     None
@@ -5256,22 +5662,6 @@ fn pseudo_identifiers(text: &str) -> Vec<&str> {
         tokens.push(&text[begin..]);
     }
     tokens
-}
-
-/// Address an IDA-style auto name spells (`sub_140001170` → `0x140001170`).
-fn auto_name_address(name: &str) -> Option<u64> {
-    const PREFIXES: [&str; 13] = [
-        "sub_", "loc_", "locret_", "unk_", "byte_", "word_", "dword_", "qword_", "xmmword_",
-        "off_", "asc_", "stru_", "def_",
-    ];
-    for prefix in PREFIXES {
-        if let Some(hex) = name.strip_prefix(prefix)
-            && let Ok(value) = u64::from_str_radix(hex, 16)
-        {
-            return Some(value);
-        }
-    }
-    None
 }
 
 /// IDA renders a `.pdata` entry as `RUNTIME_FUNCTION <rva begin, rva end, rva unwind>`.

@@ -289,6 +289,12 @@ pub enum Command {
     XrefsTo(Address),
     XrefsFrom(Address),
     Follow(Address),
+    /// Follow a local-variable use row: select that exact pseudocode row, not
+    /// just an address (declaration rows share the function's start address).
+    FollowPseudoRow {
+        addr: Address,
+        row: usize,
+    },
     /// IDA's double click / `Enter` on a listing row: follow what the line's operand
     /// names. The view has no session, so the workspace resolves the target
     /// (`operand_target`) and jumps there.
@@ -494,6 +500,10 @@ impl Palette {
 pub struct XrefRow {
     /// The other end of the reference; following the row navigates here.
     pub addr: u64,
+    /// Raw pseudocode row index when this window lists a local variable's uses.
+    /// Those rows can share one address (declarations, the signature), so
+    /// following needs the row identity rather than only the address.
+    pub pseudo_row: Option<usize>,
     /// Address order, measured from where the question was asked: `true` = `Up`.
     pub up: bool,
     /// IDA's type letter: `p` call, `j` jump, `o` address taken, `r` read, `w` write.
@@ -835,6 +845,12 @@ impl DisasmView {
         std::mem::take(&mut self.pending)
     }
 
+    /// Queue a command from a workspace test without driving the key handler.
+    #[cfg(test)]
+    pub fn push_for_test(&mut self, command: Command) {
+        self.pending.push(command);
+    }
+
     /// Show the cross-reference window IDA opens with `X` / `Ctrl+J`.
     ///
     /// The cursor starts on the reference the question came from (IDA opens the list
@@ -851,6 +867,13 @@ impl DisasmView {
 
     pub fn has_xrefs(&self) -> bool {
         self.xref.is_some()
+    }
+
+    /// Structured rows of the open cross-reference window, for workspace tests
+    /// that inspect use letters without parsing the formatted pane mirror.
+    #[cfg(test)]
+    pub fn xref_rows_for_test(&self) -> Option<&[XrefRow]> {
+        self.xref.as_ref().map(|xref| xref.rows.as_slice())
     }
 
     pub fn cursor_addr(&self) -> Option<Address> {
@@ -1495,11 +1518,17 @@ impl Render for DisasmView {
                                 return;
                             }
                             "enter" => {
-                                let follow = this.xref.as_ref().and_then(|xref| xref.current());
-                                if let Some(row) = follow {
-                                    let addr = row.addr;
+                                let follow = this
+                                    .xref
+                                    .as_ref()
+                                    .and_then(|xref| xref.current())
+                                    .map(|row| (Address(row.addr), row.pseudo_row));
+                                if let Some((addr, pseudo_row)) = follow {
                                     this.xref = None;
-                                    this.pending.push(Command::Follow(Address(addr)));
+                                    this.pending.push(match pseudo_row {
+                                        Some(row) => Command::FollowPseudoRow { addr, row },
+                                        None => Command::Follow(addr),
+                                    });
                                 }
                                 cx.notify();
                                 return;
@@ -1848,8 +1877,19 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, _window, cx| {
                         if event.click_count >= 2 {
+                            let pseudo_row = this
+                                .xref
+                                .as_ref()
+                                .and_then(|xref| xref.rows.get(slot))
+                                .and_then(|row| row.pseudo_row);
                             this.xref = None;
-                            this.pending.push(Command::Follow(Address(addr)));
+                            this.pending.push(match pseudo_row {
+                                Some(row) => Command::FollowPseudoRow {
+                                    addr: Address(addr),
+                                    row,
+                                },
+                                None => Command::Follow(Address(addr)),
+                            });
                         } else if let Some(xref) = this.xref.as_mut() {
                             xref.cursor = slot;
                         }
@@ -2510,6 +2550,7 @@ mod tests {
     fn xref_row(addr: u64, up: bool, kind: char, current: bool) -> XrefRow {
         XrefRow {
             addr,
+            pseudo_row: None,
             up,
             kind,
             kind_name: "call",
@@ -2593,6 +2634,38 @@ mod tests {
             window.click(("xref-close", 0usize), cx);
         })
         .unwrap();
+        assert!(!cx.update(|cx| view.read(cx).has_xrefs()));
+    }
+
+    /// A local variable's use rows carry their exact pseudocode row: double
+    /// click and Enter follow that line, not merely the shared address.
+    #[gpui_kit::test]
+    fn xref_follow_on_a_local_use_carries_the_exact_pseudocode_row(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                let mut rows = xref_rows();
+                rows[1].pseudo_row = Some(7);
+                view.show_xrefs("交叉引用 v1".to_owned(), rows);
+            });
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.click(("xref-row", 1usize), cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(
+            commands,
+            vec![Command::FollowPseudoRow {
+                addr: Address(0x1400_0008),
+                row: 7,
+            }]
+        );
         assert!(!cx.update(|cx| view.read(cx).has_xrefs()));
     }
 
