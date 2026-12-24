@@ -9,6 +9,22 @@ ReCraft 通过 **MCP（Model Context Protocol）** 把项目暴露给 AI 客户�
 在只读模式下仍会新建导入工程或副本、对当前工程做 checkpoint，目标文件已存在时拒绝覆盖。旧参数
 `--write` 仍会被接受，但已无作用（写工具现在默认开启）。
 
+## 默认策略（方便直接使用）
+
+- **默认不设置目录限制**：`open_program` / `save_project` 可以访问服务器进程有权限的任意
+  路径，样本放在哪里就直接打开，另存项目也不需要先配置白名单。
+- **默认可读写**：无需 `--write`，默认注册 journaled 写工具（`rename`、`set_comment`、
+  `set_prototype`、`apply_type`、`define_function`、`define_struct`、`batch`、`undo`）；
+  写操作走 Command 总线并写 journal，可以 `undo`。
+- 需要收紧时**显式开启**，两项互相独立：
+  - 目录白名单：CLI 传 `--allow-dir DIR`（可重复；启用后仅允许列出的目录、用户项目目录和
+    预打开项目目录），或在 MCP 面板点「限制到目录…」添加目录；不传 / 点「取消目录限制」
+    恢复不限制。
+  - 只读模式：CLI 加 `--read-only`，或在 MCP 面板勾选「只读模式（禁用写工具）」；取消后
+    恢复可写。
+
+这些默认值是为了方便直接使用：限制不再是必须步骤，只在需要时由用户显式开启。
+
 ## 启动
 
 推荐让客户端在运行时打开程序：服务器启动时是**空注册表**，`open_program` 可以导入或打开

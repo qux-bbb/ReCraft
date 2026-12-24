@@ -430,6 +430,7 @@ decode → LIR → 基本块/CFG → SSA(phi) → 优化 → 结构恢复 → �
 ### 9.1 MCP server
 
 - 传输：stdio 优先，HTTP 可选（带 token 鉴权）
+- 默认策略：**不设置目录限制、默认可读写**，方便直接使用——`open_program`/`save_project` 默认可访问进程有权限的任意路径；默认注册 journaled 写工具。需要收紧时显式开启且互不影响：目录白名单用 `--allow-dir` / MCP 面板「限制到目录…」，只读用 `--read-only` / MCP 面板「只读模式（禁用写工具）」。
 - 读工具（`recraft-query` 提供，MCP 与内置 agent 共用同一份 spec 与执行器）：`list_functions`、`get_disassembly`、`get_pseudocode`（默认 L2）、`xrefs_to/from`、`list_strings`、`list_imports`、`list_exports`、`get_metadata`、`callgraph`、`search_bytes`、`function_summary`、`find_api_callers`
 - 写工具（默认可写，`serve-mcp --read-only` 关闭）：`rename`、`set_comment`、`set_prototype`、`define_function`、`define_struct`、`apply_type`、`batch`、`undo`
 - 资源：`recraft://project/{id}/functions|strings|imports|pseudocode/{func}`
