@@ -1199,17 +1199,17 @@ impl Workspace {
         self.mark_settings_dirty(cx);
     }
 
-    /// Allow the journaled write tools (on by default). Turning them off makes the server
-    /// read-only; the change takes effect on the next start because the running server read
-    /// the switch when its state was built.
-    pub fn mcp_set_write(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.mcp.settings.read_only == !on {
+    /// Toggle read-only mode. It is off by default (the journaled write tools are enabled);
+    /// turning it on takes effect on the next start because the running server read the switch
+    /// when its state was built.
+    pub fn mcp_set_read_only(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.mcp.settings.read_only == on {
             return;
         }
-        self.mcp.settings.read_only = !on;
+        self.mcp.settings.read_only = on;
         self.push_log(
-            "MCP 写工具开关已更新（下次启动生效）".to_owned(),
-            "MCP write-tool switch updated (applies on the next start)".to_owned(),
+            "MCP 只读模式已更新（下次启动生效）".to_owned(),
+            "MCP read-only mode updated (applies on the next start)".to_owned(),
         );
         self.mark_settings_dirty(cx);
     }

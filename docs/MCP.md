@@ -4,8 +4,8 @@ ReCraft 通过 **MCP（Model Context Protocol）** 把项目暴露给 AI 客户�
 自研 agent 等）。默认同时暴露只读工具、资源与**写工具**
 （`rename`、`set_comment`、`set_prototype`、`apply_type`、`define_function`、
 `define_struct`、`batch` 和 `undo`），所有写操作走与 GUI 相同的 Command 总线并写入带来源标记的 journal，可以 undo
-回退（`batch` 一整组一起回退）。写工具默认开启；`serve-mcp --read-only`（或在 MCP 面板关闭
-「允许写工具」）只暴露只读工具 + 资源，不会改已有函数/注释/结构；`open_program`/`save_project`
+回退（`batch` 一整组一起回退）。写工具默认开启；`serve-mcp --read-only`（或在 MCP 面板勾选
+「只读模式（禁用写工具）」）只暴露只读工具 + 资源，不会改已有函数/注释/结构；`open_program`/`save_project`
 在只读模式下仍会新建导入工程或副本、对当前工程做 checkpoint，目标文件已存在时拒绝覆盖。旧参数
 `--write` 仍会被接受，但已无作用（写工具现在默认开启）。
 
@@ -183,8 +183,8 @@ opencode mcp add recraft-http --url http://127.0.0.1:8765/mcp --header Authoriza
 - **目录限制（默认关闭）**：`限制到目录…` / `取消目录限制` 设置实例工具的目录白名单。默认
   不限制，`open_program`/`save_project` 可访问进程有权限的任意路径；添加目录后仅允许用户项目
   目录和这些目录（导入上限 1 GiB）。改动**下次启动生效**。
-- **允许写工具（可撤销）**：默认开启，服务器可写；关闭后为只读，只注册读工具（与
-  `serve-mcp --read-only` 相同），**下次启动生效**。
+- **只读模式（禁用写工具）**：默认关闭，服务器可写；勾选后为只读，只注册读工具（与
+  `serve-mcp --read-only` 相同），工具清单不再含写工具，**下次启动生效**。
 - **OpenCode 配置**：`本地 HTTP` / `标准输入/输出` 二选一，面板给出对应的 `opencode.json` 条目
   （`mcp.servers.recraft`）、一行可直接运行的 `opencode mcp add …` 命令，以及 `复制` / `保存…`。
   HTTP 条目带 `oauth: false` 和 Authorization 头；stdio 条目指向与本窗口同目录的
@@ -257,7 +257,7 @@ GUI 把同一面板放在**独立窗口**里（菜单 **MCP → MCP 服务器…
 
 ### 写工具（默认开启，`--read-only` 关闭）
 
-写工具默认随服务器注册；加 `--read-only`（或在 MCP 面板关闭「允许写工具」）后不注册，调用
+写工具默认随服务器注册；加 `--read-only`（或在 MCP 面板勾选「只读模式（禁用写工具）」）后不注册，调用
 会在工具结果里返回 `isError: true` 和一句写工具因只读模式而被禁用的提示。
 
 | 工具 | 参数 | 说明 |

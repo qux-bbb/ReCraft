@@ -529,7 +529,8 @@ mod tests {
             assert!(snippet.contains("serve-mcp"), "{snippet}");
             window.render_frame(cx);
 
-            window.click("mcp-write", cx);
+            assert!(!workspace.read(cx).mcp.settings.read_only);
+            window.click("mcp-read-only", cx);
             assert!(workspace.read(cx).mcp.settings.read_only);
             let snippet = workspace.read(cx).mcp_config_json();
             assert!(snippet.contains("--read-only"), "{snippet}");

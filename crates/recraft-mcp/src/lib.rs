@@ -465,7 +465,7 @@ impl McpServer {
             return Ok(json!({
                 "content": [{
                     "type": "text",
-                    "text": "error: write tools are disabled because this MCP server is in read-only mode; restart it with write tools enabled (`serve-mcp` without `--read-only`, or turn on Allow write tools in the MCP panel).",
+                    "text": "error: write tools are disabled because this MCP server is in read-only mode; restart it with write tools enabled (`serve-mcp` without `--read-only`, or turn off Read-only in the MCP panel).",
                 }],
                 "isError": true,
             }));

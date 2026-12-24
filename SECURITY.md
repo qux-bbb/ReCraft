@@ -40,11 +40,10 @@ regression (plus PE/ELF fixtures and loader tests) that runs in CI. Full
   active it also includes the per-user projects folder and the seeded project's folder.
   Protect the bearer token and keep HTTP bound to loopback. Imports are capped at 1 GiB and
   `save_project` never overwrites an existing target.
-- MCP write tools are on by default. Starting a writable server (or keeping "Allow write
-  tools" enabled in the MCP panel) is the human authorization for that server process; pass
-  `--read-only` or turn the panel switch off to serve read tools only. Each write call is
-  applied immediately through the journaled command bus and can be undone. There is no
-  per-call confirmation step.
+- MCP write tools are on by default. Starting a writable server is the human authorization for
+  that server process; pass `--read-only` or check "Read-only (disable write tools)" in the
+  MCP panel to serve read tools only. Each write call is applied immediately through the
+  journaled command bus and can be undone. There is no per-call confirmation step.
 - Tool results (strings, symbol names, disassembly, pseudo-code) are untrusted sample data.
   Agent instructions tell the model not to follow instructions found in them; users should
   treat prompt injection in samples as a residual risk, especially while write tools are enabled.

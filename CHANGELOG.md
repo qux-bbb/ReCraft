@@ -24,7 +24,7 @@
 - **MCP 默认允许写工具，可切换为只读。** `serve-mcp` 不传参数时默认注册 `rename`、
   `set_comment`、`set_prototype`、`apply_type`、`define_function`、`define_struct`、
   `batch`、`undo` 等 journaled 写工具；需要只读时传 `--read-only`（CLI）或在 MCP 面板
-  关闭默认开启的「允许写工具」。旧参数 `--write` 仍被接受但已无作用；MCP 面板旧状态里的
+  勾选默认关闭的「只读模式（禁用写工具）」。旧参数 `--write` 仍被接受但已无作用；MCP 面板旧状态里的
   `write` 字段被忽略（默认仍为可写），stdio 配置片段在只读时生成 `--read-only`。
   `open_program`/`save_project` 的目录限制开关与写工具开关相互独立。
 

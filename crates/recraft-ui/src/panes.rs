@@ -2950,15 +2950,16 @@ pub(crate) fn mcp_panel_body(
         move |cx| new_token_ws.update(cx, |workspace, cx| workspace.mcp_new_token(cx)),
     );
 
-    let write_on = !settings.read_only;
-    let write_ws = workspace.clone();
-    let write_toggle = mcp_toggle(
-        "mcp-write",
-        t("允许写工具（可撤销）", "Allow write tools (undoable)").to_owned(),
-        write_on,
+    let read_only_on = settings.read_only;
+    let write_on = !read_only_on;
+    let read_only_ws = workspace.clone();
+    let read_only_toggle = mcp_toggle(
+        "mcp-read-only",
+        t("只读模式（禁用写工具）", "Read-only (disable write tools)").to_owned(),
+        read_only_on,
         move |cx| {
-            write_ws.update(cx, |workspace, cx| {
-                workspace.mcp_set_write(!write_on, cx);
+            read_only_ws.update(cx, |workspace, cx| {
+                workspace.mcp_set_read_only(!read_only_on, cx);
             })
         },
     );
@@ -3273,10 +3274,10 @@ pub(crate) fn mcp_panel_body(
             "HTTP clients send this token as Authorization: Bearer …",
         )
         .to_owned()))
-        .child(write_toggle)
+        .child(read_only_toggle)
         .child(hint(t(
-            "默认开启（可撤销），服务器可写；关闭后只注册读工具、服务器为只读。写操作走与本窗口相同的命令总线、可以撤销；下次启动生效。",
-            "On by default (undoable), so the server can write. Turn it off for read-only mode: only read tools are registered. Writes go through the same command bus as this window and can be undone; takes effect on the next start.",
+            "默认关闭，服务器可写。勾选后只注册读工具、服务器为只读，写工具调用会被拒绝；下次启动生效。写操作走与本窗口相同的命令总线，可以撤销。",
+            "Off by default, so the server can write. Check to serve read tools only: write tool calls are rejected. Takes effect on the next start. Writes go through the same command bus as this window and can be undone.",
         )
         .to_owned()))
         .child(div().flex().gap_2().child(add_dir_button).child(clear_dirs_button))
@@ -3330,8 +3331,8 @@ pub(crate) fn mcp_panel_body(
         .child(div().flex().gap_2().child(copy_command_button))
         .child(hint(endpoint_line))
         .child(hint(t(
-            "任何 MCP 客户端都可以读取函数、反汇编、伪代码、字符串、交叉引用和字节。服务器默认允许写工具（可关闭为只读），从不运行被分析的程序。",
-            "Any MCP client can read functions, disassembly, pseudo-code, strings, cross references and bytes. The server allows write tools by default (turn them off for read-only) and never runs the program.",
+            "任何 MCP 客户端都可以读取函数、反汇编、伪代码、字符串、交叉引用和字节。服务器默认可写（可勾选只读模式），从不运行被分析的程序。",
+            "Any MCP client can read functions, disassembly, pseudo-code, strings, cross references and bytes. The server allows writes by default (check Read-only to disable them) and never runs the program.",
         )
         .to_owned()))
         .child(mcp_section(t("工具", "Tools").to_owned()))
