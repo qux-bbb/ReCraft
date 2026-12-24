@@ -355,6 +355,13 @@ impl Session {
         self.image.file_size
     }
 
+    /// SHA-256 (hex) of the image bytes the project was imported from. `None`
+    /// when the project carries no recorded hash, so the caller cannot tell
+    /// whether a source file still matches it.
+    pub fn source_sha256(&self) -> Option<String> {
+        self.project.meta_string("sha256").ok().flatten()
+    }
+
     pub fn segment_containing(&self, addr: Address) -> Option<&Segment> {
         self.segments.iter().find(|segment| segment.contains(addr))
     }

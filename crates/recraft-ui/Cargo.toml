@@ -26,6 +26,7 @@ recraft-mcp = { workspace = true }
 recraft-ai = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 rfd = "0.17.2"
+sha2 = "0.11.0"
 serde_json = "1"
 # Only for `RECRAFT_GPUI_SHOT=<path>`, which captures a frame through the renderer.
 image = { version = "0.25", default-features = false, features = ["png"] }

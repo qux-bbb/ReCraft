@@ -39,6 +39,21 @@ fn action_submenu(action: MenuAction) -> Option<MenuSubmenu> {
     }
 }
 
+/// Outcome of the background half of [`Shell::import_source`]. The decision about
+/// an existing sibling project needs the source bytes and possibly a confirmation,
+/// so it runs off the UI thread; the shell applies the outcome in one place.
+enum ImportOutcome {
+    /// The sibling project matches the source, or the user chose to keep it.
+    Existing(std::path::PathBuf),
+    /// A fresh project was created from the source bytes.
+    Imported {
+        project: std::path::PathBuf,
+        len: usize,
+    },
+    /// The source could not be read or imported.
+    Failed { zh: String, en: String },
+}
+
 pub struct Shell {
     area: Entity<DockArea>,
     workspace: Entity<Workspace>,
@@ -136,10 +151,32 @@ pub fn keylog(line: &str) {
     }
 }
 impl Shell {
-    /// Production entry: the first CLI argument is the project to open.
+    /// Production entry: the first CLI argument is opened the way IDA opens the
+    /// file named on its command line or dropped onto its shortcut: a project opens
+    /// directly, an executable is imported and analysed. Windows Explorer passes
+    /// the dropped file as this argument, so dragging onto the exe or a shortcut of
+    /// it reaches the same path.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial = std::env::args().nth(1).map(std::path::PathBuf::from);
-        Self::new_with(window, cx, initial)
+        let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+        Self::with_initial(window, cx, initial)
+    }
+
+    /// Dispatch the initial source like a dropped file: `.rcraft` (and anything
+    /// without an import target) opens with the normal constructor, other files
+    /// go through [`Self::import_source`] once the shell exists.
+    fn with_initial(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial: Option<std::path::PathBuf>,
+    ) -> Self {
+        match initial {
+            Some(path) if Shell::import_project_path(&path).is_some() => {
+                let mut shell = Self::new_with(window, cx, None);
+                shell.import_source(path, window, cx);
+                shell
+            }
+            initial => Self::new_with(window, cx, initial),
+        }
     }
 
     /// Test/entry variant with an explicit project (no CLI parsing).
@@ -864,9 +901,10 @@ impl Shell {
         .detach();
     }
 
-    /// Open whatever the user dropped or picked: a `.rcraft` project, or a PE/ELF that is
-    /// first imported into a sibling `.rcraft` (egui's `open_path` dispatch). Importing
-    /// reads and parses the whole image, so it runs on the background executor.
+    /// Open whatever the user dropped, picked, or named on the command line: a
+    /// `.rcraft` project, or a PE/ELF that is first imported into a sibling
+    /// `.rcraft` (egui's `open_path` dispatch). Reading and parsing the whole
+    /// image, and checking an existing sibling, runs on the background executor.
     fn import_source(
         &mut self,
         source: std::path::PathBuf,
@@ -877,54 +915,152 @@ impl Shell {
             self.load_project(Some(source), window, cx);
             return;
         };
-        if project.exists() {
-            self.load_project(Some(project), window, cx);
-            self.analyze_imported_project_if_empty(cx);
-            return;
-        }
-        let source_for_task = source.clone();
-        let project_for_task = project.clone();
-        let create = cx.background_executor().spawn(async move {
-            let bytes = std::fs::read(&source_for_task).map_err(|error| {
-                (
-                    format!("读取失败：{error}"),
-                    format!("Read failed: {error}"),
-                )
-            })?;
-            recraft_core::Session::create(&project_for_task, &bytes, &mut |_, _| {}, &|| false)
-                .map(|_| bytes.len())
-                .map_err(|error| {
-                    (
-                        format!("导入失败：{error}"),
-                        format!("Import failed: {error}"),
-                    )
-                })
-        });
+        let lang = self.workspace.read(cx).lang;
+        let task = cx
+            .background_executor()
+            .spawn(async move { Shell::import_task(source, project, lang) });
         cx.spawn(async move |weak, cx| {
-            let result = create.await;
-            let _ = weak.update_in(cx, |shell, window, cx| match result {
-                Ok(len) => {
-                    shell.load_project(Some(project.clone()), window, cx);
-                    shell.workspace.update(cx, |workspace, cx| {
-                        workspace.push_log(
-                            format!("导入 {len} 字节 → {}", project.display()),
-                            format!("Imported {len} bytes → {}", project.display()),
-                        );
-                        cx.notify();
-                    });
-                    // IDA auto-analyses a binary as soon as it is loaded: the Functions
-                    // pane stays empty until that pass has written its derived data.
-                    shell.analyze_imported_project_if_empty(cx);
-                }
-                Err((zh, en)) => {
-                    shell.workspace.update(cx, |workspace, cx| {
-                        workspace.push_log(zh, en);
-                        cx.notify();
-                    });
-                }
+            let outcome = task.await;
+            let _ = weak.update_in(cx, |shell, window, cx| {
+                shell.finish_import(outcome, window, cx);
             });
         })
         .detach();
+    }
+
+    /// Background half of [`Self::import_source`]: read the source once, decide
+    /// whether the sibling project still belongs to it, and import when needed.
+    fn import_task(
+        source: std::path::PathBuf,
+        project: std::path::PathBuf,
+        lang: crate::i18n::Lang,
+    ) -> ImportOutcome {
+        let bytes = match std::fs::read(&source) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return ImportOutcome::Failed {
+                    zh: format!("读取失败：{error}"),
+                    en: format!("Read failed: {error}"),
+                };
+            }
+        };
+        if project.exists() {
+            // IDA asks before reusing a database whose input file has changed;
+            // silently showing stale analysis would be worse than asking.
+            if !Shell::source_differs(&project, &bytes)
+                || !Shell::confirm_reimport(lang, &source, &project)
+            {
+                return ImportOutcome::Existing(project);
+            }
+            Shell::remove_project_files(&project);
+        }
+        match recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false) {
+            Ok(_) => ImportOutcome::Imported {
+                project,
+                len: bytes.len(),
+            },
+            Err(error) => ImportOutcome::Failed {
+                zh: format!("导入失败：{error}"),
+                en: format!("Import failed: {error}"),
+            },
+        }
+    }
+
+    /// Apply the background import's outcome on the UI thread. IDA auto-analyses
+    /// a binary as soon as it is loaded, so both branches that open a project
+    /// start the pass when the project has no functions yet.
+    fn finish_import(
+        &mut self,
+        outcome: ImportOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            ImportOutcome::Existing(project) => {
+                self.load_project(Some(project), window, cx);
+                self.analyze_imported_project_if_empty(cx);
+            }
+            ImportOutcome::Imported { project, len } => {
+                self.load_project(Some(project.clone()), window, cx);
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.push_log(
+                        format!("导入 {len} 字节 → {}", project.display()),
+                        format!("Imported {len} bytes → {}", project.display()),
+                    );
+                    cx.notify();
+                });
+                self.analyze_imported_project_if_empty(cx);
+            }
+            ImportOutcome::Failed { zh, en } => {
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.push_log(zh, en);
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    /// Whether the sibling project was imported from different bytes than
+    /// `bytes`. A project without a recorded hash cannot be verified, so it
+    /// counts as different.
+    fn source_differs(project: &std::path::Path, bytes: &[u8]) -> bool {
+        use sha2::{Digest as _, Sha256};
+        let stored = recraft_core::Session::open(project)
+            .ok()
+            .and_then(|session| session.source_sha256());
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        let current: String = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        stored.as_deref() != Some(current.as_str())
+    }
+
+    /// Ask before replacing a project whose source file changed. `true` means
+    /// re-import and overwrite; `false` keeps the existing project open.
+    fn confirm_reimport(
+        lang: crate::i18n::Lang,
+        source: &std::path::Path,
+        project: &std::path::Path,
+    ) -> bool {
+        let description = crate::i18n::pick_owned(
+            lang,
+            format!(
+                "源文件自上次导入后已变化：\n{}\n\n是否用当前文件重新导入并替换工程 {}？\n\n选择“否”会打开现有工程，其分析结果可能已过期。",
+                source.display(),
+                project.display()
+            ),
+            format!(
+                "The source file has changed since it was imported:\n{}\n\nRe-import it and replace the project {}?\n\nChoosing No opens the existing project; its analysis may be out of date.",
+                source.display(),
+                project.display()
+            ),
+        );
+        matches!(
+            rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title(crate::i18n::pick_owned(
+                    lang,
+                    "源文件已变化",
+                    "Source file changed"
+                ))
+                .set_description(description)
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show(),
+            rfd::MessageDialogResult::Yes
+        )
+    }
+
+    /// Remove a project and its SQLite sidecars before re-importing over it.
+    fn remove_project_files(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+        }
     }
 
     /// After an import the workspace must hold analysis data. A fresh project has
@@ -2953,6 +3089,105 @@ mod tests {
         );
         let _ = std::fs::remove_file(&source);
         let _ = std::fs::remove_file(&project);
+    }
+
+    /// Open a shell through the command-line dispatch (without touching the real
+    /// process arguments), the way `Shell::new` handles `argv[1]`.
+    fn open_shell_dispatching(
+        cx: &mut TestAppContext,
+        initial: Option<std::path::PathBuf>,
+    ) -> (WindowHandle<Root>, Entity<Shell>) {
+        cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Default::default(),
+                size: size(px(1400.0), px(900.0)),
+            };
+            let (window, content) = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| Shell::with_initial(window, cx, initial.clone())),
+            )
+            .expect("open shell window");
+            (window.downcast::<Root>().expect("Root"), content)
+        })
+    }
+
+    /// Dragging an exe onto an IDA shortcut passes it as the first argument; the
+    /// shell must import and analyse it instead of trying to open it as a project.
+    #[gpui_kit::test]
+    fn startup_argument_imports_and_analyses_an_executable(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
+        let source =
+            std::env::temp_dir().join(format!("recraft-startup-{}.exe", std::process::id()));
+        let project = source.with_extension("rcraft");
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&project);
+        std::fs::copy(&fixture, &source).expect("copy fixture binary");
+        let (handle, shell) = open_shell_dispatching(cx, Some(source.clone()));
+        finish_import_and_analysis(cx, handle, &shell);
+        let (opened, functions, log) = cx.update(|cx| {
+            let workspace = shell.read(cx).workspace.read(cx);
+            (
+                workspace.last_project.clone(),
+                workspace.functions.len(),
+                workspace.log_rows(crate::i18n::Lang::Zh),
+            )
+        });
+        assert_eq!(
+            opened.as_deref(),
+            Some(project.display().to_string().as_str())
+        );
+        assert!(functions > 0, "the imported executable should be analysed");
+        assert!(
+            log.iter().any(|(_, line)| line.contains("导入")),
+            "the import is logged: {log:?}"
+        );
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&project);
+        let _ = std::fs::remove_file(project.with_extension("rcraft-wal"));
+        let _ = std::fs::remove_file(project.with_extension("rcraft-shm"));
+    }
+
+    /// A project records the hash of the bytes it was imported from; only a
+    /// different source triggers the re-import question.
+    #[test]
+    fn source_differs_compares_the_recorded_image_hash() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-source-differs-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project from binary");
+        assert!(
+            !Shell::source_differs(&project, &bytes),
+            "the same bytes match the recorded hash"
+        );
+        let mut rebuilt = bytes.clone();
+        rebuilt.push(0);
+        assert!(
+            Shell::source_differs(&project, &rebuilt),
+            "different bytes must not reuse the old analysis silently"
+        );
+        assert!(
+            Shell::source_differs(
+                std::path::Path::new("recraft-no-such-project.rcraft"),
+                &bytes
+            ),
+            "an unverifiable project counts as different"
+        );
+        Shell::remove_project_files(&project);
+        assert!(!project.exists(), "re-import removes the old project first");
+        let _ = std::fs::remove_file(project.with_extension("rcraft-wal"));
+        let _ = std::fs::remove_file(project.with_extension("rcraft-shm"));
     }
 
     fn open_shell(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shell>) {
