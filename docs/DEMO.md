@@ -206,8 +206,8 @@ OpenCode 作客户端（自己拉起 `serve-mcp`，一次配置后用 `open_prog
 opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp
 # 需要目录白名单（只允许 C:\samples 与用户项目目录）时加 --allow-dir：
 opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --allow-dir C:\samples
-# 需要写工具时加 --write：
-opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --write
+# 需要只读模式时加 --read-only（默认已允许写工具）：
+opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --read-only
 ```
 
 等价的 `opencode.json`：
@@ -231,9 +231,9 @@ opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --write
 客户端可获得 `list_functions`、`get_disassembly`、`get_pseudocode`、`xrefs_*`、
 `list_strings`、`list_imports`、`list_exports`、`get_metadata`、`callgraph`、
 `search_bytes`、`function_summary`、`find_api_callers`，以及
-`recraft://project/{id}/functions|strings|imports|pseudocode/{func}` 资源；加 `--write`
-还会注册 `rename`/`set_comment`/`set_prototype`/`apply_type`/`define_function`/
-`define_struct`/`batch`/`undo`。
+`recraft://project/{id}/functions|strings|imports|pseudocode/{func}` 资源；默认还会注册
+`rename`/`set_comment`/`set_prototype`/`apply_type`/`define_function`/`define_struct`/`batch`/`undo`
+写工具，传 `--read-only` 后仅注册读工具。
 
 ## 本地 LLM（可选）
 

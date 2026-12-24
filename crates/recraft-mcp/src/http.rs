@@ -28,7 +28,8 @@ use crate::{McpServer, SUPPORTED_PROTOCOL_VERSIONS, bearer_matches};
 
 // ------------------------------------------------------------------ HTTP -----
 
-/// Serve JSON-RPC over HTTP (`POST /mcp`) with bearer-token authentication (read-only).
+/// Serve JSON-RPC over HTTP (`POST /mcp`) with bearer-token authentication, in read-only
+/// mode (no journaled write tools).
 ///
 /// Without `project` the server starts with no open project; the client calls
 /// `open_program` to add one.
@@ -36,7 +37,8 @@ pub fn serve_http(project: Option<&Path>, bind: &str, token: &str) -> Result<()>
     serve_http_mode(project, bind, token, false, &[])
 }
 
-/// Same as [`serve_http`], with `--write` enabling the journaled write tools.
+/// Same as [`serve_http`], with the journaled write tools enabled (the `serve-mcp` default;
+/// `--read-only` uses [`serve_http`] instead).
 pub fn serve_http_writable(project: Option<&Path>, bind: &str, token: &str) -> Result<()> {
     serve_http_mode(project, bind, token, true, &[])
 }

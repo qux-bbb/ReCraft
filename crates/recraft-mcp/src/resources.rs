@@ -26,9 +26,9 @@ how confident you are. Cite addresses as 0x...";
 /// Prompt body: propose names without applying them.
 const NAMES_PROMPT: &str = "1) Call list_functions with the filter, 200 rows at a time. 2) For \
 each candidate read function_summary and get_pseudocode. 3) Propose a short, specific name with \
-the evidence (strings, APIs, callers) and a confidence. Do not rename anything: if this server \
-runs with --write, ask for confirmation first, then apply the accepted names with a single \
-`batch` call.";
+the evidence (strings, APIs, callers) and a confidence. Do not rename anything without \
+confirmation: if write tools are available, ask the user first, then apply the accepted names \
+with a single `batch` call.";
 
 /// Prompt body: CTF solving outline.
 const CTF_PROMPT: &str = "Work out how to solve this challenge. Start at the entry point and \

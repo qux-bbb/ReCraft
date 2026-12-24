@@ -197,7 +197,7 @@ mod tests {
         let settings = crate::mcp::Settings {
             standard_port: false,
             port: 9000,
-            write: true,
+            read_only: true,
             ..crate::mcp::Settings::default()
         };
         let state = AppState {
@@ -208,7 +208,7 @@ mod tests {
         let back: AppState = serde_json::from_str(&json).expect("deserialize");
         let mcp = back.mcp.expect("the pane settings survive");
         assert_eq!(mcp.effective_port(), 9000);
-        assert!(mcp.write);
+        assert!(mcp.read_only);
         // A file written before the MCP panel existed has no `mcp` key at all.
         let legacy: AppState = serde_json::from_str(
             r#"{"width":1400.0,"height":900.0,"graph_zoom":1.0,"last_project":null}"#,

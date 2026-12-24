@@ -530,7 +530,9 @@ mod tests {
             window.render_frame(cx);
 
             window.click("mcp-write", cx);
-            assert!(workspace.read(cx).mcp.settings.write);
+            assert!(workspace.read(cx).mcp.settings.read_only);
+            let snippet = workspace.read(cx).mcp_config_json();
+            assert!(snippet.contains("--read-only"), "{snippet}");
             window.click("mcp-auto-start", cx);
             assert!(workspace.read(cx).mcp.settings.auto_start);
 

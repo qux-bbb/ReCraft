@@ -17,9 +17,16 @@
   默认可以读取或写入服务器进程有权限访问的任意路径；传入一个或多个 `--allow-dir DIR`
   （CLI）或在 MCP 面板「限制到目录…」中添加目录后启用白名单，仅允许用户项目目录、启动时
   预打开项目所在目录（仅 CLI 有）和显式配置的目录；不传参数或点击「取消目录限制」恢复不
-  限制，CLI 旧配置里的 `--allow-dir` 沿用原来的白名单语义。保留默认只读、`--write` 显式
-  开启写工具、1 GiB 导入上限、`save_project` 不覆盖已有目标、HTTP 令牌与 Origin 校验；
-  状态文件里没有 `allow_dirs` 时默认为空（不限制）。
+  限制，CLI 旧配置里的 `--allow-dir` 沿用原来的白名单语义。保留 1 GiB 导入上限、
+  `save_project` 不覆盖已有目标、HTTP 令牌与 Origin 校验；状态文件里没有 `allow_dirs`
+  时默认为空（不限制）。
+
+- **MCP 默认允许写工具，可切换为只读。** `serve-mcp` 不传参数时默认注册 `rename`、
+  `set_comment`、`set_prototype`、`apply_type`、`define_function`、`define_struct`、
+  `batch`、`undo` 等 journaled 写工具；需要只读时传 `--read-only`（CLI）或在 MCP 面板
+  关闭默认开启的「允许写工具」。旧参数 `--write` 仍被接受但已无作用；MCP 面板旧状态里的
+  `write` 字段被忽略（默认仍为可写），stdio 配置片段在只读时生成 `--read-only`。
+  `open_program`/`save_project` 的目录限制开关与写工具开关相互独立。
 
 ### 修复
 

@@ -16,7 +16,8 @@ use crate::{McpServer, ToolResult};
 impl McpServer {
     // ------------------------------------------------------- write tools ----
     //
-    // Registered only with `--write`. Each tool resolves its arguments, builds one
+    // Registered only when write tools are enabled (the default; `--read-only` turns
+    // them off). Each tool resolves its arguments, builds one
     // `Command`, and applies it through `Session::execute`, which journals the inverse
     // in the same transaction as the change. The result reports the previous value and
     // the dirty ranges, so the caller can verify the change or call `undo`.

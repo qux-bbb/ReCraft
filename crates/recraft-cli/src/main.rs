@@ -67,8 +67,8 @@ enum Commands {
         #[arg(long)]
         verbose: bool,
     },
-    /// Serve projects over the Model Context Protocol (read-only tools; `--write`
-    /// adds the journaled write tools).
+    /// Serve projects over the Model Context Protocol (writable by default; `--read-only`
+    /// serves the read tools alone).
     ///
     /// PROJ is opened first; omit it to start with no project and let the client call the
     /// open_program tool (stdio and HTTP both keep a per-session registry).
@@ -83,10 +83,14 @@ enum Commands {
         /// Bearer token for HTTP; generated and printed when omitted.
         #[arg(long)]
         token: Option<String>,
-        /// Enable the journaled write tools (rename, set_comment, set_prototype,
-        /// apply_type, define_function, undo).
-        #[arg(long)]
-        write: bool,
+        /// Serve read-only tools only; omit to allow the journaled write tools
+        /// (rename, set_comment, set_prototype, apply_type, define_function,
+        /// define_struct, batch, undo).
+        #[arg(long = "read-only")]
+        read_only: bool,
+        /// Accepted for compatibility; write tools are on by default now.
+        #[arg(long, hide = true)]
+        _write: bool,
         /// Restrict open_program/save_project to DIR (repeatable). When omitted, any
         /// path the process can access is allowed. The per-user projects folder and a
         /// seed project's folder are also allowed while restricted.
@@ -563,9 +567,11 @@ fn run(cli: Cli) -> Result<()> {
             http,
             bind,
             token,
-            write,
+            read_only,
             allow_dir,
+            ..
         } => {
+            let write = !read_only;
             if http {
                 // Without a project the server starts empty; each MCP session calls
                 // `open_program` to add the programs it wants.
@@ -3285,6 +3291,20 @@ fn cmd_redo(project: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_mcp_is_writable_by_default_with_an_opt_out() {
+        use clap::Parser;
+
+        let read_only = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::ServeMcp { read_only, .. } => read_only,
+            _ => panic!("expected serve-mcp"),
+        };
+        assert!(!read_only(&["recraft-cli", "serve-mcp"]));
+        assert!(read_only(&["recraft-cli", "serve-mcp", "--read-only"]));
+        // Old client configs that still pass --write keep working (it is now a no-op).
+        assert!(!read_only(&["recraft-cli", "serve-mcp", "--write"]));
+    }
 
     #[test]
     fn recognizes_closed_pipe_panics() {

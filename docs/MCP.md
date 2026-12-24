@@ -1,12 +1,13 @@
-# MCP server（默认只读，`--write` 开写工具）
+# MCP server（默认可读写，`--read-only` 只读）
 
 ReCraft 通过 **MCP（Model Context Protocol）** 把项目暴露给 AI 客户端（OpenCode、
-自研 agent 等）。默认只暴露只读工具 + 资源；加 `--write` 后额外暴露**写工具**
+自研 agent 等）。默认同时暴露只读工具、资源与**写工具**
 （`rename`、`set_comment`、`set_prototype`、`apply_type`、`define_function`、
 `define_struct`、`batch` 和 `undo`），所有写操作走与 GUI 相同的 Command 总线并写入带来源标记的 journal，可以 undo
-回退（`batch` 一整组一起回退）。写工具默认关闭，`serve-mcp` 不加 `--write` 时服务器对项目
-的访问是只读的（不注册写工具；`open_program`/`save_project` 仍会新建导入工程或副本、对当前
-工程做 checkpoint，但不会改已有函数/注释/结构，目标文件已存在时拒绝覆盖）。
+回退（`batch` 一整组一起回退）。写工具默认开启；`serve-mcp --read-only`（或在 MCP 面板关闭
+「允许写工具」）只暴露只读工具 + 资源，不会改已有函数/注释/结构；`open_program`/`save_project`
+在只读模式下仍会新建导入工程或副本、对当前工程做 checkpoint，目标文件已存在时拒绝覆盖。旧参数
+`--write` 仍会被接受，但已无作用（写工具现在默认开启）。
 
 ## 启动
 
@@ -15,8 +16,8 @@ PE/ELF/`.rcraft`。默认不限制可访问目录，只受服务器进程权限�
 复用项目（名字、注释都在）。导入的二进制上限 1 GiB：
 
 ```powershell
-cargo run -p recraft-cli -- serve-mcp                # 只读，空注册表（推荐）
-cargo run -p recraft-cli -- serve-mcp --write         # 只读 + 写工具
+cargo run -p recraft-cli -- serve-mcp                 # 可读写，空注册表（默认）
+cargo run -p recraft-cli -- serve-mcp --read-only     # 只读工具
 cargo run -p recraft-cli -- serve-mcp notepad.rcraft  # 可选：启动时预打开
 ```
 
@@ -103,8 +104,8 @@ cargo run -p recraft-cli -- serve-mcp notepad.rcraft --http --bind 127.0.0.1:876
 opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp
 # 需要目录白名单时加 --allow-dir（只允许列出的目录与用户项目目录）：
 opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --allow-dir C:\samples
-# 需要写工具时在命令末尾加 --write：
-opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --write
+# 需要只读模式时加 --read-only（默认已允许写工具）：
+opencode mcp add recraft -- C:\path\to\recraft-cli.exe serve-mcp --read-only
 ```
 
 `opencode mcp add` 默认写项目配置（`opencode.json`），加 `--global` 写全局
@@ -182,13 +183,13 @@ opencode mcp add recraft-http --url http://127.0.0.1:8765/mcp --header Authoriza
 - **目录限制（默认关闭）**：`限制到目录…` / `取消目录限制` 设置实例工具的目录白名单。默认
   不限制，`open_program`/`save_project` 可访问进程有权限的任意路径；添加目录后仅允许用户项目
   目录和这些目录（导入上限 1 GiB）。改动**下次启动生效**。
-- **允许写工具（可撤销）**：默认关闭，服务器只读；打开后注册 `rename`/`set_comment`/… 等写工具
-  （与 `serve-mcp --write` 相同），**下次启动生效**。
+- **允许写工具（可撤销）**：默认开启，服务器可写；关闭后为只读，只注册读工具（与
+  `serve-mcp --read-only` 相同），**下次启动生效**。
 - **OpenCode 配置**：`本地 HTTP` / `标准输入/输出` 二选一，面板给出对应的 `opencode.json` 条目
   （`mcp.servers.recraft`）、一行可直接运行的 `opencode mcp add …` 命令，以及 `复制` / `保存…`。
   HTTP 条目带 `oauth: false` 和 Authorization 头；stdio 条目指向与本窗口同目录的
   `recraft-cli.exe serve-mcp`（找不到就写裸名字，由客户端按 PATH 解析）。
-- **工具**：列出当前会注册的全部工具（开写工具时含写工具），与 `tools/list` 同源。描述随界面
+- **工具**：列出当前会注册的全部工具（默认含写工具，只读时仅读工具），与 `tools/list` 同源。描述随界面
   语言显示（中文界面显示 `recraft_mcp::description_zh` 的译文），但 `tools/list` 发给客户端的
   仍是英文原文——描述属于协议线格式，不跟 GUI 语言走。
 
@@ -254,10 +255,10 @@ GUI 把同一面板放在**独立窗口**里（菜单 **MCP → MCP 服务器…
 兼容老客户端）与 `structuredContent`（同样的对象，2025-06-18 客户端直接消费，不必二次
 解析文本）。客户端可以据此自动放行只读工具、对写工具保留确认，并校验/渲染结构化结果。
 
-### 写工具（`--write`）
+### 写工具（默认开启，`--read-only` 关闭）
 
-写工具只在 `serve-mcp --write` 时注册；未开启时调用会在工具结果里返回 `isError: true`
-和一句 “write tools are disabled … `serve-mcp --write`”。
+写工具默认随服务器注册；加 `--read-only`（或在 MCP 面板关闭「允许写工具」）后不注册，调用
+会在工具结果里返回 `isError: true` 和一句写工具因只读模式而被禁用的提示。
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
@@ -357,7 +358,7 @@ GUI 把同一面板放在**独立窗口**里（菜单 **MCP → MCP 服务器…
 |---|---|---|
 | `triage_sample` | — | 恶意样本初筛：行为、网络/文件/注册表/进程/加密指标（带地址）、最可疑的 5 个函数、未验证项 |
 | `explain_function` | `addr`（必填） | 解释单个函数：伪代码 + 调用者 + API/常量，并给出置信度 |
-| `propose_names` | `filter?`（默认 `sub_`） | 给函数提命名建议（带证据与置信度），明确要求不要直接改名；`--write` 下先确认再用一次 `batch` 应用 |
+| `propose_names` | `filter?`（默认 `sub_`） | 给函数提命名建议（带证据与置信度），明确要求不要直接改名；有写工具时先确认再用一次 `batch` 应用 |
 | `ctf_outline` | — | crackme/CTF 解题大纲：从入口跟到输入校验，列出要读/要 patch 的地址 |
 
 ## 示例会话
@@ -376,7 +377,7 @@ GUI 把同一面板放在**独立窗口**里（菜单 **MCP → MCP 服务器…
   `handle_message` / `serve_stdio`；实例注册表与 `open_program` 等在 `instances.rs`）。
 - 测试：`cargo test -p recraft-mcp`（notepad 真实样本：initialize/tools/list/tools/call、
   resources/read、filter 先于 limit 的回归、伪代码截断上限、恒定时间 token 比较、未知方法与
-  未知工具的错误路径，以及 `--write` 的开关、rename 落库 + undo、comment/prototype 往返、
+  未知工具的错误路径，以及默认写工具/只读模式、rename 落库 + undo、comment/prototype 往返、
   `expected_previous` 冲突、只读服务器拒绝写工具；多实例部分覆盖空服务器提示、`open_program`
   导入到用户目录并复用、两个实例之间的调用路由与 `instance` 参数、`save_project` 的一致副本
   与拒绝覆盖、资源按实例前缀、`close_instance`；HTTP 部分覆盖会话隔离、`Mcp-Session-Id`、
@@ -387,10 +388,11 @@ GUI 把同一面板放在**独立窗口**里（菜单 **MCP → MCP 服务器…
 
 ## 限制与后续
 
-- **默认只读**：不加 `--write` 时所有工具都不修改用户数据。`--write` 打开的写工具走 Command
-  总线并写 journal，可 `undo`；它取代了早期“MCP 只读、写操作只走 propose/apply”的约定，
-  见 [ADR-014](adr/ADR-014-mcp-write-mode.md)（部分取代 [ADR-008](adr/ADR-008-mcp-propose-apply.md)）。
-  只读模式唯一会写的是**派生**的伪代码缓存（`pseudocode` 表）：它可随时重建，任何编辑都会
+- **默认可读写**：不加 `--read-only` 时注册写工具；写工具走 Command 总线并写 journal，可
+  `undo`。`--read-only` 只注册读工具，不修改已有项目；`open_program`/`save_project` 仍会新建
+  导入工程或副本、对当前工程做 checkpoint。它取代了早期“MCP 只读、写操作只走 propose/apply”
+  的约定，见 [ADR-014](adr/ADR-014-mcp-write-mode.md)（部分取代 [ADR-008](adr/ADR-008-mcp-propose-apply.md)）。
+  只读模式唯一会自动写的是**派生**的伪代码缓存（`pseudocode` 表）：它可随时重建，任何编辑都会
   清空，失败也不影响返回结果；项目文件只读挂载时缓存自动失效为「每次重新反编译」。
 - **反编译缓存**：`get_pseudocode` 第一次渲染后按指纹（函数范围/名字/原型/参数类型/结构体
   数量 + 反编译器版本）落库，第二次直接命中。实测 14 768 行的函数：冷 9.8 s → 热 16 ms；

@@ -50,9 +50,10 @@ pub struct Settings {
     /// Start the server when the window opens.
     #[serde(default)]
     pub auto_start: bool,
-    /// Register the journaled write tools (`rename`, `set_comment`, …) as well.
+    /// Serve read-only tools only; off by default so the journaled write tools (`rename`,
+    /// `set_comment`, …) are available.
     #[serde(default)]
-    pub write: bool,
+    pub read_only: bool,
     /// Folders instance tools are restricted to (empty, the default: unrestricted).
     /// The per-user projects folder stays accessible while a restriction is active.
     #[serde(default)]
@@ -68,7 +69,7 @@ impl Default for Settings {
             port: STANDARD_PORT,
             standard_port: true,
             auto_start: false,
-            write: false,
+            read_only: false,
             allow_dirs: Vec::new(),
             token: new_token(),
         }
@@ -98,15 +99,15 @@ impl Settings {
 
     /// The `recraft-cli` invocation a stdio client runs.
     pub fn stdio_invocation(&self, cli: &Path) -> String {
-        let write = if self.write { " --write" } else { "" };
-        format!("\"{}\" serve-mcp{write}", cli.display())
+        let read_only = if self.read_only { " --read-only" } else { "" };
+        format!("\"{}\" serve-mcp{read_only}", cli.display())
     }
 
     /// The `command` array of the stdio entry.
     fn stdio_command(&self, cli: &Path) -> Vec<String> {
         let mut command = vec![cli.display().to_string(), "serve-mcp".to_owned()];
-        if self.write {
-            command.push("--write".to_owned());
+        if self.read_only {
+            command.push("--read-only".to_owned());
         }
         command
     }
@@ -256,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn the_stdio_entry_runs_the_cli_and_follows_the_write_switch() {
+    fn the_stdio_entry_runs_the_cli_and_follows_the_read_only_switch() {
         let mut settings = with(Transport::Stdio);
         let config: Value = serde_json::from_str(&settings.config_json(&cli())).unwrap();
         let entry = &config["mcp"]["servers"]["recraft"];
@@ -266,11 +267,15 @@ mod tests {
             serde_json::json!([r"C:\tools\ReCraft\recraft-cli.exe", "serve-mcp"])
         );
         assert!(entry.get("url").is_none());
-        settings.write = true;
+        settings.read_only = true;
         let config: Value = serde_json::from_str(&settings.config_json(&cli())).unwrap();
         assert_eq!(
             config["mcp"]["servers"]["recraft"]["command"],
-            serde_json::json!([r"C:\tools\ReCraft\recraft-cli.exe", "serve-mcp", "--write"])
+            serde_json::json!([
+                r"C:\tools\ReCraft\recraft-cli.exe",
+                "serve-mcp",
+                "--read-only"
+            ])
         );
     }
 
@@ -327,23 +332,29 @@ mod tests {
             standard_port: false,
             port: 9001,
             auto_start: true,
-            write: true,
+            read_only: true,
             allow_dirs: vec!["C:\\samples".to_owned()],
             ..Settings::default()
         };
         let json = serde_json::to_string(&settings).expect("serialize");
         let loaded: Settings = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(loaded.effective_port(), 9001);
-        assert!(loaded.auto_start && loaded.write);
+        assert!(loaded.auto_start && loaded.read_only);
         assert_eq!(loaded.allow_dirs, ["C:\\samples"]);
         assert_eq!(loaded.token, settings.token);
         let empty: Settings = serde_json::from_str("{}").expect("defaults");
         assert!(empty.standard_port);
         assert_eq!(empty.effective_port(), STANDARD_PORT);
-        assert!(!empty.auto_start && !empty.write);
+        assert!(!empty.auto_start && !empty.read_only);
         assert!(
             empty.allow_dirs.is_empty(),
             "older state without allow_dirs loads as unrestricted"
+        );
+        let legacy: Settings =
+            serde_json::from_str(r#"{"write":false}"#).expect("old write field is ignored");
+        assert!(
+            !legacy.read_only,
+            "the server is writable by default even when an old state saved write=false"
         );
     }
 }

@@ -1065,7 +1065,7 @@ impl Workspace {
             }
         };
         let token = settings.token.trim().to_owned();
-        let write = settings.write;
+        let write = !settings.read_only;
         let allowed_dirs: Vec<std::path::PathBuf> = settings
             .allow_dirs
             .iter()
@@ -1199,13 +1199,14 @@ impl Workspace {
         self.mark_settings_dirty(cx);
     }
 
-    /// Allow the journaled write tools. Takes effect on the next start, because the running
-    /// server read the switch when its state was built.
+    /// Allow the journaled write tools (on by default). Turning them off makes the server
+    /// read-only; the change takes effect on the next start because the running server read
+    /// the switch when its state was built.
     pub fn mcp_set_write(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.mcp.settings.write == on {
+        if self.mcp.settings.read_only == !on {
             return;
         }
-        self.mcp.settings.write = on;
+        self.mcp.settings.read_only = !on;
         self.push_log(
             "MCP 写工具开关已更新（下次启动生效）".to_owned(),
             "MCP write-tool switch updated (applies on the next start)".to_owned(),
@@ -5110,7 +5111,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let old = cx.update(|cx| cx.new(Workspace::empty));
         old.update(cx, |workspace, _| {
-            workspace.mcp.settings.write = true;
+            workspace.mcp.settings.read_only = true;
             workspace.mcp.settings.standard_port = false;
             workspace.mcp.settings.port = 9002;
             workspace.mcp.port_text = "9002".to_owned();
@@ -5120,7 +5121,7 @@ mod tests {
         new.update(cx, |workspace, cx| workspace.adopt_mcp(carried, cx));
         cx.update(|cx| {
             let state = new.read(cx);
-            assert!(state.mcp.settings.write);
+            assert!(state.mcp.settings.read_only);
             assert_eq!(state.mcp.settings.effective_port(), 9002);
             assert_eq!(state.mcp.port_text, "9002");
             // The carried edits reach `gpui-state.json` through the shell's next flush.

@@ -24,8 +24,8 @@ xrefs/MCP 查询等）全程本地，不碰网络。
 ## 4. AI 能直接改我的数据库吗？
 
 不能。分析助手只有**只读**工具，答案里的改名/注释建议只是文字；要改库得自己按 `N`/`;`，
-或使用 MCP 的写工具（`serve-mcp --write`），每一步经 journaled Command 总线，可 `Ctrl+Z` 撤销
-（DESIGN §9.1）。
+或使用 MCP 的写工具（默认开启，`serve-mcp --read-only` 可切为只读），每一步经 journaled
+Command 总线，可 `Ctrl+Z` 撤销（DESIGN §9.1）。
 
 ## 5. 支持哪些格式？
 
@@ -56,9 +56,9 @@ DCO），不需要 CLA，也不做版权转让。
 镜像元数据、调用图、字节搜索、函数摘要等只读工具与项目资源，客户端用 `open_program` 打开
 PE/ELF/`.rcraft`（默认不限制可访问目录，只需服务器进程有权访问；导入上限 1 GiB。需要收紧时
 可重复传 `--allow-dir DIR` 或在 MCP 面板添加限制目录，启用后只允许用户项目目录、预打开项目
-目录和这些目录）；加 `--write` 后再提供 `rename`、`set_comment`、`set_prototype`、`apply_type`、
+目录和这些目录）；默认还提供 `rename`、`set_comment`、`set_prototype`、`apply_type`、
 `define_function`、`define_struct`、`batch`、`undo` 写工具（走命令总线，每步可撤销，支持
-`expected_previous` 乐观并发检查）。带项目启动（`serve-mcp <project>`）仍可用，只是把该项目
+`expected_previous` 乐观并发检查）；传 `--read-only` 后只注册只读工具。带项目启动（`serve-mcp <project>`）仍可用，只是把该项目
 预打开。HTTP 形态（`--http`）同样支持空注册表与会话内 `open_program`。
 接入步骤与配置示例见 [docs/MCP.md](MCP.md)（`opencode mcp add` 或 `mcp.servers`），演示脚本见
 [docs/DEMO.md](DEMO.md)。
