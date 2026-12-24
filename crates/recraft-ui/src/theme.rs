@@ -187,23 +187,6 @@ pub fn success() -> u32 {
     palette().success
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn theme_kinds_round_trip_and_palettes_differ() {
-        assert_eq!(ThemeKind::from_code("light"), ThemeKind::Light);
-        assert_eq!(ThemeKind::from_code("dark"), ThemeKind::Dark);
-        assert_eq!(ThemeKind::Light.code(), "light");
-        assert_ne!(DARK.surface_0, LIGHT.surface_0);
-        assert_ne!(DARK.text, LIGHT.text);
-        assert_ne!(DARK.guide, LIGHT.guide);
-        assert_ne!(DARK.guide, DARK.border, "guides stay subtler than borders");
-        assert_ne!(LIGHT.guide, LIGHT.border);
-    }
-}
-
 /// Colours owned by the disassembly listing (ADR-017 D2 second half).
 #[derive(Clone, Copy, Debug)]
 pub struct Listing {
@@ -306,5 +289,22 @@ pub fn nav_external() -> u32 {
     match theme() {
         ThemeKind::Dark => 0x7a3a6a,
         ThemeKind::Light => 0xc08fb4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_kinds_round_trip_and_palettes_differ() {
+        assert_eq!(ThemeKind::from_code("light"), ThemeKind::Light);
+        assert_eq!(ThemeKind::from_code("dark"), ThemeKind::Dark);
+        assert_eq!(ThemeKind::Light.code(), "light");
+        assert_ne!(DARK.surface_0, LIGHT.surface_0);
+        assert_ne!(DARK.text, LIGHT.text);
+        assert_ne!(DARK.guide, LIGHT.guide);
+        assert_ne!(DARK.guide, DARK.border, "guides stay subtler than borders");
+        assert_ne!(LIGHT.guide, LIGHT.border);
     }
 }

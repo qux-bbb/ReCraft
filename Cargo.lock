@@ -6043,14 +6043,6 @@ dependencies = [
 [[package]]
 name = "recraft-app"
 version = "0.4.0"
-dependencies = [
- "recraft-ai",
- "recraft-analysis",
- "recraft-common",
- "recraft-core",
- "recraft-decompile",
- "recraft-ir",
-]
 
 [[package]]
 name = "recraft-cli"
@@ -6059,7 +6051,6 @@ dependencies = [
  "clap",
  "recraft-ai",
  "recraft-analysis",
- "recraft-app",
  "recraft-common",
  "recraft-core",
  "recraft-decompile",

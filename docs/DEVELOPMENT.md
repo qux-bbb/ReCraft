@@ -42,6 +42,8 @@ flowchart TB
 ## 构建
 
 需要 Rust **1.90+**（stable，gpui-kit 的下限）。Windows 上不需要其他工具链。
+`rust-toolchain.toml` 与 CI 固定同一工具链版本（当前 `1.101.0`），本地 `cargo` 会自动使用它；
+升级时同步修改 `rust-toolchain.toml` 与 `.github/workflows/{ci,release}.yml`，避免新 stable 的 lint 在 CI 突然报错。
 
 ```powershell
 cargo build --workspace

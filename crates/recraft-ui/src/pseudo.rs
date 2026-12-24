@@ -3601,6 +3601,88 @@ impl EntityInputHandler for PseudoView {
         Some(self.ime_text()?.encode_utf16().count())
     }
 }
+/// What the quick-input bar is editing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    /// Trailing pseudo-C comment.
+    Comment,
+    /// Stack variable at `offset` (from a `var_XX` token in the row).
+    Var(i64),
+    /// `N`: rename the variable displayed as `PromptState::from`.
+    RenameVar,
+}
+
+impl PromptKind {
+    /// Rename prompts edit an existing name, so they start with the whole name
+    /// selected and support Ctrl+A, the way IDA's rename dialogs do.
+    fn is_rename(self) -> bool {
+        matches!(self, PromptKind::Var(_) | PromptKind::RenameVar)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PromptState {
+    pub addr: Address,
+    pub kind: PromptKind,
+    pub text: String,
+    /// Displayed variable name for [`PromptKind::RenameVar`].
+    pub from: Option<String>,
+    /// Whether the whole committed text is selected. Rename prompts open with
+    /// this set so typing replaces the old name; `Ctrl+A` selects it again.
+    pub select_all: bool,
+}
+
+/// Offset of the first `var_XX` token in `text` (hex, like the listing prints it).
+pub fn var_offset(text: &str) -> Option<i64> {
+    let start = text.find("var_")? + 4;
+    let digits: String = text[start..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    i64::from_str_radix(&digits, 16).ok()
+}
+
+/// Inner text of the first C string literal in `text`, without its quotes.
+///
+/// Escaped quotes (`\"`) stay part of the literal, so the slice still matches the
+/// quoted text the decompiler recorded for that string.
+#[cfg(test)]
+pub fn first_string_literal(text: &str) -> Option<&str> {
+    let mut open: Option<usize> = None;
+    let mut escaped = false;
+    for (byte, ch) in text.char_indices() {
+        let Some(start) = open else {
+            if ch == '"' {
+                open = Some(byte + 1);
+            }
+            continue;
+        };
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '"' {
+            return Some(&text[start..byte]);
+        }
+    }
+    None
+}
+
+/// The `var_XX` token starting at the first match, if any.
+pub fn var_token(text: &str) -> Option<String> {
+    let start = text.find("var_")?;
+    let digits: String = text[start + 4..]
+        .chars()
+        .take_while(|ch| ch.is_ascii_hexdigit())
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    Some(format!("var_{digits}"))
+}
 
 #[cfg(test)]
 mod tests {
@@ -6681,87 +6763,4 @@ mod tests {
         let copied = cx.update(clipboard_text);
         assert_eq!(copied, "var_30");
     }
-}
-
-/// What the quick-input bar is editing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PromptKind {
-    /// Trailing pseudo-C comment.
-    Comment,
-    /// Stack variable at `offset` (from a `var_XX` token in the row).
-    Var(i64),
-    /// `N`: rename the variable displayed as `PromptState::from`.
-    RenameVar,
-}
-
-impl PromptKind {
-    /// Rename prompts edit an existing name, so they start with the whole name
-    /// selected and support Ctrl+A, the way IDA's rename dialogs do.
-    fn is_rename(self) -> bool {
-        matches!(self, PromptKind::Var(_) | PromptKind::RenameVar)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct PromptState {
-    pub addr: Address,
-    pub kind: PromptKind,
-    pub text: String,
-    /// Displayed variable name for [`PromptKind::RenameVar`].
-    pub from: Option<String>,
-    /// Whether the whole committed text is selected. Rename prompts open with
-    /// this set so typing replaces the old name; `Ctrl+A` selects it again.
-    pub select_all: bool,
-}
-
-/// Offset of the first `var_XX` token in `text` (hex, like the listing prints it).
-pub fn var_offset(text: &str) -> Option<i64> {
-    let start = text.find("var_")? + 4;
-    let digits: String = text[start..]
-        .chars()
-        .take_while(|ch| ch.is_ascii_hexdigit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    i64::from_str_radix(&digits, 16).ok()
-}
-
-/// Inner text of the first C string literal in `text`, without its quotes.
-///
-/// Escaped quotes (`\"`) stay part of the literal, so the slice still matches the
-/// quoted text the decompiler recorded for that string.
-#[cfg(test)]
-pub fn first_string_literal(text: &str) -> Option<&str> {
-    let mut open: Option<usize> = None;
-    let mut escaped = false;
-    for (byte, ch) in text.char_indices() {
-        let Some(start) = open else {
-            if ch == '"' {
-                open = Some(byte + 1);
-            }
-            continue;
-        };
-        if escaped {
-            escaped = false;
-        } else if ch == '\\' {
-            escaped = true;
-        } else if ch == '"' {
-            return Some(&text[start..byte]);
-        }
-    }
-    None
-}
-
-/// The `var_XX` token starting at the first match, if any.
-pub fn var_token(text: &str) -> Option<String> {
-    let start = text.find("var_")?;
-    let digits: String = text[start + 4..]
-        .chars()
-        .take_while(|ch| ch.is_ascii_hexdigit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    Some(format!("var_{digits}"))
 }

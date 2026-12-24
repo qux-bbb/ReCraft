@@ -11,8 +11,6 @@ edition = "2024"
 rust-version = "1.90"
 license = "AGPL-3.0-only"
 repository = "https://github.com/qux-bbb/ReCraft"
-homepage = "https://github.com/qux-bbb/ReCraft"
-authors = ["qux-bbb"]
 
 [workspace.dependencies]
 # Internal crates. The dependency direction is enforced by review, see docs/DESIGN.md §1.1.
@@ -25,11 +23,8 @@ recraft-analysis = { path = "crates/recraft-analysis" }
 recraft-ir = { path = "crates/recraft-ir" }
 recraft-decompile = { path = "crates/recraft-decompile" }
 recraft-query = { path = "crates/recraft-query" }
-recraft-app = { path = "crates/recraft-app" }
 recraft-ai = { path = "crates/recraft-ai" }
 recraft-mcp = { path = "crates/recraft-mcp" }
-recraft-cli = { path = "crates/recraft-cli" }
-recraft-ui = { path = "crates/recraft-ui" }
 
 thiserror = "2"
 rayon = "1.12"

@@ -2564,6 +2564,247 @@ fn layout_from_panes(panes: &[(Pane, Entity<PaneView>)]) -> DockLayout {
         .child(center, None)
         .child(right, Some(px(420.0)))
 }
+/// One item in a menu-bar dropdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    OpenProject,
+    ImportFile,
+    CloseProject,
+    Recent,
+    Undo,
+    Redo,
+    Rename,
+    Comment,
+    XrefsTo,
+    XrefsFrom,
+    Goto,
+    Back,
+    Forward,
+    Filter(Pane),
+    McpWindow,
+    /// Options → AI 设置…: the provider / prompt settings window.
+    AiSettings,
+    McpStart,
+    McpStop,
+    /// 选项 → 重新分析 / 取消分析 (the menu shows one of the two).
+    Analyze,
+    CancelAnalysis,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    Theme,
+    /// Options → Language submenu entry.
+    LanguageSubmenu,
+    /// Pick one of the languages in the Options → Language submenu.
+    SetLang(crate::i18n::Lang),
+    Bytes,
+    ResetLayout,
+    ClosePane,
+    /// Non-interactive divider between groups of menu entries.
+    Separator,
+    Focus(Pane),
+    About,
+}
+
+/// Whether a menu-bar action is available in the current state.
+///
+/// IDA leaves `Reanalyze program` unavailable while no database is loaded, so
+/// 「重新分析」 stays visible but disabled until a project is open. Cancelling a
+/// running analysis is always available from the same slot.
+pub fn menu_action_enabled(action: MenuAction, has_project: bool) -> bool {
+    match action {
+        MenuAction::Analyze => has_project,
+        _ => true,
+    }
+}
+
+/// Items of the `index`-th menu-bar dropdown (0 文件 … 8 帮助, see [`crate::i18n::menus`]).
+pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAction)> {
+    let pick = crate::i18n::pick;
+    match index {
+        0 => vec![
+            (
+                pick(lang, "打开工程…", "Open project…").to_owned(),
+                MenuAction::OpenProject,
+            ),
+            (
+                pick(lang, "打开文件…（exe/dll/elf）", "Open file… (exe/dll/elf)").to_owned(),
+                MenuAction::ImportFile,
+            ),
+            (
+                pick(lang, "关闭工程", "Close project").to_owned(),
+                MenuAction::CloseProject,
+            ),
+            (
+                pick(lang, "最近工程", "Recent projects").to_owned(),
+                MenuAction::Recent,
+            ),
+        ],
+        1 => vec![
+            (
+                pick(lang, "撤销  Ctrl+Z", "Undo  Ctrl+Z").to_owned(),
+                MenuAction::Undo,
+            ),
+            (
+                pick(lang, "重做  Ctrl+Y", "Redo  Ctrl+Y").to_owned(),
+                MenuAction::Redo,
+            ),
+            (
+                pick(lang, "重命名…  N", "Rename…  N").to_owned(),
+                MenuAction::Rename,
+            ),
+            (
+                pick(lang, "注释…  ;", "Comment…  ;").to_owned(),
+                MenuAction::Comment,
+            ),
+        ],
+        2 => vec![
+            (
+                pick(lang, "跳转到地址…  G", "Jump to address…  G").to_owned(),
+                MenuAction::Goto,
+            ),
+            (
+                pick(lang, "交叉引用  X", "Xrefs to  X").to_owned(),
+                MenuAction::XrefsTo,
+            ),
+            (
+                pick(lang, "引用出去  Ctrl+J", "Xrefs from  Ctrl+J").to_owned(),
+                MenuAction::XrefsFrom,
+            ),
+            (
+                pick(lang, "后退  Esc", "Back  Esc").to_owned(),
+                MenuAction::Back,
+            ),
+            (
+                pick(lang, "前进  Ctrl+Y", "Forward  Ctrl+Y").to_owned(),
+                MenuAction::Forward,
+            ),
+        ],
+        3 => vec![
+            (
+                pick(lang, "搜索函数", "Search functions").to_owned(),
+                MenuAction::Filter(Pane::Functions),
+            ),
+            (
+                pick(lang, "搜索字符串", "Search strings").to_owned(),
+                MenuAction::Filter(Pane::Strings),
+            ),
+            (
+                pick(lang, "搜索名称", "Search names").to_owned(),
+                MenuAction::Filter(Pane::Names),
+            ),
+        ],
+        7 => vec![
+            (
+                pick(lang, "MCP 服务器…", "MCP server…").to_owned(),
+                MenuAction::McpWindow,
+            ),
+            (
+                pick(lang, "启动 MCP 服务器", "Start MCP server").to_owned(),
+                MenuAction::McpStart,
+            ),
+            (
+                pick(lang, "停止 MCP 服务器", "Stop MCP server").to_owned(),
+                MenuAction::McpStop,
+            ),
+        ],
+        8 => vec![(
+            pick(lang, "关于 ReCraft", "About ReCraft").to_owned(),
+            MenuAction::About,
+        )],
+        4 => {
+            let mut panes: Vec<Pane> = Pane::all().to_vec();
+            panes.push(Pane::Ai);
+            let mut items: Vec<(String, MenuAction)> = panes
+                .into_iter()
+                .map(|kind| (kind.title(lang).to_owned(), MenuAction::Focus(kind)))
+                .collect();
+            items.push((
+                pick(lang, "放大  Ctrl+=", "Zoom in  Ctrl+=").to_owned(),
+                MenuAction::ZoomIn,
+            ));
+            items.push((
+                pick(lang, "缩小  Ctrl+-", "Zoom out  Ctrl+-").to_owned(),
+                MenuAction::ZoomOut,
+            ));
+            items.push((
+                pick(lang, "重置缩放  Ctrl+0", "Reset zoom  Ctrl+0").to_owned(),
+                MenuAction::ZoomReset,
+            ));
+            items
+        }
+        5 => vec![
+            (
+                pick(lang, "浅色 / 深色", "Light / dark").to_owned(),
+                MenuAction::Theme,
+            ),
+            (
+                pick(lang, "AI 设置…", "AI settings…").to_owned(),
+                MenuAction::AiSettings,
+            ),
+            (
+                pick(lang, "语言", "Language").to_owned(),
+                MenuAction::LanguageSubmenu,
+            ),
+            (
+                pick(lang, "显示 / 隐藏字节列", "Show / hide bytes").to_owned(),
+                MenuAction::Bytes,
+            ),
+        ],
+        6 => vec![
+            (
+                pick(lang, "重置布局", "Reset layout").to_owned(),
+                MenuAction::ResetLayout,
+            ),
+            (
+                pick(lang, "关闭当前面板", "Close current panel").to_owned(),
+                MenuAction::ClosePane,
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// The 窗口 dropdown: the windows that are open right now (from the live dock
+/// tree), a divider when there are any, then the fixed layout commands. What
+/// can be opened belongs to 视图; this menu is not a second copy of that list.
+fn window_menu_items(open: &[Pane], lang: crate::i18n::Lang) -> Vec<(String, MenuAction)> {
+    let mut items: Vec<(String, MenuAction)> = open
+        .iter()
+        .map(|kind| (kind.title(lang).to_owned(), MenuAction::Focus(*kind)))
+        .collect();
+    if !items.is_empty() {
+        items.push((String::new(), MenuAction::Separator));
+    }
+    items.extend(menu_items(6, lang));
+    items
+}
+
+/// The second-level entries of Options → Language. The names are shown in
+/// their own language so a user can always find their preferred one.
+pub fn language_menu_items() -> Vec<(String, MenuAction)> {
+    vec![
+        (
+            "中文".to_owned(),
+            MenuAction::SetLang(crate::i18n::Lang::Zh),
+        ),
+        (
+            "English".to_owned(),
+            MenuAction::SetLang(crate::i18n::Lang::En),
+        ),
+    ]
+}
+
+/// One legend entry: a coloured square and its label.
+fn legend_item(color: u32, label: &'static str) -> gpui_kit::AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(rgb(color)))
+        .child(div().child(label))
+        .into_any_element()
+}
 
 #[cfg(test)]
 mod tests {
@@ -4881,246 +5122,4 @@ mod tests {
         })
         .unwrap();
     }
-}
-
-/// One item in a menu-bar dropdown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuAction {
-    OpenProject,
-    ImportFile,
-    CloseProject,
-    Recent,
-    Undo,
-    Redo,
-    Rename,
-    Comment,
-    XrefsTo,
-    XrefsFrom,
-    Goto,
-    Back,
-    Forward,
-    Filter(Pane),
-    McpWindow,
-    /// Options → AI 设置…: the provider / prompt settings window.
-    AiSettings,
-    McpStart,
-    McpStop,
-    /// 选项 → 重新分析 / 取消分析 (the menu shows one of the two).
-    Analyze,
-    CancelAnalysis,
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    Theme,
-    /// Options → Language submenu entry.
-    LanguageSubmenu,
-    /// Pick one of the languages in the Options → Language submenu.
-    SetLang(crate::i18n::Lang),
-    Bytes,
-    ResetLayout,
-    ClosePane,
-    /// Non-interactive divider between groups of menu entries.
-    Separator,
-    Focus(Pane),
-    About,
-}
-
-/// Whether a menu-bar action is available in the current state.
-///
-/// IDA leaves `Reanalyze program` unavailable while no database is loaded, so
-/// 「重新分析」 stays visible but disabled until a project is open. Cancelling a
-/// running analysis is always available from the same slot.
-pub fn menu_action_enabled(action: MenuAction, has_project: bool) -> bool {
-    match action {
-        MenuAction::Analyze => has_project,
-        _ => true,
-    }
-}
-
-/// Items of the `index`-th menu-bar dropdown (0 文件 … 8 帮助, see [`crate::i18n::menus`]).
-pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAction)> {
-    let pick = crate::i18n::pick;
-    match index {
-        0 => vec![
-            (
-                pick(lang, "打开工程…", "Open project…").to_owned(),
-                MenuAction::OpenProject,
-            ),
-            (
-                pick(lang, "打开文件…（exe/dll/elf）", "Open file… (exe/dll/elf)").to_owned(),
-                MenuAction::ImportFile,
-            ),
-            (
-                pick(lang, "关闭工程", "Close project").to_owned(),
-                MenuAction::CloseProject,
-            ),
-            (
-                pick(lang, "最近工程", "Recent projects").to_owned(),
-                MenuAction::Recent,
-            ),
-        ],
-        1 => vec![
-            (
-                pick(lang, "撤销  Ctrl+Z", "Undo  Ctrl+Z").to_owned(),
-                MenuAction::Undo,
-            ),
-            (
-                pick(lang, "重做  Ctrl+Y", "Redo  Ctrl+Y").to_owned(),
-                MenuAction::Redo,
-            ),
-            (
-                pick(lang, "重命名…  N", "Rename…  N").to_owned(),
-                MenuAction::Rename,
-            ),
-            (
-                pick(lang, "注释…  ;", "Comment…  ;").to_owned(),
-                MenuAction::Comment,
-            ),
-        ],
-        2 => vec![
-            (
-                pick(lang, "跳转到地址…  G", "Jump to address…  G").to_owned(),
-                MenuAction::Goto,
-            ),
-            (
-                pick(lang, "交叉引用  X", "Xrefs to  X").to_owned(),
-                MenuAction::XrefsTo,
-            ),
-            (
-                pick(lang, "引用出去  Ctrl+J", "Xrefs from  Ctrl+J").to_owned(),
-                MenuAction::XrefsFrom,
-            ),
-            (
-                pick(lang, "后退  Esc", "Back  Esc").to_owned(),
-                MenuAction::Back,
-            ),
-            (
-                pick(lang, "前进  Ctrl+Y", "Forward  Ctrl+Y").to_owned(),
-                MenuAction::Forward,
-            ),
-        ],
-        3 => vec![
-            (
-                pick(lang, "搜索函数", "Search functions").to_owned(),
-                MenuAction::Filter(Pane::Functions),
-            ),
-            (
-                pick(lang, "搜索字符串", "Search strings").to_owned(),
-                MenuAction::Filter(Pane::Strings),
-            ),
-            (
-                pick(lang, "搜索名称", "Search names").to_owned(),
-                MenuAction::Filter(Pane::Names),
-            ),
-        ],
-        7 => vec![
-            (
-                pick(lang, "MCP 服务器…", "MCP server…").to_owned(),
-                MenuAction::McpWindow,
-            ),
-            (
-                pick(lang, "启动 MCP 服务器", "Start MCP server").to_owned(),
-                MenuAction::McpStart,
-            ),
-            (
-                pick(lang, "停止 MCP 服务器", "Stop MCP server").to_owned(),
-                MenuAction::McpStop,
-            ),
-        ],
-        8 => vec![(
-            pick(lang, "关于 ReCraft", "About ReCraft").to_owned(),
-            MenuAction::About,
-        )],
-        4 => {
-            let mut panes: Vec<Pane> = Pane::all().to_vec();
-            panes.push(Pane::Ai);
-            let mut items: Vec<(String, MenuAction)> = panes
-                .into_iter()
-                .map(|kind| (kind.title(lang).to_owned(), MenuAction::Focus(kind)))
-                .collect();
-            items.push((
-                pick(lang, "放大  Ctrl+=", "Zoom in  Ctrl+=").to_owned(),
-                MenuAction::ZoomIn,
-            ));
-            items.push((
-                pick(lang, "缩小  Ctrl+-", "Zoom out  Ctrl+-").to_owned(),
-                MenuAction::ZoomOut,
-            ));
-            items.push((
-                pick(lang, "重置缩放  Ctrl+0", "Reset zoom  Ctrl+0").to_owned(),
-                MenuAction::ZoomReset,
-            ));
-            items
-        }
-        5 => vec![
-            (
-                pick(lang, "浅色 / 深色", "Light / dark").to_owned(),
-                MenuAction::Theme,
-            ),
-            (
-                pick(lang, "AI 设置…", "AI settings…").to_owned(),
-                MenuAction::AiSettings,
-            ),
-            (
-                pick(lang, "语言", "Language").to_owned(),
-                MenuAction::LanguageSubmenu,
-            ),
-            (
-                pick(lang, "显示 / 隐藏字节列", "Show / hide bytes").to_owned(),
-                MenuAction::Bytes,
-            ),
-        ],
-        6 => vec![
-            (
-                pick(lang, "重置布局", "Reset layout").to_owned(),
-                MenuAction::ResetLayout,
-            ),
-            (
-                pick(lang, "关闭当前面板", "Close current panel").to_owned(),
-                MenuAction::ClosePane,
-            ),
-        ],
-        _ => Vec::new(),
-    }
-}
-
-/// The 窗口 dropdown: the windows that are open right now (from the live dock
-/// tree), a divider when there are any, then the fixed layout commands. What
-/// can be opened belongs to 视图; this menu is not a second copy of that list.
-fn window_menu_items(open: &[Pane], lang: crate::i18n::Lang) -> Vec<(String, MenuAction)> {
-    let mut items: Vec<(String, MenuAction)> = open
-        .iter()
-        .map(|kind| (kind.title(lang).to_owned(), MenuAction::Focus(*kind)))
-        .collect();
-    if !items.is_empty() {
-        items.push((String::new(), MenuAction::Separator));
-    }
-    items.extend(menu_items(6, lang));
-    items
-}
-
-/// The second-level entries of Options → Language. The names are shown in
-/// their own language so a user can always find their preferred one.
-pub fn language_menu_items() -> Vec<(String, MenuAction)> {
-    vec![
-        (
-            "中文".to_owned(),
-            MenuAction::SetLang(crate::i18n::Lang::Zh),
-        ),
-        (
-            "English".to_owned(),
-            MenuAction::SetLang(crate::i18n::Lang::En),
-        ),
-    ]
-}
-
-/// One legend entry: a coloured square and its label.
-fn legend_item(color: u32, label: &'static str) -> gpui_kit::AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(rgb(color)))
-        .child(div().child(label))
-        .into_any_element()
 }

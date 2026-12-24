@@ -3243,6 +3243,630 @@ fn graph_for(session: &mut Session, at: Address, lang: Lang) -> Arc<crate::graph
         Err(_) => Arc::new(crate::graph::GraphData::default()),
     }
 }
+/// Push pseudo-C rows into the pane view (kept free so callers can hold the
+/// session borrow while reading the other fields).
+fn sync_pseudo(
+    view: &Entity<crate::pseudo::PseudoView>,
+    rows: Arc<Vec<(u64, String)>>,
+    comments: std::collections::BTreeMap<u64, String>,
+    literals: Vec<(String, Address)>,
+    title: String,
+    cx: &mut Context<Workspace>,
+) {
+    view.update(cx, |view, cx| {
+        view.replace(rows, comments, literals, title, cx)
+    });
+}
+
+/// Fold the still-streaming thinking block (always the last message) so the answer or the
+/// tool row that follows is not pushed below a long reasoning pass.
+fn fold_thinking(messages: &mut [AiMessage]) {
+    if let Some(last) = messages
+        .last_mut()
+        .filter(|message| message.role == AiRole::Thinking)
+    {
+        last.open = false;
+    }
+}
+
+/// Fold one worker event into the visible AI transcript.
+///
+/// `Reasoning` streams into a collapsible thinking block; `Delta` builds the streaming
+/// answer bubble. `Answer` is the final snapshot of that same reply, so it replaces the
+/// bubble's text instead of adding a second AI message. Returns true once the turn has
+/// ended (`Answer` or `Error`).
+fn apply_ai_event(messages: &mut Vec<AiMessage>, streaming: &mut bool, event: AiEvent) -> bool {
+    match event {
+        AiEvent::TurnStart => {
+            fold_thinking(messages);
+            *streaming = false;
+            false
+        }
+        AiEvent::Reasoning(chunk) => {
+            if chunk.is_empty() {
+                return false;
+            }
+            if let Some(last) = messages
+                .last_mut()
+                .filter(|message| message.role == AiRole::Thinking)
+            {
+                last.text.push_str(&chunk);
+                last.open = true;
+            } else {
+                messages.push(AiMessage {
+                    role: AiRole::Thinking,
+                    text: chunk,
+                    open: true,
+                });
+            }
+            false
+        }
+        AiEvent::Delta(chunk) => {
+            fold_thinking(messages);
+            if chunk.is_empty() {
+                return false;
+            }
+            if *streaming
+                && let Some(last) = messages
+                    .last_mut()
+                    .filter(|message| message.role == AiRole::Assistant)
+            {
+                last.text.push_str(&chunk);
+                return false;
+            }
+            messages.push(AiMessage {
+                role: AiRole::Assistant,
+                text: chunk,
+                open: false,
+            });
+            *streaming = true;
+            false
+        }
+        AiEvent::Retract => {
+            fold_thinking(messages);
+            if *streaming
+                && messages
+                    .last()
+                    .is_some_and(|message| message.role == AiRole::Assistant)
+            {
+                messages.pop();
+            }
+            *streaming = false;
+            false
+        }
+        AiEvent::Tool(line) => {
+            fold_thinking(messages);
+            *streaming = false;
+            messages.push(AiMessage {
+                role: AiRole::Tool,
+                text: line,
+                open: false,
+            });
+            false
+        }
+        AiEvent::Answer(answer) => {
+            fold_thinking(messages);
+            if *streaming
+                && let Some(last) = messages
+                    .last_mut()
+                    .filter(|message| message.role == AiRole::Assistant)
+            {
+                last.text = answer;
+                *streaming = false;
+                return true;
+            }
+            *streaming = false;
+            messages.push(AiMessage {
+                role: AiRole::Assistant,
+                text: answer,
+                open: false,
+            });
+            true
+        }
+        AiEvent::Error(error) => {
+            fold_thinking(messages);
+            *streaming = false;
+            messages.push(AiMessage {
+                role: AiRole::System,
+                text: error,
+                open: false,
+            });
+            true
+        }
+    }
+}
+
+/// The AI worker: owns its own `Session` and the running conversation history.
+fn spawn_ai_worker(
+    project: std::path::PathBuf,
+    questions: std::sync::mpsc::Receiver<AiQuestion>,
+    events: std::sync::mpsc::Sender<AiEvent>,
+    lang: Lang,
+) {
+    std::thread::spawn(move || {
+        let mut session = match Session::open(&project) {
+            Ok(session) => session,
+            Err(error) => {
+                let _ = events.send(AiEvent::Error(pick_owned(
+                    lang,
+                    format!("打开工程失败：{error}"),
+                    format!("Failed to open the project: {error}"),
+                )));
+                return;
+            }
+        };
+        let mut history = Vec::new();
+        while let Ok(AiQuestion { text, thinking }) = questions.recv() {
+            // Read the settings for every question: the settings window can save a new
+            // provider, key, model or prompt between two questions of the same chat.
+            let settings = recraft_ai::ProviderSettings::load();
+            let system = recraft_ai::system_prompt(&settings, recraft_ai::PromptKind::Agent);
+            let mut provider = recraft_ai::provider_from_settings(&settings);
+            let mut on_event = |event: recraft_ai::AgentEvent| {
+                let mapped = match event {
+                    recraft_ai::AgentEvent::TurnStart => AiEvent::TurnStart,
+                    recraft_ai::AgentEvent::Reasoning(text) => AiEvent::Reasoning(text),
+                    recraft_ai::AgentEvent::Delta(text) => AiEvent::Delta(text),
+                    recraft_ai::AgentEvent::Retract => AiEvent::Retract,
+                    recraft_ai::AgentEvent::Tool { name, arguments } => {
+                        AiEvent::Tool(format!("{name} {arguments}"))
+                    }
+                    recraft_ai::AgentEvent::Answer(answer) => AiEvent::Answer(answer),
+                };
+                let _ = events.send(mapped);
+            };
+            if let Err(error) = recraft_ai::run_agent_with_history_system_thinking(
+                &mut session,
+                provider.as_mut(),
+                &mut history,
+                &text,
+                &system,
+                4,
+                thinking,
+                &mut on_event,
+            ) {
+                let _ = events.send(AiEvent::Error(format!("{error}")));
+            }
+        }
+    });
+}
+
+/// Editable struct being created in the Structs pane.
+#[derive(Clone, Debug, Default)]
+pub struct StructDraft {
+    pub name: String,
+    pub size: String,
+    pub field_offset: String,
+    pub field_kind: String,
+    pub field_name: String,
+    pub fields: Vec<recraft_core::StructField>,
+    pub focus: usize,
+}
+
+impl StructDraft {
+    pub fn with_defaults() -> Self {
+        Self {
+            size: "16".to_owned(),
+            field_kind: "u32".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Turn the text fields into a `StructDef`, or explain what is missing.
+    pub fn build(&self, lang: Lang) -> Result<recraft_core::StructDef, String> {
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err(pick_owned(
+                lang,
+                "结构体名不能为空".to_owned(),
+                "The struct name is empty".to_owned(),
+            ));
+        }
+        let size: u64 = self.size.trim().parse().map_err(|_| {
+            pick_owned(
+                lang,
+                "大小必须是数字".to_owned(),
+                "The size must be a number".to_owned(),
+            )
+        })?;
+        if size == 0 {
+            return Err(pick_owned(
+                lang,
+                "大小必须大于 0".to_owned(),
+                "The size must be greater than 0".to_owned(),
+            ));
+        }
+        let def = recraft_core::StructDef {
+            name: name.to_owned(),
+            size,
+            fields: self.fields.clone(),
+        };
+        def.validate().map_err(|error| error.to_string())
+    }
+
+    /// Parse the pending field row and append it.
+    pub fn push_field(&mut self, lang: Lang) -> Result<(), String> {
+        let offset: u64 = self.field_offset.trim().parse().map_err(|_| {
+            pick_owned(
+                lang,
+                "偏移必须是数字".to_owned(),
+                "The offset must be a number".to_owned(),
+            )
+        })?;
+        let kind = self.field_kind.trim();
+        let name = self.field_name.trim();
+        if name.is_empty() {
+            return Err(pick_owned(
+                lang,
+                "字段名不能为空".to_owned(),
+                "The field name is empty".to_owned(),
+            ));
+        }
+        self.fields.push(recraft_core::StructField {
+            offset,
+            name: name.to_owned(),
+            kind: kind.to_owned(),
+        });
+        self.field_offset.clear();
+        self.field_name.clear();
+        Ok(())
+    }
+}
+
+/// Edit one slot of the struct form (`0..=4`); the field row is three slots.
+pub fn edit_struct_field(draft: &mut StructDraft, typed: Option<&str>, backspace: bool) {
+    let slot = match draft.focus {
+        0 => &mut draft.name,
+        1 => &mut draft.size,
+        2 => &mut draft.field_offset,
+        3 => &mut draft.field_kind,
+        _ => &mut draft.field_name,
+    };
+    if backspace {
+        slot.pop();
+    } else if let Some(text) = typed {
+        slot.push_str(text);
+    }
+}
+
+/// Segment name and in-segment offset for `addr` (``("?", 0)`` when unmapped).
+fn segment_of(segments: &[recraft_core::Segment], addr: u64) -> (String, u64) {
+    for segment in segments {
+        if addr >= segment.range.start.0 && addr < segment.range.end.0 {
+            return (segment.name.clone(), addr - segment.range.start.0);
+        }
+    }
+    ("?".to_owned(), 0)
+}
+
+/// IDA-style function rows: name, segment, offset inside it, length.
+fn function_rows(session: &Session) -> Vec<(u64, String)> {
+    let segments = session.segments().to_vec();
+    session
+        .functions_named()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(function, name)| {
+            let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
+            let (segment, offset) = segment_of(&segments, function.start.0);
+            let len = function.end.0.saturating_sub(function.start.0);
+            (
+                function.start.0,
+                // Compact so the four columns fit a 380px pane: name, seg+off, len.
+                format!("{label} {segment}+{offset:x} {len:x}"),
+            )
+        })
+        .collect()
+}
+
+/// Function that owns `addr`, or the function starting at it. The exact-start arm
+/// keeps a saved address usable even for a zero-length record.
+fn owning_function_start(session: &Session, addr: u64) -> Option<Address> {
+    session.functions().ok()?.into_iter().find_map(|function| {
+        (function.start.0 == addr || (function.start.0 <= addr && addr < function.end.0))
+            .then_some(function.start)
+    })
+}
+
+/// Where a completed analysis pass should leave the listing.
+///
+/// Prefer the program's `main` (including Go's `main.main`, which is how the Go symbol
+/// table spells it). Programs without a recognised `main` — DLLs and binaries whose
+/// startup signature is unknown — fall back to the image entry point, which ReCraft
+/// labels `start` (or `DllEntryPoint` for a DLL) when the import creates its names.
+fn analysis_landing(session: &Session) -> Address {
+    session
+        .functions_named()
+        .unwrap_or_default()
+        .into_iter()
+        .find_map(|(function, name)| {
+            matches!(name.as_deref(), Some("main" | "main.main")).then_some(function.start)
+        })
+        .unwrap_or_else(|| session.entry_point())
+}
+
+// ---------------------------------------------------------------- xref helpers --
+
+/// The address IDA's `X` asks about: the item under the cursor.
+///
+/// IDA's action is "jump to xref to operand": the string or global an instruction
+/// loads, or the callee of a call. Only when the line names nothing (a plain register
+/// move, a `ret`) does the instruction's own address stand in.
+fn operand_target(session: &Session, addr: Address) -> Address {
+    let Ok(Some(insn)) = session.insn_at(addr) else {
+        return addr;
+    };
+    // Everything the instruction's operands name as data: direct/RIP-relative memory,
+    // an indexed table base, and address-wide immediates (`push offset aHint` on x86, or
+    // `mov qword ptr [rsp+…], offset asc_…`). The decoder already filters the operand
+    // kinds; only addresses inside the mapped image count.
+    for value in insn.data_operand_addresses() {
+        let target = Address::new(value);
+        if target.get() != 0 && target != addr && session.segment_containing(target).is_some() {
+            return target;
+        }
+    }
+    if let Some(target) = insn.branch_target()
+        && session.segment_containing(target).is_some()
+    {
+        return target;
+    }
+    addr
+}
+
+/// The window title's name for `target`: the symbol the decompile view resolved, the
+/// project's name, IDA's code spelling (`main`, `sub_140001170`), or the raw address
+/// for unnamed data.
+fn xref_title_name(
+    session: &Session,
+    functions: &[recraft_core::FunctionInfo],
+    target: Address,
+    resolved: Option<&str>,
+) -> String {
+    if let Some(name) = resolved {
+        return name.to_owned();
+    }
+    if let Ok(Some(name)) = session.name_at(target) {
+        return name;
+    }
+    if let Ok(label) = recraft_core::site_label(session, functions, target)
+        && !label.contains(':')
+    {
+        return label;
+    }
+    format!("{:016X}", target.0)
+}
+
+/// Symbol the decompile row at `addr` names, in reading order.
+///
+/// The GPUI pseudocode has a row cursor, not a character caret, so "the name under
+/// the cursor" becomes "the first name on the row the project knows": a function, a
+/// global, an import, a printed `0x…` address or an IDA-style auto name (`sub_…`,
+/// `loc_…`). A string literal never reaches this path: the pane resolves it first.
+fn pseudo_symbol_at(
+    pseudo: &[(u64, String)],
+    session: &Session,
+    addr: Address,
+) -> Option<(Address, String)> {
+    let text = pseudo
+        .iter()
+        .find(|(row, _)| *row == addr.0)
+        .map(|(_, text)| text.as_str())?;
+    for token in pseudo_identifiers(text) {
+        if let Ok(Some(found)) = session.addr_of_name(token)
+            && found != addr
+        {
+            return Some((found, token.to_owned()));
+        }
+        if let Some(found) = crate::pseudo::labelled_address(token)
+            && found != addr
+            && session.segment_containing(found).is_some()
+        {
+            return Some((found, token.to_owned()));
+        }
+        if let Some(found) = crate::pseudo::pseudo_address_literal(token)
+            && found != addr
+            && session.segment_containing(found).is_some()
+        {
+            return Some((found, token.to_owned()));
+        }
+    }
+    None
+}
+
+/// Identifiers of a C row, in order (`sub_140001170`, `v1`, `0x140036648`).
+fn pseudo_identifiers(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    for (index, ch) in text.char_indices() {
+        let identifier = ch.is_ascii_alphanumeric() || ch == '_';
+        match (identifier, start) {
+            (true, None) => start = Some(index),
+            (false, Some(begin)) => {
+                tokens.push(&text[begin..index]);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(begin) = start {
+        tokens.push(&text[begin..]);
+    }
+    tokens
+}
+
+/// IDA renders a `.pdata` entry as `RUNTIME_FUNCTION <rva begin, rva end, rva unwind>`.
+fn runtime_function_text(session: &Session, entry: recraft_core::PdataEntry) -> String {
+    let label = |addr: Address| {
+        session
+            .name_at(addr)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| format!("loc_{:x}", addr.get()))
+    };
+    format!(
+        "RUNTIME_FUNCTION <rva {}, rva {}, rva {}>",
+        label(entry.begin),
+        label(entry.end),
+        label(entry.unwind)
+    )
+}
+
+/// Text of the other end of a reference: the instruction, the stored string, or a
+/// short data preview.
+fn xref_site_text(session: &mut Session, addr: Address) -> String {
+    // The site of a code reference is an instruction; a data address is not
+    // disassembled, because decoding its bytes would invent an instruction that is
+    // not there. The segment's permission is the test the listing uses too.
+    if session
+        .segment_containing(addr)
+        .is_some_and(|segment| segment.perm.is_executable())
+        && let Ok(lines) = session.disasm(addr, 1)
+        && let Some(line) = lines.first()
+    {
+        return format!("{} {}", line.mnemonic, line.operands)
+            .trim_end()
+            .to_owned();
+    }
+    if let Ok(Some(text)) = session.string_at(addr) {
+        return format!("db {}", quote_literal(&text, 64));
+    }
+    let mut bytes = [0u8; 8];
+    let Ok(read) = session.read_at(addr, &mut bytes) else {
+        return String::new();
+    };
+    if read == 0 {
+        return String::new();
+    }
+    format!(
+        "db {}",
+        bytes[..read]
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
+}
+
+/// `'text'`, escaped and elided the way the listing prints a literal.
+fn quote_literal(text: &str, max_chars: usize) -> String {
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('\'', "\\'")
+        .replace(['\r', '\n'], " ");
+    format!("'{}'", elide_chars(&escaped, max_chars))
+}
+
+/// Shorten `text` to `max_chars` characters, ending in `…` when it was cut.
+fn elide_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Compose the question actually sent: the attached selection goes first, as in egui.
+pub fn ai_prompt(question: &str, selection: Option<&str>, attach: bool, lang: Lang) -> String {
+    match (attach, selection) {
+        (true, Some(selection)) if !selection.is_empty() => pick_owned(
+            lang,
+            format!("选中内容：{selection}\n\n{question}"),
+            format!("Selection:\n{selection}\n\n{question}"),
+        ),
+        _ => question.to_owned(),
+    }
+}
+
+/// One coloured span of the address-space navigation band (ADR-018 P1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavKind {
+    /// Executable segment: instructions.
+    Instruction,
+    /// Readable but not executable: data.
+    Data,
+    /// Neither: unexplored.
+    Unexplored,
+}
+
+/// Everything the band needs, computed once per load.
+#[derive(Clone, Debug, Default)]
+pub struct NavModel {
+    pub base: u64,
+    pub end: u64,
+    pub segments: Vec<(u64, u64, NavKind)>,
+    /// Discovered function ranges (upper strip).
+    pub functions: Vec<(u64, u64)>,
+    /// Import thunks (IAT slots) drawn as ticks.
+    pub externals: Vec<u64>,
+}
+
+impl NavModel {
+    /// True when there is an address space to draw.
+    pub fn is_empty(&self) -> bool {
+        self.end <= self.base
+    }
+
+    /// Fraction (0..=1) of the band where `addr` sits.
+    pub fn position(&self, addr: u64) -> f32 {
+        let span = (self.end.saturating_sub(self.base)) as f32;
+        if span <= 0.0 {
+            return 0.0;
+        }
+        ((addr.saturating_sub(self.base) as f32) / span).clamp(0.0, 1.0)
+    }
+}
+
+/// Build the band model from the session: segments by permission, functions, imports.
+pub fn nav_model(
+    session: &Session,
+    functions: &[(u64, String)],
+    imports: &[(u64, String)],
+) -> NavModel {
+    let segments = session.segments();
+    let base = segments
+        .iter()
+        .map(|segment| segment.range.start.0)
+        .min()
+        .unwrap_or(0);
+    let end = segments
+        .iter()
+        .map(|segment| segment.range.end.0)
+        .max()
+        .unwrap_or(base + 1);
+    let mut model = NavModel {
+        base,
+        end: end.max(base + 1),
+        ..NavModel::default()
+    };
+    for segment in segments {
+        let kind = if segment.perm.is_executable() {
+            NavKind::Instruction
+        } else if segment.perm.is_readable() {
+            NavKind::Data
+        } else {
+            NavKind::Unexplored
+        };
+        model
+            .segments
+            .push((segment.range.start.0, segment.range.end.0, kind));
+    }
+    // Function ranges come from the listing rows: the row text carries the length.
+    for (addr, text) in functions {
+        if let Some(len) = parse_length(text) {
+            model.functions.push((*addr, addr.saturating_add(len)));
+        }
+    }
+    model.externals = imports.iter().map(|(addr, _)| *addr).collect();
+    model
+}
+
+/// The `len` written by `function_rows` as the last hex column.
+fn parse_length(text: &str) -> Option<u64> {
+    let last = text.split_whitespace().last()?;
+    u64::from_str_radix(last, 16).ok().filter(|len| *len > 0)
+}
 
 #[cfg(test)]
 mod tests {
@@ -5265,629 +5889,4 @@ mod tests {
         );
         assert!(title.contains("14002A7C0"), "title: {title:?}");
     }
-}
-
-/// Push pseudo-C rows into the pane view (kept free so callers can hold the
-/// session borrow while reading the other fields).
-fn sync_pseudo(
-    view: &Entity<crate::pseudo::PseudoView>,
-    rows: Arc<Vec<(u64, String)>>,
-    comments: std::collections::BTreeMap<u64, String>,
-    literals: Vec<(String, Address)>,
-    title: String,
-    cx: &mut Context<Workspace>,
-) {
-    view.update(cx, |view, cx| {
-        view.replace(rows, comments, literals, title, cx)
-    });
-}
-
-/// Fold the still-streaming thinking block (always the last message) so the answer or the
-/// tool row that follows is not pushed below a long reasoning pass.
-fn fold_thinking(messages: &mut [AiMessage]) {
-    if let Some(last) = messages
-        .last_mut()
-        .filter(|message| message.role == AiRole::Thinking)
-    {
-        last.open = false;
-    }
-}
-
-/// Fold one worker event into the visible AI transcript.
-///
-/// `Reasoning` streams into a collapsible thinking block; `Delta` builds the streaming
-/// answer bubble. `Answer` is the final snapshot of that same reply, so it replaces the
-/// bubble's text instead of adding a second AI message. Returns true once the turn has
-/// ended (`Answer` or `Error`).
-fn apply_ai_event(messages: &mut Vec<AiMessage>, streaming: &mut bool, event: AiEvent) -> bool {
-    match event {
-        AiEvent::TurnStart => {
-            fold_thinking(messages);
-            *streaming = false;
-            false
-        }
-        AiEvent::Reasoning(chunk) => {
-            if chunk.is_empty() {
-                return false;
-            }
-            if let Some(last) = messages
-                .last_mut()
-                .filter(|message| message.role == AiRole::Thinking)
-            {
-                last.text.push_str(&chunk);
-                last.open = true;
-            } else {
-                messages.push(AiMessage {
-                    role: AiRole::Thinking,
-                    text: chunk,
-                    open: true,
-                });
-            }
-            false
-        }
-        AiEvent::Delta(chunk) => {
-            fold_thinking(messages);
-            if chunk.is_empty() {
-                return false;
-            }
-            if *streaming
-                && let Some(last) = messages
-                    .last_mut()
-                    .filter(|message| message.role == AiRole::Assistant)
-            {
-                last.text.push_str(&chunk);
-                return false;
-            }
-            messages.push(AiMessage {
-                role: AiRole::Assistant,
-                text: chunk,
-                open: false,
-            });
-            *streaming = true;
-            false
-        }
-        AiEvent::Retract => {
-            fold_thinking(messages);
-            if *streaming
-                && messages
-                    .last()
-                    .is_some_and(|message| message.role == AiRole::Assistant)
-            {
-                messages.pop();
-            }
-            *streaming = false;
-            false
-        }
-        AiEvent::Tool(line) => {
-            fold_thinking(messages);
-            *streaming = false;
-            messages.push(AiMessage {
-                role: AiRole::Tool,
-                text: line,
-                open: false,
-            });
-            false
-        }
-        AiEvent::Answer(answer) => {
-            fold_thinking(messages);
-            if *streaming
-                && let Some(last) = messages
-                    .last_mut()
-                    .filter(|message| message.role == AiRole::Assistant)
-            {
-                last.text = answer;
-                *streaming = false;
-                return true;
-            }
-            *streaming = false;
-            messages.push(AiMessage {
-                role: AiRole::Assistant,
-                text: answer,
-                open: false,
-            });
-            true
-        }
-        AiEvent::Error(error) => {
-            fold_thinking(messages);
-            *streaming = false;
-            messages.push(AiMessage {
-                role: AiRole::System,
-                text: error,
-                open: false,
-            });
-            true
-        }
-    }
-}
-
-/// The AI worker: owns its own `Session` and the running conversation history.
-fn spawn_ai_worker(
-    project: std::path::PathBuf,
-    questions: std::sync::mpsc::Receiver<AiQuestion>,
-    events: std::sync::mpsc::Sender<AiEvent>,
-    lang: Lang,
-) {
-    std::thread::spawn(move || {
-        let mut session = match Session::open(&project) {
-            Ok(session) => session,
-            Err(error) => {
-                let _ = events.send(AiEvent::Error(pick_owned(
-                    lang,
-                    format!("打开工程失败：{error}"),
-                    format!("Failed to open the project: {error}"),
-                )));
-                return;
-            }
-        };
-        let mut history = Vec::new();
-        while let Ok(AiQuestion { text, thinking }) = questions.recv() {
-            // Read the settings for every question: the settings window can save a new
-            // provider, key, model or prompt between two questions of the same chat.
-            let settings = recraft_ai::ProviderSettings::load();
-            let system = recraft_ai::system_prompt(&settings, recraft_ai::PromptKind::Agent);
-            let mut provider = recraft_ai::provider_from_settings(&settings);
-            let mut on_event = |event: recraft_ai::AgentEvent| {
-                let mapped = match event {
-                    recraft_ai::AgentEvent::TurnStart => AiEvent::TurnStart,
-                    recraft_ai::AgentEvent::Reasoning(text) => AiEvent::Reasoning(text),
-                    recraft_ai::AgentEvent::Delta(text) => AiEvent::Delta(text),
-                    recraft_ai::AgentEvent::Retract => AiEvent::Retract,
-                    recraft_ai::AgentEvent::Tool { name, arguments } => {
-                        AiEvent::Tool(format!("{name} {arguments}"))
-                    }
-                    recraft_ai::AgentEvent::Answer(answer) => AiEvent::Answer(answer),
-                };
-                let _ = events.send(mapped);
-            };
-            if let Err(error) = recraft_ai::run_agent_with_history_system_thinking(
-                &mut session,
-                provider.as_mut(),
-                &mut history,
-                &text,
-                &system,
-                4,
-                thinking,
-                &mut on_event,
-            ) {
-                let _ = events.send(AiEvent::Error(format!("{error}")));
-            }
-        }
-    });
-}
-
-/// Editable struct being created in the Structs pane.
-#[derive(Clone, Debug, Default)]
-pub struct StructDraft {
-    pub name: String,
-    pub size: String,
-    pub field_offset: String,
-    pub field_kind: String,
-    pub field_name: String,
-    pub fields: Vec<recraft_core::StructField>,
-    pub focus: usize,
-}
-
-impl StructDraft {
-    pub fn with_defaults() -> Self {
-        Self {
-            size: "16".to_owned(),
-            field_kind: "u32".to_owned(),
-            ..Self::default()
-        }
-    }
-
-    /// Turn the text fields into a `StructDef`, or explain what is missing.
-    pub fn build(&self, lang: Lang) -> Result<recraft_core::StructDef, String> {
-        let name = self.name.trim();
-        if name.is_empty() {
-            return Err(pick_owned(
-                lang,
-                "结构体名不能为空".to_owned(),
-                "The struct name is empty".to_owned(),
-            ));
-        }
-        let size: u64 = self.size.trim().parse().map_err(|_| {
-            pick_owned(
-                lang,
-                "大小必须是数字".to_owned(),
-                "The size must be a number".to_owned(),
-            )
-        })?;
-        if size == 0 {
-            return Err(pick_owned(
-                lang,
-                "大小必须大于 0".to_owned(),
-                "The size must be greater than 0".to_owned(),
-            ));
-        }
-        let def = recraft_core::StructDef {
-            name: name.to_owned(),
-            size,
-            fields: self.fields.clone(),
-        };
-        def.validate().map_err(|error| error.to_string())
-    }
-
-    /// Parse the pending field row and append it.
-    pub fn push_field(&mut self, lang: Lang) -> Result<(), String> {
-        let offset: u64 = self.field_offset.trim().parse().map_err(|_| {
-            pick_owned(
-                lang,
-                "偏移必须是数字".to_owned(),
-                "The offset must be a number".to_owned(),
-            )
-        })?;
-        let kind = self.field_kind.trim();
-        let name = self.field_name.trim();
-        if name.is_empty() {
-            return Err(pick_owned(
-                lang,
-                "字段名不能为空".to_owned(),
-                "The field name is empty".to_owned(),
-            ));
-        }
-        self.fields.push(recraft_core::StructField {
-            offset,
-            name: name.to_owned(),
-            kind: kind.to_owned(),
-        });
-        self.field_offset.clear();
-        self.field_name.clear();
-        Ok(())
-    }
-}
-
-/// Edit one slot of the struct form (`0..=4`); the field row is three slots.
-pub fn edit_struct_field(draft: &mut StructDraft, typed: Option<&str>, backspace: bool) {
-    let slot = match draft.focus {
-        0 => &mut draft.name,
-        1 => &mut draft.size,
-        2 => &mut draft.field_offset,
-        3 => &mut draft.field_kind,
-        _ => &mut draft.field_name,
-    };
-    if backspace {
-        slot.pop();
-    } else if let Some(text) = typed {
-        slot.push_str(text);
-    }
-}
-
-/// Segment name and in-segment offset for `addr` (``("?", 0)`` when unmapped).
-fn segment_of(segments: &[recraft_core::Segment], addr: u64) -> (String, u64) {
-    for segment in segments {
-        if addr >= segment.range.start.0 && addr < segment.range.end.0 {
-            return (segment.name.clone(), addr - segment.range.start.0);
-        }
-    }
-    ("?".to_owned(), 0)
-}
-
-/// IDA-style function rows: name, segment, offset inside it, length.
-fn function_rows(session: &Session) -> Vec<(u64, String)> {
-    let segments = session.segments().to_vec();
-    session
-        .functions_named()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(function, name)| {
-            let label = name.unwrap_or_else(|| format!("sub_{:X}", function.start.0));
-            let (segment, offset) = segment_of(&segments, function.start.0);
-            let len = function.end.0.saturating_sub(function.start.0);
-            (
-                function.start.0,
-                // Compact so the four columns fit a 380px pane: name, seg+off, len.
-                format!("{label} {segment}+{offset:x} {len:x}"),
-            )
-        })
-        .collect()
-}
-
-/// Function that owns `addr`, or the function starting at it. The exact-start arm
-/// keeps a saved address usable even for a zero-length record.
-fn owning_function_start(session: &Session, addr: u64) -> Option<Address> {
-    session.functions().ok()?.into_iter().find_map(|function| {
-        (function.start.0 == addr || (function.start.0 <= addr && addr < function.end.0))
-            .then_some(function.start)
-    })
-}
-
-/// Where a completed analysis pass should leave the listing.
-///
-/// Prefer the program's `main` (including Go's `main.main`, which is how the Go symbol
-/// table spells it). Programs without a recognised `main` — DLLs and binaries whose
-/// startup signature is unknown — fall back to the image entry point, which ReCraft
-/// labels `start` (or `DllEntryPoint` for a DLL) when the import creates its names.
-fn analysis_landing(session: &Session) -> Address {
-    session
-        .functions_named()
-        .unwrap_or_default()
-        .into_iter()
-        .find_map(|(function, name)| {
-            matches!(name.as_deref(), Some("main" | "main.main")).then_some(function.start)
-        })
-        .unwrap_or_else(|| session.entry_point())
-}
-
-// ---------------------------------------------------------------- xref helpers --
-
-/// The address IDA's `X` asks about: the item under the cursor.
-///
-/// IDA's action is "jump to xref to operand": the string or global an instruction
-/// loads, or the callee of a call. Only when the line names nothing (a plain register
-/// move, a `ret`) does the instruction's own address stand in.
-fn operand_target(session: &Session, addr: Address) -> Address {
-    let Ok(Some(insn)) = session.insn_at(addr) else {
-        return addr;
-    };
-    // Everything the instruction's operands name as data: direct/RIP-relative memory,
-    // an indexed table base, and address-wide immediates (`push offset aHint` on x86, or
-    // `mov qword ptr [rsp+…], offset asc_…`). The decoder already filters the operand
-    // kinds; only addresses inside the mapped image count.
-    for value in insn.data_operand_addresses() {
-        let target = Address::new(value);
-        if target.get() != 0 && target != addr && session.segment_containing(target).is_some() {
-            return target;
-        }
-    }
-    if let Some(target) = insn.branch_target()
-        && session.segment_containing(target).is_some()
-    {
-        return target;
-    }
-    addr
-}
-
-/// The window title's name for `target`: the symbol the decompile view resolved, the
-/// project's name, IDA's code spelling (`main`, `sub_140001170`), or the raw address
-/// for unnamed data.
-fn xref_title_name(
-    session: &Session,
-    functions: &[recraft_core::FunctionInfo],
-    target: Address,
-    resolved: Option<&str>,
-) -> String {
-    if let Some(name) = resolved {
-        return name.to_owned();
-    }
-    if let Ok(Some(name)) = session.name_at(target) {
-        return name;
-    }
-    if let Ok(label) = recraft_core::site_label(session, functions, target)
-        && !label.contains(':')
-    {
-        return label;
-    }
-    format!("{:016X}", target.0)
-}
-
-/// Symbol the decompile row at `addr` names, in reading order.
-///
-/// The GPUI pseudocode has a row cursor, not a character caret, so "the name under
-/// the cursor" becomes "the first name on the row the project knows": a function, a
-/// global, an import, a printed `0x…` address or an IDA-style auto name (`sub_…`,
-/// `loc_…`). A string literal never reaches this path: the pane resolves it first.
-fn pseudo_symbol_at(
-    pseudo: &[(u64, String)],
-    session: &Session,
-    addr: Address,
-) -> Option<(Address, String)> {
-    let text = pseudo
-        .iter()
-        .find(|(row, _)| *row == addr.0)
-        .map(|(_, text)| text.as_str())?;
-    for token in pseudo_identifiers(text) {
-        if let Ok(Some(found)) = session.addr_of_name(token)
-            && found != addr
-        {
-            return Some((found, token.to_owned()));
-        }
-        if let Some(found) = crate::pseudo::labelled_address(token)
-            && found != addr
-            && session.segment_containing(found).is_some()
-        {
-            return Some((found, token.to_owned()));
-        }
-        if let Some(found) = crate::pseudo::pseudo_address_literal(token)
-            && found != addr
-            && session.segment_containing(found).is_some()
-        {
-            return Some((found, token.to_owned()));
-        }
-    }
-    None
-}
-
-/// Identifiers of a C row, in order (`sub_140001170`, `v1`, `0x140036648`).
-fn pseudo_identifiers(text: &str) -> Vec<&str> {
-    let mut tokens = Vec::new();
-    let mut start = None;
-    for (index, ch) in text.char_indices() {
-        let identifier = ch.is_ascii_alphanumeric() || ch == '_';
-        match (identifier, start) {
-            (true, None) => start = Some(index),
-            (false, Some(begin)) => {
-                tokens.push(&text[begin..index]);
-                start = None;
-            }
-            _ => {}
-        }
-    }
-    if let Some(begin) = start {
-        tokens.push(&text[begin..]);
-    }
-    tokens
-}
-
-/// IDA renders a `.pdata` entry as `RUNTIME_FUNCTION <rva begin, rva end, rva unwind>`.
-fn runtime_function_text(session: &Session, entry: recraft_core::PdataEntry) -> String {
-    let label = |addr: Address| {
-        session
-            .name_at(addr)
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| format!("loc_{:x}", addr.get()))
-    };
-    format!(
-        "RUNTIME_FUNCTION <rva {}, rva {}, rva {}>",
-        label(entry.begin),
-        label(entry.end),
-        label(entry.unwind)
-    )
-}
-
-/// Text of the other end of a reference: the instruction, the stored string, or a
-/// short data preview.
-fn xref_site_text(session: &mut Session, addr: Address) -> String {
-    // The site of a code reference is an instruction; a data address is not
-    // disassembled, because decoding its bytes would invent an instruction that is
-    // not there. The segment's permission is the test the listing uses too.
-    if session
-        .segment_containing(addr)
-        .is_some_and(|segment| segment.perm.is_executable())
-        && let Ok(lines) = session.disasm(addr, 1)
-        && let Some(line) = lines.first()
-    {
-        return format!("{} {}", line.mnemonic, line.operands)
-            .trim_end()
-            .to_owned();
-    }
-    if let Ok(Some(text)) = session.string_at(addr) {
-        return format!("db {}", quote_literal(&text, 64));
-    }
-    let mut bytes = [0u8; 8];
-    let Ok(read) = session.read_at(addr, &mut bytes) else {
-        return String::new();
-    };
-    if read == 0 {
-        return String::new();
-    }
-    format!(
-        "db {}",
-        bytes[..read]
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<Vec<_>>()
-            .join(" ")
-    )
-}
-
-/// `'text'`, escaped and elided the way the listing prints a literal.
-fn quote_literal(text: &str, max_chars: usize) -> String {
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('\'', "\\'")
-        .replace(['\r', '\n'], " ");
-    format!("'{}'", elide_chars(&escaped, max_chars))
-}
-
-/// Shorten `text` to `max_chars` characters, ending in `…` when it was cut.
-fn elide_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-/// Compose the question actually sent: the attached selection goes first, as in egui.
-pub fn ai_prompt(question: &str, selection: Option<&str>, attach: bool, lang: Lang) -> String {
-    match (attach, selection) {
-        (true, Some(selection)) if !selection.is_empty() => pick_owned(
-            lang,
-            format!("选中内容：{selection}\n\n{question}"),
-            format!("Selection:\n{selection}\n\n{question}"),
-        ),
-        _ => question.to_owned(),
-    }
-}
-
-/// One coloured span of the address-space navigation band (ADR-018 P1).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NavKind {
-    /// Executable segment: instructions.
-    Instruction,
-    /// Readable but not executable: data.
-    Data,
-    /// Neither: unexplored.
-    Unexplored,
-}
-
-/// Everything the band needs, computed once per load.
-#[derive(Clone, Debug, Default)]
-pub struct NavModel {
-    pub base: u64,
-    pub end: u64,
-    pub segments: Vec<(u64, u64, NavKind)>,
-    /// Discovered function ranges (upper strip).
-    pub functions: Vec<(u64, u64)>,
-    /// Import thunks (IAT slots) drawn as ticks.
-    pub externals: Vec<u64>,
-}
-
-impl NavModel {
-    /// True when there is an address space to draw.
-    pub fn is_empty(&self) -> bool {
-        self.end <= self.base
-    }
-
-    /// Fraction (0..=1) of the band where `addr` sits.
-    pub fn position(&self, addr: u64) -> f32 {
-        let span = (self.end.saturating_sub(self.base)) as f32;
-        if span <= 0.0 {
-            return 0.0;
-        }
-        ((addr.saturating_sub(self.base) as f32) / span).clamp(0.0, 1.0)
-    }
-}
-
-/// Build the band model from the session: segments by permission, functions, imports.
-pub fn nav_model(
-    session: &Session,
-    functions: &[(u64, String)],
-    imports: &[(u64, String)],
-) -> NavModel {
-    let segments = session.segments();
-    let base = segments
-        .iter()
-        .map(|segment| segment.range.start.0)
-        .min()
-        .unwrap_or(0);
-    let end = segments
-        .iter()
-        .map(|segment| segment.range.end.0)
-        .max()
-        .unwrap_or(base + 1);
-    let mut model = NavModel {
-        base,
-        end: end.max(base + 1),
-        ..NavModel::default()
-    };
-    for segment in segments {
-        let kind = if segment.perm.is_executable() {
-            NavKind::Instruction
-        } else if segment.perm.is_readable() {
-            NavKind::Data
-        } else {
-            NavKind::Unexplored
-        };
-        model
-            .segments
-            .push((segment.range.start.0, segment.range.end.0, kind));
-    }
-    // Function ranges come from the listing rows: the row text carries the length.
-    for (addr, text) in functions {
-        if let Some(len) = parse_length(text) {
-            model.functions.push((*addr, addr.saturating_add(len)));
-        }
-    }
-    model.externals = imports.iter().map(|(addr, _)| *addr).collect();
-    model
-}
-
-/// The `len` written by `function_rows` as the last hex column.
-fn parse_length(text: &str) -> Option<u64> {
-    let last = text.split_whitespace().last()?;
-    u64::from_str_radix(last, 16).ok().filter(|len| *len > 0)
 }
