@@ -68,6 +68,30 @@
 - 尚未接入 SLEIGH 的 p-code：当前只消费结构化反汇编。`Adds`/`Subs` 等会改标志的
   助记符、SIMD 语义与 ARM32/Thumb 仍在范围外。
 
+## A64 CFG 与 L1 结构化
+
+解码器和 A64 lifter 打通后，AArch64 不再停留在平铺的 L0 视图：
+
+- `recraft_analysis::build_cfg` 在 `Arch::Aarch64` 上走 `build_cfg_aarch64`：用
+  `SessionView::decoded_at`（SLEIGH 中立解码）线性解码函数范围，在分支目标和分支
+  之后切块，按 `FlowKind` 连 `Taken`/`NotTaken`/`Unconditional`/`Fallthrough` 边，
+  最后按入口可达性裁掉字面量池和填充。这个 CFG 同时供 `recraft cfg`、UI 图视图、
+  quality 指标与 L1 使用。`br xN` 暂按无后继的出口处理，A64 跳转表识别尚未做。
+- `recraft_decompile::lift_block_aarch64` 是 `lift_block` 的 A64 兄弟函数：A64Lifter
+  产出 IR，共享的 `Printer` 打印语句和条件，装成同一个 `BlockLift`；x86 专用的
+  frame/参数别名/栈簿记保持默认值。`structure_aarch64` 随后复用 `Structurer` 的
+  if/else/while 恢复、支配树和后支配树，不再调用 x86 的 `lift_block`。
+- `pseudocode_l1` 对 A64 返回这个结构化视图；`pseudocode_l2` 目前返回同一个 L1 视图
+  （A64 的 L2 参数/返回类型/栈槽恢复还没做），所以 `--l2` 至少不再回退到 L0。
+
+对 32 函数夹具的实测：`fixture_03` 的 L0 是
+`if ((x0 < 4)) goto loc_1030; x0 = (x0 + 1);`，L1 变成
+`if (!(x0 < 4)) { x0 = (x0 + 1); } return;`；`recraft metrics` 报
+structured 32/32，`lint --level l1` 0 findings。临时手工样本中，循环函数输出
+`while (1) { if (x0 <= 0) break; … continue; }`，带 `cset` 和 `lsl #1` 的函数输出
+`w1 = ((x0 != 0) ? 1 : 0); x0 = (x0 + (x1 << 1));`。A64 golden 仍然只固定 L0 输出
+（`pseudocode_l0`），所以这次不改 32 份快照。
+
 ## 更新规格
 
 需要更新时，先按 `vendor/kuna/README.md` 的来源与提交重新 vendoring 对应 crate，

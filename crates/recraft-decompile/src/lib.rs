@@ -641,6 +641,191 @@ pub(crate) fn lift_block(
     })
 }
 
+/// Lift one AArch64 basic block for L1.
+///
+/// This is the A64 sibling of [`lift_block`]: the A64 lifter supplies the IR, the shared
+/// [`Printer`] renders statements and the branch condition, and the x86-only frame,
+/// argument-copy and stack bookkeeping is left at its defaults. The structurer consumes the
+/// same [`BlockLift`] either way, so `if`/`else`/loop recovery is shared.
+pub(crate) fn lift_block_aarch64(
+    session: &dyn SessionView,
+    start: Address,
+    end: Address,
+) -> Result<BlockLift> {
+    use recraft_ir::aarch64::A64Lifter;
+
+    let mut decoded = Vec::new();
+    let mut addr = start;
+    while addr < end {
+        let Some(insn) = session.decoded_at(addr)? else {
+            break;
+        };
+        let next = Address::new(addr.get().saturating_add(u64::from(insn.len)));
+        if next <= addr {
+            break;
+        }
+        decoded.push(insn);
+        addr = next;
+    }
+    if decoded.is_empty() {
+        return Ok(BlockLift {
+            statements: Vec::new(),
+            condition: None,
+            flow: Flow::Fallthrough,
+            term: start,
+            written: BTreeSet::new(),
+            calls: BTreeSet::new(),
+            pushes: Vec::new(),
+            pops: Vec::new(),
+            stack_net: None,
+            stack_min: None,
+            stack_pointers: Vec::new(),
+            alias_writes: Vec::new(),
+            arg_writes: Vec::new(),
+            literals: Vec::new(),
+            slots: BTreeMap::new(),
+        });
+    }
+
+    let mut lifter = A64Lifter::new();
+    let (mut region, _) = lifter.lift_region(&decoded);
+    let lifted = std::mem::take(&mut region.insns);
+    let exprs = std::mem::take(&mut region.exprs);
+    let literals = collect_literals(session, &exprs)?;
+
+    let mut targets = BTreeSet::new();
+    let mut calls = BTreeSet::new();
+    let mut names: HashMap<u64, String> = HashMap::new();
+    for item in &lifted {
+        for stmt in &item.stmts {
+            if let Stmt::Call { target, .. } = stmt {
+                calls.insert(target.get());
+                names
+                    .entry(target.get())
+                    .or_insert(resolve_name(session, *target)?);
+            }
+        }
+        if let Flow::Goto(target) | Flow::CondGoto { target, .. } = item.flow {
+            targets.insert(target.get());
+            names
+                .entry(target.get())
+                .or_insert(resolve_name(session, target)?);
+        }
+    }
+    let mut call_protos: HashMap<u64, crate::l2::ProtoSig> = HashMap::new();
+    for item in &lifted {
+        for stmt in &item.stmts {
+            if let Stmt::Call { target, .. } = stmt
+                && let Some(text) = session.prototype_at(*target)?
+                && let Some(proto) = crate::l2::parse_prototype(&text)
+            {
+                call_protos.insert(target.get(), proto);
+            }
+        }
+    }
+
+    let imports = import_names(session);
+    let stubs = import_stubs(session);
+    let no_structs: BTreeMap<Reg, StructDef> = BTreeMap::new();
+    let no_counts: HashMap<u64, usize> = HashMap::new();
+    let layout = stack_layout(&exprs, &lifted);
+    let arg_regs = abi_arg_regs(session);
+    let mut printer = Printer {
+        exprs: &exprs,
+        names: &names,
+        literals: &literals,
+        start,
+        end,
+        labels: &targets,
+        args: None,
+        arg_structs: &no_structs,
+        call_protos: &call_protos,
+        call_arg_counts: &no_counts,
+        imports: &imports,
+        stubs: &stubs,
+        arg_regs,
+        sysv: sysv_frames(session),
+        written: HashSet::new(),
+        frame_reg: None,
+        arg_values: [None, None, None, None],
+        arg_aliases: BTreeMap::new(),
+        entry_aliases: BTreeMap::new(),
+        stack_delta: layout.1.map(|_| 0),
+        frame_base: layout.1.unwrap_or(0),
+        pointer_offsets: BTreeMap::new(),
+        stack_args: BTreeMap::new(),
+        last_values: BTreeMap::new(),
+        slots: RefCell::new(BTreeMap::new()),
+    };
+
+    let mut statements = Vec::new();
+    let mut written = BTreeSet::new();
+    for item in &lifted {
+        for stmt in &item.stmts {
+            if let Stmt::WriteReg { reg, .. } = stmt {
+                written.insert(reg.base);
+            }
+            printer.retire_frame_alias(stmt);
+            printer.note_stack(stmt);
+            if printer.is_noop_write(stmt) || is_padding_intrinsic(stmt) {
+                continue;
+            }
+            let text = printer.stmt(stmt);
+            if printer.is_frame_alias(stmt) {
+                continue;
+            }
+            statements.push(PseudoLine {
+                addr: item.addr,
+                text: format!("{text};"),
+            });
+            printer.note_write(stmt);
+            printer.note_arg_alias(stmt);
+            printer.note_value(stmt);
+            printer.note_stack_arg(stmt);
+            if let Stmt::WriteReg { reg, value } = stmt
+                && let Some(slot) = arg_slot(reg.base, arg_regs)
+            {
+                let rendered = if reg.width >= 4 {
+                    printer.arg_expr(*value)
+                } else {
+                    reg.name().to_owned()
+                };
+                printer.arg_values[slot] = Some(rendered);
+            }
+            if matches!(
+                stmt,
+                Stmt::Call { .. } | Stmt::CallIndirect { .. } | Stmt::Intrinsic { .. }
+            ) {
+                printer.arg_values = [None, None, None, None];
+                printer.stack_args.clear();
+            }
+        }
+    }
+
+    let last = lifted.last().unwrap();
+    let condition = match last.flow {
+        Flow::CondGoto { cond, .. } => Some(printer.expr(cond)),
+        _ => None,
+    };
+    Ok(BlockLift {
+        statements,
+        condition,
+        flow: last.flow,
+        term: last.addr,
+        written,
+        calls,
+        pushes: Vec::new(),
+        pops: Vec::new(),
+        stack_net: None,
+        stack_min: None,
+        stack_pointers: Vec::new(),
+        alias_writes: Vec::new(),
+        arg_writes: Vec::new(),
+        literals: literal_references(&literals),
+        slots: printer.slots.take(),
+    })
+}
+
 /// `push reg`: a store below the stack pointer followed by the pointer update.
 fn pushed_register(item: &LiftedInsn, exprs: &[Expr]) -> Option<Reg> {
     match item.stmts.as_slice() {

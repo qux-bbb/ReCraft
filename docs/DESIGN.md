@@ -274,7 +274,8 @@ struct Insn {
 - **AArch64 解码**（W5）：`recraft_decode::decode_aarch64` 用 vendored 的 Kuna SLEIGH 纯 Rust
   运行时（Apache-2.0，`vendor/kuna`）解出一条 4 字节指令，直接产出 `DecodedInsn`
   （助记符、`FlowKind`、分支目标、寄存器/立即数/内存/移位/条件码操作数）；不再依赖
-  Capstone 或 C 构建链。A64 已接入 `Session`/CFG/反汇编视图和 A64 lifter。
+  Capstone 或 C 构建链。A64 已接入 `Session`/CFG/反汇编视图和 A64 lifter，并复用
+  共享的 L1 结构器（L2 参数/栈槽恢复仍只有 x86）。
 
 实测（2026-10-23，stateless 逐条解码，NOP 密集）：**约 46 M insn/s**；接入缓存与
 分支处理后，分析管线吞吐会低于此值。

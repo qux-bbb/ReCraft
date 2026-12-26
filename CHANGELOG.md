@@ -23,6 +23,16 @@
   和 `Cargo.lock` 中消失，x86 的 iced 后端不变；`cargo test --workspace` 全绿，含
   AArch64 32 份 golden。
 
+- **AArch64 接入中立 CFG 与 L1 结构化。** `build_cfg` 在 A64 上走
+  `decoded_at` 的中立解码：按分支目标切块、连边并按入口可达性裁剪（字面量池/填充
+  不再进入图）；`recraft cfg`、图视图与 L1 因此对 A64 可用。`recraft-decompile`
+  新增 `lift_block_aarch64`（A64Lifter + 共享 Printer）并让 `structure_aarch64`
+  复用 `Structurer` 的 if/else/while 恢复；`--structured` 与 `--l2` 的 A64 输出
+  不再回退到平铺 L0（L2 参数/栈槽恢复仍缺，`--l2` 返回 L1 视图）。32 函数夹具
+  structured 32/32、`lint --level l1` 0 findings；临时带循环/`cset`/`lsl #1` 的
+  A64 样本分别输出 `while (1) { … }` 与
+  `w1 = ((x0 != 0) ? 1 : 0); x0 = (x0 + (x1 << 1));`。
+
 - **L2 循环的多出口 trampoline 与 void 末尾 return 保持 CFG 形状。** `recraft-decompile`
   修复两处 L2 结构输出：`emit_linear` 在循环内把跳向「无语句、单后继、与已选出口具有
   相同 immediate post-dominator」的块视为另一个出口并输出 `break;`

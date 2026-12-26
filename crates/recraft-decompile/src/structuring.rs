@@ -25,21 +25,19 @@ use crate::l2::{ReturnKind, X64_ARG_REGS, parse_prototype};
 use crate::{ArgNames, BlockLift, L2Info, PseudoLine, Pseudocode, lift_block};
 
 /// Render structured pseudo-C (L1) for a function produced by automatic analysis.
-///
-/// AArch64 has no iced instructions, so the block structurer (which walks `insn_at`) is not
-/// available yet: L1/L2 fall back to the A64 L0 renderer instead of failing.
 pub fn pseudocode_l1(session: &dyn SessionView, start: Address) -> Result<Pseudocode> {
     if session.arch() == recraft_core::Arch::Aarch64 {
-        return crate::pseudocode_l0(session, start, 4096);
+        return structure_aarch64(session, start);
     }
     structure(session, start, None)
 }
 
 /// Render structured pseudo-C with L2 signature, argument naming and stack slots.
 pub fn pseudocode_l2(session: &dyn SessionView, start: Address) -> Result<Pseudocode> {
-    // Same fallback as L1: the structurer and the L2 signature recovery are x86-only for now.
+    // AArch64 has no L2 argument/stack-slot recovery yet; give the structured L1 view, which
+    // is still far more readable than the flat L0 listing.
     if session.arch() == recraft_core::Arch::Aarch64 {
-        return crate::pseudocode_l0(session, start, 4096);
+        return structure_aarch64(session, start);
     }
     let functions = session.functions()?;
     let Some(function) = functions.iter().find(|function| function.start == start) else {
@@ -47,6 +45,64 @@ pub fn pseudocode_l2(session: &dyn SessionView, start: Address) -> Result<Pseudo
     };
     let info = crate::l2::recover_l2(session, function.start, function.end)?;
     structure(session, start, Some(info))
+}
+
+/// L1 structuring for an AArch64 function.
+///
+/// The CFG comes from the neutral decoder in `recraft-analysis`, each block is lifted by
+/// [`crate::lift_block_aarch64`], and the shared [`Structurer`] does the if/else/loop
+/// recovery. L2 signature/stack-slot recovery is x86-only, so both public L1 and L2 entry
+/// points return this view for AArch64.
+fn structure_aarch64(session: &dyn SessionView, start: Address) -> Result<Pseudocode> {
+    let functions = session.functions()?;
+    let Some(function) = functions.iter().find(|function| function.start == start) else {
+        return crate::pseudocode_l0(session, start, 4096);
+    };
+    let cfg = build_cfg(session, function.start, function.end)?;
+    if cfg.blocks.is_empty() {
+        return crate::pseudocode_l0(session, start, 4096);
+    }
+    let mut bodies = Vec::with_capacity(cfg.blocks.len());
+    for block in &cfg.blocks {
+        bodies.push(crate::lift_block_aarch64(session, block.start, block.end)?);
+    }
+    let mut literals: Vec<(String, Address)> = bodies
+        .iter()
+        .flat_map(|body| body.literals.iter().cloned())
+        .collect();
+    literals.sort();
+    literals.dedup();
+
+    let mut structurer = Structurer::new(&cfg, bodies, None, function.end, HashMap::new());
+    structurer.compute_rpo();
+    structurer.compute_dominators();
+    structurer.compute_post_dominators();
+    structurer.compute_loops();
+
+    let name = session
+        .name_at(start)?
+        .unwrap_or_else(|| format!("sub_{:x}", start.get()));
+    let mut lines = vec![
+        PseudoLine {
+            addr: start,
+            text: format!("// L1 structure recovery ({} blocks)", cfg.blocks.len()),
+        },
+        PseudoLine {
+            addr: start,
+            text: format!("void {name}_l1(void) {{"),
+        },
+    ];
+    structurer.emit_all(&mut lines);
+    tidy_labels(&mut lines);
+    lines.push(PseudoLine {
+        addr: start,
+        text: "}".to_owned(),
+    });
+    Ok(Pseudocode {
+        func_start: start,
+        lines,
+        literals,
+    })
 }
 
 /// Print the user's names for the function's stack variables instead of `var_<offset>`.
