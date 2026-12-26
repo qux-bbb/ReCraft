@@ -1,47 +1,83 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 
-# DecBench 对照与提交计划（P 线）
+# DecBench 对照与本地基线（P 线）
 
-[DecBench](https://decbench.com/) 是 Noelo Lab（UGA）维护的反编译器基准：770 个二进制、
-96k 函数、16 个反编译器，按三个「完美率」指标排名——CFG 图编辑距离（GED）、类型正确率、
-重新编译后的字节级一致率，外加三者的并集（Union）。它只看反编译**文本**，因此任何
-反编译器（包括闭源/私有）都能参赛；外部提交入口在
+[DecBench](https://decbench.com/) 是 Noelo Lab（UGA）维护的反编译器基准（官网 2026-12-24：
+18 个反编译器、770 个二进制、96,105 个函数），按三个「完美率」指标排名——CFG 图编辑距离
+（GED）、类型正确率、重新编译后的字节级一致率，外加三者的并集（Union）。它只看反编译
+**文本**，因此任何反编译器都能参赛；外部提交入口在
 [Noelo-Lab/decbench](https://github.com/Noelo-Lab/decbench) 的 "compete externally" 一节。
+sample-set 是 250 个函数 / 223 个二进制的冻结切片，也是当前最适合做本地反馈的集合。
 
-## 1. ReCraft 与三个指标的对应关系
+## 1. 已有能力与本地回路
 
-| 指标 | DecBench 的度量 | ReCraft 现状 | 差距 |
-|---|---|---|---|
-| GED | 源码与反编译输出的 CFG 图同构度 | 有 CFG 与结构化（`recraft-analysis::build_cfg` + L2 结构恢复），但输出是 IDA 风格伪 C，不是可编译 C | 需要「可被 Joern 解析的 C」输出模式 |
-| 类型 | DWARF 真值 vs 恢复的变量/参数类型 | L2 有 `ArgType`/结构体推断，覆盖率未按此口径测过 | 需要按 ABI 位置与栈偏移对齐变量 |
-| 字节一致 | 用原工具链重编译后与 `.text` 比对 | 无「可编译」目标（DESIGN 明确不保证伪代码可编译） | 需要 `--emit-c` 模式 + 编译修复 |
-| Union | 三者至少一个完美 | 未知 | — |
+`recraft-cli decbench <kit> -o <dir>` 已能把 eval kit 的 `functions.json` 转成套件要求的
+`results/<bin>.c` + `results.json`。2026-12-26 在 Linux（Rust 1.101，release 构建）上对
+sample-set 实测：
 
-结论：**现在提交只会得到一个接近 0 的分数**，因为 ReCraft 的伪 C 不是为"可编译"设计的
-（`undefined8`、`*(u64*)(x)` 这类写法 Joern 也未必能解析）。这个数字对项目没有解释力，
-反而会给外部留下"不能反编译"的错误印象。
+- 产出 **166 个二进制 / 166 个函数**（158 个 ELF64 x86-64、8 个 PE32 i386）；
+- 57 个 ELF32 ARM 二进制（84 个目标）因为缺 ARM32 lifter 而跳过；整个导出约 39 秒；
+- `python package.py` 校验通过（`packaged 166 .c file(s)`、`functions 166/250`）。
 
-## 2. 什么时候提交
+本地评分用官方的物化树流程（Linux）：
 
-满足以下两条后再提交：
+1. 取 `noelo-lab/decbench-dataset` 的 sample-set：223 个 compiled 二进制 + 223 份
+   `source_cfgs` + 已发布分数，约为 439 MB；不需要装各种反编译器的 Python 环境；
+2. 把 ReCraft 导出写成 `<opt>/<project>/decompiled/recraft_<binary>.c`，函数块头为
+   `// Function: <DWARF名> @ 0x<addr>`，**并用 DWARF low_pc 把 C 里的 `sub_xxxx` 重命名成真名**
+   （官方 evalkit ingest 同样按地址重命名；只改块头会让 GED 用解析出的函数名找不到 source CFG）；
+3. `decbench evaluate-tree tree -m ged -m type_match -d recraft -j 4`；
+   `byte_match` 需要与目标匹配的编译工具链（主机 gcc、PE 的 MinGW、ARM 的交叉 gcc），缺了会
+   abstain 而不是记 0。物化树没有 `.i` 源文件，type_match 走文本变量解析的 legacy 路径。
 
-1. 有一个 `--emit-c` 输出模式：类型用标准 C 名字、指针强制转换写成 `*(uint64_t*)`、
-   未知类型注入 `typedef`，能被 `gcc -std=c11` 解析（不要求语义完全正确）；
-2. 在 `sample-set`（12 个项目的小样本）上跑通本地管线，且 GED 的完美率 > 0（说明至少
-   有一小部分函数的控制流与源码同构）。
+`recraft-cli decbench` 的类型拼写改写只作用于这份导出：`uint64`/`u64` 等宽度别名改成
+`uint64_t` 等标准拼写（跳过字符串、字符字面量与注释，不触碰其他标识符）；GUI 与 golden
+的 IDA 风格伪 C 不变。
 
-## 3. 本地跑法（现在就能做）
+## 2. 2026-12-26 sample-set 基线
 
-1. 拉取数据集（HuggingFace `noelo-lab/decbench-dataset`）与 decbench 仓库；
-2. 对每个项目的二进制：`recraft-cli import <bin> -o <proj>` → `analyze <proj>` →
-   对函数表逐个 `decompile --addr` 导出 `.c`；
-3. 把导出目录按 decbench 的 `decompiled/<project>/<binary>/<function>.c` 结构摆放，
-   套用它的评分脚本（Joern + DWARF 真值）跑 GED/类型/字节一致；
-4. 记录每项指标的 Union，写进 `docs/QUALITY.md` 的对照表。
+| 指标 | 类型拼写修复前 | 修复后 |
+|---|---:|---:|
+| GED | 23/165 = 13.94% | 23/165 = 13.94% |
+| Type | 0/159 = 0%（平均准确率 0.98%） | 3/159 = 1.89%（平均准确率 11.64%） |
+| Bytematch | 2/158 = 1.27%（mean 0.1363） | 2/158 = 1.27%（mean 0.1331） |
+| Compiles | 94/158 = 59.49% | 84/158 = 53.16% |
+| Union | 23/166 = 13.86% | 25/166 = 15.06% |
+
+- GED 分布（165 个可测）：0 → 23、1–3 → 8、4–10 → 35、11–50 → 50、>50 → 49；
+  1 个函数没有 source CFG（`O2-noinline/coreutils/comm::compare_files`）。
+- 按优化级别：O0 7/42（16.7%）、O2 8/39（20.5%）、O2-noinline 8/84（9.5%）；
+  PE32 0/8，其余为 ELF64 x86-64。
+- 对照已发布的其他反编译器：23 个 GED-perfect 全都有 ≥9 个对手也 GED=0；有 **12 个
+  「≥8 个对手 GED=0 而 ReCraft 不完美」的易题**（例如 `O0/e2fsprogs/e2fsck::print_problem`、
+  `O0/findutils/find::prec_name`、`O0/diffutils/diff::read_files`、`O2/gzip/gzip::flush_outbuf`）。
+
+### Compiles 下降不是真实回退
+
+逐函数重算 byte_match：失去 10 个可编译函数、新增 0 个，失败原因全是
+`request for member ... in something not a structure or union`。DecBench 的可编译性修复只会把它
+**自己注入的伪类型 typedef** 改写成合成的 struct。旧输出里的 `int64` 曾因此被救回（把
+`int64` 改成带成员的 struct，于是 `arg->field_0` 也能编译）；换成 `<stdint.h>` 的 `int64_t`
+后 fixup 不再改写，反而暴露了这些原本就不合法的成员访问。要恢复只能改 DecBench 的公平修复
+或让 ReCraft 真正推断出 struct；导出层不应为了这个数字绕回去使用伪类型。
+
+## 3. 已知差距（按分数影响）
+
+1. **GED（13.94%）**：headline 只数 GED=0 的函数。ReCraft 拿到的 23 个完美函数都是对手也
+   普遍能做到的；上面 12 个 easy miss 是最适合先做案例回归的目标。优先修
+   control-flow 结构（switch 还原、循环退出路径等），不要只优化平均 GED。
+2. **Type（perfect 1.9%）**：346 个 DWARF 参数中 253 个类型不匹配，主要是把指针参数输出成
+   宽度整数：`int64_t → char*` 54 个、`FILE*` 14 个、`char**` 24 个；598 个栈变量只有 69 个
+   按偏移匹配。下一步是**参数指针类型推断与栈变量覆盖**，不是继续改拼写。
+   166 份输出里还有 139 个不同的 `var_XX` 只引用、未声明（86 个文件；没有可靠 prologue
+   时不声明是 `declare_stack_slots` 的现有设计）。把它们合成 `uint64_t` 声明的试验只把
+   Type 平均准确率 11.64% → 12.62%，不增加 perfect、不改变 Compiles，故未采用。
+3. **Bytematch**：2/158；先解决类型与语义恢复，别从拼接字符串入手。Compiles 的下降见上。
+4. **ARM32**：57 个二进制 / 84 个目标没有 lifter，覆盖为 0；这是覆盖面的最大单块缺口。
 
 ## 4. 决策记录
 
-- 2026-11-14：**暂不提交**。当时先把 ARM64（原计划 0.3.0）与 UI 现代化（原计划 0.4.0）收口，
-  两者都并进了 0.2.0；现在判据不变：等 `--emit-c` 与 sample-set 本地管线就绪后再公开提交。
-  `--emit-c` 模式与 decbench 本地管线作为 0.2.0 之后的可选工作项，届时再决定是否公开提交。
-  如果用户希望现在就跑一次"摸底"（不公开），按第 3 节的步骤在本地执行即可，不影响发版。
+- 2026-11-14：暂不提交；先把 ARM64 与 UI 收口。
+- 2026-12-26：本地 sample-set 评分回路已跑通并得到上表真实基线，仍未公开提交。类型拼写
+  改动提交为 `feat(decbench)`；下一步先提高类型/结构能力，再决定是否公开提交。
+  （本地评分脚本目前不在仓库里，只需要一台带 Rust、gcc 与 Python 的 Linux 机器。）
