@@ -17,7 +17,7 @@ sample-set 实测：
 
 - 产出 **166 个二进制 / 166 个函数**（158 个 ELF64 x86-64、8 个 PE32 i386）；
 - 57 个 ELF32 ARM 二进制（84 个目标）因为缺 ARM32 lifter 而跳过；整个导出约 39 秒，
-  加入参数指针推断后约 48 秒；
+  加入参数指针推断与共享 return 下沉后约 50 秒；
 - `python package.py` 校验通过（`packaged 166 .c file(s)`、`functions 166/250`）。
 
 本地评分用官方的物化树流程（Linux）：
@@ -37,21 +37,22 @@ sample-set 实测：
 
 ## 2. 2026-12-26 sample-set 基线
 
-| 指标 | 类型拼写修复前 | 类型拼写修复后 | 参数指针推断后 |
-|---|---:|---:|---:|
-| GED | 23/165 = 13.94% | 23/165 = 13.94% | 23/165 = 13.94% |
-| Type | 0/159 = 0%（平均准确率 0.98%） | 3/159 = 1.89%（平均准确率 11.64%） | 4/159 = 2.52%（平均准确率 12.40%） |
-| Bytematch | 2/158 = 1.27%（mean 0.1363） | 2/158 = 1.27%（mean 0.1331） | 2/158 = 1.27%（mean 0.1300） |
-| Compiles | 94/158 = 59.49% | 84/158 = 53.16% | 82/158 = 51.90% |
-| Union | 23/166 = 13.86% | 25/166 = 15.06% | 26/166 = 15.66% |
+| 指标 | 类型拼写修复前 | 类型拼写修复后 | 参数指针推断后 | 共享 return 下沉后 |
+|---|---:|---:|---:|---:|
+| GED | 23/165 = 13.94% | 23/165 = 13.94% | 23/165 = 13.94% | 28/165 = 16.97% |
+| Type | 0/159 = 0%（平均准确率 0.98%） | 3/159 = 1.89%（平均准确率 11.64%） | 4/159 = 2.52%（平均准确率 12.40%） | 4/159 = 2.52%（平均准确率 12.40%） |
+| Bytematch | 2/158 = 1.27%（mean 0.1363） | 2/158 = 1.27%（mean 0.1331） | 2/158 = 1.27%（mean 0.1300） | 2/158 = 1.27%（mean 0.1299） |
+| Compiles | 94/158 = 59.49% | 84/158 = 53.16% | 82/158 = 51.90% | 82/158 = 51.90% |
+| Union | 23/166 = 13.86% | 25/166 = 15.06% | 26/166 = 15.66% | 31/166 = 18.67% |
 
-- GED 分布（165 个可测）：0 → 23、1–3 → 8、4–10 → 35、11–50 → 50、>50 → 49；
+- GED 分布（165 个可测）：0 → 28、1–3 → 8、4–10 → 30、11–50 → 50、>50 → 49；
   1 个函数没有 source CFG（`O2-noinline/coreutils/comm::compare_files`）。
-- 按优化级别：O0 7/42（16.7%）、O2 8/39（20.5%）、O2-noinline 8/84（9.5%）；
+- 按优化级别：O0 12/42（28.6%）、O2 8/39（20.5%）、O2-noinline 8/84（9.5%）；
   PE32 0/8，其余为 ELF64 x86-64。
-- 对照已发布的其他反编译器：23 个 GED-perfect 全都有 ≥9 个对手也 GED=0；有 **12 个
-  「≥8 个对手 GED=0 而 ReCraft 不完美」的易题**（例如 `O0/e2fsprogs/e2fsck::print_problem`、
-  `O0/findutils/find::prec_name`、`O0/diffutils/diff::read_files`、`O2/gzip/gzip::flush_outbuf`）。
+- 对照已发布的其他反编译器：原有 **12 个「≥8 个对手 GED=0 而 ReCraft 不完美」的易题**，
+  其中 5 个已由共享 return 下沉修好（`O0/e2fsprogs/e2fsck::print_problem`、
+  `O0/diffutils/diff::read_files`、`O0/iproute2/ip::print_rta_ifidx`、
+  `O0/libacl/libacl.so.1.1::acl_entries`、`O0/x0r-usb/x0r-usb::IRC_Connect`）。
 
 ### Compiles 下降不是真实回退
 
@@ -82,11 +83,28 @@ load/store 仍归到原参数。
 未识别或内联的辅助函数，或只作为结构/不透明指针传递；下一步优先改进内部被调函数的类型
 置信度，而不是继续放宽传播。
 
+### 共享 return 下沉（2026-12-26）
+
+`crates/recraft-decompile/src/structuring.rs` 在 L2 收尾新增
+`fold_shared_return_into_branches`：当函数末尾是 `return vN;`，前一条顶层语句是完整的
+`if`/`else` 链（可以嵌套），且每条路径都以对 `vN` 的普通赋值结束时，在每个叶子的赋值后补
+`return vN;` 并删掉共享的 `return vN;`。Joern 从 C 建 CFG 时，共享 return 会多出一个合并所有
+出口的块；源码在各分支直接返回时，各分支各自是 sink。该改写让两者形状一致（5 个目标的节点数
+与边数都与 source CFG 完全相同）。它只处理 L2 的 `vN` 临时量；无 `else`、某路径不以该赋值
+结束或不是完整 if/else 链时完全不动，L1 与 golden 不受影响。
+
+相对指针推断后的基线，5 个 easy miss 变为 GED=0：`O0/diffutils/diff::read_files`（5→0）、
+`O0/e2fsprogs/e2fsck::print_problem`（5→0）、`O0/iproute2/ip::print_rta_ifidx`（5→0）、
+`O0/libacl/libacl.so.1.1::acl_entries`（5→0）、`O0/x0r-usb/x0r-usb::IRC_Connect`（9→0）；
+`O0/base-passwd/update-passwd::read_shadow` 也从 9 改善到 4。GED perfect 23 → 28
+（16.97%），Union 26 → 31/166（18.67%）。Type 不变（4/159 = 2.52%，平均 12.40%）；
+Compiles 不变（82/158 = 51.90%）；Bytematch 平均 0.1300 → 0.1299（perfect 仍 2/158）。
+
 ## 3. 已知差距（按分数影响）
 
-1. **GED（13.94%）**：headline 只数 GED=0 的函数。ReCraft 拿到的 23 个完美函数都是对手也
-   普遍能做到的；上面 12 个 easy miss 是最适合先做案例回归的目标。优先修
-   control-flow 结构（switch 还原、循环退出路径等），不要只优化平均 GED。
+1. **GED（16.97%）**：headline 只数 GED=0 的函数。已有 28 个完美函数，原 12 个 easy miss
+   中修好了 5 个（上面的共享 return 下沉）；剩下 7 个仍是对手普遍能做到的结构缺口。优先修
+   control-flow 结构（共享 return/exit、循环退出路径、switch 还原等），不要只优化平均 GED。
 2. **Type（perfect 2.52%）**：346 个 DWARF 参数中 253 个类型不匹配，主要是把指针参数输出成
    宽度整数：`int64_t → char*` 54 个、`FILE*` 14 个、`char**` 24 个；598 个栈变量只有 69 个
    按偏移匹配。参数指针推断第一版（见 §2）把 perfect 从 3 提到 4；下一步是改进内部被调函数
@@ -103,3 +121,5 @@ load/store 仍归到原参数。
 - 2026-12-26：本地 sample-set 评分回路已跑通并得到上表真实基线，仍未公开提交。类型拼写
   改动提交为 `feat(decbench)`；下一步先提高类型/结构能力，再决定是否公开提交。
   （本地评分脚本目前不在仓库里，只需要一台带 Rust、gcc 与 Python 的 Linux 机器。）
+- 2026-12-26：共享 return 下沉修好 5 个 GED easy miss，Union 15.66% → 18.67%。后续仍先
+  做 GED 结构缺口；继续放宽参数指针推断暂缓。

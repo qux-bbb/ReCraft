@@ -1418,6 +1418,9 @@ fn structure_once(
         lower_ldmxcsr_intrinsics(&mut lines);
         apply_user_var_names(&mut lines, session, start);
         render_variadic_home_area(&mut lines);
+        // A single `return v;` after an if/else whose leaves each compute `v` is one CFG
+        // join block more than the source-level returns need; keep the returns in the leaves.
+        fold_shared_return_into_branches(&mut lines);
     }
     // A loop whose early failure exits past its normal-exit success tail is represented by
     // a flag + break instead of a cross-scope goto. Runs on both views before the fallback
@@ -10926,6 +10929,226 @@ fn fold_assigned_returns(lines: &mut Vec<PseudoLine>) {
     }
 }
 
+/// `if (c) { …; v = a; } else { …; v = b; } return v;` gives the return a shared join
+/// block. The source returns from each arm, so put `return v;` at every leaf that ends in
+/// an assignment to `v` and drop the shared one. Without that join the CFG matches the
+/// source's separate exits. Only a trailing temporary (`v123`) is handled; any branch that
+/// does not end in a plain assignment to it (or a nested complete if/else of such leaves)
+/// leaves the function untouched.
+fn fold_shared_return_into_branches(lines: &mut Vec<PseudoLine>) {
+    let Some(close) = last_code_line(lines, 0, lines.len()) else {
+        return;
+    };
+    if lines[close].text.trim() != "}" || leading_spaces(&lines[close].text) != 0 {
+        return;
+    }
+    let Some(signature) = lines.iter().position(|line| {
+        let text = line.text.trim();
+        !text.is_empty() && !text.starts_with("//") && text.ends_with(") {")
+    }) else {
+        return;
+    };
+    let body_start = signature + 1;
+    let Some(return_line) = last_code_line(lines, body_start, close) else {
+        return;
+    };
+    let return_text = lines[return_line].text.trim();
+    let Some(var) = return_text
+        .strip_prefix("return ")
+        .and_then(|value| value.strip_suffix(';'))
+    else {
+        return;
+    };
+    if !is_temporary_variable(var) || leading_spaces(&lines[return_line].text) != 4 {
+        return;
+    }
+    // The last top-level statement before the return must be the complete if/else chain;
+    // otherwise the return value can arrive from a path that the leaf rewrite does not see.
+    let mut depth = 0isize;
+    let mut last_statement = None;
+    for (index, line) in lines.iter().enumerate().take(return_line).skip(body_start) {
+        let text = line.text.trim();
+        if depth == 0 && !text.is_empty() && !text.starts_with("//") {
+            last_statement = Some(index);
+        }
+        let (open, close) = brace_counts(&line.text);
+        depth += open as isize - close as isize;
+        if depth < 0 {
+            return;
+        }
+    }
+    if depth != 0 {
+        return;
+    }
+    let Some(open) = last_statement else {
+        return;
+    };
+    let opening = lines[open].text.trim();
+    if !opening.starts_with("if (") || !opening.ends_with(") {") {
+        return;
+    }
+    let Some(last_before_return) = last_code_line(lines, body_start, return_line) else {
+        return;
+    };
+    let mut leaves = Vec::new();
+    let Some(chain_close) = terminal_if_else_leaves(lines, open, var, &mut leaves) else {
+        return;
+    };
+    if chain_close != last_before_return || leaves.is_empty() {
+        return;
+    }
+    leaves.sort_unstable();
+    leaves.dedup();
+    let return_addr = lines[return_line].addr;
+    let mut rebuilt = Vec::with_capacity(lines.len() + leaves.len());
+    for (index, line) in lines.iter().enumerate() {
+        if index == return_line {
+            continue;
+        }
+        rebuilt.push(line.clone());
+        if leaves.binary_search(&index).is_ok() {
+            rebuilt.push(PseudoLine {
+                addr: return_addr,
+                text: format!("{}return {var};", " ".repeat(leading_spaces(&line.text))),
+            });
+        }
+    }
+    *lines = rebuilt;
+}
+
+/// Identifier of a recovered temporary such as `v105` (never a named variable or argument).
+fn is_temporary_variable(name: &str) -> bool {
+    name.strip_prefix('v')
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+/// Last non-empty, non-comment line index in `lines[start..end]`.
+fn last_code_line(lines: &[PseudoLine], start: usize, end: usize) -> Option<usize> {
+    (start..end).rev().find(|&index| {
+        let text = lines[index].text.trim();
+        !text.is_empty() && !text.starts_with("//")
+    })
+}
+
+/// Closing line of the block opened on the line before `start`, where `}` starts at the
+/// body's own brace depth. A `} else {` close counts as the branch's end even though it
+/// opens the next branch.
+fn branch_close_line(lines: &[PseudoLine], start: usize) -> Option<usize> {
+    let mut depth = 0isize;
+    for (offset, line) in lines[start..].iter().enumerate() {
+        let text = line.text.trim_start();
+        if depth == 0 && text.starts_with('}') {
+            return Some(start + offset);
+        }
+        let (open, close) = brace_counts(&line.text);
+        depth += open as isize - close as isize;
+        if depth < 0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Validate an `if`/`else` chain and collect the assignments that terminate all of its
+/// paths. Returns the chain's closing line. An `if` without an `else` is not complete.
+fn terminal_if_else_leaves(
+    lines: &[PseudoLine],
+    open: usize,
+    var: &str,
+    leaves: &mut Vec<usize>,
+) -> Option<usize> {
+    let mut branch_line = open;
+    let mut branches = 0usize;
+    let mut found = Vec::new();
+    loop {
+        let opening = lines[branch_line].text.trim();
+        let valid_opening = if branches == 0 {
+            opening.starts_with("if (") && opening.ends_with(") {")
+        } else {
+            opening == "} else {"
+                || (opening.starts_with("} else if (") && opening.ends_with(") {"))
+        };
+        if !valid_opening {
+            return None;
+        }
+        branches += 1;
+        let close = branch_close_line(lines, branch_line + 1)?;
+        if !terminal_block_leaves(lines, branch_line + 1, close, var, &mut found) {
+            return None;
+        }
+        let closing = lines[close].text.trim();
+        if closing == "}" {
+            if branches < 2 {
+                return None;
+            }
+            leaves.extend(found);
+            return Some(close);
+        }
+        if closing != "} else {" {
+            return None;
+        }
+        branch_line = close;
+    }
+}
+
+/// Whether every path through `lines[start..end]` leaves through an assignment to `var`.
+/// Only a final plain assignment or a final complete if/else over such assignments counts.
+fn terminal_block_leaves(
+    lines: &[PseudoLine],
+    start: usize,
+    end: usize,
+    var: &str,
+    leaves: &mut Vec<usize>,
+) -> bool {
+    let Some(last) = last_code_line(lines, start, end) else {
+        return false;
+    };
+    let text = lines[last].text.trim();
+    if let Some((target, _)) = plain_assignment(text) {
+        if target == var {
+            leaves.push(last);
+            return true;
+        }
+        return false;
+    }
+    if !text.starts_with('}') {
+        return false;
+    }
+    // Find the start of the block's final top-level statement by walking its brace depth.
+    let mut depth = 0isize;
+    let mut open = None;
+    for (index, line) in lines.iter().enumerate().take(last + 1).skip(start) {
+        let text = line.text.trim();
+        if depth == 0 && !text.is_empty() && !text.starts_with("//") {
+            open = Some(index);
+        }
+        let (opens, closes) = brace_counts(&line.text);
+        depth += opens as isize - closes as isize;
+        if depth < 0 {
+            return false;
+        }
+    }
+    if depth != 0 {
+        return false;
+    }
+    let Some(open) = open else {
+        return false;
+    };
+    let opening = lines[open].text.trim();
+    if !opening.starts_with("if (") || !opening.ends_with(") {") {
+        return false;
+    }
+    let mut found = Vec::new();
+    let Some(close) = terminal_if_else_leaves(lines, open, var, &mut found) else {
+        return false;
+    };
+    if close != last {
+        return false;
+    }
+    leaves.extend(found);
+    true
+}
+
 /// A label whose whole block computes the return value and returns is the function's own
 /// exit path, so a `goto` to it is an early return. Folding the jump into
 /// `return <value>;` removes the label chase and, once nothing references the label any
@@ -14360,6 +14583,106 @@ mod tests {
                 "    rsi += 1;",
             ]
         );
+    }
+
+    #[test]
+    fn shared_return_is_sunk_into_both_branches() {
+        let mut lines = vec![
+            test_line("int32 f(void) {"),
+            test_line("    if (c) {"),
+            test_line("        v1 = 1;"),
+            test_line("    } else {"),
+            test_line("        v1 = 2;"),
+            test_line("    }"),
+            test_line("    return v1;"),
+            test_line("}"),
+        ];
+        fold_shared_return_into_branches(&mut lines);
+        let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            text,
+            vec![
+                "int32 f(void) {",
+                "    if (c) {",
+                "        v1 = 1;",
+                "        return v1;",
+                "    } else {",
+                "        v1 = 2;",
+                "        return v1;",
+                "    }",
+                "}",
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_return_is_sunk_through_nested_if_else_leaves() {
+        let mut lines = vec![
+            test_line("int32 f(void) {"),
+            test_line("    if (a) {"),
+            test_line("        if (b) {"),
+            test_line("            v3 = 1;"),
+            test_line("        } else {"),
+            test_line("            v3 = 2;"),
+            test_line("        }"),
+            test_line("    } else {"),
+            test_line("        v3 = 3;"),
+            test_line("    }"),
+            test_line("    return v3;"),
+            test_line("}"),
+        ];
+        fold_shared_return_into_branches(&mut lines);
+        let text: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            text,
+            vec![
+                "int32 f(void) {",
+                "    if (a) {",
+                "        if (b) {",
+                "            v3 = 1;",
+                "            return v3;",
+                "        } else {",
+                "            v3 = 2;",
+                "            return v3;",
+                "        }",
+                "    } else {",
+                "        v3 = 3;",
+                "        return v3;",
+                "    }",
+                "}",
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_return_stays_when_a_path_does_not_end_in_the_temporary() {
+        for lines in [
+            vec![
+                test_line("int32 f(void) {"),
+                test_line("    if (c) {"),
+                test_line("        v1 = 1;"),
+                test_line("    }"),
+                test_line("    return v1;"),
+                test_line("}"),
+            ],
+            vec![
+                test_line("int32 f(void) {"),
+                test_line("    if (c) {"),
+                test_line("        v1 = 1;"),
+                test_line("        x();"),
+                test_line("    } else {"),
+                test_line("        v1 = 2;"),
+                test_line("    }"),
+                test_line("    return v1;"),
+                test_line("}"),
+            ],
+        ] {
+            let before: Vec<String> = lines.iter().map(|line| line.text.clone()).collect();
+            let mut changed = lines;
+            fold_shared_return_into_branches(&mut changed);
+            let after: Vec<String> = changed.iter().map(|line| line.text.clone()).collect();
+            assert_eq!(after, before);
+        }
     }
 
     #[test]

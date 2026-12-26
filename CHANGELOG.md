@@ -13,6 +13,18 @@
 
 ### 变更
 
+- **L2 把 if/else 各叶子共用的 return 下沉回分支。** `recraft-decompile` 的
+  `fold_shared_return_into_branches` 在函数末尾是 `return vN;`、前一条顶层语句是完整的
+  `if`/`else` 链、且每条路径都以对 `vN` 的普通赋值结束时，把 `return vN;` 补到每个叶子
+  赋值之后并删除共享的 return。这样生成的 C 不再多出一个合并所有出口的 CFG 块，和源码在
+  各分支直接返回的形状一致。只处理 L2 的 `vN` 临时量；无 `else`、某路径不以该赋值结束或
+  不是完整 if/else 链时不改动，L1 与 golden 不受影响。sample-set 本地实测：5 个 GED easy
+  miss（`diffutils/diff::read_files`、`e2fsprogs/e2fsck::print_problem`、
+  `iproute2/ip::print_rta_ifidx`、`libacl/libacl.so.1.1::acl_entries`、
+  `x0r-usb/x0r-usb::IRC_Connect`）变为 GED=0，GED perfect 23 → 28（13.94% → 16.97%），
+  Union 15.66% → 18.67%；Type 4/159 = 2.52% 与 Compiles 82/158 = 51.90% 不变，Bytematch
+  平均 0.1300 → 0.1299（perfect 仍 2/158）。
+
 - **L2 参数指针类型推断开始利用调用上下文与地址算术。** `recraft-decompile` 的
   `infer_pointer_types` 现在按镜像 ABI 取调用实参（ELF SysV 此前仍按 Win64 默认的
   `rcx`/`rdx`/`r8`/`r9` 采样，`rdi`/`rsi` 上的指针证据被跳过），并从内置/用户原型的指针
