@@ -14,7 +14,10 @@ at commit `5e8f99d69ea16ba9064c5769cb9459dafd8e8de0` (2026-12-25, release v1.102
   `kuna specs x86-64.slaspec` with Kuna v1.1025. The compiler prints several warnings
   (NOP constructors, pc-relative-simm table, unused temporaries; exit 0). This spec is
   not wired into ReCraft's production decoder; `crates/recraft-decode/tests/x86_kuna_probe.rs`
-  loads it directly. To decode x86-64 rather than 16-bit/compatibility mode, apply the
+  loads it directly and shadows iced-x86 over the decodable 1,408-byte prefix of
+  `corpus.exe`'s `.text` (596 instructions: lengths, flow class and direct branch
+  targets agree; raw p-code was also produced for every measured instruction). To
+  decode x86-64 rather than 16-bit/compatibility mode, apply the
   `x86-64.pspec` defaults: `longMode=1`, `addrsize=2`, `opsize=1`, `rexprefix=0`
   (`Sleigh::set_context_default`).
 
