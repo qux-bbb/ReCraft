@@ -653,6 +653,7 @@ pub(crate) fn lift_block_aarch64(
     end: Address,
     args: Option<&ArgNames>,
     written_seed: Option<&BTreeSet<Reg>>,
+    flag_seed: Option<&recraft_decode::DecodedInsn>,
 ) -> Result<BlockLift> {
     use recraft_ir::aarch64::A64Lifter;
 
@@ -690,6 +691,9 @@ pub(crate) fn lift_block_aarch64(
     }
 
     let mut lifter = A64Lifter::new();
+    if let Some(seed) = flag_seed {
+        lifter.seed_condition_from(seed);
+    }
     let (mut region, _) = lifter.lift_region(&decoded);
     let lifted = std::mem::take(&mut region.insns);
     let exprs = std::mem::take(&mut region.exprs);

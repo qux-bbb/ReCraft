@@ -348,28 +348,7 @@ impl A64Lifter {
                 Some(Flow::Fallthrough)
             }
             "cmp" | "cmn" | "tst" => {
-                let lhs = self.read(ops.first()?)?;
-                let rhs = self.read(ops.get(1)?)?;
-                let rhs = self.apply_shift(rhs, ops.get(2));
-                self.cond = match insn.mnemonic.as_str() {
-                    "cmp" => Some((lhs, rhs)),
-                    "cmn" => {
-                        let value = self.push(Expr::Bin {
-                            op: BinOp::Add,
-                            lhs,
-                            rhs,
-                        });
-                        Some((value, self.constant(0)))
-                    }
-                    _ => {
-                        let value = self.push(Expr::Bin {
-                            op: BinOp::And,
-                            lhs,
-                            rhs,
-                        });
-                        Some((value, self.constant(0)))
-                    }
-                };
+                self.seed_compare_condition(insn)?;
                 Some(Flow::Fallthrough)
             }
             "stp" | "ldp" => {
@@ -709,6 +688,42 @@ impl A64Lifter {
             DecodedOperand::Condition(code) => Some(*code),
             _ => None,
         }
+    }
+
+    /// Record the comparison a following `b.cond`/`cset` sees, from a non-writing
+    /// `cmp`/`cmn`/`tst` instruction. This is also used to seed a block whose predecessor
+    /// sets the flags and ends with a conditional branch; the operand registers are read
+    /// fresh here, which is sound because the branch itself does not write them.
+    pub fn seed_condition_from(&mut self, insn: &DecodedInsn) -> bool {
+        matches!(insn.mnemonic.as_str(), "cmp" | "cmn" | "tst")
+            && self.seed_compare_condition(insn).is_some()
+    }
+
+    fn seed_compare_condition(&mut self, insn: &DecodedInsn) -> Option<()> {
+        let ops = &insn.operands;
+        let lhs = self.read(ops.first()?)?;
+        let rhs = self.read(ops.get(1)?)?;
+        let rhs = self.apply_shift(rhs, ops.get(2));
+        self.cond = match insn.mnemonic.as_str() {
+            "cmp" => Some((lhs, rhs)),
+            "cmn" => {
+                let value = self.push(Expr::Bin {
+                    op: BinOp::Add,
+                    lhs,
+                    rhs,
+                });
+                Some((value, self.constant(0)))
+            }
+            _ => {
+                let value = self.push(Expr::Bin {
+                    op: BinOp::And,
+                    lhs,
+                    rhs,
+                });
+                Some((value, self.constant(0)))
+            }
+        };
+        Some(())
     }
 
     /// Apply an A64 register shift modifier (`lsl #1`, `lsr #3`, …) to an operand.
@@ -1506,6 +1521,23 @@ mod tests {
             "{:?}",
             lifted.insns[1].stmts
         );
+    }
+
+    #[test]
+    fn a_condition_can_be_seeded_from_a_predecessor_compare() {
+        // cmp x0, #0 (last flag setter in the predecessor) ; the block starts with
+        // cset x1, ne.
+        let compare = synthetic("cmp", vec![x(0), DecodedOperand::Immediate(0)], None);
+        let cset = synthetic("cset", vec![x(1), DecodedOperand::Condition(1)], None);
+        let mut lifter = A64Lifter::new();
+        assert!(lifter.seed_condition_from(&compare));
+        let (lifted, ok) = lifter.lift_region(&[cset]);
+        assert_eq!(ok, 1);
+        let Stmt::WriteReg { reg, value } = &lifted.insns[0].stmts[0] else {
+            panic!("expected a register write");
+        };
+        assert_eq!(reg.name(), "x1");
+        assert!(matches!(lifted.expr(*value), Expr::Select { .. }));
     }
 
     #[test]

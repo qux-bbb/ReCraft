@@ -62,6 +62,13 @@
   调用与未建模指令会清掉寄存器值缓存。`b.cs`/`b.cc` 被真实建模后，之前被静默
   丢掉的跳转重新出现，结构化率因此略低于未建模时，但 L1/L2 的 CFG 更完整。
 
+- **AArch64 跨基本块条件种子。** 若一个块只有唯一前驱且前驱以 `cmp`/`cmn`/`tst`
+  加分支结尾，后继块开头的 `cset`/`b.cond` 现在能复原比较条件。临时夹具
+  （`cmp x0,#0; b.eq; cset x1,eq; ret`）的 L1 由 `__asm("b.eq ...")`/`__asm("cset ...")`
+  变为 `if (x0 != 0) { x1 = ((x0 == 0) ? 1 : 0); }`。Go 样本的 L1 inline-asm 语句
+  从 1612 降到 1560，指令覆盖率保持 98.4%（剩余 `cset`/`b.ne` 的 flags 来自多前驱
+  汇合或未接入的 flags 指令）。
+
 - **L2 循环的多出口 trampoline 与 void 末尾 return 保持 CFG 形状。** `recraft-decompile`
   修复两处 L2 结构输出：`emit_linear` 在循环内把跳向「无语句、单后继、与已选出口具有
   相同 immediate post-dominator」的块视为另一个出口并输出 `break;`

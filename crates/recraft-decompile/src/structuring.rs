@@ -75,6 +75,7 @@ fn structure_aarch64(session: &dyn SessionView, start: Address, l2: bool) -> Res
     } else {
         None
     };
+    let flag_seeds = aarch64_entry_flag_seeds(session, &cfg)?;
     let mut bodies = Vec::with_capacity(cfg.blocks.len());
     let args = info.as_ref().map(|info| &info.args);
     for (index, block) in cfg.blocks.iter().enumerate() {
@@ -84,6 +85,7 @@ fn structure_aarch64(session: &dyn SessionView, start: Address, l2: bool) -> Res
             block.end,
             args,
             arg_seeds.as_ref().map(|seeds| &seeds[index]),
+            flag_seeds.get(index).and_then(Option::as_ref),
         )?);
     }
     let mut literals: Vec<(String, Address)> = bodies
@@ -191,6 +193,52 @@ fn a64_arg_bit(name: &str) -> Option<u16> {
     } else {
         None
     }
+}
+
+/// A `cmp`/`cmn`/`tst` from the immediate predecessor that a block's first `cset`/`b.cond`
+/// can still observe. A flag-setting instruction directly followed by a branch leaves the
+/// condition live on both successors; if the block has exactly one predecessor, replaying
+/// that non-writing comparison at block entry is sound. Multi-predecessor joins and loops
+/// are left unseeded (there the flags may come from different instructions).
+fn aarch64_entry_flag_seeds(
+    session: &dyn SessionView,
+    cfg: &Cfg,
+) -> Result<Vec<Option<recraft_decode::DecodedInsn>>> {
+    let mut seeds = vec![None; cfg.blocks.len()];
+    for (index, _) in cfg.blocks.iter().enumerate() {
+        if index == cfg.entry {
+            continue;
+        }
+        let mut predecessors = cfg
+            .blocks
+            .iter()
+            .filter(|block| block.edges.iter().any(|(target, _)| *target == index));
+        let Some(predecessor) = predecessors.next() else {
+            continue;
+        };
+        if predecessors.next().is_some() || predecessor.insns.len() < 2 {
+            continue;
+        }
+        let terminator = &predecessor.insns[predecessor.insns.len() - 1];
+        let producer = &predecessor.insns[predecessor.insns.len() - 2];
+        let Some(terminator) = session.decoded_at(terminator.addr)? else {
+            continue;
+        };
+        if !matches!(
+            terminator.flow,
+            recraft_decode::FlowKind::ConditionalBranch
+                | recraft_decode::FlowKind::UnconditionalBranch
+        ) {
+            continue;
+        }
+        let Some(producer) = session.decoded_at(producer.addr)? else {
+            continue;
+        };
+        if matches!(producer.mnemonic.as_str(), "cmp" | "cmn" | "tst") {
+            seeds[index] = Some(producer);
+        }
+    }
+    Ok(seeds)
 }
 
 /// Registers `x0`–`x7` that may already have been overwritten when control reaches each

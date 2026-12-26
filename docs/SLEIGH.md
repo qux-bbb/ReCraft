@@ -116,6 +116,14 @@
   静默丢掉；现在真实建模后 Go 样本的 goto 反而更完整，因此结构化率比未建模时略低。
   其余 top intrinsic 为跨 block 共享 flags 的 `cset`/`b.ne`、`casal`、`umulh`、
   `fmov`/`fcmp`、`clz`、`br` 等；这些不在这一轮范围内。
+- 跨 block 条件种子：若块 B 只有唯一前驱 P（且 B 不是入口），P 的最后两条指令是
+  `cmp`/`cmn`/`tst` + 条件/无条件分支，则把该比较重新提升进 B 的 lifter 作为初始
+  `cond`。分支不写 GPR，比较也不写寄存器，所以用 B 入口的寄存器重新读比较操作数
+  是正确的；入口块、多前驱汇合（可能来自不同比较）不种子。`A64Lifter::
+  seed_condition_from` 只接受非写入的 `cmp`/`cmn`/`tst`。临时夹具
+  `cmp x0,#0; b.eq; cset x1,eq; ret` 得到
+  `if (x0 != 0) { x1 = ((x0 == 0) ? 1 : 0); }`（L2 同样用 `arg1`）。Go 样本的
+  inline-asm 语句 1612→1560，指令覆盖率不变（剩余 flags 共享来自多前驱）。
 
 ## A64 CFG 与 L1 结构化
 
