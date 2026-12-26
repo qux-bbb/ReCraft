@@ -1334,8 +1334,8 @@ mod tests {
         Some((session, dir))
     }
 
-    /// AArch64 uses the neutral CFG + A64 lifter + shared structurer. `--l2` has no A64
-    /// argument/slot recovery yet and returns the structured L1 view.
+    /// AArch64 uses the neutral CFG + A64 lifter + shared structurer. `--l2` adds the
+    /// AAPCS64 integer parameters and the `x0`/`w0` return width recovered so far.
     #[test]
     fn aarch64_structured_view_has_no_goto_fallback() {
         let Some((session, _dir)) = aarch64_fixture() else {
@@ -1353,9 +1353,20 @@ mod tests {
         assert!(!text.contains("goto loc_"), "{text}");
 
         let l2 = crate::pseudocode_l2(&session, start)
-            .expect("aarch64 L2 falls back to the structured L1 view")
+            .expect("aarch64 L2 renders")
             .text();
-        assert_eq!(l2, text);
+        assert!(l2.contains("// L2 structure recovery (3 blocks)"), "{l2}");
+        assert!(l2.contains("int64 fixture_03(int64 arg1)"), "{l2}");
+        // x0 is not overwritten before this block, so the incoming x0 reads as arg1.
+        assert!(l2.contains("arg1 >= 4"), "{l2}");
+        assert!(l2.contains("return x0;"), "{l2}");
+        assert_ne!(l2, text);
+
+        let simple = crate::pseudocode_l2(&session, Address::new(0x1000))
+            .expect("aarch64 L2 simple function renders")
+            .text();
+        assert!(simple.contains("int64 fixture_00(int64 arg1)"), "{simple}");
+        assert!(simple.contains("return (arg1 + 1);"), "{simple}");
     }
     #[test]
     fn the_aarch64_fixture_matches_its_snapshots() {

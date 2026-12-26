@@ -164,7 +164,8 @@ API 要求 `full` feature，把所有架构一起编进来。
   `cargo tree -p recraft-decode` 不再出现 capstone。
 - 同日后续：`build_cfg` 在 A64 上改走中立解码（`recraft cfg`/图视图可用），
   `recraft-decompile` 用 A64 版 `BlockLift` 复用 `Structurer` 生成 L1 的
-  if/else/while；A64 的 L2 参数/栈槽恢复仍未实现，`--l2` 返回 L1 视图。
+  if/else/while；A64 的 L2-lite 恢复 AAPCS64 整型参数名与 `x0`/`w0` 返回宽度，
+  栈槽/指针/结构体推断仍未实现。
 
 代价与边界：仓库多出约 5 MB 的 vendored 源码/规格和一个约 0.5 MB 的 `.sla`；SLEIGH
 引擎本身会增大二进制。本阶段只把 SLEIGH 用作**解码与操作数结构化**，尚未接它的

@@ -81,16 +81,51 @@
   产出 IR，共享的 `Printer` 打印语句和条件，装成同一个 `BlockLift`；x86 专用的
   frame/参数别名/栈簿记保持默认值。`structure_aarch64` 随后复用 `Structurer` 的
   if/else/while 恢复、支配树和后支配树，不再调用 x86 的 `lift_block`。
-- `pseudocode_l1` 对 A64 返回这个结构化视图；`pseudocode_l2` 目前返回同一个 L1 视图
-  （A64 的 L2 参数/返回类型/栈槽恢复还没做），所以 `--l2` 至少不再回退到 L0。
+- `pseudocode_l1` 对 A64 返回这个结构化视图；`pseudocode_l2` 再叠加下面的 L2-lite。
+  两者共用同一批通用文本清理 pass（`drop_unreachable_tails`、`fold_return_*`、
+  `simplify_negated_conditions`、`fold_compound_assignments` 等），x86 专用的
+  frame/寄存器/spill pass 不在 A64 上跑。
 
 对 32 函数夹具的实测：`fixture_03` 的 L0 是
 `if ((x0 < 4)) goto loc_1030; x0 = (x0 + 1);`，L1 变成
-`if (!(x0 < 4)) { x0 = (x0 + 1); } return;`；`recraft metrics` 报
+`if (x0 >= 4) { x0 += 1; } return;`；`recraft metrics` 报
 structured 32/32，`lint --level l1` 0 findings。临时手工样本中，循环函数输出
 `while (1) { if (x0 <= 0) break; … continue; }`，带 `cset` 和 `lsl #1` 的函数输出
 `w1 = ((x0 != 0) ? 1 : 0); x0 = (x0 + (x1 << 1));`。A64 golden 仍然只固定 L0 输出
 （`pseudocode_l0`），所以这次不改 32 份快照。
+
+## A64 L2-lite（参数名与返回宽度）
+
+`crate::l2::recover_l2_aarch64` 在 A64 上补了最小一层的 L2：
+
+- `A64Lifter` 记录“在任何写入之前被读”的 `x0`–`x7`（`arg_register_mask`），以及被
+  写入/被调用清掉的寄存器集合（`written_registers`）。`ArgNames::from_aarch64` 按
+  AAPCS64 的顺序把它们命名为 `arg1`…，中间缺的寄存器保持位置（`arg2=x1` 等）；
+- 返回宽度来自可达指令里对 `x0` / `w0` 的最后一次写：有写则为 `int64` / `int32`，
+  否则 `void`。参数类型目前一律 `int64`，不推断指针/结构体；
+- `fold_return_values_aarch64` 把 x86 的 `rax`/`eax` 版本换成 `x0`/`w0`：紧邻
+  `return;` 的 `x0 = expr;` / `x0 += expr;` 折成 `return expr;`；条件分支里写的
+  `x0` 则保留 `return x0;`；
+- `argN` 只在寄存器仍确定持有入参时使用。`aarch64_maybe_written_arg_seeds` 在 CFG
+  上做 may 分析（前驱并集）并包含调用清寄存器：循环回边、分支合流后被改写过的
+  参数不再打印成 `arg1`，避免“循环里第一轮是 arg1、第二轮回读的却是 x0”的错误。
+
+例如临时手工夹具：
+
+```c
+// --l2
+int64 fixture_00(int64 arg1) {
+    return (arg1 + 1);
+}
+int64 fixture_03(int64 arg1) {
+    if (arg1 >= 4 /* signed */) {
+        x0 = (arg1 + 1);
+    }
+    return x0;
+}
+```
+
+x86 的指针宽度/结构体/栈槽推断尚未接到 A64；`--l2` 对 A64 目前就是上述 L2-lite。
 
 ## 更新规格
 
@@ -119,3 +154,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-license.ps1
 - 适配器对内存操作数沿用旧形状（`size: 8`）；这一字段目前不被 A64 lifter 使用。
 - 尚无与 Capstone 的逐架构吞吐对比。基准方式可复用
   `cargo test -p recraft-decode --release -- --ignored bench_decode_throughput` 的思路。
+- A64 L2-lite 是启发式：不做寄存器宽度/符号扩展推断，不跟踪浮点参数（`v0`–`v7`），
+  也不做栈槽/指针/结构体推断；返回宽度只看 `x0`/`w0` 写入，用户原型与内置 CRT
+  原型的 A64 适配尚未接入。

@@ -651,6 +651,8 @@ pub(crate) fn lift_block_aarch64(
     session: &dyn SessionView,
     start: Address,
     end: Address,
+    args: Option<&ArgNames>,
+    written_seed: Option<&BTreeSet<Reg>>,
 ) -> Result<BlockLift> {
     use recraft_ir::aarch64::A64Lifter;
 
@@ -737,7 +739,7 @@ pub(crate) fn lift_block_aarch64(
         start,
         end,
         labels: &targets,
-        args: None,
+        args,
         arg_structs: &no_structs,
         call_protos: &call_protos,
         call_arg_counts: &no_counts,
@@ -745,7 +747,9 @@ pub(crate) fn lift_block_aarch64(
         stubs: &stubs,
         arg_regs,
         sysv: sysv_frames(session),
-        written: HashSet::new(),
+        written: written_seed
+            .map(|written| written.iter().copied().collect())
+            .unwrap_or_default(),
         frame_reg: None,
         arg_values: [None, None, None, None],
         arg_aliases: BTreeMap::new(),

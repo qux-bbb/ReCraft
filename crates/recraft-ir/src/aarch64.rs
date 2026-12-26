@@ -13,7 +13,7 @@
 //! The structurer is still x86-shaped, so this lifter produces IR only; turning it into
 //! pseudo-C needs the neutral CFG work that follows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use recraft_common::Address;
 use recraft_decode::{DecodedInsn, DecodedOperand, ShiftKind};
@@ -30,11 +30,30 @@ pub struct A64Lifter {
     /// Operands of the last `cmp`/`cmn`/`tst`: the next conditional branch compares them
     /// directly, so `b.ls` reads as an unsigned `<=` instead of `(a - b) <= 0`.
     cond: Option<(ExprId, ExprId)>,
+    /// Base registers written (or clobbered by a call / unmodelled instruction) in this
+    /// region. A later read of one is not an incoming argument.
+    written: BTreeSet<Reg>,
+    /// AAPCS64 integer argument registers (`x0`–`x7`) read before anything wrote them.
+    /// Used by the A64 signature recovery; bit N is `xN`.
+    arg_mask: u16,
 }
 
 impl A64Lifter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// AAPCS64 integer argument registers read before their first write in this region.
+    /// Bit N is `xN`; floating-point (`v0`–`v7`) arguments are not tracked yet.
+    pub fn arg_register_mask(&self) -> u16 {
+        self.arg_mask
+    }
+
+    /// Base registers written or clobbered anywhere in the lifted region. An argument
+    /// register in this set must not be printed as its incoming `argN` throughout the body:
+    /// a loop can reach a read after a previous iteration overwrote it.
+    pub fn written_registers(&self) -> &BTreeSet<Reg> {
+        &self.written
     }
 
     /// Lift a straight-line region. Returns the lifted region and how many instructions
@@ -56,6 +75,9 @@ impl A64Lifter {
                 // Unknown effects: drop every cached value, keep the assembly text.
                 self.env.clear();
                 self.cond = None;
+                // An unmodelled instruction may clobber any caller-saved register. For the
+                // incoming-argument heuristic it is safer to treat x0–x18 as written.
+                self.clobber_caller_saved();
                 stmts.push(Stmt::Intrinsic {
                     text: format!("{} {}", insn.mnemonic, insn.operand_text())
                         .trim()
@@ -308,6 +330,9 @@ impl A64Lifter {
                 let target = insn.branch_target?;
                 let args = self.call_args();
                 stmts.push(Stmt::Call { target, args });
+                // The call result arrives in x0 and x0–x18 may be clobbered; those reads
+                // are not incoming function arguments.
+                self.clobber_caller_saved();
                 Some(Flow::Fallthrough)
             }
             "cbz" | "cbnz" => {
@@ -531,7 +556,21 @@ impl A64Lifter {
         if let Some(value) = self.env.get(&view.base) {
             return *value;
         }
+        if !self.written.contains(&view.base)
+            && let Some(name) = view.base.name64().strip_prefix('x')
+            && let Ok(number) = name.parse::<u16>()
+            && number < 8
+        {
+            self.arg_mask |= 1 << number;
+        }
         self.push(Expr::Reg(view))
+    }
+
+    /// Mark the AAPCS64 caller-saved integer registers as no longer holding incoming values.
+    fn clobber_caller_saved(&mut self) {
+        for number in 0..=18u16 {
+            self.written.insert(Reg::aarch64(number, 8, false).base);
+        }
     }
 
     /// Read an operand: a register value, an immediate or a memory address.
@@ -614,6 +653,7 @@ impl A64Lifter {
     }
 
     fn write(&mut self, view: RegView, value: ExprId, stmts: &mut Vec<Stmt>) {
+        self.written.insert(view.base);
         stmts.push(Stmt::WriteReg { reg: view, value });
         if view.base != Reg::A64Zr {
             if view.width == 8 {
@@ -915,6 +955,24 @@ mod tests {
             lifted.expr(*rhs),
             Expr::Bin { op: BinOp::Shl, .. }
         ));
+    }
+
+    #[test]
+    fn argument_registers_are_reads_before_the_first_write() {
+        let mut lifter = A64Lifter::new();
+        // add x0, x0, #1 — reads x0 before writing it.
+        lifter.lift_region(&decode(&[0x9100_0400]));
+        assert_eq!(lifter.arg_register_mask(), 0b0000_0001);
+
+        let mut lifter = A64Lifter::new();
+        // mov x2, x0 — x0 is an argument; x2 is only written.
+        lifter.lift_region(&decode(&[0xaa00_03e2]));
+        assert_eq!(lifter.arg_register_mask(), 0b0000_0001);
+
+        let mut lifter = A64Lifter::new();
+        // mov x0, x2 — x2 is an argument; x0 was written first, so it is not one.
+        lifter.lift_region(&decode(&[0xaa02_03e0]));
+        assert_eq!(lifter.arg_register_mask(), 0b0000_0100);
     }
 
     #[test]

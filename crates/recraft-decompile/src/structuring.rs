@@ -27,17 +27,15 @@ use crate::{ArgNames, BlockLift, L2Info, PseudoLine, Pseudocode, lift_block};
 /// Render structured pseudo-C (L1) for a function produced by automatic analysis.
 pub fn pseudocode_l1(session: &dyn SessionView, start: Address) -> Result<Pseudocode> {
     if session.arch() == recraft_core::Arch::Aarch64 {
-        return structure_aarch64(session, start);
+        return structure_aarch64(session, start, false);
     }
     structure(session, start, None)
 }
 
 /// Render structured pseudo-C with L2 signature, argument naming and stack slots.
 pub fn pseudocode_l2(session: &dyn SessionView, start: Address) -> Result<Pseudocode> {
-    // AArch64 has no L2 argument/stack-slot recovery yet; give the structured L1 view, which
-    // is still far more readable than the flat L0 listing.
     if session.arch() == recraft_core::Arch::Aarch64 {
-        return structure_aarch64(session, start);
+        return structure_aarch64(session, start, true);
     }
     let functions = session.functions()?;
     let Some(function) = functions.iter().find(|function| function.start == start) else {
@@ -47,24 +45,46 @@ pub fn pseudocode_l2(session: &dyn SessionView, start: Address) -> Result<Pseudo
     structure(session, start, Some(info))
 }
 
-/// L1 structuring for an AArch64 function.
+/// L1/L2-lite structuring for an AArch64 function.
 ///
 /// The CFG comes from the neutral decoder in `recraft-analysis`, each block is lifted by
 /// [`crate::lift_block_aarch64`], and the shared [`Structurer`] does the if/else/loop
-/// recovery. L2 signature/stack-slot recovery is x86-only, so both public L1 and L2 entry
-/// points return this view for AArch64.
-fn structure_aarch64(session: &dyn SessionView, start: Address) -> Result<Pseudocode> {
+/// recovery. With `l2` set, [`crate::l2::recover_l2_aarch64`] supplies AAPCS64 parameter
+/// names (`x0`–`x7` read before their first write) and a basic `x0`/`w0` return width;
+/// stack locals, pointer types and struct layouts are not recovered yet.
+fn structure_aarch64(session: &dyn SessionView, start: Address, l2: bool) -> Result<Pseudocode> {
     let functions = session.functions()?;
     let Some(function) = functions.iter().find(|function| function.start == start) else {
         return crate::pseudocode_l0(session, start, 4096);
+    };
+    let info = if l2 {
+        Some(crate::l2::recover_l2_aarch64(
+            session,
+            function.start,
+            function.end,
+        )?)
+    } else {
+        None
     };
     let cfg = build_cfg(session, function.start, function.end)?;
     if cfg.blocks.is_empty() {
         return crate::pseudocode_l0(session, start, 4096);
     }
+    let arg_seeds = if l2 {
+        Some(aarch64_maybe_written_arg_seeds(session, &cfg)?)
+    } else {
+        None
+    };
     let mut bodies = Vec::with_capacity(cfg.blocks.len());
-    for block in &cfg.blocks {
-        bodies.push(crate::lift_block_aarch64(session, block.start, block.end)?);
+    let args = info.as_ref().map(|info| &info.args);
+    for (index, block) in cfg.blocks.iter().enumerate() {
+        bodies.push(crate::lift_block_aarch64(
+            session,
+            block.start,
+            block.end,
+            args,
+            arg_seeds.as_ref().map(|seeds| &seeds[index]),
+        )?);
     }
     let mut literals: Vec<(String, Address)> = bodies
         .iter()
@@ -73,7 +93,13 @@ fn structure_aarch64(session: &dyn SessionView, start: Address) -> Result<Pseudo
     literals.sort();
     literals.dedup();
 
-    let mut structurer = Structurer::new(&cfg, bodies, None, function.end, HashMap::new());
+    let mut structurer = Structurer::new(
+        &cfg,
+        bodies,
+        info.as_ref().map(|info| info.args.clone()),
+        function.end,
+        HashMap::new(),
+    );
     structurer.compute_rpo();
     structurer.compute_dominators();
     structurer.compute_post_dominators();
@@ -82,18 +108,66 @@ fn structure_aarch64(session: &dyn SessionView, start: Address) -> Result<Pseudo
     let name = session
         .name_at(start)?
         .unwrap_or_else(|| format!("sub_{:x}", start.get()));
-    let mut lines = vec![
-        PseudoLine {
-            addr: start,
-            text: format!("// L1 structure recovery ({} blocks)", cfg.blocks.len()),
-        },
-        PseudoLine {
-            addr: start,
-            text: format!("void {name}_l1(void) {{"),
-        },
-    ];
+    let mut lines = Vec::new();
+    match &info {
+        Some(info) => {
+            lines.push(PseudoLine {
+                addr: start,
+                text: format!("// L2 structure recovery ({} blocks)", cfg.blocks.len()),
+            });
+            if !info.args.is_empty() {
+                lines.push(PseudoLine {
+                    addr: start,
+                    text: format!("// L2 params: {}", info.args.comment()),
+                });
+            }
+            lines.push(PseudoLine {
+                addr: start,
+                text: format!("{} {}({}) {{", info.ret.c_name(), name, info.signature()),
+            });
+        }
+        None => {
+            lines.push(PseudoLine {
+                addr: start,
+                text: format!("// L1 structure recovery ({} blocks)", cfg.blocks.len()),
+            });
+            lines.push(PseudoLine {
+                addr: start,
+                text: format!("void {name}_l1(void) {{"),
+            });
+        }
+    }
     structurer.emit_all(&mut lines);
+    // Text-level cleanups shared with the x86 pipeline. They only look at the emitted C
+    // text, so they are independent of the decoder; the x86-only register/frame/spill
+    // passes are deliberately left out for A64.
+    for _ in 0..4 {
+        drop_unreachable_tails(&mut lines);
+    }
+    fold_jumps_over_braces(&mut lines);
+    fold_sibling_tail_gotos(&mut lines);
+    fold_return_labels(&mut lines);
+    fold_return_tail_labels(&mut lines);
+    fold_last_label_tails(&mut lines);
+    merge_identical_if_arms(&mut lines);
+    fold_compound_assignments(&mut lines);
+    simplify_negated_conditions(&mut lines);
+    strip_condition_parentheses(&mut lines);
+    fold_single_use_temporaries(&mut lines);
+    strip_condition_parentheses(&mut lines);
+    merge_else_if(&mut lines);
+    flatten_terminating_else(&mut lines);
+    simplify_negated_conditions(&mut lines);
+    strip_condition_parentheses(&mut lines);
+    collapse_nested_if_wrappers(&mut lines);
+    strip_inline_condition_parentheses(&mut lines);
+    drop_unreachable_tails(&mut lines);
     tidy_labels(&mut lines);
+    if let Some(info) = info.as_ref() {
+        fold_return_values_aarch64(&mut lines, info.ret);
+        fold_single_use_temporaries(&mut lines);
+        tidy_labels(&mut lines);
+    }
     lines.push(PseudoLine {
         addr: start,
         text: "}".to_owned(),
@@ -103,6 +177,86 @@ fn structure_aarch64(session: &dyn SessionView, start: Address) -> Result<Pseudo
         lines,
         literals,
     })
+}
+
+fn a64_arg_bit(name: &str) -> Option<u16> {
+    let number = name
+        .strip_prefix('x')
+        .or_else(|| name.strip_prefix('w'))?
+        .parse::<u16>()
+        .ok()?;
+    if number < 8 {
+        Some(1u16 << number)
+    } else {
+        None
+    }
+}
+
+/// Registers `x0`–`x7` that may already have been overwritten when control reaches each
+/// block. `argN` naming is only safe while the register still holds the incoming value;
+/// a loop back edge or a join with a modified path must stop the substitution even on
+/// the first iteration. This is a may-analysis (union over predecessors), deliberately
+/// conservative.
+fn aarch64_maybe_written_arg_seeds(
+    session: &dyn SessionView,
+    cfg: &Cfg,
+) -> Result<Vec<BTreeSet<Reg>>> {
+    let mut block_writes = Vec::with_capacity(cfg.blocks.len());
+    for block in &cfg.blocks {
+        let mut mask = 0u16;
+        for instruction in &block.insns {
+            let Some(insn) = session.decoded_at(instruction.addr)? else {
+                continue;
+            };
+            for written in &insn.writes {
+                if let Some(bit) = a64_arg_bit(written) {
+                    mask |= bit;
+                }
+            }
+            // A call may clobber every caller-saved integer argument register; a read
+            // after it is a return value, not the incoming parameter.
+            if matches!(
+                insn.flow,
+                recraft_decode::FlowKind::Call | recraft_decode::FlowKind::IndirectCall
+            ) {
+                mask |= 0xff;
+            }
+        }
+        block_writes.push(mask);
+    }
+    let count = cfg.blocks.len();
+    let mut incoming = vec![0u16; count];
+    let mut outgoing = block_writes.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for index in 0..count {
+            let mut mask = 0u16;
+            for (pred, block) in cfg.blocks.iter().enumerate() {
+                if block.edges.iter().any(|(target, _)| *target == index) {
+                    mask |= outgoing[pred];
+                }
+            }
+            if mask != incoming[index] {
+                incoming[index] = mask;
+                changed = true;
+            }
+            let out = mask | block_writes[index];
+            if out != outgoing[index] {
+                outgoing[index] = out;
+                changed = true;
+            }
+        }
+    }
+    Ok(incoming
+        .into_iter()
+        .map(|mask| {
+            (0..8)
+                .filter(|number| mask & (1u16 << number) != 0)
+                .map(|number| Reg::aarch64(number, 8, false).base)
+                .collect()
+        })
+        .collect())
 }
 
 /// Print the user's names for the function's stack variables instead of `var_<offset>`.
@@ -6789,6 +6943,69 @@ fn fold_return_values(lines: &mut Vec<PseudoLine>, ret: ReturnKind) {
             // A call as the last statement leaves its result in the return register. An
             // intrinsic is not a call: `return __asm("...");` is not valid C and the
             // instruction does not produce a value.
+            (statement.ends_with(");")
+                && !statement.starts_with("__asm(")
+                && contains_call(statement)
+                && !statement.contains(" = "))
+            .then(|| (previous, format!("return {statement}")))
+        });
+        let replacement = match replacement {
+            Some((previous, text)) => (Some(previous), text),
+            None if writes_return_register => (None, format!("return {register};")),
+            None => continue,
+        };
+        folds.push((
+            index,
+            replacement.0,
+            format!("{}{}", " ".repeat(spaces), replacement.1),
+        ));
+    }
+    for (index, previous, text) in folds.into_iter().rev() {
+        lines[index].text = text;
+        if let Some(previous) = previous {
+            lines.remove(previous);
+        }
+    }
+}
+
+/// AArch64 version of [`fold_return_values`]: the result lives in `x0`/`w0`, not
+/// `rax`/`eax`. The rest of the fold is identical: a value assigned immediately before
+/// `return;` becomes `return value;`, and a value-returning function with no direct
+/// predecessor keeps `return x0;`.
+fn fold_return_values_aarch64(lines: &mut Vec<PseudoLine>, ret: ReturnKind) {
+    let register = match ret {
+        ReturnKind::Void | ReturnKind::F32 | ReturnKind::F64 => return,
+        ReturnKind::Int32 => "w0",
+        _ => "x0",
+    };
+    let is_return_register = |name: &str| name == "x0" || name == "w0";
+    let writes_return_register = lines.iter().any(|line| {
+        let text = line.text.trim();
+        plain_assignment(text).is_some_and(|(lhs, _)| is_return_register(lhs))
+            || parse_compound(text).is_some_and(|(lhs, _, _)| is_return_register(lhs))
+    });
+    let mut folds: Vec<(usize, Option<usize>, String)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if line.text.trim() != "return;" {
+            continue;
+        }
+        let spaces = leading_spaces(&line.text);
+        let replacement = index.checked_sub(1).and_then(|previous| {
+            let statement = lines[previous].text.trim();
+            let same_block = leading_spaces(&lines[previous].text) == spaces
+                && !statement.starts_with('}')
+                && !statement.starts_with("loc_")
+                && statement.ends_with(';');
+            if !same_block {
+                return None;
+            }
+            if let Some((lhs, rhs)) = plain_assignment(statement) {
+                return is_return_register(lhs).then(|| (previous, format!("return {rhs};")));
+            }
+            if let Some((lhs, op, value)) = parse_compound(statement) {
+                return is_return_register(lhs)
+                    .then(|| (previous, format!("return ({lhs} {op} {value});")));
+            }
             (statement.ends_with(");")
                 && !statement.starts_with("__asm(")
                 && contains_call(statement)

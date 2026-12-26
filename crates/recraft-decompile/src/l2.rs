@@ -120,6 +120,31 @@ impl ArgType {
 }
 
 impl ArgNames {
+    /// AAPCS64 integer parameters: `x0`–`x7`, with `xN` named `argN+1` where `mask` has bit
+    /// N set. Types start as `int64`; the A64 signature recovery does not infer pointers yet.
+    pub fn from_aarch64(mask: u16) -> Self {
+        let registers: Vec<Reg> = (0..8u16)
+            .map(|number| Reg::aarch64(number, 8, false).base)
+            .collect();
+        let mut names = BTreeMap::new();
+        let mut types = BTreeMap::new();
+        for (index, register) in registers.iter().enumerate() {
+            if mask & (1 << index) != 0 {
+                names.insert(*register, format!("arg{}", index + 1));
+                types.insert(*register, ArgType::Int64);
+            }
+        }
+        Self {
+            names,
+            registers,
+            stack: BTreeMap::new(),
+            types,
+            stack_types: BTreeMap::new(),
+            stack_slot_type: ArgType::Int64,
+            declared: None,
+        }
+    }
+
     pub fn name_for(&self, reg: Reg) -> Option<&str> {
         self.names.get(&reg).map(String::as_str)
     }
@@ -528,6 +553,56 @@ pub fn recover_l2(session: &dyn SessionView, start: Address, end: Address) -> Re
         ret,
         abi,
         variadic,
+    })
+}
+
+/// L2-lite recovery for AArch64.
+///
+/// The x86 recovery reads `rax` and the Win64/SysV argument registers, so it cannot run on
+/// an A64 function. This version recovers only what the A64 lifter already proves:
+///
+/// - integer parameters are `x0`–`x7` read before their first write (AAPCS64), named
+///   `arg1`…; floating-point arguments are not tracked yet;
+/// - the return type is `void` unless the function writes `x0`/`w0`, in which case it is
+///   `int64`/`int32` (last write wins).
+///
+/// User prototypes and pointer/struct inference are not applied here yet.
+pub fn recover_l2_aarch64(
+    session: &dyn SessionView,
+    start: Address,
+    end: Address,
+) -> Result<L2Info> {
+    use recraft_ir::aarch64::A64Lifter;
+
+    let cfg = recraft_analysis::build_cfg(session, start, end)?;
+    let reachable: std::collections::BTreeSet<u64> = cfg
+        .blocks
+        .iter()
+        .flat_map(|block| block.insns.iter().map(|insn| insn.addr.get()))
+        .collect();
+    let mut decoded = Vec::with_capacity(reachable.len());
+    for address in reachable {
+        if let Some(insn) = session.decoded_at(Address::new(address))? {
+            decoded.push(insn);
+        }
+    }
+    let mut lifter = A64Lifter::new();
+    let _ = lifter.lift_region(&decoded);
+    let mut ret = ReturnKind::Void;
+    for insn in &decoded {
+        for written in &insn.writes {
+            match written.as_str() {
+                "x0" => ret = ReturnKind::Int64,
+                "w0" => ret = ReturnKind::Int32,
+                _ => {}
+            }
+        }
+    }
+    Ok(L2Info {
+        args: ArgNames::from_aarch64(lifter.arg_register_mask()),
+        ret,
+        abi: CallingConvention::System,
+        variadic: false,
     })
 }
 
@@ -2349,5 +2424,22 @@ mod tests {
         // A constant on the left of a subtraction is not pointer arithmetic.
         assert_eq!(alias_origin(&exprs, 3), None);
         assert_eq!(alias_origin(&exprs, 5), None);
+    }
+
+    #[test]
+    fn aarch64_arg_names_fill_register_gaps() {
+        let args = ArgNames::from_aarch64(0b0000_0101);
+        assert_eq!(
+            args.signature(),
+            "int64 arg1, int64 arg2, int64 arg3",
+            "{}",
+            args.signature()
+        );
+        assert_eq!(
+            args.slot_of(Reg::aarch64(2, 8, false).base),
+            Some(2),
+            "x2 is the third slot"
+        );
+        assert_eq!(ArgNames::from_aarch64(0).signature(), "void");
     }
 }

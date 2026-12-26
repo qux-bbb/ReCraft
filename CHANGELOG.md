@@ -28,10 +28,18 @@
   不再进入图）；`recraft cfg`、图视图与 L1 因此对 A64 可用。`recraft-decompile`
   新增 `lift_block_aarch64`（A64Lifter + 共享 Printer）并让 `structure_aarch64`
   复用 `Structurer` 的 if/else/while 恢复；`--structured` 与 `--l2` 的 A64 输出
-  不再回退到平铺 L0（L2 参数/栈槽恢复仍缺，`--l2` 返回 L1 视图）。32 函数夹具
+  不再回退到平铺 L0。32 函数夹具
   structured 32/32、`lint --level l1` 0 findings；临时带循环/`cset`/`lsl #1` 的
   A64 样本分别输出 `while (1) { … }` 与
   `w1 = ((x0 != 0) ? 1 : 0); x0 = (x0 + (x1 << 1));`。
+
+- **AArch64 增加 L2-lite：AAPCS64 参数名、`x0`/`w0` 返回宽度与返回值折叠。**
+  A64Lifter 记录写入前读取的 `x0`–`x7`；新增 `ArgNames::from_aarch64` 与
+  `recover_l2_aarch64`，`--l2` 的 A64 签名从 `void f_l1(void)` 变成例如
+  `int64 fixture_00(int64 arg1)`，并把 `x0 = expr; return;` 折成 `return expr;`。
+  `argN` 命名受 CFG may-analysis（含调用清寄存器）约束：被覆盖或循环回读的参数
+  保持 `x0` 等寄存器名，不会把 loop-carried 值误读成入参。仍缺浮点参数、指针/
+  结构体/栈槽类型推断与 CRT 原型的 A64 适配。
 
 - **L2 循环的多出口 trampoline 与 void 末尾 return 保持 CFG 形状。** `recraft-decompile`
   修复两处 L2 结构输出：`emit_linear` 在循环内把跳向「无语句、单后继、与已选出口具有
