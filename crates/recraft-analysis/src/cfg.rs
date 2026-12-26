@@ -14,8 +14,8 @@ use recraft_common::{Address, Result};
 #[cfg(test)]
 use recraft_core::Session;
 use recraft_core::SessionView;
-use recraft_decode::{FlowKind, Formatter, Insn};
-use recraft_ir::{RegView, from_iced};
+use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind, Formatter, Insn};
+use recraft_ir::{Reg, RegView, from_iced};
 
 const MAX_FUNCTION_INSTRUCTIONS: usize = 20_000;
 const MAX_TABLE_ENTRIES: usize = 256;
@@ -365,6 +365,7 @@ struct NeutralRaw {
     flow: FlowKind,
     target: Option<Address>,
     text: String,
+    insn: DecodedInsn,
 }
 
 /// AArch64 CFG builder on the SLEIGH-backed neutral decoder.
@@ -400,6 +401,7 @@ fn build_cfg_aarch64(session: &dyn SessionView, start: Address, end: Address) ->
             flow: insn.flow,
             target: insn.branch_target,
             text,
+            insn,
         });
         addr = next;
     }
@@ -411,6 +413,19 @@ fn build_cfg_aarch64(session: &dyn SessionView, start: Address, end: Address) ->
             external: Vec::new(),
             jump_tables: BTreeMap::new(),
         });
+    }
+
+    // Jump tables: `adrp/add` computes the table base, an indexed 64-bit load fetches the
+    // absolute target, and `br xN` dispatches. Only patterns whose table contents are
+    // in-function addresses are accepted; everything else stays an exit.
+    let mut tables: BTreeMap<u64, JumpTable> = BTreeMap::new();
+    for index in 0..raw.len() {
+        if raw[index].flow != FlowKind::IndirectBranch {
+            continue;
+        }
+        if let Some(table) = detect_jump_table_aarch64(session, &raw, index, start, end) {
+            tables.insert(raw[index].addr.get(), table);
+        }
     }
 
     let mut leaders: BTreeSet<u64> = BTreeSet::new();
@@ -428,6 +443,13 @@ fn build_cfg_aarch64(session: &dyn SessionView, start: Address, end: Address) ->
             }
             if insn.next >= start && insn.next < end {
                 leaders.insert(insn.next.get());
+            }
+        }
+    }
+    for table in tables.values() {
+        for target in &table.targets {
+            if *target >= start && *target < end {
+                leaders.insert(target.get());
             }
         }
     }
@@ -519,11 +541,18 @@ fn build_cfg_aarch64(session: &dyn SessionView, start: Address, end: Address) ->
                         }
                     }
                 }
-                FlowKind::IndirectBranch
-                | FlowKind::Return
-                | FlowKind::Interrupt
-                | FlowKind::Trap
-                | FlowKind::Invalid => {}
+                FlowKind::IndirectBranch => {
+                    if let Some(table) = tables.get(&last.addr.get()) {
+                        for target in &table.targets {
+                            if let Some(&index) = by_start.get(&target.get()) {
+                                edges.push((index, EdgeKind::JumpTable));
+                            } else {
+                                external.push((last.addr, *target));
+                            }
+                        }
+                    }
+                }
+                FlowKind::Return | FlowKind::Interrupt | FlowKind::Trap | FlowKind::Invalid => {}
                 _ => {
                     if let Some(&index) = by_start.get(&last.next.get()) {
                         edges.push((index, EdgeKind::Fallthrough));
@@ -584,7 +613,134 @@ fn build_cfg_aarch64(session: &dyn SessionView, start: Address, end: Address) ->
         entry,
         blocks: kept,
         external,
-        jump_tables: BTreeMap::new(),
+        jump_tables: tables
+            .into_iter()
+            .map(|(dispatch, table)| (Address::new(dispatch), table))
+            .collect(),
+    })
+}
+
+fn a64_register_view(name: &str) -> Option<RegView> {
+    let (rest, width) = if let Some(rest) = name.strip_prefix('x') {
+        (rest, 8)
+    } else {
+        (name.strip_prefix('w')?, 4)
+    };
+    let number: u16 = rest.parse().ok()?;
+    (number <= 30).then(|| Reg::aarch64(number, width, false))
+}
+
+/// Resolve a register that holds a constant address from a short, straight-line A64
+/// `adrp`/`add` (or `mov` alias) chain before `before`. Crossing another control-flow
+/// instruction or finding a different instruction that writes the register gives up.
+fn a64_constant_before(raw: &[NeutralRaw], before: usize, register: &str) -> Option<u64> {
+    let lower = before.saturating_sub(16);
+    let mut index = before;
+    while index > lower {
+        index -= 1;
+        if raw[index].flow != FlowKind::Next {
+            return None;
+        }
+        let insn = &raw[index].insn;
+        if !insn.writes.iter().any(|written| written == register) {
+            continue;
+        }
+        return match insn.mnemonic.as_str() {
+            "adrp" => match insn.operands.get(1)? {
+                DecodedOperand::Immediate(value) => Some((*value as u64) & !0xfff),
+                _ => None,
+            },
+            "add" => {
+                let DecodedOperand::Register { name: source, .. } = insn.operands.get(1)? else {
+                    return None;
+                };
+                let DecodedOperand::Immediate(offset) = insn.operands.get(2)? else {
+                    return None;
+                };
+                if let Some(DecodedOperand::Shift { amount, .. }) = insn.operands.get(3)
+                    && *amount != 0
+                {
+                    return None;
+                }
+                let base = a64_constant_before(raw, index, source)?;
+                Some(base.wrapping_add(*offset as u64))
+            }
+            "mov" => {
+                let DecodedOperand::Register { name: source, .. } = insn.operands.get(1)? else {
+                    return None;
+                };
+                a64_constant_before(raw, index, source)
+            }
+            "movz" => {
+                let DecodedOperand::Immediate(value) = insn.operands.get(1)? else {
+                    return None;
+                };
+                let shift = match insn.operands.get(2) {
+                    Some(DecodedOperand::Immediate(shift)) => *shift as u32,
+                    Some(DecodedOperand::Shift { amount, .. }) => u32::from(*amount),
+                    _ => 0,
+                };
+                (*value as u64).checked_shl(shift)
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+/// AArch64 jump table: `adrp`/`add` base, `ldr xN, [base, index, lsl #3]` of absolute
+/// 64-bit targets, then `br xN`. The selector is the index register of the load.
+fn detect_jump_table_aarch64(
+    session: &dyn SessionView,
+    raw: &[NeutralRaw],
+    jmp_index: usize,
+    start: Address,
+    end: Address,
+) -> Option<JumpTable> {
+    let jump = &raw[jmp_index].insn;
+    if jump.mnemonic != "br" {
+        return None;
+    }
+    let DecodedOperand::Register {
+        name: target_register,
+        ..
+    } = jump.operands.first()?
+    else {
+        return None;
+    };
+    let lookback = jmp_index.saturating_sub(12);
+    let mut load_index = None;
+    for index in (lookback..jmp_index).rev() {
+        if raw[index].flow != FlowKind::Next {
+            break;
+        }
+        let insn = &raw[index].insn;
+        if !insn.writes.iter().any(|written| written == target_register) {
+            continue;
+        }
+        if insn.mnemonic == "ldr" {
+            load_index = Some(index);
+        }
+        break;
+    }
+    let load_index = load_index?;
+    let load = &raw[load_index].insn;
+    let DecodedOperand::Memory {
+        base: Some(base),
+        index: Some(index_register),
+        scale: 8,
+        disp,
+        ..
+    } = load.operands.get(1)?
+    else {
+        return None;
+    };
+    let base_address = a64_constant_before(raw, load_index, base)?;
+    let table = base_address.wrapping_add(*disp as u64);
+    let targets = read_table(session, Address::new(table), 8, 0, start, end)?;
+    Some(JumpTable {
+        targets,
+        selector: a64_register_view(index_register),
     })
 }
 
@@ -1014,5 +1170,34 @@ mod tests {
                 .flat_map(|block| &block.insns)
                 .any(|insn| { insn.addr == Address::new(0x1024) && insn.text == "cmp x0, #0x4" })
         );
+    }
+
+    #[test]
+    fn a64_jump_table_constants_resolve_through_adrp_and_add() {
+        // adrp x1, #0xe0000 ; add x1, x1, #0xc80 ; ldr x27, [x1, x3, lsl #3] ;
+        // br x27 — the sequence Go emits for a switch table.
+        let words = [0xf000_0661u32, 0x9132_0021, 0xf863_783b, 0xd61f_0360];
+        let mut raw = Vec::new();
+        for (index, word) in words.into_iter().enumerate() {
+            let addr = Address::new(0x1119c + index as u64 * 4);
+            let Some(insn) = recraft_decode::decode_aarch64(&word.to_le_bytes(), addr) else {
+                return;
+            };
+            raw.push(NeutralRaw {
+                addr,
+                next: Address::new(addr.get() + 4),
+                flow: insn.flow,
+                target: insn.branch_target,
+                text: String::new(),
+                insn,
+            });
+        }
+        assert_eq!(
+            a64_constant_before(&raw, 2, "x1"),
+            Some(0xe0c80),
+            "adrp page + add offset resolves the table base"
+        );
+        let selector = a64_register_view("x3").expect("x3 is a valid selector");
+        assert_eq!(selector.name(), "x3");
     }
 }

@@ -125,6 +125,37 @@
   `if (x0 != 0) { x1 = ((x0 == 0) ? 1 : 0); }`（L2 同样用 `arg1`）。Go 样本的
   inline-asm 语句 1612→1560，指令覆盖率不变（剩余 flags 共享来自多前驱）。
 
+### 2026-12-27 后续：A64 绝对指针跳转表
+
+Go 的 switch 常编译成如下序列（来自 `sieve-linux-arm64` 的
+`internal/abi.(*Type).ExportedMethods`）：
+
+```asm
+adrp x1, #0xe0000
+add  x1, x1, #0xc80
+ldr  x27, [x1, x3, lsl #3]
+br   x27
+```
+
+`build_cfg_aarch64` 现在在识别出该模式时：
+
+- 在直线窗口内反向追溯（不跨控制流）`br xN` 之前最近写 `xN` 的指令，要求是
+  `ldr xN, [base, index, lsl #3]`（scale=8，绝对 64 位指针表）；表基址由
+  `adrp` + `add`（必要时经 `mov`、`movz`）解析为常量，加 memory disp；
+- 用既有 `read_table` 读取表项，要求至少 2 个、都在函数范围内；selector 是索引
+  寄存器；在 CFG 末尾生成 `jump_tables`，加入 target leader 与 `EdgeKind::JumpTable`
+  边；
+- `Structurer` 已经按 `cfg.jump_tables` 发射 switch，只需把 A64 的
+  `__asm("br xN")` 也视为 dispatch-only 尾句，并把 `x0..x30`/`w0..w30` 视为机器
+  寄存器（此前只认 x86 名）。ExportedMethods 现在输出
+  `/* jump table: 9 targets, selector=x3 */ switch (x3) { case 0: goto loc_111ac; ... }`，
+  原 `x1` load/`__asm("br x27")` 语句被省略。
+
+度量：`sieve-linux-arm64` 识别 2 个 switch，可达指令从 92254 增到 93265（表目标
+重新可达），结构化 1052→1050（55.1%，新目标的 goto 让两个函数失去结构化标记）。
+目前只覆盖绝对 8 字节指针表；`ldrsw` + `add` 的相对表、Go 的 bounds-check 前导、
+多级 split table 和 `br xN` 非表用途（接口分派、尾调用）仍未覆盖，保持 `br` 出口。
+
 ## A64 CFG 与 L1 结构化
 
 解码器和 A64 lifter 打通后，AArch64 不再停留在平铺的 L0 视图：

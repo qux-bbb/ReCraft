@@ -7670,6 +7670,16 @@ fn is_machine_register(text: &str) -> bool {
     if NAMED.contains(&text) {
         return true;
     }
+    // AArch64 integer registers in the dispatch sequence of a jump table. x86 passes that
+    // call this helper can never see an `xN`/`wN` spelling, so extending it is harmless.
+    if matches!(text, "xzr" | "wzr") {
+        return true;
+    }
+    if let Some(rest) = text.strip_prefix('x').or_else(|| text.strip_prefix('w'))
+        && let Ok(number) = rest.parse::<u8>()
+    {
+        return number <= 30;
+    }
     let Some(rest) = text.strip_prefix('r') else {
         return false;
     };
@@ -7685,7 +7695,8 @@ fn is_dispatch_only(lines: &[PseudoLine]) -> bool {
     let Some((last, setup)) = lines.split_last() else {
         return false;
     };
-    if !last.text.trim().starts_with("__asm(\"jmp") {
+    if !last.text.trim().starts_with("__asm(\"jmp") && !last.text.trim().starts_with("__asm(\"br ")
+    {
         return false;
     }
     setup.iter().all(|line| {

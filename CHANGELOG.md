@@ -69,6 +69,16 @@
   从 1612 降到 1560，指令覆盖率保持 98.4%（剩余 `cset`/`b.ne` 的 flags 来自多前驱
   汇合或未接入的 flags 指令）。
 
+- **AArch64 CFG 识别绝对指针跳转表并发射 `switch`。** 识别
+  `adrp`/`add` 生成表基址、`ldr xN, [base, index, lsl #3]` 取 64 位绝对目标、`br xN`
+  分派的模式（常量可经 `add`/`mov`/`movz` 追溯）；表项必须至少有 2 个且都落在函数
+  范围内。CFG 增加 `JumpTable` 边和表目标 leader，`Structurer` 现在能把它输出为
+  `/* jump table: 9 targets, selector=x3 */ switch (x3) { ... }`，并隐藏
+  `x1 = ...; xN = *(u64*)(...); __asm("br xN")` 这样的 dispatch-only 语句。
+  Go `sieve-linux-arm64` 上识别 2 个 switch，可达指令 92254→93265，结构化函数
+  1052→1050（新目标可达后多出一些 goto；55.1%）。相对偏移表、`ldrsw`+`add` 与
+  bounds check 模式尚未支持，未识别的 `br` 仍按出口处理。
+
 - **L2 循环的多出口 trampoline 与 void 末尾 return 保持 CFG 形状。** `recraft-decompile`
   修复两处 L2 结构输出：`emit_linear` 在循环内把跳向「无语句、单后继、与已选出口具有
   相同 immediate post-dominator」的块视为另一个出口并输出 `break;`
