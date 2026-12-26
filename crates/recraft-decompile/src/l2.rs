@@ -39,6 +39,11 @@ pub const X64_FLOAT_ARG_REGS: [Reg; 4] = [Reg::Xmm0, Reg::Xmm1, Reg::Xmm2, Reg::
 
 const MAX_ARG_SCAN_INSNS: usize = 4096;
 
+/// How deep a direct-call chain is followed when a callee's parameter types are needed.
+/// Most pointer forwarding is one wrapper deep; deeper chains add little and can turn
+/// into quadratic recovery on large binaries.
+const MAX_POINTER_TYPE_DEPTH: usize = 2;
+
 /// Recovered argument names for one function.
 #[derive(Debug, Clone, Default)]
 pub struct ArgNames {
@@ -692,7 +697,9 @@ fn lift_function(
     start: Address,
     end: Address,
 ) -> Result<(Vec<recraft_ir::LiftedInsn>, Vec<Expr>)> {
-    let mut lifter = Lifter::new();
+    // The call argument list is in the image's ABI order. Win64's default order made
+    // `rdi`/`rsi` invisible on ELF and cleared the wrong caller-saved set.
+    let mut lifter = Lifter::with_abi(crate::call_abi(session));
     let mut lifted = Vec::new();
     let mut addr = start;
     while addr < end && lifted.len() < MAX_ARG_SCAN_INSNS {
@@ -754,12 +761,14 @@ fn recover_x64(
             }
         }
     }
-    let mut types = infer_pointer_types(session, start, end, &names)?;
+    let (mut types, weak_pointers) =
+        infer_pointer_types(session, start, end, &names, depth, memo, ranges)?;
     // A parameter only ever read through its 32-bit half is an `int` in the source.
-    // Memory-based pointer inference wins over the read width.
+    // Memory-based pointer inference wins over the read width, but a pointer hint that
+    // only came from an in-image callee is weaker than the scalar width evidence.
     for (reg, widths) in &scan.widths {
         if names.contains_key(reg)
-            && !types.contains_key(reg)
+            && (!types.contains_key(reg) || weak_pointers.contains(reg))
             && widths.len() == 1
             && widths.contains(&4)
         {
@@ -1179,9 +1188,12 @@ fn infer_pointer_types(
     start: Address,
     end: Address,
     names: &BTreeMap<Reg, String>,
-) -> Result<BTreeMap<Reg, ArgType>> {
+    depth: usize,
+    memo: &mut BTreeMap<u64, usize>,
+    ranges: &HashMap<u64, (Address, Address)>,
+) -> Result<(BTreeMap<Reg, ArgType>, BTreeSet<Reg>)> {
     if names.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), BTreeSet::new()));
     }
     let (lifted, exprs) = lift_function(session, start, end)?;
     let mut written: BTreeSet<Reg> = BTreeSet::new();
@@ -1189,6 +1201,10 @@ fn infer_pointer_types(
     // overwritten; the printer names field/array accesses through such a copy the same way.
     let mut aliases: BTreeMap<Reg, Reg> = BTreeMap::new();
     let mut sizes: BTreeMap<Reg, BTreeSet<u8>> = BTreeMap::new();
+    let stubs = crate::import_stubs(session);
+    let mut file_hints: BTreeSet<Reg> = BTreeSet::new();
+    let mut void_hints: BTreeSet<Reg> = BTreeSet::new();
+    let mut weak_chars: BTreeSet<Reg> = BTreeSet::new();
     for item in &lifted {
         for stmt in &item.stmts {
             let mut evidence: Vec<(ExprId, u8)> = Vec::new();
@@ -1234,15 +1250,74 @@ fn infer_pointer_types(
                     sizes.entry(reg).or_default().insert(size);
                 }
             }
+            // A parameter forwarded to a known library function carries that function's
+            // parameter type even when the caller never dereferences it (`fopen(arg1, …)`,
+            // `strcmp(arg1, …)`, `fclose(arg2)`). Built-in and user prototypes are the
+            // evidence here; an unknown callee contributes nothing.
+            if let Stmt::Call { target, args } = stmt
+                && let Some((param_types, weak)) =
+                    call_parameter_types_for(session, start, *target, &stubs, depth, memo, ranges)?
+            {
+                for (index, arg) in args.iter().enumerate() {
+                    let Some(ty) = param_types.get(index).copied() else {
+                        break;
+                    };
+                    if !ty.is_pointer() {
+                        continue;
+                    }
+                    let mut candidates = Vec::new();
+                    address_registers(&exprs, *arg, &mut candidates);
+                    for view in candidates {
+                        let source = resolve_alias(&aliases, view.base);
+                        if !names.contains_key(&source) {
+                            continue;
+                        }
+                        if weak {
+                            // In-image callees only ever contribute CharPtr (see
+                            // `call_parameter_types_for`); keep it weak until we know
+                            // the argument has no stronger local evidence.
+                            if matches!(ty, ArgType::CharPtr) {
+                                weak_chars.insert(source);
+                            }
+                            continue;
+                        }
+                        match ty {
+                            ArgType::FilePtr => {
+                                file_hints.insert(source);
+                            }
+                            ArgType::VoidPtr => {
+                                void_hints.insert(source);
+                            }
+                            ArgType::CharPtr => {
+                                sizes.entry(source).or_default().insert(1);
+                            }
+                            ArgType::WCharPtr => {
+                                sizes.entry(source).or_default().insert(2);
+                            }
+                            ArgType::Int32Ptr => {
+                                sizes.entry(source).or_default().insert(4);
+                            }
+                            ArgType::Int64Ptr => {
+                                sizes.entry(source).or_default().insert(8);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             if let Stmt::WriteReg { reg, value } = stmt {
                 let base = reg.base;
                 written.insert(base);
+                // `rax = rdi` and `lea rax, [rdi + 0x400]` both keep the argument's
+                // pointee evidence: the register still addresses memory derived from it.
+                // Resolve before invalidating so `rax = rax + 8` keeps its existing chain.
+                let source = alias_origin(&exprs, *value).map(|reg| resolve_alias(&aliases, reg));
                 aliases.remove(&base);
                 if base != Reg::Rsp
-                    && let Expr::Reg(source) = &exprs[*value as usize]
-                    && source.base != base
+                    && let Some(source) = source
+                    && source != base
                 {
-                    aliases.insert(base, source.base);
+                    aliases.insert(base, source);
                 }
             }
         }
@@ -1261,7 +1336,94 @@ fn infer_pointer_types(
         };
         types.insert(reg, ty);
     }
-    Ok(types)
+    // A stdio stream keeps its opaque name; a bare `void*` hint only fills gaps, since
+    // memory-access widths are stronger evidence when both exist.
+    for reg in file_hints {
+        types.insert(reg, ArgType::FilePtr);
+    }
+    for reg in void_hints {
+        types.entry(reg).or_insert(ArgType::VoidPtr);
+    }
+    // A callee's `char*` hint must not turn a confidently inferred `int32*` into `void*`
+    // by adding a second width, so it only fills arguments with no local pointer evidence.
+    let mut weak = BTreeSet::new();
+    for reg in weak_chars {
+        if let std::collections::btree_map::Entry::Vacant(entry) = types.entry(reg) {
+            entry.insert(ArgType::CharPtr);
+            weak.insert(reg);
+        }
+    }
+    Ok((types, weak))
+}
+
+/// Integer-domain parameter types advertised by a direct call's built-in or user prototype.
+///
+/// Returns `None` when the target has no prototype or when it has floating-point parameters:
+/// `Stmt::Call.args` lists integer argument registers (plus stack arguments), so prototypes
+/// with a float slot cannot be indexed by position without per-ABI slot bookkeeping.
+fn call_parameter_types(
+    session: &dyn SessionView,
+    target: Address,
+    stubs: &HashMap<u64, crate::StubTarget>,
+) -> Result<Option<Vec<ArgType>>> {
+    let name = if let Some(stub) = stubs.get(&target.get()) {
+        Some(stub.name.clone())
+    } else {
+        session.name_at(target)?
+    };
+    let parsed = if let Some(text) = name.as_deref().and_then(builtin_prototype) {
+        parse_prototype(text)
+    } else if let Some(text) = session.prototype_at(target)? {
+        parse_prototype(&text)
+    } else {
+        None
+    };
+    Ok(parsed.and_then(|proto| {
+        if proto
+            .params
+            .iter()
+            .any(|param| matches!(param.ty, ArgType::F32 | ArgType::F64))
+        {
+            None
+        } else {
+            Some(proto.params.iter().map(|param| param.ty).collect())
+        }
+    }))
+}
+
+/// Parameter types a direct call advertises: a built-in/user prototype first, then the
+/// callee's own inferred signature for an unknown in-image function (`sub_xxxx`).
+fn call_parameter_types_for(
+    session: &dyn SessionView,
+    caller: Address,
+    target: Address,
+    stubs: &HashMap<u64, crate::StubTarget>,
+    depth: usize,
+    memo: &mut BTreeMap<u64, usize>,
+    ranges: &HashMap<u64, (Address, Address)>,
+) -> Result<Option<(Vec<ArgType>, bool)>> {
+    if let Some(types) = call_parameter_types(session, target, stubs)? {
+        return Ok(Some((types, false)));
+    }
+    if depth >= MAX_POINTER_TYPE_DEPTH || target == caller {
+        return Ok(None);
+    }
+    let Some(&(callee_start, callee_end)) = ranges.get(&target.get()) else {
+        return Ok(None);
+    };
+    let callee = recover_args_at(session, callee_start, callee_end, depth + 1, memo, ranges)?;
+    // A callee's inferred `int64*`/`void*` is much weaker evidence than a direct access:
+    // the callee may itself have guessed, and an eight-byte read is just as often an
+    // integer/array element. Propagate only the byte-wide `char*` evidence from an
+    // in-image callee; builtin/user prototypes above remain authoritative for the rest.
+    let types = argument_registers(session)
+        .iter()
+        .map(|reg| match callee.types.get(reg).copied() {
+            Some(ArgType::CharPtr) => ArgType::CharPtr,
+            _ => ArgType::Int64,
+        })
+        .collect();
+    Ok(Some((types, true)))
 }
 
 /// Visit every memory load inside an expression with its address and width.
@@ -1350,6 +1512,39 @@ fn resolve_alias(aliases: &BTreeMap<Reg, Reg>, reg: Reg) -> Reg {
         }
     }
     current
+}
+
+/// The single argument register whose value `expr` still is, after copies, casts, and
+/// constant pointer arithmetic. `rdi + 0x400` is still `rdi`; `rdi & rsi` and a loaded
+/// value are not a pointer derived from an argument.
+fn alias_origin(exprs: &[Expr], id: ExprId) -> Option<Reg> {
+    match &exprs[id as usize] {
+        Expr::Reg(view) => Some(view.base),
+        Expr::Cast { arg, .. } => alias_origin(exprs, *arg),
+        Expr::Bin {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } => {
+            // `const - reg` is not pointer arithmetic.
+            let reg = alias_origin(exprs, *lhs)?;
+            matches!(exprs[*rhs as usize], Expr::Const(_)).then_some(reg)
+        }
+        Expr::Bin {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } => {
+            let left = alias_origin(exprs, *lhs);
+            let right = alias_origin(exprs, *rhs);
+            match (left, right) {
+                (Some(reg), None) if matches!(exprs[*rhs as usize], Expr::Const(_)) => Some(reg),
+                (None, Some(reg)) if matches!(exprs[*lhs as usize], Expr::Const(_)) => Some(reg),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn recover_x86(session: &dyn SessionView, start: Address, end: Address) -> Result<ArgNames> {
@@ -2125,5 +2320,34 @@ mod tests {
         assert_eq!(stack[0].1, "arg1");
         assert_eq!(stack[1].1, "arg2");
         assert!(args.signature().contains("arg1"), "{}", args.signature());
+    }
+
+    #[test]
+    fn alias_origin_keeps_constant_pointer_offsets() {
+        let exprs = vec![
+            Expr::Reg(RegView::full(Reg::Rdi)),
+            Expr::Const(0x400),
+            Expr::Bin {
+                op: BinOp::Add,
+                lhs: 0,
+                rhs: 1,
+            },
+            Expr::Bin {
+                op: BinOp::Sub,
+                lhs: 1,
+                rhs: 0,
+            },
+            Expr::Const(4),
+            Expr::Bin {
+                op: BinOp::Xor,
+                lhs: 0,
+                rhs: 4,
+            },
+        ];
+        assert_eq!(alias_origin(&exprs, 0), Some(Reg::Rdi));
+        assert_eq!(alias_origin(&exprs, 2), Some(Reg::Rdi));
+        // A constant on the left of a subtraction is not pointer arithmetic.
+        assert_eq!(alias_origin(&exprs, 3), None);
+        assert_eq!(alias_origin(&exprs, 5), None);
     }
 }

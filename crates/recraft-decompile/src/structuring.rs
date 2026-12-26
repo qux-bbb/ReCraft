@@ -15760,7 +15760,7 @@ mod tests {
         // `xor r8d, r8d` must not become a parameter, and the pointer copied through
         // `r10`/`rdx` still belongs to the first argument.
         assert!(
-            text.contains("int32 bytes_op(void* arg1, int32 arg2)"),
+            text.contains("int32 bytes_op(char* arg1, int32 arg2)"),
             "{text}"
         );
         assert!(!text.contains("arg3"), "{text}");
@@ -15787,13 +15787,15 @@ mod tests {
     }
 
     #[test]
-    fn l2_signature_follows_a_forwarded_argument() {
+    fn l2_signature_follows_a_forwarded_pointer_argument() {
         let Some((session, _dir)) = analyzed_corpus() else {
             return;
         };
         let start = function_start(&session, "call_str").unwrap();
         let text = pseudocode_l2(&session, start).unwrap().text();
-        assert!(text.contains("int32 call_str(int64 arg1)"), "{text}");
+        // `str_probe` accesses one byte through its argument, so its inferred `char*`
+        // parameter types the caller's forwarded argument too.
+        assert!(text.contains("int32 call_str(char* arg1)"), "{text}");
         assert!(text.contains("str_probe(arg1)"), "{text}");
     }
 

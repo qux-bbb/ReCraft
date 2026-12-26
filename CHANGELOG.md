@@ -13,6 +13,17 @@
 
 ### 变更
 
+- **L2 参数指针类型推断开始利用调用上下文与地址算术。** `recraft-decompile` 的
+  `infer_pointer_types` 现在按镜像 ABI 取调用实参（ELF SysV 此前仍按 Win64 默认的
+  `rcx`/`rdx`/`r8`/`r9` 采样，`rdi`/`rsi` 上的指针证据被跳过），并从内置/用户原型的指针
+  形参（`fopen`、`strlen`、`strcmp` 等）与同镜像直接调用 `sub_xxxx` 的被调函数签名补充
+  参数类型。镜像内传播只采信被调函数推断出的 `char*`，且是弱证据：不覆盖已有的内存宽度
+  证据，也不覆盖只读取 32 位半寄存器的 `int` 参数。地址别名从直接寄存器复制扩展到
+  `rax = rdi`、`lea rax, [rdi + 0x400]` 等常数地址算术，经派生寄存器的 load/store 仍归到
+  原参数。sample-set 本地实测（166 个 x86 目标）Type perfect 3 → 4（1.89% → 2.52%），
+  平均准确率 11.64% → 12.40%，非零函数 76 → 77，Union 15.06% → 15.66%；GED 13.94% 不变。
+  代价是 Compiles 53.16% → 51.90%、Bytematch 平均 0.1331 → 0.1300（perfect 2/158 不变）。
+
 - **DecBench 导出的伪 C 改用标准固定宽度类型拼写。** `recraft-cli decbench` 把 L2 输出里的
   `uint64`/`uint32`/`uint16`/`uint8`/`int64`/`int32`/`int16`/`int8`、转换用的
   `u64`/`u32`/`u16`/`u8` 以及 `f64`/`f32` 统一改写为 `uint64_t`/…/`double`/`float`；
