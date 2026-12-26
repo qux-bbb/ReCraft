@@ -91,6 +91,32 @@
   `cached_values_are_invalidated_when_a_dependency_changes`、
   `subs_sets_the_condition_for_the_next_branch`；L0 的 8 份 golden 已更新。
 
+### 2026-12-27 后续：指令覆盖、真实 Go/ARM64 与 metrics
+
+用 `.tmp/arm64/sieve-linux-arm64`（Go 生成的 2.3 MB AArch64 静态 ELF，4544 个字符串）
+作为真实样本入口，检验了 SLEIGH 解码 → 中立 CFG → A64 L1/L2 全链路：
+
+- `recraft metrics` 的 A64 分支不再调用 x86 的 `Lifter`/`insn_at`，而是用
+  `SessionView::decoded_at` + `A64Lifter` 统计可达指令和 intrinsic；
+  `sieve-linux-arm64` 上为 1904 函数、92254 指令、1476 条 intrinsic、**98.4% 覆盖率**、
+  1052 函数结构化（55.3%）。之前 A64 的 `instructions` 永远是 0。
+- `neutral::operand_text` 用 `unsigned_abs()` 渲染 `Immediate(i64::MIN)` 与
+  `Memory.disp = i64::MIN`，修复真实 Go 常量导致的 debug overflow；A64 立即数解析的
+  取负改用 `checked_neg`。
+- Kuna 的结构化打印对零移位会输出 `[x10, x7, LSL ]`（没有 amount）；`parse_shift`
+  现在把缺失 amount 视为 `#0`，不再用 `LSL` 覆盖 index（`strb w9, [x10, x7]`）。
+- 新增或补齐的提升：`b.cs`/`b.cc`（与 `hs`/`lo` 同条件）；`mul`；`sbfx`（符号位
+  xor/subtract 扩展）与 `sxtw`/`uxtw`/`sxtb`/`uxtb`/… 宽度扩展别名；
+  `ldar`/`ldaxr`/`ldxr`（含 b/h）、`stlr`/`stlxr`/`stxr`（含 b/h）、`ldadd*` 原子加
+  （返回旧值、写回旧值+addend）；`blr` 提升为 `Stmt::CallIndirect` 并保持
+  fallthrough（CFG 的 `IndirectCall` 本来就有 fallthrough 边）。
+- 调用（`bl`/`blr`）与未建模指令会清空当前值缓存；`A64Lifter` 的缓存失效规则继续
+  防止调用后把旧的 caller-saved 值内联。
+- 注意：`b.cs`/`b.cc` 以前落在 intrinsic 分支并返回 `Flow::Fallthrough`，跳转被
+  静默丢掉；现在真实建模后 Go 样本的 goto 反而更完整，因此结构化率比未建模时略低。
+  其余 top intrinsic 为跨 block 共享 flags 的 `cset`/`b.ne`、`casal`、`umulh`、
+  `fmov`/`fcmp`、`clz`、`br` 等；这些不在这一轮范围内。
+
 ## A64 CFG 与 L1 结构化
 
 解码器和 A64 lifter 打通后，AArch64 不再停留在平铺的 L0 视图：

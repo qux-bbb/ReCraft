@@ -51,6 +51,17 @@
   设置下一条 `b.cond` 的条件；prologue 临时夹具的输出地址从错误的
   `((sp - 0x10) - 0x20)` 变成逐步的 `sp -= 0x10; sp -= 0x20;` + 正确的 `[sp + 0x10]`。
 
+- **AArch64 指标统计与真实 Go/ARM64 样本适配。** `recraft metrics` 此前对 A64 一直
+  报 `instructions: 0`（它仍在用 x86 的 `Lifter` 与 `insn_at`）；现在 A64 分支用
+  中立解码器 + `A64Lifter` 统计，真实 Go `sieve-linux-arm64` 得到 1904 个函数、
+  92254 条可达指令、**98.4% 语义覆盖率**、1052 个结构化函数（55.3%）。修复
+  `neutral::operand_text` 在真实 Go 常量 `i64::MIN` 上的取负溢出；Kuna 对零移位
+  打印 `LSL `（无 amount）时不再把 `x7` 索引覆盖成 `LSL`；新增 `b.cs`/`b.cc`
+  条件别名、`mul`、`sbfx`/`sxtw`/`uxtw`/`sxtb`/`uxtb` 等扩展别名、`ldar`/`ldaxr`/
+  `stlr`/`stlxr`/`ldxr`/`stxr`（含 b/h 变体）、`ldadd*` 原子加、`blr` 间接调用；
+  调用与未建模指令会清掉寄存器值缓存。`b.cs`/`b.cc` 被真实建模后，之前被静默
+  丢掉的跳转重新出现，结构化率因此略低于未建模时，但 L1/L2 的 CFG 更完整。
+
 - **L2 循环的多出口 trampoline 与 void 末尾 return 保持 CFG 形状。** `recraft-decompile`
   修复两处 L2 结构输出：`emit_linear` 在循环内把跳向「无语句、单后继、与已选出口具有
   相同 immediate post-dominator」的块视为另一个出口并输出 `break;`

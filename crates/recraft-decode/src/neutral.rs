@@ -132,7 +132,9 @@ impl DecodedInsn {
             .iter()
             .map(|operand| match operand {
                 DecodedOperand::Register { name, .. } => name.clone(),
-                DecodedOperand::Immediate(value) if *value < 0 => format!("#-0x{:x}", -value),
+                DecodedOperand::Immediate(value) if *value < 0 => {
+                    format!("#-0x{:x}", value.unsigned_abs())
+                }
                 DecodedOperand::Immediate(value) => format!("#0x{value:x}"),
                 DecodedOperand::Memory {
                     base,
@@ -154,7 +156,7 @@ impl DecodedInsn {
                     }
                     if *disp != 0 {
                         if *disp < 0 {
-                            text.push_str(&format!(", #-{:#x}", -disp));
+                            text.push_str(&format!(", #-{:#x}", disp.unsigned_abs()));
                         } else {
                             text.push_str(&format!(", #{disp:#x}"));
                         }
@@ -407,5 +409,35 @@ mod tests {
             assert_eq!(neutral.operands.len(), insn.op_count() as usize);
             offset += usize::from(insn.len());
         }
+    }
+
+    #[test]
+    fn the_most_negative_immediate_and_displacement_render() {
+        // Go/ARM64 code contains i64::MIN constants (for example `-0x8000000000000000`);
+        // rendering must not negate it in signed arithmetic.
+        let insn = DecodedInsn {
+            addr: Address::new(0x1000),
+            len: 4,
+            mnemonic: "x".to_owned(),
+            flow: FlowKind::Next,
+            branch_target: None,
+            operands: vec![
+                DecodedOperand::Immediate(i64::MIN),
+                DecodedOperand::Memory {
+                    base: Some("x1".to_owned()),
+                    index: None,
+                    scale: 1,
+                    disp: i64::MIN,
+                    size: 8,
+                    writeback: false,
+                },
+            ],
+            reads: Vec::new(),
+            writes: Vec::new(),
+        };
+        assert_eq!(
+            insn.operand_text(),
+            "#-0x8000000000000000, [x1, #-0x8000000000000000]"
+        );
     }
 }

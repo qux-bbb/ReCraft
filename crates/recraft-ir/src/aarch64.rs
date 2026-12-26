@@ -181,24 +181,69 @@ impl A64Lifter {
             // The register width gives the access width: `ldr w0`/`str w0` are four
             // bytes even though the memory operand in the neutral model carries no
             // separate width (the x86-shaped adapter used to force 8 here).
-            "ldr" | "ldur" => {
+            "ldr" | "ldur" | "ldar" | "ldaxr" | "ldxr" => {
                 let size = match ops.first() {
                     Some(DecodedOperand::Register { size, .. }) => *size,
                     _ => 8,
                 };
                 self.lift_load(ops, size, false, stmts)
             }
+            "ldarb" | "ldaxrb" | "ldxrb" => self.lift_load(ops, 1, false, stmts),
+            "ldarh" | "ldaxrh" | "ldxrh" => self.lift_load(ops, 2, false, stmts),
             "ldrb" => self.lift_load(ops, 1, false, stmts),
             "ldrsb" => self.lift_load(ops, 1, true, stmts),
             "ldrh" | "ldurh" => self.lift_load(ops, 2, false, stmts),
             "ldrsh" => self.lift_load(ops, 2, true, stmts),
             "ldrsw" => self.lift_load(ops, 4, true, stmts),
-            "str" | "stur" => {
+            "str" | "stur" | "stlr" => {
                 let size = match ops.first() {
                     Some(DecodedOperand::Register { size, .. }) => *size,
                     _ => 8,
                 };
                 self.lift_store(ops, size, stmts)
+            }
+            "stlrb" => self.lift_store(ops, 1, stmts),
+            "stlrh" => self.lift_store(ops, 2, stmts),
+            "stxr" | "stlxr" => {
+                let size = match ops.get(1) {
+                    Some(DecodedOperand::Register { size, .. }) => *size,
+                    _ => 8,
+                };
+                self.lift_store_exclusive(ops, size, stmts)
+            }
+            "stxrb" | "stlxrb" => self.lift_store_exclusive(ops, 1, stmts),
+            "stxrh" | "stlxrh" => self.lift_store_exclusive(ops, 2, stmts),
+            _ if insn.mnemonic.starts_with("ldadd") => {
+                // Atomic add (e.g. `ldaddal w0, w1, [x3]`): old = *addr; *addr = old + src;
+                // Ws (first operand) is the addend, Wt (second) receives the old value.
+                let size = if insn.mnemonic.ends_with('b') {
+                    1
+                } else if insn.mnemonic.ends_with('h') {
+                    2
+                } else {
+                    match ops.first() {
+                        Some(DecodedOperand::Register { size, .. }) => *size,
+                        _ => 8,
+                    }
+                };
+                let addend = self.read(ops.first()?)?;
+                let dest = Self::view(ops.get(1)?)?;
+                let memory = ops.get(2)?;
+                let addr = self.address(memory)?;
+                let old = self.push(Expr::Load { addr, size });
+                let new = self.push(Expr::Bin {
+                    op: BinOp::Add,
+                    lhs: old,
+                    rhs: addend,
+                });
+                stmts.push(Stmt::Store {
+                    addr,
+                    value: new,
+                    size,
+                });
+                self.write(dest, old, stmts);
+                self.apply_memory_writeback(memory, ops.get(3), addr, stmts)?;
+                Some(Flow::Fallthrough)
             }
             "strb" => self.lift_store(ops, 1, stmts),
             "strh" | "sturh" => self.lift_store(ops, 2, stmts),
@@ -209,6 +254,18 @@ impl A64Lifter {
                 let value = self.push(Expr::Un {
                     op: crate::expr::UnOp::Neg,
                     arg,
+                });
+                self.write(dest, value, stmts);
+                Some(Flow::Fallthrough)
+            }
+            "mul" => {
+                let dest = Self::view(ops.first()?)?;
+                let lhs = self.read(ops.get(1)?)?;
+                let rhs = self.read(ops.get(2)?)?;
+                let value = self.push(Expr::Bin {
+                    op: BinOp::Mul,
+                    lhs,
+                    rhs,
                 });
                 self.write(dest, value, stmts);
                 Some(Flow::Fallthrough)
@@ -381,6 +438,14 @@ impl A64Lifter {
                 self.clobber_caller_saved();
                 Some(Flow::Fallthrough)
             }
+            "blr" => {
+                // Indirect call: the target is a register expression, the result is
+                // unknown (it arrives in x0), and the caller-saved state is clobbered.
+                let target = self.read(ops.first()?)?;
+                stmts.push(Stmt::CallIndirect { target });
+                self.clobber_caller_saved();
+                Some(Flow::Fallthrough)
+            }
             "cbz" | "cbnz" => {
                 let value = self.read(ops.first()?)?;
                 let zero = self.constant(0);
@@ -433,8 +498,8 @@ impl A64Lifter {
                     target: insn.branch_target?,
                 })
             }
-            "ubfx" => {
-                // `ubfx xD, xN, #lsb, #width`: bits [lsb, lsb+width) of the source.
+            "ubfx" | "sbfx" => {
+                // `ubfx`/`sbfx xD, xN, #lsb, #width`: bits [lsb, lsb+width) of the source.
                 let dest = Self::view(ops.first()?)?;
                 let source = self.read(ops.get(1)?)?;
                 let (Some(DecodedOperand::Immediate(lsb)), Some(DecodedOperand::Immediate(width))) =
@@ -459,6 +524,51 @@ impl A64Lifter {
                     lhs: shifted,
                     rhs: mask,
                 });
+                let value = if insn.mnemonic == "sbfx" && *width < 64 {
+                    // Sign-extend the `width`-bit field: xor/subtract the sign bit.
+                    let sign_bit = self.constant(1u64 << (width - 1));
+                    let xored = self.push(Expr::Bin {
+                        op: BinOp::Xor,
+                        lhs: value,
+                        rhs: sign_bit,
+                    });
+                    self.push(Expr::Bin {
+                        op: BinOp::Sub,
+                        lhs: xored,
+                        rhs: sign_bit,
+                    })
+                } else {
+                    value
+                };
+                self.write(dest, value, stmts);
+                Some(Flow::Fallthrough)
+            }
+            "uxtb" | "uxth" | "uxtw" | "sxtb" | "sxth" | "sxtw" => {
+                // Sign/zero-extension aliases of UBFM/SBFM. `sxtw x0, w19` narrows to the
+                // source width and then widens to the destination width.
+                let dest = Self::view(ops.first()?)?;
+                let value = self.read(ops.get(1)?)?;
+                let signed = matches!(insn.mnemonic.as_str(), "sxtb" | "sxth" | "sxtw");
+                let from = match insn.mnemonic.as_str() {
+                    "uxtb" | "sxtb" => 1,
+                    "uxth" | "sxth" => 2,
+                    _ => 4,
+                };
+                let to = dest.width;
+                let value = if from < to {
+                    let narrowed = self.push(Expr::Cast {
+                        arg: value,
+                        width: from,
+                        signed,
+                    });
+                    self.push(Expr::Cast {
+                        arg: narrowed,
+                        width: to,
+                        signed,
+                    })
+                } else {
+                    value
+                };
                 self.write(dest, value, stmts);
                 Some(Flow::Fallthrough)
             }
@@ -533,6 +643,26 @@ impl A64Lifter {
         let addr = self.address(memory)?;
         stmts.push(Stmt::Store { addr, value, size });
         self.apply_memory_writeback(memory, ops.get(2), addr, stmts)?;
+        Some(Flow::Fallthrough)
+    }
+
+    /// `stxr`/`stlxr`: store the value (second operand) to memory (third operand) and write
+    /// the status register (first operand) with zero (success). The exclusive monitor is
+    /// not modelled beyond the success status.
+    fn lift_store_exclusive(
+        &mut self,
+        ops: &[DecodedOperand],
+        size: u8,
+        stmts: &mut Vec<Stmt>,
+    ) -> Option<Flow> {
+        let status = Self::view(ops.first()?)?;
+        let value = self.read(ops.get(1)?)?;
+        let memory = ops.get(2)?;
+        let addr = self.address(memory)?;
+        stmts.push(Stmt::Store { addr, value, size });
+        self.apply_memory_writeback(memory, ops.get(3), addr, stmts)?;
+        let zero = self.constant(0);
+        self.write(status, zero, stmts);
         Some(Flow::Fallthrough)
     }
 
@@ -654,6 +784,9 @@ impl A64Lifter {
 
     /// Mark the AAPCS64 caller-saved integer registers as no longer holding incoming values.
     fn clobber_caller_saved(&mut self) {
+        // Any cached expression may mention a caller-saved register (for example
+        // `x19 = x0`); after a call none of those values can be trusted.
+        self.env.clear();
         for number in 0..=18u16 {
             self.written.insert(Reg::aarch64(number, 8, false).base);
         }
@@ -812,7 +945,9 @@ fn condition_kind(suffix: &str) -> Option<CondKind> {
         "ne" => CondKind::Ne,
         "hi" => CondKind::UnsignedGt,
         "hs" => CondKind::UnsignedGe,
+        "cs" => CondKind::UnsignedGe,
         "lo" => CondKind::UnsignedLt,
+        "cc" => CondKind::UnsignedLt,
         "ls" => CondKind::UnsignedLe,
         "gt" => CondKind::SignedGt,
         "ge" => CondKind::SignedGe,
@@ -943,6 +1078,68 @@ mod tests {
     }
 
     #[test]
+    fn sbfx_sign_extends_the_extracted_field() {
+        let insn = synthetic(
+            "sbfx",
+            vec![
+                x(1),
+                x(0),
+                DecodedOperand::Immediate(4),
+                DecodedOperand::Immediate(8),
+            ],
+            None,
+        );
+        let (lifted, ok) = A64Lifter::new().lift_region(&[insn]);
+        assert_eq!(ok, 1);
+        let Stmt::WriteReg { value, .. } = &lifted.insns[0].stmts[0] else {
+            panic!("expected a register write");
+        };
+        assert!(matches!(
+            lifted.expr(*value),
+            Expr::Bin { op: BinOp::Sub, .. }
+        ));
+    }
+
+    #[test]
+    fn sign_and_zero_extension_aliases_lift() {
+        let w = |name: &str| DecodedOperand::Register {
+            name: name.to_owned(),
+            size: 4,
+        };
+        // sxtw x0, w19
+        let insn = synthetic("sxtw", vec![x(0), w("w19")], None);
+        let (lifted, ok) = A64Lifter::new().lift_region(&[insn]);
+        assert_eq!(ok, 1);
+        let Stmt::WriteReg { value, .. } = &lifted.insns[0].stmts[0] else {
+            panic!("expected a register write");
+        };
+        assert!(matches!(
+            lifted.expr(*value),
+            Expr::Cast {
+                width: 8,
+                signed: true,
+                ..
+            }
+        ));
+
+        // uxtw x0, w19
+        let insn = synthetic("uxtw", vec![x(0), w("w19")], None);
+        let (lifted, ok) = A64Lifter::new().lift_region(&[insn]);
+        assert_eq!(ok, 1);
+        let Stmt::WriteReg { value, .. } = &lifted.insns[0].stmts[0] else {
+            panic!("expected a register write");
+        };
+        assert!(matches!(
+            lifted.expr(*value),
+            Expr::Cast {
+                width: 8,
+                signed: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn add_and_ldr_write_a_register() {
         // add x2, x0, #1 ; ldr x16, [x28, #0x10]
         let (lifted, ok) = lift(&[0x9100_0402, 0xf940_0b90]);
@@ -965,6 +1162,95 @@ mod tests {
         assert!(matches!(
             &lifted.insns[0].stmts[0],
             Stmt::Store { size: 8, .. }
+        ));
+    }
+
+    #[test]
+    fn acquire_release_and_exclusive_accesses_lift_as_loads_and_stores() {
+        let memory = |base: &str| DecodedOperand::Memory {
+            base: Some(base.to_owned()),
+            index: None,
+            scale: 1,
+            disp: 0,
+            size: 8,
+            writeback: false,
+        };
+        let reg = |name: &str, size: u8| DecodedOperand::Register {
+            name: name.to_owned(),
+            size,
+        };
+
+        // ldar x7, [x6]
+        let insn = synthetic("ldar", vec![reg("x7", 8), memory("x6")], None);
+        let (lifted, ok) = A64Lifter::new().lift_region(&[insn]);
+        assert_eq!(ok, 1);
+        assert!(matches!(
+            &lifted.insns[0].stmts[0],
+            Stmt::WriteReg { reg, .. } if reg.name() == "x7"
+        ));
+
+        // stlr w1, [x0]
+        let insn = synthetic("stlr", vec![reg("w1", 4), memory("x0")], None);
+        let (lifted, ok) = A64Lifter::new().lift_region(&[insn]);
+        assert_eq!(ok, 1);
+        assert!(matches!(
+            lifted.insns[0].stmts[0],
+            Stmt::Store { size: 4, .. }
+        ));
+
+        // stlxr w9, w7, [x8] — store, then status w9 = 0.
+        let insn = synthetic(
+            "stlxr",
+            vec![reg("w9", 4), reg("w7", 4), memory("x8")],
+            None,
+        );
+        let (lifted, ok) = A64Lifter::new().lift_region(&[insn]);
+        assert_eq!(ok, 1);
+        assert!(matches!(
+            lifted.insns[0].stmts[0],
+            Stmt::Store { size: 4, .. }
+        ));
+        assert!(matches!(
+            &lifted.insns[0].stmts[1],
+            Stmt::WriteReg { reg, .. } if reg.name() == "w9"
+        ));
+    }
+
+    #[test]
+    fn ldaddal_returns_the_old_value_and_stores_the_sum() {
+        let reg = |name: &str, size: u8| DecodedOperand::Register {
+            name: name.to_owned(),
+            size,
+        };
+        let insn = synthetic(
+            "ldaddal",
+            vec![
+                reg("w0", 4),
+                reg("w1", 4),
+                DecodedOperand::Memory {
+                    base: Some("x3".to_owned()),
+                    index: None,
+                    scale: 1,
+                    disp: 0,
+                    size: 8,
+                    writeback: false,
+                },
+            ],
+            None,
+        );
+        let (lifted, ok) = A64Lifter::new().lift_region(&[insn]);
+        assert_eq!(ok, 1);
+        let Stmt::Store { value, size, .. } = &lifted.insns[0].stmts[0] else {
+            panic!("expected the atomic store first");
+        };
+        assert_eq!(*size, 4);
+        assert!(matches!(
+            lifted.expr(*value),
+            Expr::Bin { op: BinOp::Add, .. }
+        ));
+        assert!(matches!(
+            &lifted.insns[0].stmts[1],
+            Stmt::WriteReg { reg, .. } if reg.name() == "w1"
         ));
     }
 
@@ -997,6 +1283,33 @@ mod tests {
             Stmt::WriteReg { reg, .. } if reg.name() == "x0"
         ));
         assert!(matches!(lifted.insns[1].flow, Flow::CondGoto { .. }));
+    }
+
+    #[test]
+    fn the_cs_and_cc_condition_aliases_lift() {
+        // cmp x2, #0x20 ; b.cs +8 — `cs` is the same condition as `hs`.
+        let (lifted, ok) = lift(&[0xf100_805f, 0x5400_0042]);
+        assert_eq!(ok, 2);
+        assert!(matches!(lifted.insns[1].flow, Flow::CondGoto { .. }));
+
+        // ... ; b.cc +8 — `cc` is the same condition as `lo`.
+        let (lifted, ok) = lift(&[0xf100_805f, 0x5400_0043]);
+        assert_eq!(ok, 2);
+        assert!(matches!(lifted.insns[1].flow, Flow::CondGoto { .. }));
+    }
+
+    #[test]
+    fn mul_lifts_to_a_multiply() {
+        let insn = synthetic("mul", vec![x(0), x(1), x(2)], None);
+        let (lifted, ok) = A64Lifter::new().lift_region(&[insn]);
+        assert_eq!(ok, 1);
+        let Stmt::WriteReg { value, .. } = &lifted.insns[0].stmts[0] else {
+            panic!("expected a register write");
+        };
+        assert!(matches!(
+            lifted.expr(*value),
+            Expr::Bin { op: BinOp::Mul, .. }
+        ));
     }
 
     #[test]
@@ -1143,6 +1456,19 @@ mod tests {
     }
 
     #[test]
+    fn blr_is_an_indirect_call_and_still_falls_through() {
+        let insn = synthetic("blr", vec![x(20)], None);
+        let (lifted, ok) = A64Lifter::new().lift_region(&[insn]);
+        assert_eq!(ok, 1);
+        assert!(
+            matches!(lifted.insns[0].stmts[0], Stmt::CallIndirect { .. }),
+            "{:?}",
+            lifted.insns[0].stmts
+        );
+        assert_eq!(lifted.insns[0].flow, Flow::Fallthrough);
+    }
+
+    #[test]
     fn conditional_select_uses_the_sleigh_condition_code() {
         // cmp x0, x1 ; csel x0, x1, x2, eq
         let (lifted, ok) = lift(&[0xeb01_001f, 0x9a82_0020]);
@@ -1168,6 +1494,18 @@ mod tests {
         };
         assert_eq!(reg.name(), "w2");
         assert!(matches!(lifted.expr(*value), Expr::Select { .. }));
+    }
+
+    #[test]
+    fn cset_after_tst_immediate_lifts() {
+        // tst x7, #1 ; cset x7, ne (the exact sequence in the Go/ARM64 sample).
+        let (lifted, ok) = lift(&[0xf240_00ff, 0x9a9f_07e7]);
+        assert_eq!(ok, 2);
+        assert!(
+            matches!(&lifted.insns[1].stmts[0], Stmt::WriteReg { reg, .. } if reg.name() == "x7"),
+            "{:?}",
+            lifted.insns[1].stmts
+        );
     }
 
     #[test]

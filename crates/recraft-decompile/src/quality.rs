@@ -161,37 +161,70 @@ pub fn measure(session: &mut Session, limit: usize) -> Result<QualityReport> {
         std::collections::BTreeMap::new();
     for function in functions {
         let name = session.name_at(function.start)?;
-        let mut lifter = Lifter::new();
         let mut instructions = 0u64;
         let mut intrinsics = 0u64;
         // Measure only instructions that analysis actually reached (CFG blocks). A linear
         // sweep of the function range would wrongly count alignment padding (`int3`),
         // jump tables and unvisited gaps as code.
         let cfg = recraft_analysis::build_cfg(session, function.start, function.end)?;
-        for block in &cfg.blocks {
-            for cfg_insn in &block.insns {
-                let Some(insn) = session.insn_at(cfg_insn.addr)? else {
-                    continue;
-                };
-                if insn.is_invalid() {
-                    continue;
-                }
-                let item = lifter.lift(&insn);
-                instructions += 1;
-                let mut hit_intrinsic = false;
-                for stmt in &item.stmts {
-                    if let Stmt::Intrinsic { text } = stmt {
-                        let mnemonic = text
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or(text.as_str())
-                            .to_owned();
-                        *intrinsic_histogram.entry(mnemonic).or_default() += 1;
-                        hit_intrinsic = true;
+        if session.arch() == recraft_core::Arch::Aarch64 {
+            // `Lifter` and `SessionView::insn_at` are x86-only; measure the same thing
+            // through the neutral decoder and the A64 lifter.
+            for block in &cfg.blocks {
+                let mut decoded_block = Vec::new();
+                for cfg_insn in &block.insns {
+                    if let Some(decoded) = session.decoded_at(cfg_insn.addr)? {
+                        decoded_block.push(decoded);
                     }
                 }
-                if hit_intrinsic {
-                    intrinsics += 1;
+                instructions += decoded_block.len() as u64;
+                let mut lifter = recraft_ir::aarch64::A64Lifter::new();
+                let (lifted, _) = lifter.lift_region(&decoded_block);
+                for item in &lifted.insns {
+                    let mut hit_intrinsic = false;
+                    for stmt in &item.stmts {
+                        if let Stmt::Intrinsic { text } = stmt {
+                            let mnemonic = text
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or(text.as_str())
+                                .to_owned();
+                            *intrinsic_histogram.entry(mnemonic).or_default() += 1;
+                            hit_intrinsic = true;
+                        }
+                    }
+                    if hit_intrinsic {
+                        intrinsics += 1;
+                    }
+                }
+            }
+        } else {
+            let mut lifter = Lifter::new();
+            for block in &cfg.blocks {
+                for cfg_insn in &block.insns {
+                    let Some(insn) = session.insn_at(cfg_insn.addr)? else {
+                        continue;
+                    };
+                    if insn.is_invalid() {
+                        continue;
+                    }
+                    let item = lifter.lift(&insn);
+                    instructions += 1;
+                    let mut hit_intrinsic = false;
+                    for stmt in &item.stmts {
+                        if let Stmt::Intrinsic { text } = stmt {
+                            let mnemonic = text
+                                .split_whitespace()
+                                .next()
+                                .unwrap_or(text.as_str())
+                                .to_owned();
+                            *intrinsic_histogram.entry(mnemonic).or_default() += 1;
+                            hit_intrinsic = true;
+                        }
+                    }
+                    if hit_intrinsic {
+                        intrinsics += 1;
+                    }
                 }
             }
         }
@@ -1338,7 +1371,7 @@ mod tests {
     /// AAPCS64 integer parameters and the `x0`/`w0` return width recovered so far.
     #[test]
     fn aarch64_structured_view_has_no_goto_fallback() {
-        let Some((session, _dir)) = aarch64_fixture() else {
+        let Some((mut session, _dir)) = aarch64_fixture() else {
             return;
         };
         let start = Address::new(0x1024);
@@ -1367,6 +1400,13 @@ mod tests {
             .text();
         assert!(simple.contains("int64 fixture_00(int64 arg1)"), "{simple}");
         assert!(simple.contains("return (arg1 + 1);"), "{simple}");
+
+        let report = measure(&mut session, 0).expect("aarch64 metrics");
+        assert_eq!(report.total(), 32);
+        assert_eq!(report.structured(), 32);
+        assert_eq!(report.instructions(), 104);
+        assert_eq!(report.intrinsic_instructions(), 0);
+        assert_eq!(report.coverage(), 1.0);
     }
     #[test]
     fn the_aarch64_fixture_matches_its_snapshots() {

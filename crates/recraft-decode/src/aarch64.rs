@@ -351,8 +351,15 @@ fn parse_shift(raw: &str) -> Option<(ShiftKind, u8)> {
         "sxtx" => ShiftKind::Sxtx,
         _ => return None,
     };
-    let amount = words.next()?.trim_start_matches('#');
-    let amount = u8::try_from(parse_number(amount)?).ok()?;
+    // Kuna's structured printer emits `LSL ` without an amount when the shift is zero
+    // (for example `[x10, x7, LSL ]`); treat the missing operand as #0.
+    let amount = match words.next() {
+        Some(amount) => {
+            let amount = amount.trim_start_matches('#');
+            u8::try_from(parse_number(amount)?).ok()?
+        }
+        None => 0,
+    };
     Some((kind, amount))
 }
 
@@ -360,13 +367,13 @@ fn parse_number(text: &str) -> Option<i64> {
     let text = text.trim().trim_start_matches('#');
     if let Some(rest) = text.strip_prefix("-0x") {
         let magnitude = u64::from_str_radix(rest, 16).ok()?;
-        return i64::try_from(magnitude).ok().map(|value| -value);
+        return i64::try_from(magnitude).ok().and_then(i64::checked_neg);
     }
     if let Some(rest) = text.strip_prefix("0x") {
         return Some(u64::from_str_radix(rest, 16).ok()? as i64);
     }
     if let Some(rest) = text.strip_prefix('-') {
-        return rest.parse::<i64>().ok().map(|value| -value);
+        return rest.parse::<i64>().ok().and_then(i64::checked_neg);
     }
     Some(text.parse::<u64>().ok()? as i64)
 }
@@ -689,6 +696,28 @@ mod tests {
             insn.operand_text().ends_with("[x1, x1, lsl #3]"),
             "{}",
             insn.operand_text()
+        );
+    }
+
+    #[test]
+    fn a_zero_shift_printed_without_an_amount_keeps_the_index() {
+        // Real Go/ARM64 code contains `strb w9, [x10, x7, LSL]`: Kuna's structured
+        // printer omits the zero amount. The index register must not be overwritten by
+        // the shift spelling.
+        let insn = decode(0x3827_6949);
+        assert_eq!(insn.operand_text(), "w9, [x10, x7]");
+        assert!(
+            insn.operands.iter().any(|operand| matches!(
+                operand,
+                DecodedOperand::Memory {
+                    base: Some(base),
+                    index: Some(index),
+                    scale: 1,
+                    ..
+                } if base == "x10" && index == "x7"
+            )),
+            "{:?}",
+            insn.operands
         );
     }
 
