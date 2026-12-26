@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ReCraft contributors
 
-//! Instruction decoding and the unified instruction model (x86/x64, iced-x86 backend).
+//! Instruction decoding and the unified instruction model.
+//!
+//! x86/x64 use the iced-x86 decoder; AArch64 uses a pure-Rust SLEIGH runtime
+//! ([`kuna_sleigh`], Apache-2.0, vendored under `vendor/kuna`). Both feed the same
+//! [`DecodedInsn`] shape for the analysis, IR and UI layers.
 //!
 //! Part of ReCraft. See `docs/DESIGN.md` (§5) for the architecture.
 //!
@@ -25,7 +29,7 @@ use recraft_common::Address;
 pub use iced_x86;
 
 pub mod neutral;
-pub use neutral::{DecodedInsn, DecodedOperand};
+pub use neutral::{DecodedInsn, DecodedOperand, ShiftKind, condition_name};
 
 pub mod aarch64;
 pub use aarch64::decode_aarch64;

@@ -13,6 +13,16 @@
 
 ### 变更
 
+- **AArch64 解码改用纯 Rust 的 Kuna SLEIGH 运行时，移除 Capstone/C 构建依赖。**
+  `recraft-decode` 的 A64 适配层从 Capstone 换成 vendored 的 `kuna-base`/`kuna-num`/
+  `kuna-sleigh`（Apache-2.0，来源见 `vendor/kuna/README.md`）与 Ghidra AArch64 SLEIGH
+  规格；线程本地复用 SLEIGH 引擎，`.sla` 嵌入二进制。SLEIGH 给出的结构化操作数让
+  `DecodedInsn` 新增 `Shift`（`lsl #1` 等）、`Condition`（`csel`/`cset` 的 `eq`/`ne`）
+  与 `Raw` 变体：A64 lifter 借此支持条件选择/条件置位和 LSL/LSR/ASR 寄存器移位，
+  内存索引缩放改为正确的倍数语义（`lsl #3` 存 8）。`capstone`/`capstone-sys` 从依赖
+  和 `Cargo.lock` 中消失，x86 的 iced 后端不变；`cargo test --workspace` 全绿，含
+  AArch64 32 份 golden。
+
 - **L2 循环的多出口 trampoline 与 void 末尾 return 保持 CFG 形状。** `recraft-decompile`
   修复两处 L2 结构输出：`emit_linear` 在循环内把跳向「无语句、单后继、与已选出口具有
   相同 immediate post-dominator」的块视为另一个出口并输出 `break;`

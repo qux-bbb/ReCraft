@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use recraft_common::Address;
-use recraft_decode::{DecodedInsn, DecodedOperand};
+use recraft_decode::{DecodedInsn, DecodedOperand, ShiftKind};
 
 use crate::expr::{BinOp, CondKind, Expr, ExprId, Flow, Lifted, LiftedInsn, Stmt};
 use crate::reg::{Reg, RegView};
@@ -144,6 +144,7 @@ impl A64Lifter {
                 let dest = Self::view(ops.first()?)?;
                 let lhs = self.read(ops.get(1)?)?;
                 let rhs = self.read(ops.get(2)?)?;
+                let rhs = self.apply_shift(rhs, ops.get(3));
                 let op = match insn.mnemonic.as_str() {
                     "add" => BinOp::Add,
                     "sub" => BinOp::Sub,
@@ -193,10 +194,7 @@ impl A64Lifter {
                 // reports the alias with the csinc operands (`xD, xzr, xzr, cond`), so the
                 // condition code is the last operand when the second one is a register.
                 let dest = Self::view(ops.first()?)?;
-                let code = match ops.get(1) {
-                    Some(DecodedOperand::Immediate(code)) => u8::try_from(*code).ok(),
-                    _ => Self::code(ops.get(3)?),
-                }?;
+                let code = Self::code(ops.get(1)?).or_else(|| Self::code(ops.get(3)?))?;
                 let (lhs, rhs) = self.cond?;
                 let kind = cond_kind_from_code(code)?;
                 let cond = self.push(Expr::Cmp { kind, lhs, rhs });
@@ -228,6 +226,7 @@ impl A64Lifter {
             "cmp" | "cmn" | "tst" => {
                 let lhs = self.read(ops.first()?)?;
                 let rhs = self.read(ops.get(1)?)?;
+                let rhs = self.apply_shift(rhs, ops.get(2));
                 self.cond = match insn.mnemonic.as_str() {
                     "cmp" => Some((lhs, rhs)),
                     "cmn" => {
@@ -466,8 +465,33 @@ impl A64Lifter {
     fn code(operand: &DecodedOperand) -> Option<u8> {
         match operand {
             DecodedOperand::Immediate(code) => u8::try_from(*code).ok(),
+            DecodedOperand::Condition(code) => Some(*code),
             _ => None,
         }
+    }
+
+    /// Apply an A64 register shift modifier (`lsl #1`, `lsr #3`, …) to an operand.
+    /// Extend modifiers (uxtw/sxtw/…) need width-aware extension and stay unmodelled for
+    /// now, as they were with the Capstone adapter.
+    fn apply_shift(&mut self, value: ExprId, shift: Option<&DecodedOperand>) -> ExprId {
+        let Some(DecodedOperand::Shift { kind, amount }) = shift else {
+            return value;
+        };
+        if *amount == 0 {
+            return value;
+        }
+        let op = match kind {
+            ShiftKind::Lsl => BinOp::Shl,
+            ShiftKind::Lsr => BinOp::Shr,
+            ShiftKind::Asr => BinOp::Sar,
+            _ => return value,
+        };
+        let rhs = self.constant(u64::from(*amount));
+        self.push(Expr::Bin {
+            op,
+            lhs: value,
+            rhs,
+        })
     }
     /// A64 integer-argument registers `x0`–`x7`, as far as they hold known values.
     fn call_args(&mut self) -> Vec<ExprId> {
@@ -846,6 +870,53 @@ mod tests {
             other => panic!("expected a constant page base, got {other:?}"),
         }
     }
+
+    #[test]
+    fn conditional_select_uses_the_sleigh_condition_code() {
+        // cmp x0, x1 ; csel x0, x1, x2, eq
+        let (lifted, ok) = lift(&[0xeb01_001f, 0x9a82_0020]);
+        assert_eq!(ok, 2);
+        let Stmt::WriteReg { reg, value } = &lifted.insns[1].stmts[0] else {
+            panic!("expected a register write");
+        };
+        assert_eq!(reg.name(), "x0");
+        assert!(matches!(
+            lifted.expr(*value),
+            Expr::Select { then, otherwise, .. }
+                if *then != *otherwise
+        ));
+    }
+
+    #[test]
+    fn cset_uses_the_sleigh_condition_code() {
+        // cmp x0, x1 ; cset w2, ne — the old Capstone adapter dropped the condition.
+        let (lifted, ok) = lift(&[0xeb01_001f, 0x1a9f_07e2]);
+        assert_eq!(ok, 2);
+        let Stmt::WriteReg { reg, value } = &lifted.insns[1].stmts[0] else {
+            panic!("expected a register write");
+        };
+        assert_eq!(reg.name(), "w2");
+        assert!(matches!(lifted.expr(*value), Expr::Select { .. }));
+    }
+
+    #[test]
+    fn a_shifted_register_operand_is_applied() {
+        // add x0, x0, x1, lsl #1
+        let (lifted, ok) = lift(&[0x8b01_0400]);
+        assert_eq!(ok, 1);
+        let Stmt::WriteReg { value, .. } = &lifted.insns[0].stmts[0] else {
+            panic!("expected a register write");
+        };
+        let Expr::Bin { op, rhs, .. } = &lifted.expr(*value) else {
+            panic!("expected the addition");
+        };
+        assert_eq!(*op, BinOp::Add);
+        assert!(matches!(
+            lifted.expr(*rhs),
+            Expr::Bin { op: BinOp::Shl, .. }
+        ));
+    }
+
     #[test]
     fn an_unmodelled_instruction_becomes_an_intrinsic() {
         // udf #0

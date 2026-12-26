@@ -1,0 +1,97 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
+# AArch64 解码：Kuna SLEIGH 纯 Rust 后端
+
+2026-12-27 起，`recraft-decode` 的 AArch64 解码不再使用 Capstone。适配层的输入改为
+[Noelo-Lab/kuna](https://github.com/Noelo-Lab/kuna) 的 SLEIGH 运行时（Apache-2.0），
+来源、版本与本地改动见 `vendor/kuna/README.md`。
+
+## 为什么换
+
+- Capstone 走 `capstone-sys` 的 C 构建（Windows 上需要 MSVC/cc），并把 unsafe FFI 与
+  另一套 C 运行时带进构建链；Kuna 的 SLEIGH 运行时是纯 Rust，且只依赖
+  `kuna-base`/`kuna-num`/`smallvec` 等小依赖。
+- SLEIGH 会把指令解成带类型的操作数片段：寄存器（含宽度）、常量、地址，以及移位、
+  条件码等。Capstone 适配层此前丢掉了 `csel`/`cset` 的条件码和 `add …, lsl #1` 的
+  移位修饰，反编译器只能把这些指令当 `__asm`。SLEIGH 让这些信息进入中立的
+  `DecodedInsn`，A64 lifter 才能真正生成选择表达式与移位运算。
+- Kuna 用它覆盖几十个处理器家族。本仓库当前只把 AArch64 接到这条运行时上；将来
+  加架构时，同一套「规格 → `.sla` → 线程本地引擎 → `DecodedInsn`」路径可以复用。
+
+## 目录与数据流
+
+| 位置 | 内容 |
+|---|---|
+| `vendor/kuna/crates/kuna-base` | 地址空间、错误、marshalling 等基础类型（Apache-2.0） |
+| `vendor/kuna/crates/kuna-num` | 数值语义（Apache-2.0） |
+| `vendor/kuna/crates/kuna-sleigh` | `.sla` 读取、指令解码、结构化操作数（Apache-2.0） |
+| `vendor/kuna/specs/Ghidra/Processors/AARCH64` | Ghidra 12.1.2 的 AArch64 规格；其中的 `AARCH64.sla` 由 Kuna v1.1025 的 Rust `slacomp` 编译 |
+| `crates/recraft-decode/src/aarch64.rs` | ReCraft 的适配器：`decode_aarch64(bytes, addr) -> Option<DecodedInsn>` |
+
+`decode_aarch64` 每次只解 4 字节，流程是：
+
+1. 每线程一个 `A64Engine`（`RefCell<Option<_>>`），首次使用时加载嵌入的 `AARCH64.sla`。
+2. 把当前指令字和地址写进 `DecodeImage` 的一指令窗口，调用
+   `Sleigh::print_assembly_structured`。
+3. 按顶层逗号切分 `StructuredAssembly.body`；用 `pieces` 里的寄存器/常量/地址类型
+   填 `DecodedInsn`，再用助记符与 `FlowKind` 决定直接分支目标。
+4. 适配层的 `register_effects` 给出 reads/writes 的小型效应模型（供分析/UI）。
+
+`.sla` 通过 `include_bytes!` 嵌入 `recraft-decode`，运行时没有路径探测，也不启动外部
+进程。
+
+## 中立模型新增的操作数
+
+`DecodedOperand`（`crates/recraft-decode/src/neutral.rs`）新增：
+
+- `Shift { kind, amount }`：A64 的 `lsl/lsr/asr/ror/uxtb/uxth/uxtw/uxtx/sxtb/sxth/sxtw/sxtx`
+  修饰。`amount` 是编码的移位量，不是倍数；内存索引的倍数由适配层换算成
+  `Memory.scale = 1 << amount`。`movk`/`movz`/`movn` 保留旧形状（第三个 `Immediate`
+  为 lane 移位量），避免改动既有 lifter 与测试。
+- `Condition(u8)`：A64 条件码（`eq`=0、`ne`=1、…）。`csel`/`csinc`/`cset` 等指令的
+  条件不再丢失；`crates/recraft-ir/src/aarch64.rs` 的 `code()` 同时接受旧
+  `Immediate` 与新 `Condition`。
+- `Raw(String)`：SLEIGH 能打印而当前模型尚未分类的文本（例如某些 SIMD 操作数），
+  原样显示给反汇编视图，lifter 忽略它。
+
+内存操作数的 `operand_text` 现在用 `scale.trailing_zeros()` 打印 `lsl #3`，不再把
+倍数 8 错印成 `lsl #8`。
+
+## A64 lifter 当前吃到的 SLEIGH 信息
+
+- `add`/`sub`/`and`/`orr`/`eor` 与 `cmp`/`cmn`/`tst` 的第四/第三个操作数若是
+  `Shift`，对右操作数生成 `Shl`/`Shr`/`Sar`（`ROR` 与扩展类暂不建模）。
+- `csel`/`csinc`/`cset` 使用 `Condition(u8)` 生成 `Expr::Select`；`cset` 同时接受旧的
+  `Immediate` 条件形状。
+- 带 `lsl #s` 的 `ldr`/`str` 索引寻址通过 `Memory.scale = 1 << s` 进入
+  `A64Lifter::address`，得到 `base + (index << s)`。
+- 尚未接入 SLEIGH 的 p-code：当前只消费结构化反汇编。`Adds`/`Subs` 等会改标志的
+  助记符、SIMD 语义与 ARM32/Thumb 仍在范围外。
+
+## 更新规格
+
+需要更新时，先按 `vendor/kuna/README.md` 的来源与提交重新 vendoring 对应 crate，
+再用同一 Kuna 版本的 `kuna specs <path>/AARCH64.slaspec` 重新生成 `.sla`（Kuna 的
+release 里 `kuna specs` 是内置的 `slacomp` 别名；生成物是本地文件，不要从网上找
+现成二进制）。把新的 `.sla` 放回 `vendor/kuna/specs/Ghidra/Processors/AARCH64/data/
+languages/AARCH64.sla`，更新 README 的提交/版本，然后运行：
+
+```powershell
+cargo test -p recraft-decode
+cargo test -p recraft-ir aarch64::tests
+cargo test -p recraft-decompile the_aarch64_fixture_matches_its_snapshots
+cargo test --workspace
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-license.ps1
+```
+
+## 已知边界
+
+- SLEIGH 引擎按线程缓存；`Sleigh` 不是 `Sync`，不能跨线程共享。当前引擎没有显式
+  复位地址相关上下文（AArch64 解码不需要），新增架构（如 ARM/Thumb 的 T 位）时必须
+  重新审视这一点。
+- `register_effects` 是启发式的最小模型（`bl` 写 `x30`、load-pair 写前两个寄存器、
+  内存 base/index 算读），不是 p-code 的精确读写集合；分析和 UI 目前只依赖
+  `FlowKind`/操作数，若以后要让 xrefs 依赖隐式寄存器，应改为从 p-code 推导。
+- 适配器对内存操作数沿用旧形状（`size: 8`）；这一字段目前不被 A64 lifter 使用。
+- 尚无与 Capstone 的逐架构吞吐对比。基准方式可复用
+  `cargo test -p recraft-decode --release -- --ignored bench_decode_throughput` 的思路。

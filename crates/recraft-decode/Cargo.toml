@@ -13,5 +13,7 @@ publish = false
 [dependencies]
 iced-x86 = "1.21.0"
 recraft-common = { workspace = true }
-capstone = { version = "=0.13.0", default-features = false, features = ["std", "full"] }
-
+# Apache-2.0 SLEIGH decode runtime, vendored from Noelo-Lab/kuna (see vendor/kuna).
+# Kept outside the workspace so it retains its own license and lint/test setup.
+kuna-base = { path = "../../vendor/kuna/crates/kuna-base" }
+kuna-sleigh = { path = "../../vendor/kuna/crates/kuna-sleigh" }

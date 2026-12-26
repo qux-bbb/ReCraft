@@ -271,9 +271,10 @@ struct Insn {
   操作数（寄存器名、立即数、`base + index*scale + disp`、直接分支目标）/读写寄存器。
   分析与 CFG 侧以及将来的 ARM64 后端只依赖这一形状；x86 lifter 继续用 iced 的类型化 API
   （那是 x86 的公开契约），因此新增后端不需要动 x86 的输出。
-- **AArch64 解码**（W5）：`recraft_decode::decode_aarch64` 用 capstone（BSD-3-Clause，0.13）解出一条
-  4 字节指令，直接产出 `DecodedInsn`（助记符、`FlowKind`、分支目标、寄存器/立即数操作数）；
-  目前只做解码，尚未接入 `Session`/CFG（导入仍被显式挡在 x86 之外）。
+- **AArch64 解码**（W5）：`recraft_decode::decode_aarch64` 用 vendored 的 Kuna SLEIGH 纯 Rust
+  运行时（Apache-2.0，`vendor/kuna`）解出一条 4 字节指令，直接产出 `DecodedInsn`
+  （助记符、`FlowKind`、分支目标、寄存器/立即数/内存/移位/条件码操作数）；不再依赖
+  Capstone 或 C 构建链。A64 已接入 `Session`/CFG/反汇编视图和 A64 lifter。
 
 实测（2026-10-23，stateless 逐条解码，NOP 密集）：**约 46 M insn/s**；接入缓存与
 分支处理后，分析管线吞吐会低于此值。
@@ -574,7 +575,7 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 | ADR-012 | 多窗口 | 已定 |
 | ADR-013 | 纯 AGPL-3.0-only，DCO 取代 CLA，取消商业许可 | 已定 |
 | ADR-014 | MCP 写工具走 Command 总线可 undo（部分取代 ADR-008；当前改为默认开启、`--read-only` 关闭） | 已定 |
-| ADR-015 | 保留 iced 作为 x86 后端；新增中立 `DecodedInsn` 边界；ARM64 用 capstone（原 yaxpeax-arm，2026-11-14 切换） | 已定 |
+| ADR-015 | 保留 iced 作为 x86 后端；新增中立 `DecodedInsn` 边界；ARM64 用 Kuna SLEIGH 纯 Rust 运行时（2026-12-27 从 capstone 切换） | 已定 |
 | ADR-016 | GUI 迁到 gpui-kit（平行 crate，egui 冻结） | 已完成（ADR-019 收尾） |
 | ADR-017 | gpui 与 egui 的功能对齐清单（22 项） | 已完成 |
 | ADR-018 | gpui 表现层对齐（导航条、四列、状态栏、标签） | 已完成 |

@@ -2,7 +2,7 @@
 
 # ADR-015: 解码抽象与 ARM64 解码器选型（保留 iced，新增中立指令边界）
 
-- Status: Accepted（2026-11-14 修订：ARM64 解码器改为 capstone）
+- Status: Accepted（2026-12-27 修订：ARM64 解码器改用 Kuna SLEIGH 纯 Rust 运行时；2026-11-14 曾改为 capstone）
 - Date: 2026-11-14
 - Related: 待办「更换反汇编框架」（改法：不换 iced，加多架构解码抽象）、W5 ARM64 波次
 
@@ -140,3 +140,30 @@ API 要求 `full` feature，把所有架构一起编进来。
 - [Capstone](https://www.capstone-engine.org/)（BSD-3-Clause，C）
 - [bad64](https://github.com/yrp604/bad64)（Binary Ninja arm64 解码器的 Rust 绑定）
 - [iced-x86](https://github.com/icedland/iced)（MIT，本项目 x86 后端）
+
+## 决策变更（2026-12-27）：ARM64 改用 Kuna SLEIGH 纯 Rust 运行时
+
+用户指出 capstone 引入了 C 构建链（`capstone-sys`/`cc`/MSVC）比较麻烦，要求借鉴
+[Kuna](https://github.com/Noelo-Lab/kuna) 的 SLEIGH 思路，同时继续由 ReCraft 自己负责最终
+反编译结果的优化、可读性和界面可操作性。该决定取代 2026-11-14 的 capstone 选型。
+
+落地内容：
+
+- `vendor/kuna` vendoring `kuna-base`、`kuna-num`、`kuna-sleigh`（Apache-2.0，来源提交
+  `5e8f99d69ea16ba9064c5769cb9459dafd8e8de0`，v1.1025）以及 Ghidra 12.1.2 的 AArch64
+  SLEIGH 规格；`AARCH64.sla` 由 Kuna 的 Rust `slacomp` 编译并嵌入二进制。
+- `recraft-decode` 的 AArch64 适配层改为：线程本地 SLEIGH 引擎 → `StructuredAssembly`
+  → `DecodedInsn`；`capstone`/`capstone-sys` 从依赖和 `Cargo.lock` 中移除。x86 的
+  iced 后端不变。
+- `DecodedOperand` 新增 `Shift`、`Condition`、`Raw`：SLEIGH 已经给出的寄存器移位
+  （`lsl #1` 等）和条件码（`csel`/`cset` 的 `eq`/`ne`）不再被适配层丢掉；未建模的
+  操作数文本以 `Raw` 保留给反汇编视图。A64 lifter 随之支持这些条件码和
+  LSL/LSR/ASR 寄存器移位；`Memory.scale` 统一为倍数语义（`lsl #3` 存为 8）。
+- 验证：`cargo test --workspace` 全部通过（含 AArch64 的 32 份 golden 快照）；
+  `recraft-decode` 的 33 项单测、`recraft-ir` 的 A64 条件选择/移位新测试通过；
+  `cargo tree -p recraft-decode` 不再出现 capstone。
+
+代价与边界：仓库多出约 5 MB 的 vendored 源码/规格和一个约 0.5 MB 的 `.sla`；SLEIGH
+引擎本身会增大二进制。本阶段只把 SLEIGH 用作**解码与操作数结构化**，尚未接它的
+p-code 语义，也没有新增 ARM32/Thumb 支持；`reads`/`writes` 仍是适配层的小型效应
+模型，不替代 p-code。性能与 Capstone 的逐项对比留待后续测量。

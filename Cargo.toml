@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# `spike/` holds throwaway prototypes and is deliberately outside the product workspace.
-exclude = ["spike"]
+# `spike/` holds throwaway prototypes and `vendor/` third-party Apache-2.0 SLAs; both
+# are deliberately outside the product workspace.
+exclude = ["spike", "vendor"]
 
 [workspace.package]
 version = "0.4.0"

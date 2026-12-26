@@ -10,6 +10,7 @@
 | [M3.md](M3.md) | 质量门禁、AI、性能、打包 |
 | [M4.md](M4.md) | 公开预览状态与检查清单 |
 | [QUALITY.md](QUALITY.md) | 指标定义、基线、golden 流程 |
+| [SLEIGH.md](SLEIGH.md) | AArch64 的 Kuna SLEIGH 纯 Rust 解码后端、中立操作数扩展与更新流程 |
 | [PERF.md](PERF.md) | 1 GiB 性能门禁方法与结果 |
 | [UI.md](UI.md) | UI 设计基线（表面/文字/间距令牌、缩放、交互态、视图与窗口） |
 | [MCP.md](MCP.md) | MCP 工具/资源协议 |

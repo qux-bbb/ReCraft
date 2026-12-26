@@ -1,0 +1,23 @@
+# Standalone workspace for the vendored Kuna SLEIGH runtime.
+#
+# These crates are third-party code under Apache-2.0 (see LICENSE/NOTICE). They are
+# deliberately kept outside the root ReCraft workspace so their files keep their upstream
+# license and so ReCraft's own workspace lints and test targets do not apply to them.
+
+[workspace]
+resolver = "2"
+members = ["crates/kuna-base", "crates/kuna-num", "crates/kuna-sleigh"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+kuna-base = { path = "crates/kuna-base" }
+kuna-num = { path = "crates/kuna-num" }
+thiserror = "2.0"
+flate2 = "1.1"
+smallvec = { version = "1.15", features = ["union"] }

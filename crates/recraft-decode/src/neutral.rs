@@ -16,6 +16,67 @@ use recraft_common::Address;
 
 use crate::{FlowKind, Insn};
 
+/// The kind of shift or extend applied to a register operand.
+///
+/// The names are the architectural spellings, lower-case; `amount` is the encoded immediate
+/// (the shift count, not the scale multiplier).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShiftKind {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+    Uxtb,
+    Uxth,
+    Uxtw,
+    Uxtx,
+    Sxtb,
+    Sxth,
+    Sxtw,
+    Sxtx,
+}
+
+impl ShiftKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lsl => "lsl",
+            Self::Lsr => "lsr",
+            Self::Asr => "asr",
+            Self::Ror => "ror",
+            Self::Uxtb => "uxtb",
+            Self::Uxth => "uxth",
+            Self::Uxtw => "uxtw",
+            Self::Uxtx => "uxtx",
+            Self::Sxtb => "sxtb",
+            Self::Sxth => "sxth",
+            Self::Sxtw => "sxtw",
+            Self::Sxtx => "sxtx",
+        }
+    }
+}
+
+/// Architectural condition-code name for an A64 condition code (`eq` = 0).
+pub fn condition_name(code: u8) -> &'static str {
+    match code & 0xf {
+        0 => "eq",
+        1 => "ne",
+        2 => "hs",
+        3 => "lo",
+        4 => "mi",
+        5 => "pl",
+        6 => "vs",
+        7 => "vc",
+        8 => "hi",
+        9 => "ls",
+        10 => "ge",
+        11 => "lt",
+        12 => "gt",
+        13 => "le",
+        14 => "al",
+        _ => "nv",
+    }
+}
+
 /// One operand of a decoded instruction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodedOperand {
@@ -33,6 +94,12 @@ pub enum DecodedOperand {
     },
     /// A direct branch target (relative call/jump).
     NearBranch(Address),
+    /// A shift/extend modifier that follows a register operand (A64 `add x0, x1, x2, lsl #1`).
+    Shift { kind: ShiftKind, amount: u8 },
+    /// An A64 condition code (`eq` = 0, `ne` = 1, …), when the backend exposes it.
+    Condition(u8),
+    /// Backend text this model does not classify yet; shown verbatim and ignored by lifters.
+    Raw(String),
 }
 
 /// A decoded instruction as any backend can describe it.
@@ -77,7 +144,7 @@ impl DecodedInsn {
                     if let Some(index) = index {
                         text.push_str(&format!(", {index}"));
                         if *scale > 1 {
-                            text.push_str(&format!(", lsl #{scale}"));
+                            text.push_str(&format!(", lsl #{}", scale.trailing_zeros()));
                         }
                     }
                     if *disp != 0 {
@@ -91,6 +158,11 @@ impl DecodedInsn {
                     text
                 }
                 DecodedOperand::NearBranch(target) => format!("{:#x}", target.get()),
+                DecodedOperand::Shift { kind, amount } => {
+                    format!("{} #{amount:#x}", kind.as_str())
+                }
+                DecodedOperand::Condition(code) => condition_name(*code).to_owned(),
+                DecodedOperand::Raw(text) => text.clone(),
             })
             .collect::<Vec<_>>()
             .join(", ")
