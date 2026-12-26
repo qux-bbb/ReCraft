@@ -17,3 +17,8 @@ recraft-common = { workspace = true }
 # Kept outside the workspace so it retains its own license and lint/test setup.
 kuna-base = { path = "../../vendor/kuna/crates/kuna-base" }
 kuna-sleigh = { path = "../../vendor/kuna/crates/kuna-sleigh" }
+
+[dev-dependencies]
+# Only used by the x86 Kuna SLEIGH spike probe (`tests/x86_kuna_probe.rs`); the
+# production decoder still uses iced-x86 on this branch.
+kuna-num = { path = "../../vendor/kuna/crates/kuna-num" }
