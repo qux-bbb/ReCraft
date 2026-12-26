@@ -13,6 +13,14 @@
 
 ### 变更
 
+- **DecBench 导出的伪 C 改用标准固定宽度类型拼写。** `recraft-cli decbench` 把 L2 输出里的
+  `uint64`/`uint32`/`uint16`/`uint8`/`int64`/`int32`/`int16`/`int8`、转换用的
+  `u64`/`u32`/`u16`/`u8` 以及 `f64`/`f32` 统一改写为 `uint64_t`/…/`double`/`float`；
+  字符串、字符字面量与注释保持原样，不触碰其他标识符。DecBench 的 `type_match` 只归一化
+  标准拼写，`uint64`/`u64` 这类宽度别名匹配不到 DWARF 真值；GUI 与 golden 的 IDA 风格伪 C
+  不变。sample-set 本地实测（166 个 x86 目标）Type 平均准确率 0.98% → 11.64%，非零函数
+  9 → 76，Type perfect 0 → 3（1.9%），Union 13.86% → 15.06%；GED 13.94% 不变。
+
 - **MCP 默认不限制可操作目录，可按需启用目录白名单。** `open_program` / `save_project`
   默认可以读取或写入服务器进程有权限访问的任意路径；传入一个或多个 `--allow-dir DIR`
   （CLI）或在 MCP 面板「限制到目录…」中添加目录后启用白名单，仅允许用户项目目录、启动时

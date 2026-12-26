@@ -1273,6 +1273,7 @@ fn cmd_decbench(kit: &Path, out: &Path) -> Result<()> {
                 let Some(identifier) = function_identifier(&body) else {
                     continue;
                 };
+                let body = standard_c_types(&body);
                 functions.insert(identifier, Value::String(text.to_owned()));
                 bodies.push(body);
             }
@@ -1352,6 +1353,101 @@ fn function_identifier(body: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Spell ReCraft's fixed-width pseudo types as standard C types in DecBench exports.
+///
+/// DecBench normalizes `uint64_t`/`int32_t`/`float`/`double` to its DWARF type names, but
+/// not the width aliases the L2 printer uses (`uint64`, `u64`, `f64`, ...). The scoring
+/// fixup also only knows the standard spellings. This is an export-only rewrite: the UI
+/// and golden pseudo-C keep their IDA-style width names.
+fn standard_c_types(code: &str) -> String {
+    fn replacement(identifier: &str) -> Option<&'static str> {
+        Some(match identifier {
+            "uint8" | "u8" => "uint8_t",
+            "uint16" | "u16" => "uint16_t",
+            "uint32" | "u32" => "uint32_t",
+            "uint64" | "u64" => "uint64_t",
+            "int8" => "int8_t",
+            "int16" => "int16_t",
+            "int32" => "int32_t",
+            "int64" => "int64_t",
+            "f32" => "float",
+            "f64" => "double",
+            _ => return None,
+        })
+    }
+
+    let bytes = code.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        // Copy string/char literals and comments verbatim: a type name inside a
+        // message string must not be rewritten.
+        if byte == b'"' || byte == b'\'' {
+            let quote = byte;
+            out.push(byte);
+            index += 1;
+            while index < bytes.len() {
+                let current = bytes[index];
+                out.push(current);
+                index += 1;
+                if current == b'\\' && index < bytes.len() {
+                    out.push(bytes[index]);
+                    index += 1;
+                } else if current == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+            while index < bytes.len() {
+                let current = bytes[index];
+                out.push(current);
+                index += 1;
+                if current == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            out.extend_from_slice(&bytes[index..index + 2]);
+            index += 2;
+            while index < bytes.len() {
+                let current = bytes[index];
+                out.push(current);
+                index += 1;
+                if current == b'*' && bytes.get(index) == Some(&b'/') {
+                    out.push(b'/');
+                    index += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            let identifier =
+                std::str::from_utf8(&bytes[start..index]).expect("identifiers are ASCII");
+            match replacement(identifier) {
+                Some(replacement) => out.extend_from_slice(replacement.as_bytes()),
+                None => out.extend_from_slice(&bytes[start..index]),
+            }
+            continue;
+        }
+        out.push(byte);
+        index += 1;
+    }
+    String::from_utf8(out).expect("type replacement keeps UTF-8 valid")
 }
 
 fn cmd_import(file: &Path, out: &Path) -> Result<()> {
@@ -3344,6 +3440,38 @@ mod tests {
         );
         // Names that are not C identifiers are skipped rather than reported.
         assert_eq!(function_identifier("int32 recraft::square(void) {"), None);
+    }
+
+    #[test]
+    fn decbench_export_spells_fixed_width_types_as_standard_c() {
+        let body = concat!(
+            "// L2 structure recovery (1 blocks)\n",
+            "int32 sub_1030(uint64 arg1) {\n",
+            "    uint8 v1; // uint64 in a comment stays\n",
+            "    v1 = (u32)*(u64*)(arg1);\n",
+            "    v1 = (f64)v1;\n",
+            "    return v1;\n",
+            "}\n"
+        );
+        let out = standard_c_types(body);
+        assert!(out.contains("int32_t sub_1030(uint64_t arg1) {"), "{out}");
+        assert!(
+            out.contains("uint8_t v1; // uint64 in a comment stays"),
+            "{out}"
+        );
+        assert!(out.contains("v1 = (uint32_t)*(uint64_t*)(arg1);"), "{out}");
+        assert!(out.contains("v1 = (double)v1;"), "{out}");
+        assert!(!out.contains("int32 sub"), "{out}");
+        // String literals are code, not comments: their contents must stay intact.
+        assert_eq!(
+            standard_c_types("x = \"uint64 u64 \\\" f64\"; /* uint32 */"),
+            "x = \"uint64 u64 \\\" f64\"; /* uint32 */"
+        );
+        // Identifiers that merely share a prefix are not type names.
+        assert_eq!(
+            standard_c_types("uint64_value = u64data + uint32x;"),
+            "uint64_value = u64data + uint32x;"
+        );
     }
 
     #[test]
