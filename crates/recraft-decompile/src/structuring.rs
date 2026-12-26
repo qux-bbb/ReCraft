@@ -2261,7 +2261,18 @@ fn drop_trailing_void_return(lines: &mut Vec<PseudoLine>) {
             continue;
         }
         if text == "return;" {
-            lines.remove(index);
+            // A trailing return after a compound statement is the fall-through edge of
+            // that statement (`if (c) { …; return; } return;`). Removing it folds that
+            // path into the branch's exit and loses a CFG sink; only the plain
+            // end-of-body return is redundant in the typed view.
+            let compound = lines[..index]
+                .iter()
+                .rev()
+                .find(|line| !line.text.trim().is_empty())
+                .is_some_and(|line| line.text.trim() == "}");
+            if !compound {
+                lines.remove(index);
+            }
         }
         return;
     }
@@ -5084,7 +5095,9 @@ impl Structurer {
                     // Inside a loop body: a branch to the loop exit is `break`, a branch
                     // back to the header is `continue`.
                     if let Some(&(loop_header, loop_exit)) = self.loop_stack.last() {
-                        if taken == loop_exit {
+                        if taken == loop_exit
+                            || self.alternate_loop_exit(taken, loop_header, loop_exit)
+                        {
                             lines.push(PseudoLine {
                                 addr: self.term(current),
                                 text: format!("{}if ({condition}) break;", indent(level)),
@@ -5092,7 +5105,9 @@ impl Structurer {
                             current = not_taken;
                             continue;
                         }
-                        if not_taken == loop_exit {
+                        if not_taken == loop_exit
+                            || self.alternate_loop_exit(not_taken, loop_header, loop_exit)
+                        {
                             lines.push(PseudoLine {
                                 addr: self.term(current),
                                 text: format!(
@@ -5396,6 +5411,41 @@ impl Structurer {
                 }
             }
         }
+    }
+
+    /// A statement-free, single-successor block just outside the loop that rejoins at the
+    /// same immediate post-dominator as the chosen exit is another exit trampoline. The
+    /// compiler often splits one exit into several; jumping to any of them leaves the
+    /// loop just like the header exit does.
+    fn alternate_loop_exit(&self, target: usize, loop_header: usize, loop_exit: usize) -> bool {
+        // L1 is the register-level golden view; keep its loop layout stable. The typed L2
+        // view (what readers and the DecBench exporter consume) gets the extra breaks.
+        if self.args.is_none()
+            || target == loop_exit
+            || self.emitted[target]
+            || self.loop_headers.contains(&target)
+        {
+            return false;
+        }
+        let outside = self
+            .loop_blocks
+            .get(&loop_header)
+            .is_some_and(|body| !body.contains(&target));
+        let empty = self
+            .bodies
+            .get(target)
+            .is_some_and(|body| body.statements.is_empty());
+        let one_successor = self
+            .successors
+            .get(target)
+            .is_some_and(|next| next.len() == 1);
+        let same_continuation = self
+            .ipdom
+            .get(loop_exit)
+            .copied()
+            .flatten()
+            .is_some_and(|next| self.ipdom.get(target).copied().flatten() == Some(next));
+        outside && empty && one_successor && same_continuation
     }
 
     fn emit_loop(
@@ -13843,6 +13893,21 @@ mod tests {
         assert_eq!(lines.len(), 3);
     }
     #[test]
+    fn a_void_function_keeps_the_fallthrough_return_after_an_if() {
+        let mut lines = snippet(&[
+            "void sub_1000(void) {",
+            "    if (c) {",
+            "        work();",
+            "        return;",
+            "    }",
+            "    return;",
+            "}",
+        ]);
+        drop_trailing_void_return(&mut lines);
+        assert!(joined(&lines).contains("    return;"), "{}", joined(&lines));
+        assert_eq!(lines.len(), 7);
+    }
+    #[test]
     fn a_function_with_a_value_keeps_its_trailing_return() {
         let mut lines = snippet(&["int64 sub_1000(void) {", "    eax = 1;", "    return;", "}"]);
         drop_trailing_void_return(&mut lines);
@@ -15863,6 +15928,108 @@ mod tests {
         // No label/jump is needed for the alternate exit.
         assert!(!text.contains("goto loc_"), "{text}");
         // The latch still leaves the loop through its own fallthrough.
+        assert_eq!(text.matches("break;").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn a_statement_free_exit_trampoline_is_a_break() {
+        let address = |value: u64| Address::new(value);
+        let block = |index: usize, start: u64, edges: Vec<(usize, EdgeKind)>| BasicBlock {
+            index,
+            start: address(start),
+            end: address(start + 0x10),
+            insns: Vec::new(),
+            edges,
+        };
+        let cfg = Cfg {
+            function: address(0x1000),
+            entry: 0,
+            blocks: vec![
+                block(0, 0x1000, vec![(3, EdgeKind::Fallthrough)]),
+                block(
+                    1,
+                    0x1010,
+                    vec![(5, EdgeKind::Taken), (2, EdgeKind::Fallthrough)],
+                ),
+                block(2, 0x1020, vec![(3, EdgeKind::Fallthrough)]),
+                block(
+                    3,
+                    0x1030,
+                    vec![(4, EdgeKind::Taken), (1, EdgeKind::Fallthrough)],
+                ),
+                block(4, 0x1040, vec![(6, EdgeKind::Fallthrough)]),
+                block(5, 0x1050, vec![(6, EdgeKind::Fallthrough)]),
+                block(6, 0x1060, Vec::new()),
+            ],
+            external: Vec::new(),
+            jump_tables: BTreeMap::new(),
+        };
+        let lift = |text: &str, condition: Option<&str>, flow: Flow| BlockLift {
+            statements: vec![PseudoLine {
+                addr: address(0x1000),
+                text: text.to_owned(),
+            }],
+            condition: condition.map(str::to_owned),
+            flow,
+            term: Address(0x1000),
+            written: BTreeSet::new(),
+            calls: BTreeSet::new(),
+            pushes: Vec::new(),
+            pops: Vec::new(),
+            stack_net: None,
+            stack_min: None,
+            stack_pointers: Vec::new(),
+            arg_writes: Vec::new(),
+            alias_writes: Vec::new(),
+            literals: Vec::new(),
+            slots: BTreeMap::new(),
+        };
+        let mut bodies = vec![
+            lift("prologue();", None, Flow::Fallthrough),
+            lift(
+                "compare();",
+                Some("b == 2"),
+                Flow::CondGoto {
+                    cond: 0,
+                    target: address(0x1050),
+                },
+            ),
+            lift("advance();", None, Flow::Fallthrough),
+            lift(
+                "load();",
+                Some("a == 1"),
+                Flow::CondGoto {
+                    cond: 0,
+                    target: address(0x1040),
+                },
+            ),
+            lift("exit_a();", None, Flow::Fallthrough),
+            lift("exit_b();", None, Flow::Fallthrough),
+            lift("tail();", None, Flow::Return),
+        ];
+        // The two exit trampolines carry no statements; they only route to `tail()`.
+        bodies[4].statements.clear();
+        bodies[5].statements.clear();
+        let mut structurer = Structurer::new(
+            &cfg,
+            bodies,
+            Some(ArgNames::default()),
+            address(0x1070),
+            HashMap::new(),
+        );
+        structurer.compute_rpo();
+        structurer.compute_dominators();
+        structurer.compute_post_dominators();
+        structurer.compute_loops();
+        let mut lines = Vec::new();
+        structurer.emit_all(&mut lines);
+        let text = joined(&lines);
+
+        assert!(text.contains("if (a == 1) break;"), "{text}");
+        // The inner comparison exits through the other statement-free trampoline.
+        assert!(text.contains("if (b == 2) break;"), "{text}");
+        assert!(text.contains("advance();"), "{text}");
+        assert!(!text.contains("goto loc_"), "{text}");
         assert_eq!(text.matches("break;").count(), 2, "{text}");
     }
 

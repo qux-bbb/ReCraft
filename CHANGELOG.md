@@ -13,6 +13,19 @@
 
 ### 变更
 
+- **L2 循环的多出口 trampoline 与 void 末尾 return 保持 CFG 形状。** `recraft-decompile`
+  修复两处 L2 结构输出：`emit_linear` 在循环内把跳向「无语句、单后继、与已选出口具有
+  相同 immediate post-dominator」的块视为另一个出口并输出 `break;`
+  （`O0/findutils/find::prec_name` 之前丢掉第二个 break，生成死循环形状）；该判断只在 L2
+  生效，L1 与 golden 不变。`drop_trailing_void_return` 不再删除紧跟在复合语句后的
+  `return;`（`if (cond) { …; return; } return;`），只删除函数体末尾的普通 return，避免
+  void 函数丢失 fallthrough 出口（`O2/gzip/gzip::flush_outbuf`）。sample-set 实测：新增
+  2 个 GED perfect（`prec_name` 2 → 0、`flush_outbuf` 3 → 0），GED perfect 28 → 30
+  （16.97% → 18.18%），Union 31 → 33/166（18.67% → 19.88%）；`read_shadow` 4 → 2、
+  `O2/iproute2/ip::main` 127 → 125、`O0/sysvinit/init::check_init_fifo` 29 → 26。
+  Type 4/159 = 2.52% 与 Compiles 82/158 = 51.90% 不变，Bytematch 平均 0.1299 → 0.1300
+  （perfect 仍 2/158）。
+
 - **L2 把 if/else 各叶子共用的 return 下沉回分支。** `recraft-decompile` 的
   `fold_shared_return_into_branches` 在函数末尾是 `return vN;`、前一条顶层语句是完整的
   `if`/`else` 链、且每条路径都以对 `vN` 的普通赋值结束时，把 `return vN;` 补到每个叶子

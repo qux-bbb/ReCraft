@@ -17,7 +17,7 @@ sample-set 实测：
 
 - 产出 **166 个二进制 / 166 个函数**（158 个 ELF64 x86-64、8 个 PE32 i386）；
 - 57 个 ELF32 ARM 二进制（84 个目标）因为缺 ARM32 lifter 而跳过；整个导出约 39 秒，
-  加入参数指针推断与共享 return 下沉后约 50 秒；
+  加入参数指针推断与后续结构修复后约 35–50 秒（视缓存）；
 - `python package.py` 校验通过（`packaged 166 .c file(s)`、`functions 166/250`）。
 
 本地评分用官方的物化树流程（Linux）：
@@ -37,22 +37,23 @@ sample-set 实测：
 
 ## 2. 2026-12-26 sample-set 基线
 
-| 指标 | 类型拼写修复前 | 类型拼写修复后 | 参数指针推断后 | 共享 return 下沉后 |
-|---|---:|---:|---:|---:|
-| GED | 23/165 = 13.94% | 23/165 = 13.94% | 23/165 = 13.94% | 28/165 = 16.97% |
-| Type | 0/159 = 0%（平均准确率 0.98%） | 3/159 = 1.89%（平均准确率 11.64%） | 4/159 = 2.52%（平均准确率 12.40%） | 4/159 = 2.52%（平均准确率 12.40%） |
-| Bytematch | 2/158 = 1.27%（mean 0.1363） | 2/158 = 1.27%（mean 0.1331） | 2/158 = 1.27%（mean 0.1300） | 2/158 = 1.27%（mean 0.1299） |
-| Compiles | 94/158 = 59.49% | 84/158 = 53.16% | 82/158 = 51.90% | 82/158 = 51.90% |
-| Union | 23/166 = 13.86% | 25/166 = 15.06% | 26/166 = 15.66% | 31/166 = 18.67% |
+| 指标 | 类型拼写修复前 | 类型拼写修复后 | 参数指针推断后 | 共享 return 下沉后 | 循环出口/void 返回修复后 |
+|---|---:|---:|---:|---:|---:|
+| GED | 23/165 = 13.94% | 23/165 = 13.94% | 23/165 = 13.94% | 28/165 = 16.97% | 30/165 = 18.18% |
+| Type | 0/159 = 0%（平均准确率 0.98%） | 3/159 = 1.89%（平均准确率 11.64%） | 4/159 = 2.52%（平均准确率 12.40%） | 4/159 = 2.52%（平均准确率 12.40%） | 4/159 = 2.52%（平均准确率 12.40%） |
+| Bytematch | 2/158 = 1.27%（mean 0.1363） | 2/158 = 1.27%（mean 0.1331） | 2/158 = 1.27%（mean 0.1300） | 2/158 = 1.27%（mean 0.1299） | 2/158 = 1.27%（mean 0.1300） |
+| Compiles | 94/158 = 59.49% | 84/158 = 53.16% | 82/158 = 51.90% | 82/158 = 51.90% | 82/158 = 51.90% |
+| Union | 23/166 = 13.86% | 25/166 = 15.06% | 26/166 = 15.66% | 31/166 = 18.67% | 33/166 = 19.88% |
 
-- GED 分布（165 个可测）：0 → 28、1–3 → 8、4–10 → 30、11–50 → 50、>50 → 49；
+- GED 分布（165 个可测）：0 → 30、1–3 → 7、4–10 → 29、11–50 → 50、>50 → 49；
   1 个函数没有 source CFG（`O2-noinline/coreutils/comm::compare_files`）。
-- 按优化级别：O0 12/42（28.6%）、O2 8/39（20.5%）、O2-noinline 8/84（9.5%）；
+- 按优化级别：O0 13/42（31.0%）、O2 9/39（23.1%）、O2-noinline 8/84（9.5%）；
   PE32 0/8，其余为 ELF64 x86-64。
 - 对照已发布的其他反编译器：原有 **12 个「≥8 个对手 GED=0 而 ReCraft 不完美」的易题**，
-  其中 5 个已由共享 return 下沉修好（`O0/e2fsprogs/e2fsck::print_problem`、
+  其中 7 个已修好：共享 return 下沉修好 5 个（`O0/e2fsprogs/e2fsck::print_problem`、
   `O0/diffutils/diff::read_files`、`O0/iproute2/ip::print_rta_ifidx`、
-  `O0/libacl/libacl.so.1.1::acl_entries`、`O0/x0r-usb/x0r-usb::IRC_Connect`）。
+  `O0/libacl/libacl.so.1.1::acl_entries`、`O0/x0r-usb/x0r-usb::IRC_Connect`），循环出口 /
+  void 返回修复再修好 `O0/findutils/find::prec_name` 与 `O2/gzip/gzip::flush_outbuf`。
 
 ### Compiles 下降不是真实回退
 
@@ -100,11 +101,31 @@ load/store 仍归到原参数。
 （16.97%），Union 26 → 31/166（18.67%）。Type 不变（4/159 = 2.52%，平均 12.40%）；
 Compiles 不变（82/158 = 51.90%）；Bytematch 平均 0.1300 → 0.1299（perfect 仍 2/158）。
 
+### 循环多出口与 void 末尾 return（2026-12-26）
+
+两处 L2 结构修复：
+
+- `emit_linear` 在循环内把跳向「无语句、单后继、与已选出口具有相同 immediate
+  post-dominator」的块视为另一个出口并输出 `break;`。`O0/findutils/find::prec_name`
+  的循环在第二个条件相等时本应离开循环，旧输出却把它变成普通 if 并落回 while 头（死循环
+  形状）。该判断只在 L2 生效，L1 与 golden 不变。
+- `drop_trailing_void_return` 不再删除紧跟在复合语句后的 `return;`（例如
+  `if (c) { …; return; } return;`），只删除函数体末尾的普通 return。旧 L2 删除
+  `O2/gzip/gzip::flush_outbuf` fallthrough 的 return，CFG 因而少了一个 sink。
+
+新增 2 个 GED perfect：`findutils/find::prec_name`（2 → 0）与
+`gzip/gzip::flush_outbuf`（3 → 0）。GED perfect 28 → 30（16.97% → 18.18%），Union
+31 → 33/166（18.67% → 19.88%）。另有部分改善：`update-passwd::read_shadow` 4 → 2、
+`O2/iproute2/ip::main` 127 → 125、`O0/sysvinit/init::check_init_fifo` 29 → 26。
+Type（4/159 = 2.52%，平均 12.40%）与 Compiles（82/158 = 51.90%）不变；Bytematch
+平均 0.1299 → 0.1300（perfect 仍 2/158）。
+
 ## 3. 已知差距（按分数影响）
 
-1. **GED（16.97%）**：headline 只数 GED=0 的函数。已有 28 个完美函数，原 12 个 easy miss
-   中修好了 5 个（上面的共享 return 下沉）；剩下 7 个仍是对手普遍能做到的结构缺口。优先修
-   control-flow 结构（共享 return/exit、循环退出路径、switch 还原等），不要只优化平均 GED。
+1. **GED（18.18%）**：headline 只数 GED=0 的函数。已有 30 个完美函数，原 12 个 easy miss
+   中修好了 7 个（上面的共享 return 下沉、循环多出口与 void return 修复）；剩下 5 个仍是
+   对手普遍能做到的结构缺口。优先修 control-flow 结构（共享 return/exit、循环退出路径、
+   switch 还原等），不要只优化平均 GED。
 2. **Type（perfect 2.52%）**：346 个 DWARF 参数中 253 个类型不匹配，主要是把指针参数输出成
    宽度整数：`int64_t → char*` 54 个、`FILE*` 14 个、`char**` 24 个；598 个栈变量只有 69 个
    按偏移匹配。参数指针推断第一版（见 §2）把 perfect 从 3 提到 4；下一步是改进内部被调函数
@@ -123,3 +144,5 @@ Compiles 不变（82/158 = 51.90%）；Bytematch 平均 0.1300 → 0.1299（perf
   （本地评分脚本目前不在仓库里，只需要一台带 Rust、gcc 与 Python 的 Linux 机器。）
 - 2026-12-26：共享 return 下沉修好 5 个 GED easy miss，Union 15.66% → 18.67%。后续仍先
   做 GED 结构缺口；继续放宽参数指针推断暂缓。
+- 2026-12-26：循环多出口 trampoline 与 void 末尾 return 修复再修好 2 个 easy miss，
+  Union 19.88%；剩余 5 个 easy miss 留待下一轮。
