@@ -66,7 +66,30 @@
 - 带 `lsl #s` 的 `ldr`/`str` 索引寻址通过 `Memory.scale = 1 << s` 进入
   `A64Lifter::address`，得到 `base + (index << s)`。
 - 尚未接入 SLEIGH 的 p-code：当前只消费结构化反汇编。`Adds`/`Subs` 等会改标志的
-  助记符、SIMD 语义与 ARM32/Thumb 仍在范围外。
+  助记符、SIMD 语义与 ARM32/Thumb 仍在范围外（`subs`/`negs` 已按模式配对接入，
+  见下一节）。
+
+### 2026-12-27 后续：A64 lifter 的访存与缓存修正
+
+- `ldr`/`ldur`、`str`/`stur` 的访问宽度改由寄存器宽度决定（`w` 寄存器为 4 字节，
+  不再一律当 8 字节）；`ldp`/`stp` 与 `ldr`/`str` 现在会应用 pre-index
+  `Memory.writeback`（`[x1, #8]!` 的 `!`，有效地址包含 `disp`）与 post-index 尾随
+  立即数写回 base（`[x1], #8`、`ldp x29, x30, [sp], #0x10`）。`DecodedOperand::Memory`
+  新增 `writeback: bool`；`operand_text` 会打印 `!`。`ldp`/`stp` 的第二地址是
+  base + 寄存器宽度。
+- `subs`/`negs` 写入目标后设置下一条 `b.cond` 的 operand 条件（与 `cmp` 同一模型）；
+  `adds` 仍未接入。
+- `A64Lifter` 的 64 位值缓存（`env`）不再直接相信旧表达式：写寄存器 `r` 时，
+  删除所有读取 `r` 的缓存项；自引用新值（如 `sp = sp - 0x10`）不缓存。这修掉了
+  旧值被重复内联的问题——8 份 golden 由 `x2 = ((x1 - 2) + 1)`（实际是连续两次减 2）
+  改成正确的 `x2 = (x1 + 1)`。带 prologue 的临时夹具现在输出
+  `sp -= 0x10; x29 = sp; sp -= 0x20; *(u32*)(sp + 0x10) = w0;`，而不是展开失败的
+  `((sp - 0x10) - 0x20)` 地址树。
+- 对应测试：`recraft-ir` 的 `a_32bit_load_and_store_use_four_bytes`、
+  `pre_and_post_index_loads_write_the_base_back`、
+  `a_pre_index_store_pair_decrements_the_stack_pointer`、
+  `cached_values_are_invalidated_when_a_dependency_changes`、
+  `subs_sets_the_condition_for_the_next_branch`；L0 的 8 份 golden 已更新。
 
 ## A64 CFG 与 L1 结构化
 

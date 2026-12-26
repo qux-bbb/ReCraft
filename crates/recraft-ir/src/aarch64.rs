@@ -178,13 +178,28 @@ impl A64Lifter {
                 self.write(dest, value, stmts);
                 Some(Flow::Fallthrough)
             }
-            "ldr" | "ldur" => self.lift_load(ops, 8, false, stmts),
+            // The register width gives the access width: `ldr w0`/`str w0` are four
+            // bytes even though the memory operand in the neutral model carries no
+            // separate width (the x86-shaped adapter used to force 8 here).
+            "ldr" | "ldur" => {
+                let size = match ops.first() {
+                    Some(DecodedOperand::Register { size, .. }) => *size,
+                    _ => 8,
+                };
+                self.lift_load(ops, size, false, stmts)
+            }
             "ldrb" => self.lift_load(ops, 1, false, stmts),
             "ldrsb" => self.lift_load(ops, 1, true, stmts),
             "ldrh" | "ldurh" => self.lift_load(ops, 2, false, stmts),
             "ldrsh" => self.lift_load(ops, 2, true, stmts),
             "ldrsw" => self.lift_load(ops, 4, true, stmts),
-            "str" | "stur" => self.lift_store(ops, 8, stmts),
+            "str" | "stur" => {
+                let size = match ops.first() {
+                    Some(DecodedOperand::Register { size, .. }) => *size,
+                    _ => 8,
+                };
+                self.lift_store(ops, size, stmts)
+            }
             "strb" => self.lift_store(ops, 1, stmts),
             "strh" | "sturh" => self.lift_store(ops, 2, stmts),
             "nop" => Some(Flow::Fallthrough),
@@ -196,6 +211,36 @@ impl A64Lifter {
                     arg,
                 });
                 self.write(dest, value, stmts);
+                Some(Flow::Fallthrough)
+            }
+            "subs" => {
+                // `subs xD, xA, xB` computes xA - xB and sets N/Z/C/V; a following
+                // b.cond compares xA with xB, exactly like the cmp alias.
+                let dest = Self::view(ops.first()?)?;
+                let lhs = self.read(ops.get(1)?)?;
+                let rhs = self.read(ops.get(2)?)?;
+                let rhs = self.apply_shift(rhs, ops.get(3));
+                let value = self.push(Expr::Bin {
+                    op: BinOp::Sub,
+                    lhs,
+                    rhs,
+                });
+                self.write(dest, value, stmts);
+                self.cond = Some((lhs, rhs));
+                Some(Flow::Fallthrough)
+            }
+            "negs" => {
+                // Alias of `subs xD, xzr, xM`.
+                let dest = Self::view(ops.first()?)?;
+                let rhs = self.read(ops.get(1)?)?;
+                let zero = self.constant(0);
+                let value = self.push(Expr::Bin {
+                    op: BinOp::Sub,
+                    lhs: zero,
+                    rhs,
+                });
+                self.write(dest, value, stmts);
+                self.cond = Some((zero, rhs));
                 Some(Flow::Fallthrough)
             }
             "lsl" | "lsr" | "asr" => {
@@ -271,8 +316,8 @@ impl A64Lifter {
                 Some(Flow::Fallthrough)
             }
             "stp" | "ldp" => {
-                // Store/load pair: the two values sit at base and base + 8. A pre/post
-                // index write-back of the base register is not modelled yet.
+                // Store/load pair: the two values sit at base and base + size. Pre/post
+                // index write-back updates the base register after the pair.
                 let size = match ops.first() {
                     Some(DecodedOperand::Register { size, .. }) => *size,
                     _ => 8,
@@ -305,6 +350,7 @@ impl A64Lifter {
                     let value = self.push(Expr::Load { addr: upper, size });
                     self.write(second, value, stmts);
                 }
+                self.apply_memory_writeback(ops.get(2)?, ops.get(3), base, stmts)?;
                 Some(Flow::Fallthrough)
             }
             "adr" | "adrp" => {
@@ -460,7 +506,8 @@ impl A64Lifter {
         stmts: &mut Vec<Stmt>,
     ) -> Option<Flow> {
         let dest = Self::view(ops.first()?)?;
-        let addr = self.address(ops.get(1)?)?;
+        let memory = ops.get(1)?;
+        let addr = self.address(memory)?;
         let mut value = self.push(Expr::Load { addr, size });
         if signed && size < 8 {
             value = self.push(Expr::Cast {
@@ -470,6 +517,7 @@ impl A64Lifter {
             });
         }
         self.write(dest, value, stmts);
+        self.apply_memory_writeback(memory, ops.get(2), addr, stmts)?;
         Some(Flow::Fallthrough)
     }
 
@@ -481,9 +529,47 @@ impl A64Lifter {
         stmts: &mut Vec<Stmt>,
     ) -> Option<Flow> {
         let value = self.read(ops.first()?)?;
-        let addr = self.address(ops.get(1)?)?;
+        let memory = ops.get(1)?;
+        let addr = self.address(memory)?;
         stmts.push(Stmt::Store { addr, value, size });
+        self.apply_memory_writeback(memory, ops.get(2), addr, stmts)?;
         Some(Flow::Fallthrough)
+    }
+
+    /// Apply an A64 pre/post-index write-back. Pre-index (`[x1, #8]!`) sets the base to the
+    /// effective address; post-index (`[x1], #8`) adds the trailing immediate to the base.
+    fn apply_memory_writeback(
+        &mut self,
+        memory: &DecodedOperand,
+        trailing: Option<&DecodedOperand>,
+        effective_address: ExprId,
+        stmts: &mut Vec<Stmt>,
+    ) -> Option<()> {
+        let DecodedOperand::Memory {
+            base: Some(base),
+            writeback,
+            ..
+        } = memory
+        else {
+            return Some(());
+        };
+        let view = Self::view(&DecodedOperand::Register {
+            name: base.clone(),
+            size: 8,
+        })?;
+        if *writeback {
+            self.write(view, effective_address, stmts);
+        } else if let Some(DecodedOperand::Immediate(offset)) = trailing {
+            let old = self.reg(view);
+            let offset = self.constant(*offset as u64);
+            let value = self.push(Expr::Bin {
+                op: BinOp::Add,
+                lhs: old,
+                rhs: offset,
+            });
+            self.write(view, value, stmts);
+        }
+        Some(())
     }
 
     /// The raw condition code of a cset/csel operand.
@@ -656,7 +742,16 @@ impl A64Lifter {
         self.written.insert(view.base);
         stmts.push(Stmt::WriteReg { reg: view, value });
         if view.base != Reg::A64Zr {
-            if view.width == 8 {
+            // A cached value that mentions the register just overwritten is now stale
+            // (e.g. `x29 = sp` after `sp` changes). Drop those entries before recording
+            // the new value.
+            let exprs = &self.exprs;
+            self.env.retain(|register, cached| {
+                *register == view.base || !expr_reads_register(exprs, *cached, view.base)
+            });
+            // A self-referential value (`sp = sp - 0x10`) cannot be cached: substituting
+            // it into a later read would subtract the new sp a second time.
+            if view.width == 8 && !expr_reads_register(exprs, value, view.base) {
                 self.env.insert(view.base, value);
             } else {
                 self.env.remove(&view.base);
@@ -671,6 +766,24 @@ impl A64Lifter {
 
     fn constant(&mut self, value: u64) -> ExprId {
         self.push(Expr::Const(value))
+    }
+}
+
+/// Whether `expr` (transitively) reads the base register `base`.
+fn expr_reads_register(exprs: &[Expr], expr: ExprId, base: Reg) -> bool {
+    let recurse = |child: ExprId| expr_reads_register(exprs, child, base);
+    match &exprs[expr as usize] {
+        Expr::Const(_) | Expr::Temp(_) | Expr::UnknownCond(_) => false,
+        Expr::Reg(view) => view.base == base,
+        Expr::Load { addr, .. } | Expr::LoadFloat { addr, .. } => recurse(*addr),
+        Expr::Bin { lhs, rhs, .. } | Expr::Cmp { lhs, rhs, .. } => recurse(*lhs) || recurse(*rhs),
+        Expr::Un { arg, .. } | Expr::Cast { arg, .. } => recurse(*arg),
+        Expr::Select {
+            cond,
+            then,
+            otherwise,
+        } => recurse(*cond) || recurse(*then) || recurse(*otherwise),
+        Expr::Builtin { arg, .. } => arg.is_some_and(recurse),
     }
 }
 
@@ -771,6 +884,7 @@ mod tests {
                     scale: 1,
                     disp: 0,
                     size: 1,
+                    writeback: false,
                 },
             ],
             None,
@@ -851,6 +965,123 @@ mod tests {
         assert!(matches!(
             &lifted.insns[0].stmts[0],
             Stmt::Store { size: 8, .. }
+        ));
+    }
+
+    #[test]
+    fn a_32bit_load_and_store_use_four_bytes() {
+        // ldr w0, [sp, #0x10]
+        let (lifted, ok) = lift(&[0xb940_13e0]);
+        assert_eq!(ok, 1);
+        let Stmt::WriteReg { value, .. } = &lifted.insns[0].stmts[0] else {
+            panic!("expected a register write");
+        };
+        assert!(matches!(lifted.expr(*value), Expr::Load { size: 4, .. }));
+
+        // str w0, [sp, #0x10]
+        let (lifted, ok) = lift(&[0xb900_13e0]);
+        assert_eq!(ok, 1);
+        assert!(matches!(
+            lifted.insns[0].stmts[0],
+            Stmt::Store { size: 4, .. }
+        ));
+    }
+
+    #[test]
+    fn subs_sets_the_condition_for_the_next_branch() {
+        // subs x0, x0, #1 ; b.ne +8
+        let (lifted, ok) = lift(&[0xf100_0400, 0x5400_0041]);
+        assert_eq!(ok, 2);
+        assert!(matches!(
+            &lifted.insns[0].stmts[0],
+            Stmt::WriteReg { reg, .. } if reg.name() == "x0"
+        ));
+        assert!(matches!(lifted.insns[1].flow, Flow::CondGoto { .. }));
+    }
+
+    #[test]
+    fn pre_and_post_index_loads_write_the_base_back() {
+        // ldr x0, [x1, #8]! — load, then x1 = x1 + 8.
+        let (lifted, ok) = lift(&[0xf840_8c20]);
+        assert_eq!(ok, 1);
+        assert_eq!(
+            lifted.insns[0].stmts.len(),
+            2,
+            "{:?}",
+            lifted.insns[0].stmts
+        );
+        assert!(matches!(
+            &lifted.insns[0].stmts[1],
+            Stmt::WriteReg { reg, .. } if reg.name() == "x1"
+        ));
+
+        // ldr x0, [x1], #8 — same effect, the offset is a separate operand.
+        let (lifted, ok) = lift(&[0xf840_8420]);
+        assert_eq!(ok, 1);
+        assert_eq!(
+            lifted.insns[0].stmts.len(),
+            2,
+            "{:?}",
+            lifted.insns[0].stmts
+        );
+        assert!(matches!(
+            &lifted.insns[0].stmts[1],
+            Stmt::WriteReg { reg, .. } if reg.name() == "x1"
+        ));
+    }
+
+    #[test]
+    fn cached_values_are_invalidated_when_a_dependency_changes() {
+        // mov x29, sp ; sub sp, sp, #0x10 ; ldr x0, [x29, #0x10]
+        let (lifted, ok) = lift(&[0x9100_03fd, 0xd100_43ff, 0xf940_0ba0]);
+        assert_eq!(ok, 3);
+        let Stmt::WriteReg { value, .. } = &lifted.insns[2].stmts[0] else {
+            panic!("expected a register write");
+        };
+        let Expr::Load { addr, .. } = lifted.expr(*value) else {
+            panic!("expected a load");
+        };
+        let Expr::Bin { lhs, .. } = lifted.expr(*addr) else {
+            panic!("expected a displacement addition");
+        };
+        assert!(
+            matches!(lifted.expr(*lhs), Expr::Reg(view) if view.base == Reg::A64X29),
+            "the stale x29 -> sp alias was not invalidated"
+        );
+
+        // sub sp, sp, #0x10 ; ldr x0, [sp, #0x10] — sp must not be expanded into
+        // `(sp - 0x10)` after the self-referential update.
+        let (lifted, ok) = lift(&[0xd100_43ff, 0xf940_0be0]);
+        assert_eq!(ok, 2);
+        let Stmt::WriteReg { value, .. } = &lifted.insns[1].stmts[0] else {
+            panic!("expected a register write");
+        };
+        let Expr::Load { addr, .. } = lifted.expr(*value) else {
+            panic!("expected a load");
+        };
+        let Expr::Bin { lhs, .. } = lifted.expr(*addr) else {
+            panic!("expected a displacement addition");
+        };
+        assert!(
+            matches!(lifted.expr(*lhs), Expr::Reg(view) if view.base == Reg::A64Sp),
+            "sp was substituted with its pre-update expression"
+        );
+    }
+
+    #[test]
+    fn a_pre_index_store_pair_decrements_the_stack_pointer() {
+        // stp x29, x30, [sp, #-0x10]! — two stores, then sp = sp - 0x10.
+        let (lifted, ok) = lift(&[0xa9bf_7bfd]);
+        assert_eq!(ok, 1);
+        assert_eq!(
+            lifted.insns[0].stmts.len(),
+            3,
+            "{:?}",
+            lifted.insns[0].stmts
+        );
+        assert!(matches!(
+            &lifted.insns[0].stmts[2],
+            Stmt::WriteReg { reg, .. } if reg.name() == "sp"
         ));
     }
 

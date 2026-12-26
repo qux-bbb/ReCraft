@@ -91,6 +91,10 @@ pub enum DecodedOperand {
         scale: u8,
         disp: i64,
         size: u8,
+        /// A64 pre-index write-back (`[x1, #0x10]!`). The effective address includes
+        /// `disp`; afterwards the base register is set to it. Post-index write-back is
+        /// carried by the separate immediate operand that follows the memory operand.
+        writeback: bool,
     },
     /// A direct branch target (relative call/jump).
     NearBranch(Address),
@@ -135,6 +139,7 @@ impl DecodedInsn {
                     index,
                     scale,
                     disp,
+                    writeback,
                     ..
                 } => {
                     let mut text = String::from("[");
@@ -155,6 +160,9 @@ impl DecodedInsn {
                         }
                     }
                     text.push(']');
+                    if *writeback {
+                        text.push('!');
+                    }
                     text
                 }
                 DecodedOperand::NearBranch(target) => format!("{:#x}", target.get()),
@@ -210,6 +218,7 @@ impl Insn {
                 scale: instruction.memory_index_scale() as u8,
                 disp: instruction.memory_displacement64() as i64,
                 size: instruction.memory_size().size() as u8,
+                writeback: false,
             }),
             kind if is_immediate(kind) => Some(DecodedOperand::Immediate(immediate_value(
                 instruction,

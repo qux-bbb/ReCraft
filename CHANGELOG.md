@@ -41,6 +41,16 @@
   保持 `x0` 等寄存器名，不会把 loop-carried 值误读成入参。仍缺浮点参数、指针/
   结构体/栈槽类型推断与 CRT 原型的 A64 适配。
 
+- **修复 AArch64 lifter 的寄存器缓存、访存宽度与写回语义。** `A64Lifter` 的 64 位
+  寄存器值缓存现在会在依赖寄存器被改写时失效，且不再缓存自引用值
+  （`sp = sp - 0x10`），避免旧值被重复内联；8 份 A64 L0 golden 从错误的
+  `x2 = ((x1 - 2) + 1)` 修正为 `x2 = (x1 + 1)`。`ldr`/`str` 按目标/源寄存器宽度
+  取 1/2/4/8 字节（此前 `w` 寄存器也当 8 字节）；pre-index `!` 进入
+  `Memory.writeback`，post-index 尾随立即数写回 base，`ldp`/`stp` 同时应用内存偏移与
+  写回（prologue 的 `stp` 现在真的递减 `sp`）。另支持 `subs`/`negs`
+  设置下一条 `b.cond` 的条件；prologue 临时夹具的输出地址从错误的
+  `((sp - 0x10) - 0x20)` 变成逐步的 `sp -= 0x10; sp -= 0x20;` + 正确的 `[sp + 0x10]`。
+
 - **L2 循环的多出口 trampoline 与 void 末尾 return 保持 CFG 形状。** `recraft-decompile`
   修复两处 L2 结构输出：`emit_linear` 在循环内把跳向「无语句、单后继、与已选出口具有
   相同 immediate post-dominator」的块视为另一个出口并输出 `break;`

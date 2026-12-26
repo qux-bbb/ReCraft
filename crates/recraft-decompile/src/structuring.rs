@@ -161,6 +161,7 @@ fn structure_aarch64(session: &dyn SessionView, start: Address, l2: bool) -> Res
     strip_condition_parentheses(&mut lines);
     collapse_nested_if_wrappers(&mut lines);
     strip_inline_condition_parentheses(&mut lines);
+    fold_literal_arithmetic(&mut lines);
     drop_unreachable_tails(&mut lines);
     tidy_labels(&mut lines);
     if let Some(info) = info.as_ref() {

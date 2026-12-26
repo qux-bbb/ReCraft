@@ -328,6 +328,7 @@ fn parse_memory(raw: &str) -> DecodedOperand {
         scale,
         disp,
         size: 8,
+        writeback: raw.trim_end().ends_with('!'),
     }
 }
 
@@ -611,6 +612,26 @@ mod tests {
             "{:?}",
             insn.operands
         );
+    }
+
+    #[test]
+    fn a_pre_index_load_keeps_its_writeback_marker() {
+        // ldr x0, [x1, #8]!
+        let insn = decode(0xf840_8c20);
+        assert!(
+            insn.operands.iter().any(|operand| matches!(
+                operand,
+                DecodedOperand::Memory {
+                    base: Some(base),
+                    disp: 8,
+                    writeback: true,
+                    ..
+                } if base == "x1"
+            )),
+            "{:?}",
+            insn.operands
+        );
+        assert_eq!(insn.operand_text(), "x0, [x1, #0x8]!");
     }
 
     #[test]
