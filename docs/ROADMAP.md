@@ -148,11 +148,12 @@
   Release run 50613001645 与发布 run 50615393951）；tag 与 GitHub Release 为 `v0.4.0`。
   内容为 gpui 成为唯一界面、反汇编/反编译/交叉引用与 AI 助手按 IDA 收口、有界无环局部节点
   复制 Phase 1，以及 Windows 安装包从 WiX MSI 换成 Inno Setup。
-- **0.5.0 已打包并创建 Draft（2026-12-27）**：`recraft-v0.5.0-windows-x64.zip` 23.9 MiB、
+- **0.5.0 已打包并发布（2026-12-27）**：`recraft-v0.5.0-windows-x64.zip` 23.9 MiB、
   `recraft-v0.5.0-windows-x64-setup.exe` 19.3 MiB、`SHA256SUMS.txt`；Draft 资产 SHA-256 与
   `SHA256SUMS.txt` 逐项一致（Release run 52130374037：`package.ps1 -RequireInstaller` /
   `verify-package.ps1` / `verify-setup.ps1`（中英文三种静默安装→CLI→卸载）/ `smoke-ui.ps1` /
-  `demo.ps1` 全 PASS）；tag 为 `v0.5.0`，正式发布待用户确认。内容为 x86/x64 与 AArch64
+  `demo.ps1` 全 PASS）；tag 与 GitHub Release 为 `v0.5.0`（Draft 经用户确认后于 2026-12-27
+  转为 Latest）。内容为 x86/x64 与 AArch64
   解码统一到 Kuna SLEIGH、AArch64 补齐 CFG/L1/L2-lite、反编译质量提升、可自定义快捷键与
   MCP 默认行为调整，并修复 `package.ps1` 的 Inno Setup `-D` 定义参数写法。
 - 六波全部收口（2026-11-14）：W1–W6 全部并入 0.2.0 发布；开发中期按波次打的 0.3.x/0.4.x
