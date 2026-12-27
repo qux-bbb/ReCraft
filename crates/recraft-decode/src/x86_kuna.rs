@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ReCraft contributors
 
-//! Experimental x86-64 adapter: Kuna SLEIGH structured decode → neutral instruction.
+//! x86/x86-64 adapter: Kuna SLEIGH structured decode → neutral instruction.
 //!
-//! **Spike only**. Nothing in `decode()`/`SessionView` calls this module yet; the
-//! production x86 path remains iced-x86. The goal is to measure how much of the
-//! neutral `DecodedInsn` shape can be reconstructed from Kuna's structured assembly
-//! before committing to a larger migration. The x86-64 `.sla` is compiled from the
-//! vendored Ghidra specifications (see `vendor/kuna/README.md`).
+//! This is the production x86 backend. Both the 32-bit and 64-bit `.sla` files are
+//! compiled from the vendored Ghidra specifications (see `vendor/kuna/README.md`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -170,7 +167,7 @@ pub struct X86KunaInsn {
 
 /// Decode one x86/x86-64 instruction with Kuna and keep Kuna's original display text.
 ///
-/// Used by the opt-in x86 listing mode (`RECRAFT_X86_BACKEND=kuna`).
+/// Used by the x86 neutral decoder and listing formatter.
 /// Returns `None` when SLEIGH cannot initialize or the decoded length exceeds the
 /// supplied bytes.
 pub fn decode_x86_full(bytes: &[u8], addr: Address, mode: Mode) -> Option<X86KunaInsn> {
@@ -213,9 +210,6 @@ pub fn decode_x86_64_full(bytes: &[u8], addr: Address) -> Option<X86KunaInsn> {
 }
 
 /// Decode one x86/x86-64 instruction into the neutral model using Kuna SLEIGH.
-///
-/// This is an experimental decoder used behind the opt-in x86 backend switch;
-/// the default production path remains iced-x86.
 pub fn decode_x86(bytes: &[u8], addr: Address, mode: Mode) -> Option<DecodedInsn> {
     decode_x86_full(bytes, addr, mode).map(|insn| insn.decoded)
 }

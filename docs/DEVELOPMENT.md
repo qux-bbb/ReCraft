@@ -13,7 +13,7 @@
 flowchart TB
     subgraph storage
         fmt[recraft-format<br/>PE32/PE32+] --> st[recraft-storage<br/>SQLite + journal]
-        dec[recraft-decode<br/>iced-x86] --> ir[recraft-ir<br/>LIR lift]
+        dec[recraft-decode<br/>Kuna SLEIGH] --> ir[recraft-ir<br/>LIR lift]
     end
     st --> core[recraft-core<br/>Session / Command bus / undo]
     ir --> core

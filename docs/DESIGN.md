@@ -56,7 +56,7 @@
 └───┬──────────────┬──────────────┬──────────────┬───────────────────┘
     │              │              │              │
 recraft-format  recraft-decode  recraft-analysis  recraft-ir
- (PE 解析)      (iced-x86 封装) (自动分析)        (语义 IR)
+ (PE 解析)      (Kuna 解码)    (自动分析)        (语义 IR)
                                                  │
                                           recraft-decompile
                                           (CFG→SSA→结构→C)
@@ -73,7 +73,7 @@ recraft-ai（LLM 客户端/提示/脱敏/预算）供 app/mcp/ui 使用
 | `recraft-common` | 地址、ID、错误类型、配置、范围类型 | 无 |
 | `recraft-storage` | SQLite 容器、分页 blob、图片导入、journal 存储 | common |
 | `recraft-format` | PE 解析（段/导入/导出/TLS/资源/`.pdata`/重定位） | common |
-| `recraft-decode` | iced-x86 封装、统一 `Insn` 模型、解码缓存 | common |
+| `recraft-decode` | Kuna SLEIGH x86/x64 与 AArch64 解码、`DecodedInsn` 模型、x86 格式化器 | common, kuna-base, kuna-sleigh |
 | `recraft-core` | Session、数据模型、Command 总线、undo、读写 | common, storage, format, decode |
 | `recraft-analysis` | 递归下降、函数识别、跳表、字符串、Go/Rust、API 分类 | core, decode |
 | `recraft-ir` | 语义 IR、x86/x64 提升、lazy flags | common, decode |
@@ -251,35 +251,26 @@ pub trait Loader {
 
 ## 5. 解码与指令模型
 
-- `iced-x86`（MIT）负责解码；封装为自有 `Insn`：
-
-```rust
-struct Insn {
-    addr: u64, len: u8, mode: Mode,          // 16/32/64
-    mnemonic: Mnemonic, ops: SmallVec<[Operand; 4]>,
-    flow: FlowKind,                          // Next/Call/Jmp/Ret/Int/Trap/Invalid
-    reads: RegSet, writes: RegSet,
-    mem_refs: SmallVec<[MemRef; 2]>,         // 供 xref 建链
-    prefixes: PrefixFlags,
-}
-```
-
-- 解码缓存：按 4 KiB 区域缓存，LRU（例如 4096 区）。
+- x86/x86-64 使用 vendored Kuna SLEIGH 纯 Rust 运行时（Apache-2.0，`vendor/kuna`）和
+  编译好的 `x86.sla`/`x86-64.sla`；解码结果直接是 `DecodedInsn`（地址、长度、规范化
+  助记符、`FlowKind`、直接分支目标、寄存器名/立即数/内存/分支操作数、读写寄存器）。
+  `x86_kuna::X86KunaInsn` 额外保留 Kuna 的显示文本、段前缀/REP/LOCK 元数据。
+- AArch64 由 `recraft_decode::decode_aarch64` 用 vendored 的 Kuna SLEIGH 解出一条
+  4 字节指令，直接产出同一个 `DecodedInsn`；不再依赖 Capstone 或 C 构建链。
+- `SessionView::decoded_at` 返回 neutral `DecodedInsn`；`x86_kuna_insn_at` 保留 x86 的
+  显示文本和前缀元数据。Session 与快照按地址缓存解码结果。
+- x86 列表由 `recraft-decode` 自己的 `Formatter`（支持 IDA 十六进制、分支/数据符号、
+  绝对内存与立即数替换）渲染；IR lifter 使用 IR 自己的 `Mnemonic`/`OpKind` 与
+  `RegView`，不再暴露反汇编器的枚举。
 - 不合法指令：标记 `undefined`，不中断分析；用户可强制转数据。
 - 16-bit 模式 v1 不支持（明确报错）。
-- **后端中立边界**（ADR-015）：`Insn::neutral()` 返回 `DecodedInsn`——地址/长度/助记符/
-  操作数（寄存器名、立即数、`base + index*scale + disp`、直接分支目标）/读写寄存器。
-  分析与 CFG 侧以及将来的 ARM64 后端只依赖这一形状；x86 lifter 继续用 iced 的类型化 API
-  （那是 x86 的公开契约），因此新增后端不需要动 x86 的输出。
-- **AArch64 解码**（W5）：`recraft_decode::decode_aarch64` 用 vendored 的 Kuna SLEIGH 纯 Rust
-  运行时（Apache-2.0，`vendor/kuna`）解出一条 4 字节指令，直接产出 `DecodedInsn`
-  （助记符、`FlowKind`、分支目标、寄存器/立即数/内存/移位/条件码操作数）；不再依赖
-  Capstone 或 C 构建链。A64 已接入 `Session`/CFG/反汇编视图、A64 lifter 和共享的
-  L1 结构器；L2 目前只有 AAPCS64 整型参数与 `x0`/`w0` 返回宽度的 L2-lite，栈槽/
-  指针/结构体推断仍只有 x86。
+- **后端中立边界**（ADR-015）：分析、CFG、反编译与反汇编视图都只依赖
+  `DecodedInsn` 或 Kuna 的显示元数据。A64 已接入 `Session`/CFG/反汇编视图、A64 lifter
+  和共享的 L1 结构器；L2 目前只有 AAPCS64 整型参数与 `x0`/`w0` 返回宽度的 L2-lite，
+  栈槽/指针/结构体推断仍只有 x86。
 
-实测（2026-10-23，stateless 逐条解码，NOP 密集）：**约 46 M insn/s**；接入缓存与
-分支处理后，分析管线吞吐会低于此值。
+性能基准随 Kuna SLEIGH 结构化解码的成本变化；Session/快照缓存按地址复用结果，完整
+分析吞吐见 `docs/X86-KUNA-SPIKE.md` 的测量记录。
 
 ---
 
@@ -506,7 +497,7 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 - CI：`cargo-deny`（licenses/bans/sources）；`REUSE` 合规检查；`NOTICE` 汇总
 - 样本、签名、恶意代码一律不入库
 
-关键依赖（许可已核）：gpui-kit / gpui-pre（Apache-2.0）、iced-x86（MIT）、rusqlite（MIT, bundled SQLite public domain）、goblin/pelite（MIT）、rustc-demangle（MIT/Apache-2.0）、rayon（MIT/Apache-2.0）、serde（MIT/Apache-2.0）、clap（MIT/Apache-2.0）、tracing（MIT）、rmcp（MIT，待核）。
+关键依赖（许可已核）：gpui-kit / gpui-pre（Apache-2.0）、Kuna SLEIGH 与 Ghidra 规格（Apache-2.0）、rusqlite（MIT, bundled SQLite public domain）、goblin/pelite（MIT）、rustc-demangle（MIT/Apache-2.0）、rayon（MIT/Apache-2.0）、serde（MIT/Apache-2.0）、clap（MIT/Apache-2.0）、tracing（MIT）、rmcp（MIT，待核）。
 
 ---
 

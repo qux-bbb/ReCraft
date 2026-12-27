@@ -13,9 +13,8 @@ AGPL-3.0-only (no GPL-2.0-only / GPL-3.0 code is used). Direct dependencies:
 |---|---|---|
 | gpui-kit / gpui-pre / gpui-base / gpui-component | native UI, dock, table, text editor | Apache-2.0 |
 | gpui-kit-assets | dock/工具条图标（SVG） | Apache-2.0 |
-| iced-x86 | x86/x64 decoder | MIT |
 | kuna-base / kuna-num / kuna-sleigh (`vendor/kuna`) | SLEIGH 解码运行时 | Apache-2.0 |
-| Ghidra SLEIGH specifications (`vendor/kuna/specs`) | AArch64 指令规格与语义；试验分支另含 x86-64 规格 | Apache-2.0 |
+| Ghidra SLEIGH specifications (`vendor/kuna/specs`) | AArch64 与 x86/x86-64 指令规格与语义 | Apache-2.0 |
 | rusqlite (bundled) | project storage | MIT; bundled SQLite is public domain |
 | goblin / pelite | PE parsing helpers | MIT |
 | rustc-demangle | Rust symbol demangling | MIT OR Apache-2.0 |
@@ -36,9 +35,8 @@ AGPL-3.0-only (no GPL-2.0-only / GPL-3.0 code is used). Direct dependencies:
 `5e8f99d69ea16ba9064c5769cb9459dafd8e8de0`（v1.1025）的 SLEIGH 解码运行时
 （`kuna-base`、`kuna-num`、`kuna-sleigh`，Apache-2.0）及其从 Ghidra 12.1.2 引入的
 AArch64 SLEIGH 规格（Apache-2.0）；`AARCH64.sla` 由 Kuna v1.1025 的 Rust `slacomp`
-编译。`x86-kuna-spike` 试验分支还加入了同来源的 x86 SLEIGH 规格与编译出的
-`x86-64.sla`、`x86.sla`，用于通过 `RECRAFT_X86_BACKEND=kuna` opt-in 的 x86 Kuna
-后端（默认仍是 iced-x86）。它们保留上游 `LICENSE`
+编译；同来源的 x86 SLEIGH 规格与编译出的 `x86-64.sla`、`x86.sla` 用于生产 x86/x64
+Kuna 后端。它们保留上游 `LICENSE`
 与 `NOTICE`，见 `vendor/kuna/`。本地只调整了 Cargo 清单的独立 workspace 组织并处理
 两处编译警告；ReCraft 其余代码仍全部是 AGPL-3.0-only。
 

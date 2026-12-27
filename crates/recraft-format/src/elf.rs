@@ -4,9 +4,8 @@
 //! ELF32/ELF64 loader.
 //!
 //! Scope: little-endian executables and shared objects (`ET_EXEC` / `ET_DYN`) for
-//! i386 (`EM_386`, ELF32) and x86-64 (`EM_X86_64`, ELF64). ARM64 images parse but are
-//! rejected for now, because the decoder is still iced-x86; `aarch64` support lands
-//! with the ARM64 lifter.
+//! i386 (`EM_386`, ELF32), x86-64 (`EM_X86_64`, ELF64) and AArch64 (`EM_AARCH64`,
+//! ELF64). ARM64 images are decoded by the neutral AArch64 backend.
 //!
 //! What a project needs from the container is the same vocabulary the PE loader
 //! produces: sections, imports (relocations against the GOT: `JUMP_SLOT`/`GLOB_DAT`
