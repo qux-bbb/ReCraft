@@ -1,10 +1,11 @@
 # x86 Kuna SLEIGH 可行性试验（spike）
 
 状态：**试验分支 `x86-kuna-spike`，未合入 main**。默认 x86 仍走 `iced-x86`。本分支
-新增了独立探针、影子对比测试、vendored x86-64 SLEIGH 规格、试验数据，以及一个
-最小 `Kuna x86-64 → neutral DecodedInsn` 适配器；第一版已通过环境变量开关接入
-x86-64 反汇编列表/neutral 解码（第 7 节），第二版又把 x86 lifter 与 CFG 接入
-Kuna（第 8 节）。默认仍使用 iced。
+新增了独立探针、影子对比测试、vendored x86/x86-64 SLEIGH 规格（`x86.sla` 与
+`x86-64.sla`）、试验数据，以及一个最小 `Kuna x86 → neutral DecodedInsn` 适配器；
+第一版已通过环境变量开关接入 x86-64 反汇编列表/neutral 解码（第 7 节），第二版
+又把 x86 lifter 与 CFG 接入 Kuna（第 8 节），第三版扩展到 x86-32 并完成全语料
+验收（第 10 节）。默认仍使用 iced。
 
 ## 问题
 
@@ -311,6 +312,34 @@ $env:RECRAFT_X86_BACKEND = 'kuna'
 - 门禁：`cargo fmt --check`、workspace clippy、license、`cargo test --workspace`、
   UI/CLI 构建全部通过。
 
+### 10. x86-32 接入与全语料验收
+
+在此之前 Kuna 只支持 x86-64。为了将来能真正删除 iced，32 位支持也补齐了：
+
+- 用 Kuna v1.1025 编译了 `x86.sla`（来自 `x86.slaspec`，457,364 字节，0.55 s；
+  同样只有 NOP/pc-relative 等警告），与 `x86-64.sla` 一起 vendored。两个规格各有
+  线程本地 `Sleigh` 引擎，按 `Mode` 选择；32 位应用 `x86.pspec` 的
+  `addrsize=1, opsize=1`，64 位应用原来的四项默认值。
+- `X86KunaInsn`/`KunaInsn` 携带 `Mode`；`SessionView::decoded_at`、反汇编、lifter、
+  CFG 与 `quality` 的开关扩展到 `Arch::X86 | Arch::X64`；neutral CFG 的跳转表检测
+  也覆盖了 32 位绝对表。32 位样例解码测试覆盖 `push ebp; mov ebp,esp;
+  sub esp,0x10; lea eax,[ecx+1]; ret`。
+- 32 位 golden 暴露并修复了几处 iced/Kuna 文本差异：
+  - neutral CFG 的跳转表检测原来只进 x64 分支，32 位的 `jmp [eax*4+table]`
+    因此没有恢复；现在 `corpus86` 的 `switcher`/`switcher_big` 跳转表正常。
+  - 32 位负 displacement 在 Kuna 文本里是正的 `0xffffff00` 形式，asm 规范化中
+    按 `-0x100` 还原（`dispatch`）。
+  - 只有寄存器参与时才省略内存 size keyword；`div qword ptr [rcx]`、x87
+    `fnstcw`/`fldcw` 等按 iced 的显示规则保留或省略。x87 的 `float ptr`、
+    `st0`、隐式 `st` 操作数按 iced 风格规范化（`float_math`）。
+- 全语料验证：
+  - 8 套 golden 共 **935 份**（notepad 518、crackme 160、corpus 31、corpus86 32、
+    go 60、elf 53、elf-cpp 24、elf32 57）在 iced/Kuna 两种模式下都通过；
+  - 8 套语料的 `lint --level l2` 与全函数 `metrics --max-functions 0` 输出和退出码
+    在两种模式下完全一致；
+  - 验证用工程来自 main 的 `.tmp` 副本或重新 analyze（crackme 用新分析的 518
+    函数工程，ELF-C++ 从 `libcorpus-cpp.so` 重建）；临时数据不入库。
+
 ## 还缺什么
 
 解码、p-code、neutral 适配器和第一版 lifter/CFG 接入都已经跑通，但离“替换 x86
@@ -331,35 +360,38 @@ $env:RECRAFT_X86_BACKEND = 'kuna'
 3. **x86 仍有 iced 耦合**：`Lifter` 沿用 iced 的 `Mnemonic`/`OpKind`/`Register`
    分类枚举（不调用 iced 解码器）；prologue/frame/signature 等启发式、启动代码与
    部分 structuring/L2 判断仍通过 `insn_at` 查询 iced。它们尚未全部迁到 neutral。
-4. **覆盖面仍然有限**：目前只有 `corpus.exe` 596 条 + 三个 held-out 共 63,050 条
-   （总计 63,646 条 iced 有效指令）；尚未覆盖 AVX/AVX-512、x86-32/兼容模式、非法
-   指令、异常路径；crackme 已做 lint/metrics 对比，但完整 golden 和其他语料还没有。
+4. **覆盖面**：目前 8 套 x86/x64 golden（935 份）与对应 lint/metrics 已做 iced/Kuna
+   对比；解编码探针覆盖 corpus.exe 596 条 + 三个 held-out 共 63,050 条。尚未对全部
+   Go 函数逐一比对 L2 文本，也尚未覆盖 AVX/AVX-512、非法指令与异常路径的专门用例；
+   x86-16 不在 ReCraft 范围内。
 5. **性能**：完整 neutral 适配器约 2,096 ns/指令，为 iced neutral 的 3.6 倍；
    仍需真实 corpus 的端到端分析/反编译/UI 基准来判断是否可接受。
 
 ## 建议
 
-- **现在不要把生产 x86 路径切换到 Kuna**，保持 iced-x86 和现有 789 份 golden 门槛。
+- **现在不要把生产 x86 路径切换到 Kuna**，保持 iced-x86 和现有 935 份 golden 门槛。
 - opt-in `RECRAFT_X86_BACKEND=kuna` 现在同时覆盖 x86-64 的列表、neutral、lifter
-  和 CFG，crackme 的 L2 输出已在 iced/Kuna 两种模式下完全一致；生产默认仍保持
-  iced。
+  和 CFG，并已扩展到 x86-32；8 套 golden 与 lint/metrics 在两种模式下一致；
+  生产默认仍保持 iced。
 - 下一阶段若要继续：用 p-code 替代启发式效果集，迁移仍走 iced 的
   prologue/frame/signature 等启发式，补 NOP 宽度/段前缀等剩余 neutral 字段，
-  然后跑全 corpus 与 goldens 的端到端对比。
+  再切 x64/x86 默认后端并移除 iced 依赖，最后做全 corpus 与端到端性能收尾。
 - 如果目标只是“去 C/Capstone 依赖”，x86 已经满足（iced-x86 是纯 Rust）；Kuna
   换 x86 的额外收益需要另外论证。
 
 ## 试验分支文件
 
 - `vendor/kuna/specs/Ghidra/Processors/x86/`：x86 SLEIGH 规格与 `x86-64.sla`
-- `crates/recraft-decode/src/x86_kuna.rs`：Kuna x86-64 → `DecodedInsn` 适配器及
+- `vendor/kuna/specs/Ghidra/Processors/x86/data/languages/x86.sla`：32 位 x86 的
+  编译规格（由 `x86.slaspec` 编译）
+- `crates/recraft-decode/src/x86_kuna.rs`：Kuna x86-32/64 → `DecodedInsn` 适配器及
   Kuna 展示文本入口
 - `crates/recraft-core/src/view.rs`、`session.rs`：`RECRAFT_X86_BACKEND=kuna`
-  开关、x64 neutral 解码与反汇编列表接入
+  开关、x86/x64 neutral 解码与反汇编列表接入
 - `crates/recraft-ir/src/x86_insn.rs`、`lift.rs`：`X86InsnView`/`KunaInsn`、lifter
   的 iced/Kuna 双输入入口
 - `crates/recraft-ir/src/reg.rs`：neutral 寄存器名 → `RegView`（`from_name`）
-- `crates/recraft-analysis/src/cfg.rs`：neutral CFG 推广到 x64 Kuna + 跳转表识别
+- `crates/recraft-analysis/src/cfg.rs`：neutral CFG 覆盖 x64/x86-32，跳转表识别
 - `crates/recraft-decompile/src/lib.rs`、`l2.rs`、`quality.rs`：lifter/CFG 的 Kuna
   分支
 - `crates/recraft-decode/tests/x86_kuna_probe.rs`：上下文/样例/影子对比/基准探针
