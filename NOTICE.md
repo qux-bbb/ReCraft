@@ -37,7 +37,8 @@ AGPL-3.0-only (no GPL-2.0-only / GPL-3.0 code is used). Direct dependencies:
 （`kuna-base`、`kuna-num`、`kuna-sleigh`，Apache-2.0）及其从 Ghidra 12.1.2 引入的
 AArch64 SLEIGH 规格（Apache-2.0）；`AARCH64.sla` 由 Kuna v1.1025 的 Rust `slacomp`
 编译。`x86-kuna-spike` 试验分支还加入了同来源的 x86 SLEIGH 规格与编译出的
-`x86-64.sla`，仅用于可行性测试，不改变 x86 生产解码路径。它们保留上游 `LICENSE`
+`x86-64.sla`、`x86.sla`，用于通过 `RECRAFT_X86_BACKEND=kuna` opt-in 的 x86 Kuna
+后端（默认仍是 iced-x86）。它们保留上游 `LICENSE`
 与 `NOTICE`，见 `vendor/kuna/`。本地只调整了 Cargo 清单的独立 workspace 组织并处理
 两处编译警告；ReCraft 其余代码仍全部是 AGPL-3.0-only。
 

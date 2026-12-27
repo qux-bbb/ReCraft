@@ -775,7 +775,10 @@ fn lift_function(
     // The call argument list is in the image's ABI order. Win64's default order made
     // `rdi`/`rsi` invisible on ELF and cleared the wrong caller-saved set.
     let mut lifter = Lifter::with_abi(crate::call_abi(session));
-    let use_kuna = session.arch() == recraft_core::Arch::X64 && recraft_core::x86_kuna_enabled();
+    let use_kuna = matches!(
+        session.arch(),
+        recraft_core::Arch::X86 | recraft_core::Arch::X64
+    ) && recraft_core::x86_kuna_enabled();
     let mut lifted = Vec::new();
     let mut addr = start;
     while addr < end && lifted.len() < MAX_ARG_SCAN_INSNS {

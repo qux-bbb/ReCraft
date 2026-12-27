@@ -454,8 +454,8 @@ impl Session {
             }
             return Ok(recraft_decode::decode_aarch64(&raw, addr));
         }
-        if self.arch == Arch::X64 && x86_kuna_enabled() {
-            return self.decoded_x64_with_kuna_at(addr);
+        if matches!(self.arch, Arch::X86 | Arch::X64) && x86_kuna_enabled() {
+            return self.decoded_x86_with_kuna_at(addr);
         }
         Ok(self.insn_at(addr)?.map(|insn| insn.neutral()))
     }
@@ -531,7 +531,8 @@ impl Session {
             if read == 0 {
                 break;
             }
-            let Some(insn) = recraft_decode::x86_kuna::decode_x86_64_full(&raw[..read], addr)
+            let Some(insn) =
+                recraft_decode::x86_kuna::decode_x86_full(&raw[..read], addr, self.mode)
             else {
                 break;
             };
@@ -2107,7 +2108,7 @@ impl Session {
         if self.arch == Arch::Aarch64 {
             return self.disasm_aarch64(start, count);
         }
-        if self.arch == Arch::X64 && x86_kuna_enabled() {
+        if matches!(self.arch, Arch::X86 | Arch::X64) && x86_kuna_enabled() {
             return self.disasm_x86_kuna(start, count);
         }
         // IDA quotes the literal an instruction points at (`lea rcx, aEnterFlag; "Enter
@@ -2733,7 +2734,7 @@ mod tests {
             assert_eq!(kuna.len, iced.len);
             assert!(!kuna.mnemonic.is_empty());
         }
-        let decoded = session.decoded_x64_with_kuna_at(entry).unwrap().unwrap();
+        let decoded = session.decoded_x86_with_kuna_at(entry).unwrap().unwrap();
         assert_eq!(decoded.len, kuna[0].len);
     }
 

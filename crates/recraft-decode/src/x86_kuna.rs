@@ -23,13 +23,15 @@ use kuna_sleigh::sleigh::Sleigh;
 use kuna_sleigh::translate::Translate;
 use recraft_common::Address;
 
-use crate::{DecodedInsn, DecodedOperand, FlowKind};
+use crate::{DecodedInsn, DecodedOperand, FlowKind, Mode};
 
 /// x86 instructions are at most 15 bytes.
 const MAX_X86_INSN_LEN: usize = 15;
 
 const X86_64_SLA: &[u8] =
     include_bytes!("../../../vendor/kuna/specs/Ghidra/Processors/x86/data/languages/x86-64.sla");
+const X86_32_SLA: &[u8] =
+    include_bytes!("../../../vendor/kuna/specs/Ghidra/Processors/x86/data/languages/x86.sla");
 
 struct DecodeImage {
     base: Rc<Cell<u64>>,
@@ -65,7 +67,24 @@ struct X86Engine {
 }
 
 impl X86Engine {
-    fn new() -> Option<Self> {
+    fn new_x86_64() -> Option<Self> {
+        Self::new(
+            X86_64_SLA,
+            &[
+                ("addrsize", 2),
+                ("opsize", 1),
+                ("rexprefix", 0),
+                ("longMode", 1),
+            ],
+        )
+    }
+
+    fn new_x86_32() -> Option<Self> {
+        // Ghidra's x86.pspec context defaults for 32-bit protected mode.
+        Self::new(X86_32_SLA, &[("addrsize", 1), ("opsize", 1)])
+    }
+
+    fn new(sla: &'static [u8], context_defaults: &[(&str, u32)]) -> Option<Self> {
         let base = Rc::new(Cell::new(0));
         let bytes = Rc::new(RefCell::new([0u8; MAX_X86_INSN_LEN]));
         let image = DecodeImage {
@@ -73,13 +92,10 @@ impl X86Engine {
             bytes: Rc::clone(&bytes),
         };
         let mut sleigh = Sleigh::new(Box::new(image), Box::new(ContextInternal::new()));
-        sleigh.initialize_from_sla(X86_64_SLA).ok()?;
-        // Ghidra's x86-64.pspec context defaults. Without these, SLEIGH treats the
-        // same language as 16-bit/compatibility mode.
-        sleigh.set_context_default("addrsize", 2);
-        sleigh.set_context_default("opsize", 1);
-        sleigh.set_context_default("rexprefix", 0);
-        sleigh.set_context_default("longMode", 1);
+        sleigh.initialize_from_sla(sla).ok()?;
+        for (name, value) in context_defaults {
+            sleigh.set_context_default(name, *value);
+        }
         let space = Rc::clone(sleigh.base().manager().get_default_code_space()?);
         Some(Self {
             sleigh,
@@ -99,23 +115,20 @@ impl X86Engine {
 
 thread_local! {
     static X86_64: RefCell<Option<X86Engine>> = const { RefCell::new(None) };
+    static X86_32: RefCell<Option<X86Engine>> = const { RefCell::new(None) };
 }
 
-fn decode_assembly(bytes: &[u8], addr: Address) -> Option<StructuredAssembly> {
+fn decode_assembly(bytes: &[u8], addr: Address, mode: Mode) -> Option<StructuredAssembly> {
     if bytes.is_empty() {
         return None;
     }
     let mut image = [0u8; MAX_X86_INSN_LEN];
     let available = bytes.len().min(MAX_X86_INSN_LEN);
     image[..available].copy_from_slice(&bytes[..available]);
-    let assembly = X86_64.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            *slot = X86Engine::new();
-        }
-        let engine = slot.as_mut()?;
-        engine.decode(image, addr.get())
-    })?;
+    let assembly = match mode {
+        Mode::X64 => X86_64.with(|slot| decode_with_slot(slot, X86Engine::new_x86_64, image, addr)),
+        Mode::X86 => X86_32.with(|slot| decode_with_slot(slot, X86Engine::new_x86_32, image, addr)),
+    }?;
     let length = usize::try_from(assembly.length).ok()?;
     if length == 0 || length > available {
         return None;
@@ -123,9 +136,23 @@ fn decode_assembly(bytes: &[u8], addr: Address) -> Option<StructuredAssembly> {
     Some(assembly)
 }
 
-/// One Kuna-decoded x86-64 instruction, including Kuna's own display text.
+fn decode_with_slot(
+    slot: &RefCell<Option<X86Engine>>,
+    init: fn() -> Option<X86Engine>,
+    image: [u8; MAX_X86_INSN_LEN],
+    addr: Address,
+) -> Option<StructuredAssembly> {
+    let mut slot = slot.borrow_mut();
+    if slot.is_none() {
+        *slot = init();
+    }
+    slot.as_mut()?.decode(image, addr.get())
+}
+
+/// One Kuna-decoded x86 instruction, including Kuna's own display text.
 pub struct X86KunaInsn {
     pub decoded: DecodedInsn,
+    pub mode: Mode,
     /// Kuna's mnemonic, lower-cased for ReCraft's listing.
     pub display_mnemonic: String,
     /// Kuna's operand text, lower-cased for ReCraft's listing.
@@ -140,13 +167,13 @@ pub struct X86KunaInsn {
     pub raw: [u8; MAX_X86_INSN_LEN],
 }
 
-/// Decode one x86-64 instruction with Kuna and keep Kuna's original display text.
+/// Decode one x86/x86-64 instruction with Kuna and keep Kuna's original display text.
 ///
-/// Used by the first integrated x86-64 listing mode (`RECRAFT_X86_BACKEND=kuna`).
+/// Used by the opt-in x86 listing mode (`RECRAFT_X86_BACKEND=kuna`).
 /// Returns `None` when SLEIGH cannot initialize or the decoded length exceeds the
 /// supplied bytes.
-pub fn decode_x86_64_full(bytes: &[u8], addr: Address) -> Option<X86KunaInsn> {
-    let assembly = decode_assembly(bytes, addr)?;
+pub fn decode_x86_full(bytes: &[u8], addr: Address, mode: Mode) -> Option<X86KunaInsn> {
+    let assembly = decode_assembly(bytes, addr, mode)?;
     let raw_mnemonic = assembly.mnemonic.to_ascii_lowercase();
     let display_body = assembly.body.to_ascii_lowercase();
     let has_rep_prefix = [".rep", ".repe", ".repne"]
@@ -169,6 +196,7 @@ pub fn decode_x86_64_full(bytes: &[u8], addr: Address) -> Option<X86KunaInsn> {
     raw[..available].copy_from_slice(&bytes[..available]);
     Some(X86KunaInsn {
         decoded: decode_structured(&assembly, addr),
+        mode,
         display_mnemonic: raw_mnemonic,
         display_body,
         segment_prefix,
@@ -178,12 +206,22 @@ pub fn decode_x86_64_full(bytes: &[u8], addr: Address) -> Option<X86KunaInsn> {
     })
 }
 
-/// Decode one x86-64 instruction into the neutral model using Kuna SLEIGH.
+/// Decode one x86-64 instruction with Kuna, keeping its display text.
+pub fn decode_x86_64_full(bytes: &[u8], addr: Address) -> Option<X86KunaInsn> {
+    decode_x86_full(bytes, addr, Mode::X64)
+}
+
+/// Decode one x86/x86-64 instruction into the neutral model using Kuna SLEIGH.
 ///
-/// This is an experimental decoder used behind the opt-in x86-64 backend switch;
+/// This is an experimental decoder used behind the opt-in x86 backend switch;
 /// the default production path remains iced-x86.
+pub fn decode_x86(bytes: &[u8], addr: Address, mode: Mode) -> Option<DecodedInsn> {
+    decode_x86_full(bytes, addr, mode).map(|insn| insn.decoded)
+}
+
+/// Decode one x86-64 instruction into the neutral model using Kuna SLEIGH.
 pub fn decode_x86_64(bytes: &[u8], addr: Address) -> Option<DecodedInsn> {
-    decode_x86_64_full(bytes, addr).map(|insn| insn.decoded)
+    decode_x86_full(bytes, addr, Mode::X64).map(|insn| insn.decoded)
 }
 
 struct OperandGroup {

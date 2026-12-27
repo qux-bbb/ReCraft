@@ -681,6 +681,32 @@ fn x86_kuna_full_insn_keeps_kuna_display_text() {
 }
 
 #[test]
+fn x86_32_spec_decodes_a_32bit_sequence() {
+    use recraft_decode::Mode;
+    use recraft_decode::x86_kuna::decode_x86_full;
+
+    let bytes = [0x55, 0x89, 0xe5, 0x83, 0xec, 0x10, 0x8d, 0x41, 0x01, 0xc3];
+    let expected = [
+        (1usize, "push", "ebp"),
+        (2, "mov", "ebp,esp"),
+        (3, "sub", "esp,0x10"),
+        (3, "lea", "eax,[ecx + 0x1]"),
+        (1, "ret", ""),
+    ];
+    let mut offset = 0usize;
+    for (length, mnemonic, body) in expected {
+        let addr = recraft_common::Address::new(0x401000 + offset as u64);
+        let insn = decode_x86_full(&bytes[offset..], addr, Mode::X86).expect("Kuna x86 decode");
+        assert_eq!(insn.mode, Mode::X86);
+        assert_eq!(insn.decoded.len as usize, length, "length at +{offset:#x}");
+        assert_eq!(insn.decoded.mnemonic, mnemonic, "mnemonic at +{offset:#x}");
+        assert_eq!(insn.display_body, body, "body at +{offset:#x}");
+        offset += length;
+    }
+    assert_eq!(offset, bytes.len());
+}
+
+#[test]
 fn x86_kuna_adapter_matches_iced_neutral_fields_on_corpus() {
     let shadow = adapter_shadow_fields("corpus fixture", CORPUS_TEXT, CORPUS_TEXT_VA);
     assert!(shadow.total > 500, "sweep stopped too early");

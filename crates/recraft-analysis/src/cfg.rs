@@ -82,7 +82,11 @@ pub fn build_cfg(session: &dyn SessionView, start: Address, end: Address) -> Res
     if session.arch() == recraft_core::Arch::Aarch64 {
         return build_cfg_neutral(session, start, end, true);
     }
-    if session.arch() == recraft_core::Arch::X64 && x86_kuna_enabled() {
+    if matches!(
+        session.arch(),
+        recraft_core::Arch::X86 | recraft_core::Arch::X64
+    ) && x86_kuna_enabled()
+    {
         // First Kuna step: reuse the neutral block/edge builder. x86 jump-table
         // recovery is still only in the iced builder and will be ported after this
         // vertical slice.
@@ -439,7 +443,10 @@ fn build_cfg_neutral(
                 tables.insert(raw[index].addr.get(), table);
             }
         }
-    } else if session.arch() == recraft_core::Arch::X64 {
+    } else if matches!(
+        session.arch(),
+        recraft_core::Arch::X86 | recraft_core::Arch::X64
+    ) {
         let image_base = session.image().image_base.get();
         for index in 0..raw.len() {
             if raw[index].flow != FlowKind::IndirectBranch {

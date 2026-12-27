@@ -159,7 +159,7 @@ impl X86InsnView for KunaInsn {
     }
 
     fn mode(&self) -> Mode {
-        Mode::X64
+        self.0.mode
     }
 
     fn mnemonic(&self) -> iced_x86::Mnemonic {
@@ -336,7 +336,18 @@ fn kuna_asm_text(inner: &X86KunaInsn) -> String {
     if direct_branch && inner.decoded.len == 2 && inner.decoded.mnemonic.starts_with('j') {
         text.push_str(" short");
     }
-    let mut body = kuna_asm_body(&inner.display_body);
+    let has_register_operand = inner
+        .decoded
+        .operands
+        .iter()
+        .any(|operand| matches!(operand, DecodedOperand::Register { .. }));
+    let omit_memory_size =
+        has_register_operand || matches!(inner.decoded.mnemonic.as_str(), "fnstcw" | "fldcw");
+    let mut body = kuna_asm_body(&inner.display_body, omit_memory_size);
+    if inner.mode == Mode::X86 {
+        body = normalize_x86_32_displacements(&body);
+    }
+    body = normalize_x87_asm(&inner.decoded.mnemonic, body, has_register_operand);
     if inner.decoded.mnemonic.starts_with("stos") && !body.is_empty() && !body.starts_with('[') {
         body = format!("[{body}]");
     }
@@ -347,21 +358,23 @@ fn kuna_asm_text(inner: &X86KunaInsn) -> String {
     text
 }
 
-fn kuna_asm_body(body: &str) -> String {
+fn kuna_asm_body(body: &str, omit_size_keyword: bool) -> String {
     let mut body = body.to_owned();
-    for size in [
-        "zmmword ptr ",
-        "ymmword ptr ",
-        "xmmword ptr ",
-        "oword ptr ",
-        "tbyte ptr ",
-        "fword ptr ",
-        "qword ptr ",
-        "dword ptr ",
-        "word ptr ",
-        "byte ptr ",
-    ] {
-        body = body.replace(size, "");
+    if omit_size_keyword {
+        for size in [
+            "zmmword ptr ",
+            "ymmword ptr ",
+            "xmmword ptr ",
+            "oword ptr ",
+            "tbyte ptr ",
+            "fword ptr ",
+            "qword ptr ",
+            "dword ptr ",
+            "word ptr ",
+            "byte ptr ",
+        ] {
+            body = body.replace(size, "");
+        }
     }
     body = body
         .replace(" + ", "+")
@@ -379,6 +392,92 @@ fn kuna_asm_body(body: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// iced sign-extends a 32-bit memory displacement when it is added to a base/index;
+/// Kuna prints the encoded 32-bit value (`+0xffffff00`). Convert the additive terms
+/// inside `[...]` so x86-32 `__asm` text matches (`-0x100`).
+fn normalize_x86_32_displacements(body: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_brackets = false;
+    let mut saw_register = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'[' {
+            in_brackets = true;
+            saw_register = false;
+            out.push(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b']' {
+            in_brackets = false;
+            out.push(byte);
+            index += 1;
+            continue;
+        }
+        if in_brackets
+            && matches!(byte, b'+' | b'-')
+            && bytes.get(index + 1..index + 3) == Some(b"0x")
+        {
+            let mut end = index + 3;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            let value = std::str::from_utf8(&bytes[index + 3..end])
+                .ok()
+                .and_then(|digits| u64::from_str_radix(digits, 16).ok());
+            if let Some(value) = value
+                && byte == b'+'
+                && saw_register
+                && value > 0x7fff_ffff
+                && value <= 0xffff_ffff
+            {
+                out.push(b'-');
+                out.extend_from_slice(format!("0x{:x}", 0x1_0000_0000u64 - value).as_bytes());
+                index = end;
+                continue;
+            }
+            out.extend_from_slice(&bytes[index..end]);
+            index = end;
+            continue;
+        }
+        if in_brackets && byte.is_ascii_alphabetic() {
+            saw_register = true;
+        }
+        out.push(byte);
+        index += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| body.to_owned())
+}
+
+/// Kuna's x87 printer uses `float ptr`/`st0` and sometimes omits iced's explicit
+/// `st` operand. Normalize the small set of x87 forms the golden corpus covers.
+fn normalize_x87_asm(mnemonic: &str, mut body: String, has_register_operand: bool) -> String {
+    if !mnemonic.starts_with('f') {
+        return body;
+    }
+    body = body
+        .replace("float ptr ", "dword ptr ")
+        .replace("double ptr ", "qword ptr ");
+    match mnemonic {
+        "fld" if !has_register_operand && !body.is_empty() => {
+            body = format!("st, {body}");
+        }
+        "fistp" if !has_register_operand && !body.is_empty() => {
+            body.push_str(", st");
+        }
+        "fadd" | "fsub" | "fsubr" | "fmul" | "fdiv" | "fdivr" if body.starts_with("st0") => {
+            body = body.replacen("st0", "st", 1);
+            for register in 0..8 {
+                body = body.replace(&format!("st{register}"), &format!("st({register})"));
+            }
+        }
+        _ => {}
+    }
+    body
 }
 
 fn segment_register(prefix: Option<&str>) -> iced_x86::Register {
@@ -524,6 +623,7 @@ mod tests {
             (&[0x74, 0x05][..], "je short"),
             (&[0xf3, 0x66, 0xab][..], "rep stosw"),
             (&[0xff, 0xe0][..], "jmp rax"),
+            (&[0x48, 0xf7, 0x31][..], "div qword ptr [rcx]"),
         ] {
             let addr = Address::new(0x1000);
             let iced = recraft_decode::decode(bytes, addr, Mode::X64).expect("iced decode");

@@ -211,7 +211,10 @@ pub(crate) fn lift_block(
             slots: BTreeMap::new(),
         });
     }
-    let use_kuna = session.arch() == recraft_core::Arch::X64 && recraft_core::x86_kuna_enabled();
+    let use_kuna = matches!(
+        session.arch(),
+        recraft_core::Arch::X86 | recraft_core::Arch::X64
+    ) && recraft_core::x86_kuna_enabled();
     let mut lifter = Lifter::with_abi(call_abi(session));
     // Re-establish the comparison the preceding block left in the flags: a conditional
     // branch does not modify them, so a second branch at the start of this block tests the
@@ -1538,7 +1541,10 @@ pub fn pseudocode_l0(
     if session.arch() == recraft_core::Arch::Aarch64 {
         return pseudocode_l0_aarch64(session, start, max_insns);
     }
-    let use_kuna = session.arch() == recraft_core::Arch::X64 && recraft_core::x86_kuna_enabled();
+    let use_kuna = matches!(
+        session.arch(),
+        recraft_core::Arch::X86 | recraft_core::Arch::X64
+    ) && recraft_core::x86_kuna_enabled();
     let mut lifter = Lifter::with_abi(call_abi(session));
     let mut lifted: Vec<LiftedInsn> = Vec::new();
     let mut targets: BTreeSet<u64> = BTreeSet::new();

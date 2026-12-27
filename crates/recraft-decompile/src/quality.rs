@@ -199,8 +199,10 @@ pub fn measure(session: &mut Session, limit: usize) -> Result<QualityReport> {
                 }
             }
         } else {
-            let use_kuna =
-                session.arch() == recraft_core::Arch::X64 && recraft_core::x86_kuna_enabled();
+            let use_kuna = matches!(
+                session.arch(),
+                recraft_core::Arch::X86 | recraft_core::Arch::X64
+            ) && recraft_core::x86_kuna_enabled();
             let mut lifter = Lifter::new();
             for block in &cfg.blocks {
                 for cfg_insn in &block.insns {

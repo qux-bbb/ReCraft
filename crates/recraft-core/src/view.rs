@@ -11,7 +11,7 @@ use crate::command::StructDef;
 use crate::flags::Flags;
 use crate::segments::Segment;
 
-/// Opt-in switch for the first integrated Kuna x86-64 backend (`kuna`).
+/// Opt-in switch for the integrated Kuna x86 backend (`kuna`).
 ///
 /// Default (unset/iced) keeps the existing iced-x86 path. This reads the environment
 /// each time because tests and sessions can outlive a single launch; it is only a
@@ -63,21 +63,21 @@ pub trait SessionView {
     /// The default adapts [`Self::insn_at`] (the x86 backend); AArch64 sessions override it
     /// because an A64 instruction has no iced counterpart.
     fn decoded_at(&self, addr: Address) -> Result<Option<recraft_decode::DecodedInsn>> {
-        if self.arch() == Arch::X64 && x86_kuna_enabled() {
-            return self.decoded_x64_with_kuna_at(addr);
+        if matches!(self.arch(), Arch::X86 | Arch::X64) && x86_kuna_enabled() {
+            return self.decoded_x86_with_kuna_at(addr);
         }
         Ok(self.insn_at(addr)?.map(|insn| insn.neutral()))
     }
 
-    /// Decode one x86-64 instruction through the opt-in Kuna adapter.
-    fn decoded_x64_with_kuna_at(
+    /// Decode one x86/x86-64 instruction through the opt-in Kuna adapter.
+    fn decoded_x86_with_kuna_at(
         &self,
         addr: Address,
     ) -> Result<Option<recraft_decode::DecodedInsn>> {
         Ok(self.x86_kuna_insn_at(addr)?.map(|insn| insn.decoded))
     }
 
-    /// Decode one x86-64 instruction through Kuna, keeping Kuna's display text and
+    /// Decode one x86/x86-64 instruction through Kuna, keeping Kuna's display text and
     /// segment/prefix metadata for the x86 lifter.
     fn x86_kuna_insn_at(
         &self,
@@ -88,9 +88,10 @@ pub trait SessionView {
         if read == 0 {
             return Ok(None);
         }
-        Ok(recraft_decode::x86_kuna::decode_x86_64_full(
+        Ok(recraft_decode::x86_kuna::decode_x86_full(
             &raw[..read],
             addr,
+            self.mode(),
         ))
     }
 
