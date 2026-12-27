@@ -102,6 +102,9 @@ $ recraft-cli ai ask demo.rcraft "哪些函数在操作注册表？"
    Disassembly 的 Graph/Text（仅反汇编视图；数据行上留在 Text 并提示）；**`Ctrl+=` /
    `Ctrl+-` / `Ctrl+0`** 缩放/重置代码视图字号
    （Text/Decompile/Hex）。分析没有独立快捷键（同 IDA）：导入时自动跑，重跑在菜单里。
+   所有可配置命令也集中列在 `选项 → 快捷键…`（默认 `F1`）窗口里：点击按键录制新组合，
+   `Esc` 取消、`Backspace`/`Delete` 清除，可单行或全部恢复默认；冲突会提示占用的动作，
+   修改立即生效并保存到 `gpui-state.json`。
    **Strings** 采用 IDA 风格四列：**Address（段:地址）/ Length（hex）/ Type（C/C16）/
    String**；按数据库编码解码（UTF-16LE 不再乱码）、不再截断到 64 字节；单击选中并同步
    反汇编光标、双击跳到反汇编；可勾选隐藏 header/节名噪声，过滤框保留。双击字符串会

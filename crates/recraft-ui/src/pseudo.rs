@@ -1309,6 +1309,8 @@ pub struct PseudoView {
     /// Shared language cell (0 = zh, 1 = en): the title fallback and the prompt
     /// labels follow a switch on the next frame.
     lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Live keyboard-shortcut bindings shared with the settings window.
+    shortcuts: crate::shortcuts::SharedShortcuts,
 }
 
 impl PseudoView {
@@ -1320,6 +1322,7 @@ impl PseudoView {
 
     pub fn new(
         lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
+        shortcuts: crate::shortcuts::SharedShortcuts,
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
@@ -1349,7 +1352,87 @@ impl PseudoView {
             locals: HashSet::new(),
             pending: Vec::new(),
             lang_cell,
+            shortcuts,
         }
+    }
+
+    fn action_for(
+        &self,
+        keystroke: &gpui_kit::Keystroke,
+    ) -> Option<crate::shortcuts::ShortcutAction> {
+        crate::shortcuts::read(&self.shortcuts)
+            .action_for(keystroke, crate::shortcuts::scope::PSEUDO)
+    }
+
+    fn shortcuts_match(
+        &self,
+        action: crate::shortcuts::ShortcutAction,
+        keystroke: &gpui_kit::Keystroke,
+    ) -> bool {
+        crate::shortcuts::read(&self.shortcuts).matches(action, keystroke)
+    }
+
+    fn run_shortcut(&mut self, action: crate::shortcuts::ShortcutAction, cx: &mut Context<Self>) {
+        use crate::shortcuts::ShortcutAction as A;
+        match action {
+            A::ToggleDecompile => self.pending.push(Command::FocusListing),
+            A::XrefsTo => {
+                if let Some((addr, _)) = self.cursor_code() {
+                    let target = self.xref_target();
+                    self.pending.push(Command::XrefsTo {
+                        target,
+                        anchor: addr,
+                    });
+                }
+            }
+            A::XrefsFrom => {
+                if let Some((addr, _)) = self.cursor_row() {
+                    self.pending.push(Command::XrefsFrom(addr));
+                }
+            }
+            A::Rename => {
+                if let Some(from) = self.rename_target() {
+                    self.open_rename_prompt(from);
+                }
+            }
+            A::Copy => {
+                let text = self.copy_text();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            A::PseudoComment => {
+                let prefill = self
+                    .cursor_row()
+                    .and_then(|(addr, _)| self.comments.get(&addr.0).cloned())
+                    .unwrap_or_default();
+                self.open_prompt(PromptKind::Comment, prefill);
+            }
+            A::PseudoVar => {
+                if let Some((_, text)) = self.cursor_code()
+                    && let (Some(offset), Some(token)) = (var_offset(&text), var_token(&text))
+                {
+                    self.open_prompt(PromptKind::Var(offset), token);
+                }
+            }
+            A::PseudoCollapse => {
+                if let Some(block) = self.block_to_collapse_at_cursor() {
+                    self.set_block_collapsed(block, true, cx);
+                } else {
+                    self.set_local_declarations_collapsed(true, cx);
+                }
+            }
+            A::PseudoExpand => {
+                if let Some(Slot::Collapsed(block)) = self.display.get(self.cursor).copied() {
+                    self.set_block_collapsed(block, false, cx);
+                } else {
+                    self.set_local_declarations_collapsed(false, cx);
+                }
+            }
+            A::PseudoSelectAll => self.select_all_text(),
+            _ => return,
+        }
+        cx.notify();
     }
 
     /// New pseudo-C body (after a jump or an edit).
@@ -2658,8 +2741,12 @@ impl Render for PseudoView {
             .key_context("recraft-pseudo")
             .on_action(cx.listener(|this, _: &ToggleListing, _window, cx| {
                 crate::shell::keylog("pseudo-action ToggleListing");
-                this.pending.push(Command::FocusListing);
-                cx.notify();
+                // Tab is bound statically so focus traversal does not steal it;
+                // the configured action for Tab is resolved live.
+                let tab = gpui_kit::Keystroke::parse("tab").expect("tab is a valid keystroke");
+                if let Some(action) = this.action_for(&tab) {
+                    this.run_shortcut(action, cx);
+                }
             }))
             .on_mouse_down(gpui_kit::MouseButton::Left, {
                 let focus = self.focus.clone();
@@ -2742,7 +2829,6 @@ impl Render for PseudoView {
                         cx.notify();
                         return;
                     }
-                    let command = event.keystroke.modifiers.control;
                     // The cross-reference window owns the keys while it is open.
                     if this.xref.is_some() {
                         let key = event.keystroke.key.as_str();
@@ -2781,8 +2867,12 @@ impl Render for PseudoView {
                                 cx.notify();
                                 return;
                             }
-                            // IDA copies the selected row with `Ctrl+C`.
-                            "c" if command => {
+                            // IDA copies the selected row with the configured copy key.
+                            _ if this.shortcuts_match(
+                                crate::shortcuts::ShortcutAction::Copy,
+                                &event.keystroke,
+                            ) =>
+                            {
                                 let lang = crate::i18n::lang_of(&this.lang_cell);
                                 let text = this
                                     .xref
@@ -2799,24 +2889,16 @@ impl Render for PseudoView {
                         }
                     }
                     let rows = this.display.len().saturating_sub(1);
+                    if let Some(action) = this.action_for(&event.keystroke) {
+                        this.run_shortcut(action, cx);
+                        return;
+                    }
                     match event.keystroke.key.as_str() {
                         "escape"
                             if this.selected_var.is_some() || this.text_selection.is_some() =>
                         {
                             this.selected_var = None;
                             this.clear_text_selection();
-                        }
-                        // IDA copies the selected pseudocode text with `Ctrl+C`.
-                        // Without a selection the cursor row is copied, like the
-                        // listing's fallback.
-                        "c" if command => {
-                            let text = this.copy_text();
-                            if !text.is_empty() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            }
-                        }
-                        "a" if command => {
-                            this.select_all_text();
                         }
                         "down" => {
                             this.selected_var = None;
@@ -2847,69 +2929,6 @@ impl Render for PseudoView {
                             this.selected_var = None;
                             this.clear_text_selection();
                             this.move_cursor(rows);
-                        }
-                        // IDA's numpad `-`/`+`: the numpad keys arrive as plain
-                        // "-" and "+" here, so the main-row keys work too.
-                        // Ctrl+`-`/`+` stays bound to the shell's zoom. `-`
-                        // collapses the current/innermost statement; at function
-                        // level (or inside the declarations) it keeps the old
-                        // shortcut for the declarations block. `+` expands the
-                        // collapsed summary under the cursor, else declarations.
-                        "-" if !command => {
-                            if let Some(block) = this.block_to_collapse_at_cursor() {
-                                this.set_block_collapsed(block, true, cx);
-                            } else {
-                                this.set_local_declarations_collapsed(true, cx);
-                            }
-                        }
-                        "+" if !command => {
-                            if let Some(Slot::Collapsed(block)) =
-                                this.display.get(this.cursor).copied()
-                            {
-                                this.set_block_collapsed(block, false, cx);
-                            } else {
-                                this.set_local_declarations_collapsed(false, cx);
-                            }
-                        }
-                        "/" => {
-                            let prefill = this
-                                .cursor_row()
-                                .and_then(|(addr, _)| this.comments.get(&addr.0).cloned())
-                                .unwrap_or_default();
-                            this.open_prompt(PromptKind::Comment, prefill);
-                        }
-                        "v" => {
-                            if let Some((_, text)) = this.cursor_code()
-                                && let (Some(offset), Some(token)) =
-                                    (var_offset(&text), var_token(&text))
-                            {
-                                this.open_prompt(PromptKind::Var(offset), token);
-                            }
-                        }
-                        // IDA's `N` renames the variable under the cursor (a
-                        // parameter, a recovered local or a stack slot).
-                        "n" if !command => {
-                            if let Some(from) = this.rename_target() {
-                                this.open_rename_prompt(from);
-                            }
-                        }
-                        // IDA's `X`: look up the item under the caret — a local
-                        // variable, a function/global name, a printed address or
-                        // a string literal. Without a text caret the row cursor
-                        // picks the first thing this pane can resolve.
-                        "x" if !command => {
-                            if let Some((addr, _)) = this.cursor_code() {
-                                let target = this.xref_target();
-                                this.pending.push(Command::XrefsTo {
-                                    target,
-                                    anchor: addr,
-                                });
-                            }
-                        }
-                        "j" if command => {
-                            if let Some((addr, _)) = this.cursor_row() {
-                                this.pending.push(Command::XrefsFrom(addr));
-                            }
                         }
                         _ => return,
                     }
@@ -3109,7 +3128,7 @@ impl Render for PseudoView {
         // Cross-reference window (IDA's `xrefs to …` / `xrefs from …`) sits
         // over the pseudocode so `X` never switches away from this view.
         if let Some(xref) = self.xref.as_ref() {
-            body = body.child(pseudo_xref_panel(xref, lang, cx));
+            body = body.child(pseudo_xref_panel(xref, lang, &self.shortcuts, cx));
         }
         // IDA's pseudocode context menu: copy the selection (or the cursor row
         // when nothing is selected), rename, and the fold entries. The menu is
@@ -3203,6 +3222,7 @@ impl Render for PseudoView {
 fn pseudo_xref_panel(
     xref: &XrefView,
     lang: crate::i18n::Lang,
+    shortcuts: &crate::shortcuts::SharedShortcuts,
     cx: &mut Context<PseudoView>,
 ) -> gpui_kit::AnyElement {
     let listing = crate::theme::listing();
@@ -3430,12 +3450,16 @@ fn pseudo_xref_panel(
                 .child(crate::i18n::pick_owned(
                     lang,
                     format!(
-                        "行 {position} / {} · ↑↓ 选择 · Enter/双击 跟随 · Ctrl+C 复制 · Esc 关闭",
-                        xref.rows.len()
+                        "行 {position} / {} · ↑↓ 选择 · Enter/双击 跟随 · {} 复制 · Esc 关闭",
+                        xref.rows.len(),
+                        crate::shortcuts::read(shortcuts)
+                            .binding_label(crate::shortcuts::ShortcutAction::Copy)
                     ),
                     format!(
-                        "Line {position} of {} · ↑↓ select · Enter/double-click follow · Ctrl+C copy · Esc close",
-                        xref.rows.len()
+                        "Line {position} of {} · ↑↓ select · Enter/double-click follow · {} copy · Esc close",
+                        xref.rows.len(),
+                        crate::shortcuts::read(shortcuts)
+                            .binding_label(crate::shortcuts::ShortcutAction::Copy)
                     ),
                 )),
         )
@@ -3710,6 +3734,7 @@ mod tests {
                     cx.new(|cx| {
                         let mut view = PseudoView::new(
                             std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                            crate::shortcuts::shared(Default::default()),
                             cx,
                         );
                         view.replace(
@@ -5269,6 +5294,7 @@ mod tests {
                     cx.new(|cx| {
                         let mut view = PseudoView::new(
                             std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+                            crate::shortcuts::shared(Default::default()),
                             cx,
                         );
                         view.replace(
@@ -6758,5 +6784,57 @@ mod tests {
         .unwrap();
         let copied = cx.update(clipboard_text);
         assert_eq!(copied, "var_30");
+    }
+
+    /// Pseudocode uses the same shared binding table; remapping a shared
+    /// command and a pseudo-only command must both take effect live.
+    #[gpui_kit::test]
+    fn custom_pseudo_bindings_replace_the_defaults(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open_rows(cx, declarative_rows());
+        let focus = cx.update(|cx| view.read(cx).focus.clone());
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 5));
+        cx.update(|cx| {
+            let shared = view.read(cx).shortcuts.clone();
+            let mut shortcuts = crate::shortcuts::write(&shared);
+            shortcuts
+                .set(
+                    crate::shortcuts::ShortcutAction::Rename,
+                    crate::shortcuts::KeyChord::parse("f4").expect("f4"),
+                )
+                .unwrap();
+            shortcuts
+                .set(
+                    crate::shortcuts::ShortcutAction::PseudoComment,
+                    crate::shortcuts::KeyChord::parse("f13").expect("f13"),
+                )
+                .unwrap();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("n", cx);
+            assert!(
+                view.read(cx).prompt.is_none(),
+                "the old N binding must no longer rename"
+            );
+            window.press("f4", cx);
+            assert!(matches!(
+                view.read(cx).prompt.as_ref().map(|prompt| prompt.kind),
+                Some(PromptKind::RenameVar)
+            ));
+            window.press("escape", cx);
+            window.press("/", cx);
+            assert!(
+                view.read(cx).prompt.is_none(),
+                "the old / binding must no longer open the comment prompt"
+            );
+            window.press("f13", cx);
+            assert!(matches!(
+                view.read(cx).prompt.as_ref().map(|prompt| prompt.kind),
+                Some(PromptKind::Comment)
+            ));
+        })
+        .unwrap();
     }
 }

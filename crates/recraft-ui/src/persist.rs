@@ -4,9 +4,10 @@
 //! App-level persistence (ADR-016 S7/S10).
 //!
 //! `%LOCALAPPDATA%\ReCraft\gpui-state.json` holds the window size, the graph
-//! zoom, the UI language, the dock tree (`DockArea::dump`) and the function each
-//! project was last viewing. Restoring the dock tree goes through `PanelRegistry`,
-//! which `shell.rs` populates before the area is created.
+//! zoom, the UI language, the dock tree (`DockArea::dump`), the function each
+//! project was last viewing and keyboard-shortcut overrides. Restoring the dock
+//! tree goes through `PanelRegistry`, which `shell.rs` populates before the area
+//! is created.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,10 @@ pub struct AppState {
     /// MCP panel settings (transport, port, token, auto-start, write tools).
     #[serde(default)]
     pub mcp: Option<crate::mcp::Settings>,
+    /// Keyboard-shortcut overrides keyed by action id. Missing actions use
+    /// their built-in defaults; `null` disables an action's shortcut.
+    #[serde(default)]
+    pub shortcuts: BTreeMap<String, Option<crate::shortcuts::KeyChord>>,
 }
 
 impl Default for AppState {
@@ -58,6 +63,7 @@ impl Default for AppState {
             last_functions: BTreeMap::new(),
             dock: None,
             mcp: None,
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -215,6 +221,42 @@ mod tests {
         )
         .expect("legacy file parses");
         assert!(legacy.mcp.is_none());
+        assert!(legacy.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn shortcut_overrides_round_trip_and_old_files_default_to_empty() {
+        let config = crate::shortcuts::Shortcuts::from_saved(&BTreeMap::from([
+            (
+                "listing.goto".to_owned(),
+                Some(crate::shortcuts::KeyChord::parse("f4").unwrap()),
+            ),
+            ("listing.comment".to_owned(), None),
+        ]));
+        let state = AppState {
+            shortcuts: config.to_saved(),
+            ..AppState::default()
+        };
+        let json = serde_json::to_string(&state).expect("serialize");
+        let back: AppState = serde_json::from_str(&json).expect("deserialize");
+        let restored = crate::shortcuts::Shortcuts::from_saved(&back.shortcuts);
+        assert_eq!(
+            restored.binding(crate::shortcuts::ShortcutAction::ListingGoto),
+            Some(crate::shortcuts::KeyChord::parse("f4").unwrap())
+        );
+        assert_eq!(
+            restored.binding(crate::shortcuts::ShortcutAction::ListingComment),
+            None
+        );
+        assert_eq!(
+            restored.binding(crate::shortcuts::ShortcutAction::ListingPalette),
+            crate::shortcuts::ShortcutAction::ListingPalette.default_binding()
+        );
+        let legacy: AppState = serde_json::from_str(
+            r#"{"width":1400.0,"height":900.0,"graph_zoom":1.0,"last_project":null}"#,
+        )
+        .expect("legacy file parses");
+        assert!(legacy.shortcuts.is_empty());
     }
 
     #[test]

@@ -76,7 +76,10 @@
    （导入 / 打开两个入口）。
 3. **密度**：函数列表「名字 · 段+偏移 · 长度」、字符串四列、xref 常驻标签，均已按 IDA 对齐
    （逐项证据见 [ADR-018](adr/ADR-018-gpui-presentation-parity.md)）。
-4. **可访问性**：面板快捷键（F2/F3/F5/F6/F8/F9/F10、Shift+F12、Tab）与 `Ctrl+P` 命令面板可用；
+4. **可访问性**：面板快捷键（F2/F3/F5/F6/F8/F9/F10/F11、Shift+F12、Tab）与 `Ctrl+P` 命令面板
+   可用；`选项 → 快捷键…`（默认 `F1`）在一个窗口里按上下文列出全部可配置命令，点击即可录制新
+   组合，支持清除、单行恢复默认、全部恢复默认和冲突提示，修改立即生效并写入
+   `gpui-state.json` 的 `shortcuts`。对话框内的 Enter/Esc、方向键与文本编辑按键保持固定；
    仅图标按钮带 tooltip。
 
 验收方式：`cargo test -p recraft-ui`（headless 交互回归 + 本地夹具用例）、

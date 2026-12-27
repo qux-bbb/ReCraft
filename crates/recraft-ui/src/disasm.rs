@@ -494,6 +494,41 @@ impl Palette {
             .collect()
     }
 }
+
+/// The configurable action behind a palette entry, when it has one. Entries
+/// without a default key (mark code/data, define a function) keep their static
+/// hint text instead.
+fn palette_action(index: usize) -> Option<crate::shortcuts::ShortcutAction> {
+    use crate::shortcuts::ShortcutAction as A;
+    match index {
+        0 => Some(A::ListingGoto),
+        1 => Some(A::Rename),
+        2 => Some(A::ListingComment),
+        3 => Some(A::XrefsTo),
+        4 => Some(A::XrefsFrom),
+        5 => Some(A::Copy),
+        6 => Some(A::ListingBack),
+        7 => Some(A::ListingForward),
+        8 => Some(A::ListingUndo),
+        9 => Some(A::ListingRedo),
+        13 => Some(A::ListingUndefine),
+        16 => Some(A::ListingMarkString),
+        _ => None,
+    }
+}
+
+fn palette_hint_text(
+    index: usize,
+    entry: PaletteEntry,
+    lang: Lang,
+    shortcuts: &crate::shortcuts::SharedShortcuts,
+) -> String {
+    match palette_action(index) {
+        Some(action) => crate::shortcuts::read(shortcuts).binding_label(action),
+        None => entry.hint(lang).to_owned(),
+    }
+}
+
 /// One row of the cross-reference window: IDA's Direction / Type / Address / Text
 /// columns, plus the marker for the reference the cursor was on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -585,6 +620,8 @@ pub struct DisasmView {
     /// Shared language cell (0 = zh, 1 = en): the status line, the palette and
     /// the overlays read it on every frame so a switch is live.
     lang_cell: Arc<AtomicU8>,
+    /// Live keyboard-shortcut bindings shared with the settings window.
+    shortcuts: crate::shortcuts::SharedShortcuts,
 }
 
 // Accessors are used by the tests and by the S3 session wiring.
@@ -601,6 +638,7 @@ impl DisasmView {
         items: Vec<Item>,
         status: String,
         lang_cell: Arc<AtomicU8>,
+        shortcuts: crate::shortcuts::SharedShortcuts,
         cx: &mut Context<Self>,
     ) -> Self {
         let prefix = Self::prefix_of(&items);
@@ -635,7 +673,119 @@ impl DisasmView {
                 None
             },
             lang_cell,
+            shortcuts,
         }
+    }
+
+    fn action_for(
+        &self,
+        keystroke: &gpui_kit::Keystroke,
+    ) -> Option<crate::shortcuts::ShortcutAction> {
+        crate::shortcuts::read(&self.shortcuts)
+            .action_for(keystroke, crate::shortcuts::scope::LISTING)
+    }
+
+    fn shortcuts_match(
+        &self,
+        action: crate::shortcuts::ShortcutAction,
+        keystroke: &gpui_kit::Keystroke,
+    ) -> bool {
+        crate::shortcuts::read(&self.shortcuts).matches(action, keystroke)
+    }
+
+    fn run_shortcut(&mut self, action: crate::shortcuts::ShortcutAction, cx: &mut Context<Self>) {
+        use crate::shortcuts::ShortcutAction as A;
+        match action {
+            A::ToggleDecompile => self.pending.push(Command::TogglePseudo),
+            A::XrefsTo => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending.push(Command::XrefsTo(addr));
+                }
+            }
+            A::XrefsFrom => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending.push(Command::XrefsFrom(addr));
+                }
+            }
+            A::Rename => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.ime_marked = None;
+                    self.prompt = Some(Prompt {
+                        kind: PromptKind::Rename,
+                        text: String::new(),
+                        addr,
+                    });
+                }
+            }
+            A::Copy => {
+                let text = self.copy_text();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            A::ListingGoto => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.ime_marked = None;
+                    self.prompt = Some(Prompt {
+                        kind: PromptKind::Goto,
+                        text: format!("{:016X}", addr.0),
+                        addr,
+                    });
+                }
+            }
+            A::ListingComment => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.ime_marked = None;
+                    self.prompt = Some(Prompt {
+                        kind: PromptKind::Comment,
+                        // Like IDA, `;` edits the comment already on the row
+                        // instead of starting from an empty field.
+                        text: self
+                            .items
+                            .get(self.cursor)
+                            .and_then(|item| item.comment.clone())
+                            .unwrap_or_default(),
+                        addr,
+                    });
+                }
+            }
+            A::ListingBack => self.pending.push(Command::Back),
+            A::ListingForward => self.pending.push(Command::Forward),
+            A::ListingFollow => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending.push(Command::FollowOperand(addr));
+                }
+            }
+            A::ListingPalette => {
+                self.ime_marked = None;
+                self.palette = Some(Palette {
+                    filter: String::new(),
+                    cursor: 0,
+                });
+            }
+            A::ListingUndefine => {
+                if let Some((first, last)) = self.selected_bounds() {
+                    self.pending.push(Command::Undefine { first, last });
+                }
+            }
+            A::ListingMarkString => {
+                if let Some((first, last)) = self.selected_bounds() {
+                    self.pending.push(Command::MarkString {
+                        start: first,
+                        last: (first != last).then_some(last),
+                    });
+                }
+            }
+            A::ListingPrototype => {
+                if let Some(addr) = self.cursor_addr() {
+                    self.pending.push(Command::RequestPrototype(addr));
+                }
+            }
+            A::ListingUndo => self.pending.push(Command::Undo),
+            A::ListingRedo => self.pending.push(Command::Redo),
+            _ => return,
+        }
+        cx.notify();
     }
 
     /// The language the listing renders in.
@@ -1362,8 +1512,13 @@ impl Render for DisasmView {
             .key_context("recraft-listing")
             .on_action(cx.listener(|this, _: &TogglePseudo, _window, cx| {
                 crate::shell::keylog("listing-action TogglePseudo");
-                this.pending.push(Command::TogglePseudo);
-                cx.notify();
+                // The scoped binding keeps Tab away from focus traversal; the
+                // action it maps to is looked up live so the user can move
+                // Toggle Decompile (or bind Tab to another listing command).
+                let tab = gpui_kit::Keystroke::parse("tab").expect("tab is a valid keystroke");
+                if let Some(action) = this.action_for(&tab) {
+                    this.run_shortcut(action, cx);
+                }
             }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 this.apply_wheel(event.delta, event.modifiers.shift);
@@ -1376,7 +1531,6 @@ impl Render for DisasmView {
                     }
                     let command =
                         event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
-                    let bare = !command && !event.keystroke.modifiers.alt;
                     // The right-click menu is the innermost layer: it owns Esc and Enter.
                     if let Some(cursor) = this.menu {
                         match event.keystroke.key.as_str() {
@@ -1533,8 +1687,12 @@ impl Render for DisasmView {
                                 cx.notify();
                                 return;
                             }
-                            // IDA copies the selected row with `Ctrl+C`.
-                            "c" if command => {
+                            // IDA copies the selected row with the configured copy key.
+                            _ if this.shortcuts_match(
+                                crate::shortcuts::ShortcutAction::Copy,
+                                &event.keystroke,
+                            ) =>
+                            {
                                 let text = this
                                     .xref
                                     .as_ref()
@@ -1549,110 +1707,16 @@ impl Render for DisasmView {
                             _ => return,
                         }
                     }
+                    if let Some(action) = this.action_for(&event.keystroke) {
+                        this.run_shortcut(action, cx);
+                        return;
+                    }
                     match event.keystroke.key.as_str() {
-                        "c" if command => {
-                            let text = this.copy_text();
-                            if !text.is_empty() {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            }
-                        }
-                        "x" if !command => {
-                            if let Some(addr) = this.cursor_addr() {
-                                this.pending.push(Command::XrefsTo(addr));
-                            }
-                        }
-                        "j" if command => {
-                            if let Some(addr) = this.cursor_addr() {
-                                this.pending.push(Command::XrefsFrom(addr));
-                            }
-                        }
-                        // IDA's `G` / `N` / `;`: open the quick-input bar.
-                        "p" if command => {
-                            this.ime_marked = None;
-                            this.palette = Some(Palette {
-                                filter: String::new(),
-                                cursor: 0,
-                            });
-                        }
-                        "g" if !command => {
-                            if let Some(addr) = this.cursor_addr() {
-                                this.ime_marked = None;
-                                this.prompt = Some(Prompt {
-                                    kind: PromptKind::Goto,
-                                    text: format!("{:016X}", addr.0),
-                                    addr,
-                                });
-                            }
-                        }
-                        "n" if !command => {
-                            if let Some(addr) = this.cursor_addr() {
-                                this.ime_marked = None;
-                                this.prompt = Some(Prompt {
-                                    kind: PromptKind::Rename,
-                                    text: String::new(),
-                                    addr,
-                                });
-                            }
-                        }
-                        ";" => {
-                            if let Some(addr) = this.cursor_addr() {
-                                this.ime_marked = None;
-                                this.prompt = Some(Prompt {
-                                    kind: PromptKind::Comment,
-                                    // Like IDA, `;` edits the comment already on the
-                                    // row instead of starting from an empty field.
-                                    text: this
-                                        .items
-                                        .get(this.cursor)
-                                        .and_then(|item| item.comment.clone())
-                                        .unwrap_or_default(),
-                                    addr,
-                                });
-                            }
-                        }
-                        "down" => this.select(this.cursor + 1, event.keystroke.modifiers.shift),
-                        // IDA's `Esc`: back in the navigation history (the overlays
-                        // above already took their own Esc).
-                        "escape" => this.pending.push(Command::Back),
-                        // IDA's `Enter`: follow the operand target of the cursor row (the
-                        // same thing a double click follows).
-                        "enter" => {
-                            if let Some(addr) = this.cursor_addr() {
-                                this.pending.push(Command::FollowOperand(addr));
-                            }
-                        }
-                        "y" if !command => {
-                            if let Some(addr) = this.cursor_addr() {
-                                this.pending.push(Command::RequestPrototype(addr));
-                            }
-                        }
-                        // IDA's `U` acts on the whole current/selected listing items. The
-                        // overlays above returned first, so prompts and palette filtering
-                        // keep receiving the letter.
-                        "u" if bare => {
-                            if let Some((first, last)) = this.selected_bounds() {
-                                this.pending.push(Command::Undefine { first, last });
-                            }
-                        }
-                        // IDA's `A` (MakeStrlit): only an unmodified `A` is the
-                        // shortcut; overlays above already claimed their keys.
-                        "a" if !command
-                            && !event.keystroke.modifiers.alt
-                            && !event.keystroke.modifiers.shift =>
-                        {
-                            if let Some((first, last)) = this.selected_bounds() {
-                                this.pending.push(Command::MarkString {
-                                    start: first,
-                                    last: (first != last).then_some(last),
-                                });
-                            }
-                        }
-                        "z" if command => this.pending.push(Command::Undo),
-                        "y" if command => this.pending.push(Command::Redo),
                         "up" => this.select(
                             this.cursor.saturating_sub(1),
                             event.keystroke.modifiers.shift,
                         ),
+                        "down" => this.select(this.cursor + 1, event.keystroke.modifiers.shift),
                         "pagedown" => {
                             let step = (this.last_viewport_h / ROW_H).max(1.0) as usize;
                             this.select(
@@ -1690,18 +1754,37 @@ impl Render for DisasmView {
                             format!("{} lines", self.line_count()),
                         ),
                         if self.is_empty() {
-                            pick(lang, "空", "empty")
+                            pick_owned(lang, "空".to_owned(), "empty".to_owned())
                         } else {
-                            pick(
+                            let binding = |action| {
+                                crate::shortcuts::read(&self.shortcuts).binding_label(action)
+                            };
+                            pick_owned(
                                 lang,
-                                "X 引用 · Ctrl+J 引用出去 · 双击/Enter 跟随 · Ctrl+C 复制 · 拖动选择 · Shift+滚轮横移",
-                                "X xrefs · Ctrl+J xrefs from · double-click/Enter follows · Ctrl+C copy · drag to select · Shift+wheel pans",
+                                format!(
+                                    "{} 引用 · {} 引用出去 · 双击/{} 跟随 · {} 复制 · 拖动选择 · Shift+滚轮横移",
+                                    binding(crate::shortcuts::ShortcutAction::XrefsTo),
+                                    binding(crate::shortcuts::ShortcutAction::XrefsFrom),
+                                    binding(crate::shortcuts::ShortcutAction::ListingFollow),
+                                    binding(crate::shortcuts::ShortcutAction::Copy),
+                                ),
+                                format!(
+                                    "{} xrefs · {} xrefs from · double-click/{} follows · {} copy · drag to select · Shift+wheel pans",
+                                    binding(crate::shortcuts::ShortcutAction::XrefsTo),
+                                    binding(crate::shortcuts::ShortcutAction::XrefsFrom),
+                                    binding(crate::shortcuts::ShortcutAction::ListingFollow),
+                                    binding(crate::shortcuts::ShortcutAction::Copy),
+                                ),
                             )
                         }
                     )),
             )
             // Cross-reference window (IDA's `xrefs to …` / `xrefs from …`).
-            .children(self.xref.as_ref().map(|xref| xref_panel(xref, lang, cx)))
+            .children(
+                self.xref
+                    .as_ref()
+                    .map(|xref| xref_panel(xref, lang, &self.shortcuts, cx)),
+            )
             // Quick-input bar (G / N / ;).
             .children(
                 self.prompt
@@ -1717,7 +1800,10 @@ impl Render for DisasmView {
                     }),
             )
             // Command palette (Ctrl+P).
-            .children(self.menu.map(|menu| menu_panel(menu, lang, cx)))
+            .children(
+                self.menu
+                    .map(|menu| menu_panel(menu, lang, &self.shortcuts, cx)),
+            )
             .children(
                 self.palette
                     .as_ref()
@@ -1728,6 +1814,7 @@ impl Render for DisasmView {
                             ime_marked.as_deref(),
                             ime_focus.clone(),
                             ime_entity.clone(),
+                            &self.shortcuts,
                         )
                     }),
             )
@@ -1740,7 +1827,12 @@ impl Render for DisasmView {
 /// selects the row, a double click follows it (IDA and the egui dialog both
 /// work that way), and `block_mouse_except_scroll` keeps a click on the box's
 /// own background from reaching the listing row underneath.
-fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyElement {
+fn xref_panel(
+    xref: &XrefView,
+    lang: Lang,
+    shortcuts: &crate::shortcuts::SharedShortcuts,
+    cx: &mut Context<DisasmView>,
+) -> AnyElement {
     let listing = crate::theme::listing();
     // Column widths follow IDA's window: a narrow gutter for the current-reference
     // arrow, then Direction, Type, Address and the text at the other end.
@@ -1963,12 +2055,16 @@ fn xref_panel(xref: &XrefView, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                 .child(pick_owned(
                     lang,
                     format!(
-                        "行 {position} / {} · ↑↓ 选择 · Enter/双击 跟随 · Ctrl+C 复制 · Esc 关闭",
-                        xref.rows.len()
+                        "行 {position} / {} · ↑↓ 选择 · Enter/双击 跟随 · {} 复制 · Esc 关闭",
+                        xref.rows.len(),
+                        crate::shortcuts::read(shortcuts)
+                            .binding_label(crate::shortcuts::ShortcutAction::Copy)
                     ),
                     format!(
-                        "Line {position} of {} · ↑↓ select · Enter/double-click follow · Ctrl+C copy · Esc close",
-                        xref.rows.len()
+                        "Line {position} of {} · ↑↓ select · Enter/double-click follow · {} copy · Esc close",
+                        xref.rows.len(),
+                        crate::shortcuts::read(shortcuts)
+                            .binding_label(crate::shortcuts::ShortcutAction::Copy)
                     ),
                 )),
         )
@@ -2106,6 +2202,7 @@ fn palette_panel(
     ime_marked: Option<&str>,
     ime_focus: FocusHandle,
     view: Entity<DisasmView>,
+    shortcuts: &crate::shortcuts::SharedShortcuts,
 ) -> AnyElement {
     let matches = palette.matches(lang);
     let colors = crate::theme::palette();
@@ -2164,7 +2261,7 @@ fn palette_panel(
                 .child(
                     div()
                         .text_color(rgb(crate::theme::muted()))
-                        .child(entry.hint(lang)),
+                        .child(palette_hint_text(*ix, entry, lang, shortcuts)),
                 ),
         );
     }
@@ -2201,7 +2298,12 @@ fn menu_row_colors(palette: crate::theme::Palette, selected: bool) -> MenuRowCol
 }
 
 /// The right-click menu overlay at the cursor row.
-fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyElement {
+fn menu_panel(
+    menu: MenuState,
+    lang: Lang,
+    shortcuts: &crate::shortcuts::SharedShortcuts,
+    cx: &mut Context<DisasmView>,
+) -> AnyElement {
     let cursor = menu.cursor;
     let colors = crate::theme::palette();
     let mut list = div().flex().flex_col();
@@ -2238,7 +2340,7 @@ fn menu_panel(menu: MenuState, lang: Lang, cx: &mut Context<DisasmView>) -> AnyE
                     div()
                         .text_size(px(11.0))
                         .text_color(rgb(crate::theme::muted()))
-                        .child(entry.hint(lang)),
+                        .child(palette_hint_text(index, *entry, lang, shortcuts)),
                 ),
         );
     }
@@ -2323,6 +2425,7 @@ mod tests {
                             sample_items(),
                             "demo".to_owned(),
                             Arc::new(AtomicU8::new(Lang::Zh.code_u8())),
+                            crate::shortcuts::shared(Default::default()),
                             cx,
                         )
                     })
@@ -3578,6 +3681,7 @@ mod tests {
                     sample_items(),
                     "demo".to_owned(),
                     Arc::new(AtomicU8::new(Lang::Zh.code_u8())),
+                    crate::shortcuts::shared(Default::default()),
                     cx,
                 )
             })
@@ -3623,5 +3727,51 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// The listing resolves its commands through the shared binding table, so a
+    /// remapped letter takes effect immediately and the old one stops firing.
+    #[gpui_kit::test]
+    fn custom_listing_bindings_replace_the_defaults(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, view) = open(cx);
+        cx.update(|cx| {
+            let shared = view.read(cx).shortcuts.clone();
+            let mut shortcuts = crate::shortcuts::write(&shared);
+            shortcuts
+                .set(
+                    crate::shortcuts::ShortcutAction::ListingGoto,
+                    crate::shortcuts::KeyChord::parse("f4").expect("f4"),
+                )
+                .unwrap();
+            shortcuts
+                .set(
+                    crate::shortcuts::ShortcutAction::ToggleDecompile,
+                    crate::shortcuts::KeyChord::parse("f13").expect("f13"),
+                )
+                .unwrap();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("disasm-row", 3usize), cx);
+            window.press("g", cx);
+            assert!(
+                view.read(cx).prompt.is_none(),
+                "the old G binding must no longer open Go to address"
+            );
+            window.press("f4", cx);
+            assert!(matches!(
+                view.read(cx).prompt.as_ref().map(|prompt| prompt.kind),
+                Some(PromptKind::Goto)
+            ));
+            window.press("escape", cx);
+            // Tab is still swallowed by the static listing binding, but the
+            // configured toggle moved to F6 so Tab must do nothing.
+            window.press("tab", cx);
+            window.press("f13", cx);
+        })
+        .unwrap();
+        let commands = cx.update(|cx| view.update(cx, |view, _| view.take_commands()));
+        assert_eq!(commands, vec![Command::TogglePseudo]);
     }
 }

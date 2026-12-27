@@ -106,6 +106,11 @@ pub struct Shell {
     mcp_panel: Option<WeakEntity<McpPanel>>,
     /// The AI settings window (AI pane 设置 / 选项 → AI 设置…); `None` while closed.
     ai_window: Option<AnyWindowHandle>,
+    /// The keyboard-shortcut settings window (选项 → 快捷键…); `None` while closed.
+    shortcuts_window: Option<AnyWindowHandle>,
+    /// Last shortcut revision mirrored from the workspace, so label repaints are
+    /// triggered when a binding changes in the settings window.
+    last_shortcuts_revision: u64,
     /// Keeps the layout subscription alive for the shell's lifetime.
     _dock_subscription: gpui_kit::Subscription,
     /// Follows the workspace currently shown; replaced when `load_project` swaps it.
@@ -208,6 +213,20 @@ impl Shell {
         cx.bind_keys([
             gpui_kit::KeyBinding::new("tab", AboutTrapTab, Some("recraft-about")),
             gpui_kit::KeyBinding::new("shift-tab", AboutTrapTab, Some("recraft-about")),
+        ]);
+        // The shortcut settings window records Tab / Shift+Tab as bindings instead
+        // of letting the default traversal move focus to the panes behind it.
+        cx.bind_keys([
+            gpui_kit::KeyBinding::new(
+                "tab",
+                crate::shortcuts_panel::ShortcutCaptureTab,
+                Some("recraft-shortcuts"),
+            ),
+            gpui_kit::KeyBinding::new(
+                "shift-tab",
+                crate::shortcuts_panel::ShortcutCaptureShiftTab,
+                Some("recraft-shortcuts"),
+            ),
         ]);
         let (area, skin) = DockSkin::dock_area("recraft-workspace", None, window, cx);
         skin.set_panel_style(PanelStyle::TabBar, cx);
@@ -377,6 +396,9 @@ impl Shell {
                 if let Ok(Some(handle)) = shell.read_with(&*cx, |shell, _| shell.ai_window) {
                     let _ = handle.update(cx, |_, window, _| window.remove_window());
                 }
+                if let Ok(Some(handle)) = shell.read_with(&*cx, |shell, _| shell.shortcuts_window) {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
                 true
             });
         }
@@ -407,6 +429,8 @@ impl Shell {
             mcp_window: None,
             mcp_panel: None,
             ai_window: None,
+            shortcuts_window: None,
+            last_shortcuts_revision: 0,
             _dock_subscription: dock_subscription,
             _workspace_subscription: workspace_subscription,
         }
@@ -424,13 +448,27 @@ impl Shell {
             let row = workspace.cursor_status(cx);
             let running = workspace.analysis_running();
             let notice = workspace.analysis_notice().cloned();
+            let shortcuts_revision = workspace.shortcuts_revision;
+            let shortcuts_changed = shortcuts_revision != this.last_shortcuts_revision;
+            let code_views = shortcuts_changed
+                .then(|| (workspace.disasm.clone(), workspace.pseudo_view.clone()));
             if row != this.last_cursor_row
                 || running != this.last_analysis_running
                 || notice != this.last_analysis_notice
+                || shortcuts_changed
             {
                 this.last_cursor_row = row;
                 this.last_analysis_running = running;
                 this.last_analysis_notice = notice;
+                if shortcuts_changed {
+                    this.last_shortcuts_revision = shortcuts_revision;
+                }
+                // The code views format their shortcut hints themselves; the panes
+                // observe the workspace and repaint on their own.
+                if let Some((disasm, pseudo)) = code_views {
+                    disasm.update(cx, |view, cx| view.relocalize(cx));
+                    pseudo.update(cx, |_view, cx| cx.notify());
+                }
                 cx.notify();
             }
         })
@@ -518,6 +556,7 @@ impl Shell {
             }
             MenuAction::McpWindow => self.open_mcp_window(window, cx),
             MenuAction::AiSettings => self.open_ai_window(window, cx),
+            MenuAction::Shortcuts => self.open_shortcuts_window(window, cx),
             MenuAction::McpStart => self
                 .workspace
                 .update(cx, |workspace, cx| workspace.mcp_start(cx)),
@@ -1115,6 +1154,11 @@ impl Shell {
         // Do not lose the old project's pending view state when the new workspace
         // loads the per-user state file below.
         self.flush_workspace_state(cx);
+        // The shortcut window edits the old workspace's shared binding table.
+        // Close it before swapping; changes were just flushed to disk.
+        if let Some(handle) = self.shortcuts_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
         let workspace = match &path {
             Some(path) => cx.new(|cx| Workspace::open(path, cx)),
             None => cx.new(Workspace::empty),
@@ -1185,6 +1229,7 @@ impl Shell {
         self.last_cursor_row.clear();
         self.last_analysis_running = false;
         self.last_analysis_notice = None;
+        self.last_shortcuts_revision = 0;
         match &path {
             Some(path) => {
                 let text = path.display().to_string();
@@ -1309,6 +1354,53 @@ impl Shell {
         }
     }
 
+    /// Open the keyboard-shortcut settings window, or raise the one already open.
+    fn open_shortcuts_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.shortcuts_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let lang = workspace.read(cx).lang;
+        let panel_size = size(px(900.0), px(760.0));
+        let centre = window.bounds().center();
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: gpui_kit::point(
+                    centre.x - panel_size.width / 2.0,
+                    centre.y - panel_size.height / 2.0,
+                ),
+                size: panel_size,
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some(crate::shortcuts_panel::ShortcutsPanel::title(lang).into()),
+                ..Default::default()
+            }),
+            is_resizable: true,
+            window_min_size: Some(size(px(640.0), px(420.0))),
+            ..Default::default()
+        };
+        match gpui_kit::open_window(options, cx, move |_window, cx| {
+            cx.new(|cx| crate::shortcuts_panel::ShortcutsPanel::new(workspace.clone(), cx))
+        }) {
+            Ok((handle, _panel)) => {
+                self.shortcuts_window = Some(handle);
+            }
+            Err(error) => {
+                self.workspace.update(cx, |workspace, cx| {
+                    workspace.push_log(
+                        format!("快捷键设置窗口打开失败：{error}"),
+                        format!("Failed to open the keyboard shortcuts window: {error}"),
+                    );
+                    cx.notify();
+                });
+            }
+        }
+    }
+
     /// Write window size, graph zoom, language, last project, per-project
     /// functions and the dock tree.
     ///
@@ -1318,6 +1410,7 @@ impl Shell {
         let (width, height) = self.saved;
         let workspace = self.workspace.read(cx);
         let dock = serde_json::to_value(self.area.read(cx).dump(cx)).ok();
+        let shortcuts = crate::shortcuts::read(&workspace.shortcuts).to_saved();
         crate::persist::AppState {
             width,
             height,
@@ -1330,6 +1423,7 @@ impl Shell {
             last_functions: workspace.project_functions.clone(),
             dock,
             mcp: Some(workspace.mcp.settings.clone()),
+            shortcuts,
         }
     }
 
@@ -1832,7 +1926,9 @@ impl Render for Shell {
                     .rounded_sm()
                     .text_size(px(11.5))
                     .text_color(rgb(text()));
-                let mut items = menu_items(index, lang);
+                let shortcut_store = self.workspace.read(cx).shortcuts.clone();
+                let active_shortcuts = crate::shortcuts::read(&shortcut_store);
+                let mut items = menu_items_with(index, lang, Some(&active_shortcuts));
                 let has_project = self.workspace.read(cx).has_session();
                 let palette = crate::theme::palette();
                 if index == 5 {
@@ -2090,36 +2186,43 @@ impl Render for Shell {
                     if event.keystroke.key == "tab" {
                         keylog("shell-keydown tab");
                     }
-                    let key = event.keystroke.key.as_str();
-                    if event.keystroke.modifiers.control || event.keystroke.modifiers.platform {
-                        match key {
-                            "=" | "+" => this.zoom_in(cx),
-                            "-" => this.zoom_out(cx),
-                            "0" => this.reset_zoom(cx),
-                            _ => return,
-                        }
-                        cx.stop_propagation();
+                    use crate::shortcuts::ShortcutAction as A;
+                    let shortcuts = this.workspace.read(cx).shortcuts.clone();
+                    let action = crate::shortcuts::read(&shortcuts)
+                        .action_for(&event.keystroke, crate::shortcuts::scope::GLOBAL);
+                    let Some(action) = action else {
                         return;
-                    }
-                    let shift = event.keystroke.modifiers.shift;
-                    let target = match key {
-                        "f2" => Some(Pane::Functions),
-                        "f3" => Some(Pane::Names),
-                        "f6" => Some(Pane::Imports),
-                        "f8" => Some(Pane::Segments),
-                        "f9" => Some(Pane::Hex),
-                        "f10" => Some(Pane::Ai),
-                        "f5" => Some(Pane::Pseudo),
-                        // IDA's Strings window is Shift+F12; a bare F12 is not a ReCraft command.
-                        "f12" if shift => Some(Pane::Strings),
-                        // NOTE: IDA's Tab toggle is not bound here: gpui uses Tab for focus
-                        // traversal and never delivers it to this handler.
+                    };
+                    let pane = match action {
+                        A::PaneListing => Some(Pane::View),
+                        A::PanePseudo => Some(Pane::Pseudo),
+                        A::PaneHex => Some(Pane::Hex),
+                        A::PaneFunctions => Some(Pane::Functions),
+                        A::PaneStrings => Some(Pane::Strings),
+                        A::PaneStructs => Some(Pane::Structs),
+                        A::PaneImports => Some(Pane::Imports),
+                        A::PaneExports => Some(Pane::Exports),
+                        A::PaneNames => Some(Pane::Names),
+                        A::PaneSegments => Some(Pane::Segments),
+                        A::PaneGraph => Some(Pane::GraphOverview),
+                        A::PaneXrefs => Some(Pane::Xrefs),
+                        A::PaneAi => Some(Pane::Ai),
+                        A::PaneOutput => Some(Pane::Output),
                         _ => None,
                     };
-                    if let Some(kind) = target {
+                    if let Some(kind) = pane {
                         this.focus_pane(kind, window, cx);
-                        cx.stop_propagation();
+                    } else {
+                        match action {
+                            A::ZoomIn => this.zoom_in(cx),
+                            A::ZoomOut => this.zoom_out(cx),
+                            A::ZoomReset => this.reset_zoom(cx),
+                            A::ToggleTheme => this.toggle_theme(cx),
+                            A::OpenShortcuts => this.open_shortcuts_window(window, cx),
+                            _ => return,
+                        }
                     }
+                    cx.stop_propagation();
                 }),
             )
             // File drag from the OS: gpui turns it into an `ExternalPaths` drag, so the
@@ -2588,6 +2691,8 @@ pub enum MenuAction {
     McpWindow,
     /// Options → AI 设置…: the provider / prompt settings window.
     AiSettings,
+    /// Options → 快捷键…: the keyboard-shortcut settings window.
+    Shortcuts,
     McpStart,
     McpStop,
     /// 选项 → 重新分析 / 取消分析 (the menu shows one of the two).
@@ -2624,7 +2729,26 @@ pub fn menu_action_enabled(action: MenuAction, has_project: bool) -> bool {
 
 /// Items of the `index`-th menu-bar dropdown (0 文件 … 8 帮助, see [`crate::i18n::menus`]).
 pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAction)> {
+    menu_items_with(index, lang, None)
+}
+
+/// Like [`menu_items`], but labels carry the currently configured keys.
+pub fn menu_items_with(
+    index: usize,
+    lang: crate::i18n::Lang,
+    shortcuts: Option<&crate::shortcuts::Shortcuts>,
+) -> Vec<(String, MenuAction)> {
     let pick = crate::i18n::pick;
+    let keyed = |zh: &'static str, en: &'static str, action: crate::shortcuts::ShortcutAction| {
+        let base = pick(lang, zh, en);
+        let binding = shortcuts
+            .map(|shortcuts| shortcuts.binding(action))
+            .unwrap_or_else(|| action.default_binding());
+        match binding {
+            Some(chord) => format!("{base}  {}", chord.display()),
+            None => base.to_owned(),
+        }
+    };
     match index {
         0 => vec![
             (
@@ -2646,41 +2770,77 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
         ],
         1 => vec![
             (
-                pick(lang, "撤销  Ctrl+Z", "Undo  Ctrl+Z").to_owned(),
+                keyed(
+                    "撤销",
+                    "Undo",
+                    crate::shortcuts::ShortcutAction::ListingUndo,
+                ),
                 MenuAction::Undo,
             ),
             (
-                pick(lang, "重做  Ctrl+Y", "Redo  Ctrl+Y").to_owned(),
+                keyed(
+                    "重做",
+                    "Redo",
+                    crate::shortcuts::ShortcutAction::ListingRedo,
+                ),
                 MenuAction::Redo,
             ),
             (
-                pick(lang, "重命名…  N", "Rename…  N").to_owned(),
+                keyed(
+                    "重命名…",
+                    "Rename…",
+                    crate::shortcuts::ShortcutAction::Rename,
+                ),
                 MenuAction::Rename,
             ),
             (
-                pick(lang, "注释…  ;", "Comment…  ;").to_owned(),
+                keyed(
+                    "注释…",
+                    "Comment…",
+                    crate::shortcuts::ShortcutAction::ListingComment,
+                ),
                 MenuAction::Comment,
             ),
         ],
         2 => vec![
             (
-                pick(lang, "跳转到地址…  G", "Jump to address…  G").to_owned(),
+                keyed(
+                    "跳转到地址…",
+                    "Jump to address…",
+                    crate::shortcuts::ShortcutAction::ListingGoto,
+                ),
                 MenuAction::Goto,
             ),
             (
-                pick(lang, "交叉引用  X", "Xrefs to  X").to_owned(),
+                keyed(
+                    "交叉引用",
+                    "Xrefs to",
+                    crate::shortcuts::ShortcutAction::XrefsTo,
+                ),
                 MenuAction::XrefsTo,
             ),
             (
-                pick(lang, "引用出去  Ctrl+J", "Xrefs from  Ctrl+J").to_owned(),
+                keyed(
+                    "引用出去",
+                    "Xrefs from",
+                    crate::shortcuts::ShortcutAction::XrefsFrom,
+                ),
                 MenuAction::XrefsFrom,
             ),
             (
-                pick(lang, "后退  Esc", "Back  Esc").to_owned(),
+                keyed(
+                    "后退",
+                    "Back",
+                    crate::shortcuts::ShortcutAction::ListingBack,
+                ),
                 MenuAction::Back,
             ),
             (
-                pick(lang, "前进  Ctrl+Y", "Forward  Ctrl+Y").to_owned(),
+                keyed(
+                    "前进",
+                    "Forward",
+                    crate::shortcuts::ShortcutAction::ListingForward,
+                ),
                 MenuAction::Forward,
             ),
         ],
@@ -2724,27 +2884,47 @@ pub fn menu_items(index: usize, lang: crate::i18n::Lang) -> Vec<(String, MenuAct
                 .map(|kind| (kind.title(lang).to_owned(), MenuAction::Focus(kind)))
                 .collect();
             items.push((
-                pick(lang, "放大  Ctrl+=", "Zoom in  Ctrl+=").to_owned(),
+                keyed("放大", "Zoom in", crate::shortcuts::ShortcutAction::ZoomIn),
                 MenuAction::ZoomIn,
             ));
             items.push((
-                pick(lang, "缩小  Ctrl+-", "Zoom out  Ctrl+-").to_owned(),
+                keyed(
+                    "缩小",
+                    "Zoom out",
+                    crate::shortcuts::ShortcutAction::ZoomOut,
+                ),
                 MenuAction::ZoomOut,
             ));
             items.push((
-                pick(lang, "重置缩放  Ctrl+0", "Reset zoom  Ctrl+0").to_owned(),
+                keyed(
+                    "重置缩放",
+                    "Reset zoom",
+                    crate::shortcuts::ShortcutAction::ZoomReset,
+                ),
                 MenuAction::ZoomReset,
             ));
             items
         }
         5 => vec![
             (
-                pick(lang, "浅色 / 深色", "Light / dark").to_owned(),
+                keyed(
+                    "浅色 / 深色",
+                    "Light / dark",
+                    crate::shortcuts::ShortcutAction::ToggleTheme,
+                ),
                 MenuAction::Theme,
             ),
             (
                 pick(lang, "AI 设置…", "AI settings…").to_owned(),
                 MenuAction::AiSettings,
+            ),
+            (
+                keyed(
+                    "快捷键…",
+                    "Keyboard shortcuts…",
+                    crate::shortcuts::ShortcutAction::OpenShortcuts,
+                ),
+                MenuAction::Shortcuts,
             ),
             (
                 pick(lang, "语言", "Language").to_owned(),
@@ -4791,6 +4971,95 @@ mod tests {
             assert_eq!(tabs, 1, "Shift+F12 must not duplicate the Strings pane");
             assert_eq!(shell.last_focused, Some(Pane::Strings));
         });
+    }
+
+    /// A custom binding replaces the built-in one for dispatch, and the shell's
+    /// persisted state carries the override rather than the default.
+    #[gpui_kit::test]
+    fn custom_global_shortcut_replaces_the_default_and_is_persisted(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let focus = cx.update(|cx| shell.read(cx).focus.clone());
+        let workspace = cx.update(|cx| shell.read(cx).workspace.clone());
+        cx.update(|cx| {
+            let shared = workspace.read(cx).shortcuts.clone();
+            crate::shortcuts::write(&shared)
+                .set(
+                    crate::shortcuts::ShortcutAction::PaneStrings,
+                    crate::shortcuts::KeyChord::parse("alt-1").expect("alt-1"),
+                )
+                .expect("alt-1 is free");
+            workspace.update(cx, |workspace, cx| workspace.shortcuts_changed(cx));
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            window.press("shift-f12", cx);
+        })
+        .unwrap();
+        assert_ne!(
+            cx.update(|cx| shell.read(cx).last_focused),
+            Some(Pane::Strings),
+            "the old default must no longer open Strings"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("alt-1", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            assert_eq!(shell.last_focused, Some(Pane::Strings));
+            let saved = shell.persisted_state(cx);
+            assert_eq!(
+                saved.shortcuts.get("pane.strings"),
+                Some(&Some(
+                    crate::shortcuts::KeyChord::parse("alt-1").expect("alt-1")
+                ))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn options_menu_opens_the_shortcut_window_once(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let options = menu_items(5, crate::i18n::Lang::Zh);
+        assert!(
+            options
+                .iter()
+                .any(|(_, action)| *action == MenuAction::Shortcuts),
+            "Options has a keyboard-shortcuts entry: {options:?}"
+        );
+        let custom = crate::shortcuts::Shortcuts::default();
+        let labels = menu_items_with(5, crate::i18n::Lang::En, Some(&custom));
+        assert!(
+            labels.iter().any(|(label, action)| {
+                *action == MenuAction::Shortcuts
+                    && label.contains("Keyboard shortcuts")
+                    && label.contains("F1")
+            }),
+            "the menu label advertises the configured key: {labels:?}"
+        );
+        let before = cx.update(|cx| cx.windows().len());
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.run_menu_action(MenuAction::Shortcuts, window, cx)
+            });
+        })
+        .unwrap();
+        let opened = cx.update(|cx| cx.windows().len());
+        assert_eq!(opened, before + 1, "shortcuts open in their own window");
+        assert!(cx.update(|cx| shell.read(cx).shortcuts_window.is_some()));
+        cx.update_window(handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| shell.open_shortcuts_window(window, cx));
+        })
+        .unwrap();
+        assert_eq!(
+            cx.update(|cx| cx.windows().len()),
+            opened,
+            "the existing shortcut window is raised, not duplicated"
+        );
     }
 
     /// IDA's Tab flips the focused listing to the Decompile tab (ADR-017 D5).

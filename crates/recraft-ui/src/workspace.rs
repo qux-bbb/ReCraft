@@ -495,6 +495,12 @@ pub struct Workspace {
     /// A pane changed a persisted setting (MCP transport/port/token/…); the shell writes
     /// `gpui-state.json` on the next frame and clears it.
     pub settings_dirty: bool,
+    /// Live keyboard-shortcut bindings, shared with the code views and the
+    /// shortcut settings window. Missing actions fall back to their defaults.
+    pub shortcuts: crate::shortcuts::SharedShortcuts,
+    /// Bumped whenever a binding changes so the shell repaints labels and lets
+    /// the code views repaint their shortcut hints.
+    pub shortcuts_revision: u64,
     /// The MCP launcher pane asked the shell to open the panel's window.
     pub request_mcp_window: bool,
     /// The AI pane's gear / status line asked the shell to open the settings window.
@@ -688,9 +694,12 @@ impl Workspace {
         // The shared cell starts at the persisted choice too: the dock labels read it,
         // so seeding it with the default made a saved English start render Chinese.
         let lang_cell = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(lang.code_u8()));
+        let shortcuts =
+            crate::shortcuts::shared(crate::shortcuts::Shortcuts::from_saved(&saved.shortcuts));
         let disasm = {
             let cell = lang_cell.clone();
-            cx.new(|cx| DisasmView::new(Vec::new(), String::new(), cell, cx))
+            let shortcuts = shortcuts.clone();
+            cx.new(|cx| DisasmView::new(Vec::new(), String::new(), cell, shortcuts, cx))
         };
         // AI settings live in the per-user ai-settings.json (falling back to RECRAFT_AI_*).
         // Reading them here makes the first status line truthful: a configured provider is
@@ -715,7 +724,8 @@ impl Workspace {
             pseudo_title: String::new(),
             pseudo_view: {
                 let cell = lang_cell.clone();
-                cx.new(|cx| crate::pseudo::PseudoView::new(cell, cx))
+                let shortcuts = shortcuts.clone();
+                cx.new(|cx| crate::pseudo::PseudoView::new(cell, shortcuts, cx))
             },
             hex: Arc::new(Vec::new()),
             graph: Arc::new(crate::graph::GraphData::default()),
@@ -742,6 +752,8 @@ impl Workspace {
             view_dirty: false,
             mcp: McpState::new(cx, saved.mcp.clone().unwrap_or_default()),
             settings_dirty: false,
+            shortcuts,
+            shortcuts_revision: 0,
             request_mcp_window: false,
             request_ai_window: false,
             ai: AiState {
@@ -1265,6 +1277,14 @@ impl Workspace {
 
     /// Write a persisted-setting change: the shell flushes `gpui-state.json` next frame.
     fn mark_settings_dirty(&mut self, cx: &mut Context<Self>) {
+        self.settings_dirty = true;
+        cx.notify();
+    }
+
+    /// A shortcut binding was added, removed or reset: persist the state and
+    /// make every view repaint the key labels it shows.
+    pub fn shortcuts_changed(&mut self, cx: &mut Context<Self>) {
+        self.shortcuts_revision = self.shortcuts_revision.wrapping_add(1);
         self.settings_dirty = true;
         cx.notify();
     }

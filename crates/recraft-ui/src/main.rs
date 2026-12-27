@@ -22,6 +22,8 @@ mod persist;
 mod port_input;
 mod pseudo;
 mod shell;
+mod shortcuts;
+mod shortcuts_panel;
 mod syntax;
 mod text_input;
 mod theme;

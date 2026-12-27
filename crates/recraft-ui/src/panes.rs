@@ -159,6 +159,8 @@ pub struct PaneView {
     last_function_cursor: Option<usize>,
     /// Shared language cell: the dock label follows a language switch live.
     lang_cell: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// Live keyboard-shortcut bindings shared with the settings window.
+    shortcuts: crate::shortcuts::SharedShortcuts,
     /// Uncommitted IME composition (pinyin and the like) shown at the caret.
     ime_marked: Option<String>,
     /// Which inline editor the composition belongs to.
@@ -214,6 +216,7 @@ const STRING_TYPE_W: f32 = 34.0;
 impl PaneView {
     pub fn new(kind: Pane, workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
         let lang_cell = workspace.read(cx).lang_cell.clone();
+        let shortcuts = workspace.read(cx).shortcuts.clone();
         let prompt = workspace.read(cx).ai.input.clone();
         // Repaint whenever the workspace changes: the dock caches panel views, so a
         // workspace-only change (filter text, selected function row) would otherwise
@@ -233,6 +236,7 @@ impl PaneView {
             functions_scroll: UniformListScrollHandle::new(),
             last_function_cursor: None,
             lang_cell,
+            shortcuts,
             ime_marked: None,
             ime_owner: None,
         }
@@ -516,15 +520,24 @@ impl PaneView {
         let command = keystroke.modifiers.control || keystroke.modifiers.platform;
         let shift = keystroke.modifiers.shift;
         let alt = keystroke.modifiers.alt;
+        let send = {
+            let shortcuts = crate::shortcuts::read(&self.shortcuts);
+            shortcuts.matches(crate::shortcuts::ShortcutAction::AiSend, keystroke)
+                || (shortcuts.binding(crate::shortcuts::ShortcutAction::AiSend)
+                    == crate::shortcuts::ShortcutAction::AiSend.default_binding()
+                    && command
+                    && keystroke.key == "enter"
+                    && !alt)
+        };
+        if send {
+            self.workspace
+                .update(cx, |workspace, cx| workspace.ai_ask(cx));
+            cx.notify();
+            return true;
+        }
         if keystroke.key == "enter" && !alt {
-            // Chat convention: Enter sends, Shift+Enter breaks the line, and
-            // Ctrl+Enter is the second send chord for people used to editors.
-            if command || !shift {
-                self.workspace
-                    .update(cx, |workspace, cx| workspace.ai_ask(cx));
-                cx.notify();
-                return true;
-            }
+            // Shift+Enter inserts a line break; the configured send chord (or
+            // the traditional Ctrl+Enter while the default is kept) sends.
             let changed = self.ai_input.insert("\n");
             if changed {
                 self.write_ai_input(cx);
@@ -904,6 +917,7 @@ impl PaneView {
         let ws = self.workspace.clone();
         let content_focus = self.focus.clone();
         let search_focus = self.search_focus.clone();
+        let shortcuts = self.shortcuts.clone();
         div()
             .size_full()
             .min_w_0()
@@ -925,7 +939,11 @@ impl PaneView {
                     let command =
                         event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                     let alt = event.keystroke.modifiers.alt;
-                    if command && !alt && event.keystroke.key == "f" {
+                    let search = crate::shortcuts::read(&shortcuts).matches(
+                        crate::shortcuts::ShortcutAction::ListSearch,
+                        &event.keystroke,
+                    );
+                    if search {
                         window.focus(&search_focus, cx);
                         ws.update(cx, |_, cx| cx.notify());
                         cx.stop_propagation();
@@ -964,6 +982,9 @@ impl PaneView {
         let ws = self.workspace.clone();
         let focus = self.search_focus.clone();
         let content_focus = self.focus.clone();
+        let search_shortcuts = self.shortcuts.clone();
+        let search_key = crate::shortcuts::read(&self.shortcuts)
+            .binding_label(crate::shortcuts::ShortcutAction::ListSearch);
         let lang = lang_of(&self.lang_cell);
         let has_filter = !filter.is_empty();
         let preview = if active {
@@ -984,12 +1005,11 @@ impl PaneView {
         } else if active {
             crate::i18n::pick(lang, "输入要搜索的内容…", "Type to search…").to_owned()
         } else {
-            crate::i18n::pick(
+            crate::i18n::pick_owned(
                 lang,
-                "点击或按 Ctrl+F 激活搜索",
-                "Click or press Ctrl+F to search",
+                format!("点击或按 {search_key} 激活搜索"),
+                format!("Click or press {search_key} to search"),
             )
-            .to_owned()
         };
         let bar = div()
             .id(gpui_kit::ElementId::Name(
@@ -1031,7 +1051,12 @@ impl PaneView {
                     // other chords through untouched rather than inserting the
                     // chord's letter into the filter.
                     if command {
-                        if !alt && event.keystroke.key == "f" {
+                        if !alt
+                            && crate::shortcuts::read(&search_shortcuts).matches(
+                                crate::shortcuts::ShortcutAction::ListSearch,
+                                &event.keystroke,
+                            )
+                        {
                             cx.stop_propagation();
                         }
                         return;
@@ -1689,9 +1714,13 @@ impl Render for PaneView {
         let lang = workspace.lang;
         let search_active = self.search_focus.is_focused(window);
         let content: AnyElement = match self.kind {
-            Pane::View if !workspace.has_session() => {
-                welcome(&self.workspace, &workspace.recent, workspace.lang).into_any_element()
-            }
+            Pane::View if !workspace.has_session() => welcome(
+                &self.workspace,
+                &workspace.recent,
+                workspace.lang,
+                &self.shortcuts,
+            )
+            .into_any_element(),
             Pane::View => workspace.disasm.clone().into_any_element(),
             Pane::Functions if !workspace.has_session() => div()
                 .size_full()
@@ -1837,6 +1866,7 @@ impl Render for PaneView {
                 window,
                 self.ai_text_width(),
                 &self.ai_input_scroll,
+                &self.shortcuts,
             ),
             Pane::GraphOverview => crate::graph::pane(
                 &workspace.graph,
@@ -1906,8 +1936,15 @@ fn welcome(
     workspace: &gpui_kit::Entity<crate::workspace::Workspace>,
     recent: &[std::path::PathBuf],
     lang: crate::i18n::Lang,
+    shortcuts: &crate::shortcuts::SharedShortcuts,
 ) -> impl IntoElement {
     let pick = |zh: &'static str, en: &'static str| crate::i18n::pick(lang, zh, en);
+    let bound = |action| crate::shortcuts::read(shortcuts).binding_label(action);
+    let pseudo = bound(crate::shortcuts::ShortcutAction::PanePseudo);
+    let toggle = bound(crate::shortcuts::ShortcutAction::ToggleDecompile);
+    let goto = bound(crate::shortcuts::ShortcutAction::ListingGoto);
+    let rename = bound(crate::shortcuts::ShortcutAction::Rename);
+    let comment = bound(crate::shortcuts::ShortcutAction::ListingComment);
     let request = {
         let workspace = workspace.clone();
         move |wanted: crate::workspace::WelcomeRequest| {
@@ -2019,9 +2056,14 @@ fn welcome(
                 .mt_2()
                 .text_size(px(11.0))
                 .text_color(rgb(crate::theme::muted()))
-                .child(pick(
-                    "快捷键：F5 反汇编 · Tab 切换视图 · G 跳转 · N 改名 · ; 注释",
-                    "Keys: F5 disassembly · Tab switch view · G goto · N rename · ; comment",
+                .child(crate::i18n::pick_owned(
+                    lang,
+                    format!(
+                        "快捷键：{pseudo} 反编译 · {toggle} 切换视图 · {goto} 跳转 · {rename} 改名 · {comment} 注释"
+                    ),
+                    format!(
+                        "Keys: {pseudo} decompile · {toggle} switch view · {goto} goto · {rename} rename · {comment} comment"
+                    ),
                 )),
         )
 }
@@ -3667,6 +3709,7 @@ fn ai_pane(
     window: &mut Window,
     wrap_width: f32,
     input_scroll: &gpui_kit::ScrollHandle,
+    shortcuts: &crate::shortcuts::SharedShortcuts,
 ) -> AnyElement {
     use crate::workspace::AiRole;
     let chat_scroll = &state.chat_scroll;
@@ -3677,6 +3720,8 @@ fn ai_pane(
     let toggle_thinking = workspace.clone();
     let attach_on = state.attach_selection;
     let thinking_on = state.thinking;
+    let send_key =
+        crate::shortcuts::read(shortcuts).binding_label(crate::shortcuts::ShortcutAction::AiSend);
     let toolbar = div()
         .flex()
         .items_center()
@@ -4176,12 +4221,16 @@ fn ai_pane(
                         .text_size(px(10.5))
                         .text_color(rgb(crate::theme::muted()))
                         .child(if busy {
-                            crate::i18n::pick(lang, "运行中…", "Running…")
-                        } else {
-                            crate::i18n::pick(
+                            crate::i18n::pick_owned(
                                 lang,
-                                "Enter 发送 · Shift+Enter 换行 · Esc 清空",
-                                "Enter sends · Shift+Enter newline · Esc clears",
+                                "运行中…".to_owned(),
+                                "Running…".to_owned(),
+                            )
+                        } else {
+                            crate::i18n::pick_owned(
+                                lang,
+                                format!("{send_key} 发送 · Shift+Enter 换行 · Esc 清空"),
+                                format!("{send_key} sends · Shift+Enter newline · Esc clears"),
                             )
                         }),
                 ),
@@ -6735,6 +6784,45 @@ mod tests {
             });
             window.render_frame(cx);
             assert_ai_caret_in(window, "ai-input");
+        })
+        .unwrap();
+    }
+
+    /// The list search key comes from the shared binding table, not a literal
+    /// Ctrl+F comparison in the pane handler.
+    #[gpui_kit::test]
+    fn custom_list_search_shortcut_replaces_ctrl_f(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.names = Arc::new(vec![(0x1000, "main".to_owned())]);
+            });
+            let shared = workspace.read(cx).shortcuts.clone();
+            crate::shortcuts::write(&shared)
+                .set(
+                    crate::shortcuts::ShortcutAction::ListSearch,
+                    crate::shortcuts::KeyChord::parse("alt-s").expect("alt-s"),
+                )
+                .unwrap();
+        });
+        let (handle, pane) = open_pane(cx, workspace.clone(), Pane::Names);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            pane.update(cx, |pane, cx| pane.focus_content(window, cx));
+            window.render_frame(cx);
+            window.press("ctrl-f", cx);
+            assert_eq!(
+                window.find("list-filter-list-names").focused(),
+                Some(false),
+                "the old Ctrl+F must no longer activate search"
+            );
+            window.press("alt-s", cx);
+            assert_eq!(
+                window.find("list-filter-list-names").focused(),
+                Some(true),
+                "the configured search key activates the filter box"
+            );
         })
         .unwrap();
     }
