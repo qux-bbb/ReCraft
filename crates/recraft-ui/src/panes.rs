@@ -1362,6 +1362,8 @@ impl PaneView {
                                 let edit_text = row.text.clone();
                                 let overridden = row.overridden;
                                 let menu_focus = edit_focus.clone();
+                                let palette = crate::theme::palette();
+                                let selected = selected == Some(addr);
                                 let tip =
                                     format!("{} · {} bytes · enc {}", row.text, row.len, row.enc);
                                 out.push(
@@ -1380,10 +1382,16 @@ impl PaneView {
                                         .font_family("Consolas")
                                         .line_height(px(18.0))
                                         .whitespace_nowrap()
-                                        .when(selected == Some(addr), |row| {
-                                            row.bg(rgb(crate::theme::selection()))
+                                        .when(selected, |row| row.bg(rgb(palette.selection)))
+                                        // Hover must not replace the selected wash: while the
+                                        // pointer stays on a freshly clicked row, the ordinary
+                                        // hover background would make it look unselected.
+                                        .hover(move |style| {
+                                            style.bg(rgb(selected_row_hover_background(
+                                                palette, selected,
+                                            )))
                                         })
-                                        .hover(|style| style.bg(rgb(crate::theme::surface_2())))
+                                        .aria_selected(selected)
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -2198,7 +2206,7 @@ fn functions_list(
                                         // style painted over `selection` and made the row
                                         // look unselected until the pointer moved away.
                                         .hover(move |style| {
-                                            style.bg(rgb(function_row_hover_background(
+                                            style.bg(rgb(selected_row_hover_background(
                                                 palette, selected,
                                             )))
                                         })
@@ -2315,9 +2323,9 @@ fn functions_list(
         .into_any_element()
 }
 
-/// Hover wash for a Functions row. A selected row keeps its selection colour while the
-/// pointer is over it; only unselected rows get the ordinary hover surface.
-fn function_row_hover_background(palette: crate::theme::Palette, selected: bool) -> u32 {
+/// Hover wash for a selectable list row. A selected row keeps its selection colour
+/// while the pointer is over it; only unselected rows get the ordinary hover surface.
+fn selected_row_hover_background(palette: crate::theme::Palette, selected: bool) -> u32 {
     if selected {
         palette.selection
     } else {
@@ -4592,22 +4600,22 @@ mod tests {
         }
     }
 
-    /// A selected Functions row must keep its selection wash while the pointer is
-    /// still resting on it. The ordinary hover background used to paint over it.
+    /// A selected list row must keep its selection wash while the pointer is still
+    /// resting on it. The ordinary hover background used to paint over it.
     #[test]
-    fn selected_function_row_keeps_its_wash_while_hovered() {
+    fn selected_row_keeps_its_wash_while_hovered() {
         for palette in [crate::theme::LIGHT, crate::theme::DARK] {
             assert_eq!(
-                function_row_hover_background(palette, true),
+                selected_row_hover_background(palette, true),
                 palette.selection
             );
             assert_eq!(
-                function_row_hover_background(palette, false),
+                selected_row_hover_background(palette, false),
                 palette.surface_2
             );
             assert_ne!(
-                function_row_hover_background(palette, true),
-                function_row_hover_background(palette, false)
+                selected_row_hover_background(palette, true),
+                selected_row_hover_background(palette, false)
             );
         }
     }
@@ -5554,6 +5562,82 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Pressing a Strings row selects it immediately, and its selection wash
+    /// survives the hover style while the pointer still rests on that row.
+    #[gpui_kit::test]
+    fn strings_row_selects_on_press_and_stays_highlighted_under_pointer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workspace = cx.update(|cx| cx.new(Workspace::empty));
+        let rows = sample_strings();
+        cx.update(|cx| {
+            workspace.update(cx, |workspace, _| {
+                workspace.strings_rows = rows.clone();
+                workspace.strings_hide_header = false;
+            })
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Strings);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+        vcx.update(|window, cx| window.render_frame(cx));
+        let target = 1usize;
+        let target_addr = rows[target].addr;
+        let position =
+            vcx.update(|window, _| window.find(("string-row", target)).bounds().center());
+        vcx.simulate_mouse_move(position, None, gpui_kit::Modifiers::none());
+        vcx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            vcx.update(|_, cx| workspace.read(cx).strings_selected),
+            None,
+            "hovering must not select the row before the press"
+        );
+
+        vcx.simulate_mouse_down(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        assert_eq!(
+            vcx.update(|_, cx| workspace.read(cx).strings_selected),
+            Some(target_addr),
+            "the pressed Strings row is selected before the mouse is released"
+        );
+        vcx.update(|window, cx| window.render_frame(cx));
+        let expected: gpui_kit::Background = rgb(crate::theme::selection()).into();
+        let selected_under_pointer = vcx.update(|window, _| {
+            let row = window.find(("string-row", target));
+            let scale = window.scale_factor();
+            let bounds = row.bounds();
+            let washed = window.painted_quads().into_iter().any(|quad| {
+                let quad_bounds = quad.bounds.map(|value| px(value.0 / scale));
+                quad.background == expected
+                    && quad_bounds.origin.x <= bounds.origin.x + px(300.0)
+                    && quad_bounds.right() >= bounds.origin.x + px(300.0)
+                    && quad_bounds.origin.y <= bounds.center().y
+                    && quad_bounds.bottom() >= bounds.center().y
+            });
+            (row.selected(), washed)
+        });
+        assert_eq!(
+            selected_under_pointer.0,
+            Some(true),
+            "the pressed Strings row is exposed as selected"
+        );
+        assert!(
+            selected_under_pointer.1,
+            "the selection wash must survive the hover style while the pointer rests on the row"
+        );
+        vcx.simulate_mouse_up(
+            position,
+            gpui_kit::MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        vcx.update(|window, cx| window.render_frame(cx));
+        assert_eq!(
+            vcx.update(|_, cx| workspace.read(cx).strings_selected),
+            Some(target_addr),
+            "the row stays selected after the click completes"
+        );
     }
 
     /// A restored function can be far down a long list; the pane scrolls its
