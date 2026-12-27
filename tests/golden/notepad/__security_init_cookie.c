@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void __security_init_cookie_l1(void) {
     rax = qword_ADDR;
     rbx = 0xADDR;

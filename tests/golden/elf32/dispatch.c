@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void dispatch_l1(void) {
     __x86.get_pc_thunk.dx();
     edx += 0xADDR;

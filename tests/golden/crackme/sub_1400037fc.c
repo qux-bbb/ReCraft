@@ -1,4 +1,3 @@
-// L1 structure recovery (29 blocks)
 void sub_1400037fc_l1(void) {
     rbx = (int64)(*(u32*)((rcx + 4)));
     edi = 0;

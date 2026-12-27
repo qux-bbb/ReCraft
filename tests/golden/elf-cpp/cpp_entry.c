@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void cpp_entry_l1(void) {
     ebx = edi;
     sub_10b0();

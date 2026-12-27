@@ -1,4 +1,3 @@
-// L1 structure recovery (13 blocks)
 void sub_140001f54_l1(void) {
     if (rcx != 0) {
         var_58 = dl;

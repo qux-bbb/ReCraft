@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void sub_14000cec0_l1(void) {
     ebp = 0xADDR;
     rdi = r8;

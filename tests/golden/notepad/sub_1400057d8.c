@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_1400057d8_l1(void) {
     GetLastError();
     if (eax != 0) {

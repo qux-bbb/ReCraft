@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void __std_exception_destroy_l1(void) {
     rbx = rcx;
     if (*(u8*)((rcx + 8)) != 0) {

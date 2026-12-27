@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_14001e800_l1(void) {
     PathFileExistsW(qword_ADDR);
     if (eax == 0) {

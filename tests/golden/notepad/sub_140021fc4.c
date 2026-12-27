@@ -1,4 +1,3 @@
-// L1 structure recovery (11 blocks)
 void sub_140021fc4_l1(void) {
     ebp = 0;
     *(u64*)(rcx) = off_140029258;

@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void array_probe_l1(void) {
     ecx = var_4;
     if (ecx == 0) {

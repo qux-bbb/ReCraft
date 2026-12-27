@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void internal/abi.(*Type).ExportedMethods_l1(void) {
     while (rsp <= *(u64*)((r14 + 0xADDR))) {
         runtime.morestack_noctxt();

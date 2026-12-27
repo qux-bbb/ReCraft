@@ -1375,18 +1375,16 @@ mod tests {
         let text = crate::pseudocode_l1(&session, start)
             .expect("aarch64 L1 renders")
             .text();
-        assert!(
-            text.contains("// L1 structure recovery (3 blocks)"),
-            "{text}"
-        );
+        assert!(text.contains("void fixture_03_l1(void) {"), "{text}");
+        assert!(!text.contains("structure recovery"), "{text}");
         assert!(text.contains("if ("), "{text}");
         assert!(!text.contains("goto loc_"), "{text}");
 
         let l2 = crate::pseudocode_l2(&session, start)
             .expect("aarch64 L2 renders")
             .text();
-        assert!(l2.contains("// L2 structure recovery (3 blocks)"), "{l2}");
         assert!(l2.contains("int64 fixture_03(int64 arg1)"), "{l2}");
+        assert!(!l2.contains("structure recovery"), "{l2}");
         // x0 is not overwritten before this block, so the incoming x0 reads as arg1.
         assert!(l2.contains("arg1 >= 4"), "{l2}");
         assert!(l2.contains("return x0;"), "{l2}");
@@ -1912,15 +1910,24 @@ mod tests {
         assert_eq!(files.len(), written + 1);
         let index = std::fs::read_to_string(out.join("index.tsv")).expect("index");
         assert_eq!(index.lines().count(), written + 1, "index rows");
-        let l2 = files
+        let l1 = files
             .iter()
             .filter(|path| {
                 std::fs::read_to_string(path)
-                    .map(|text| text.contains("// L2 structure recovery"))
+                    .map(|text| text.contains("_l1(void)"))
                     .unwrap_or(false)
             })
             .count();
-        assert_eq!(l2, written, "exported text is not the L2 rendering");
+        assert_eq!(l1, 0, "exported text is not the L2 rendering");
+        let banner = files
+            .iter()
+            .filter(|path| {
+                std::fs::read_to_string(path)
+                    .map(|text| text.contains("structure recovery"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(banner, 0, "exported text still prints the internal banner");
         std::fs::remove_dir_all(&out).expect("clean up");
     }
 

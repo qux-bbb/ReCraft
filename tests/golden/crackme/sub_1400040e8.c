@@ -1,4 +1,3 @@
-// L1 structure recovery (12 blocks)
 void sub_1400040e8_l1(void) {
     var_60 = rcx;
     r14 = rdx;

@@ -1,4 +1,3 @@
-// L1 structure recovery (12 blocks)
 void main_l1(void) {
     uint32 v3;
     puts("==========================================");

@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void sub_1400013a0_l1(void) {
     InitializeCriticalSectionEx(off_140034288, 0, 0);
     qword_ADDR = 0;

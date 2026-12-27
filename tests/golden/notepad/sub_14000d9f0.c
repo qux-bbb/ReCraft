@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void sub_14000d9f0_l1(void) {
     ebx = 0;
     hObject = 0;

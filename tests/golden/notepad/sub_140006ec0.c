@@ -1,4 +1,3 @@
-// L1 structure recovery (4 blocks)
 void sub_140006ec0_l1(void) {
     rax = qword_ADDR;
     edx |= 0xADDR;

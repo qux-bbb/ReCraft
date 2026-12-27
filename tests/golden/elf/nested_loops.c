@@ -1,4 +1,3 @@
-// L1 structure recovery (9 blocks)
 void nested_loops_l1(void) {
     if (edi <= 0 /* signed */) {
         ecx = 0;

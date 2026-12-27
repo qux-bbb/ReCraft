@@ -1,4 +1,3 @@
-// L1 structure recovery (4 blocks)
 void _onexit_l1(void) {
     rbx = rcx;
     if (qword_ADDR != -1) {

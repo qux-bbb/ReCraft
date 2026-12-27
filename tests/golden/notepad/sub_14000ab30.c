@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void sub_14000ab30_l1(void) {
     rbx = rcx;
     if (edx == 0xADDR) {

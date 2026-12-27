@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void sub_140002100_l1(void) {
     ebx = ecx;
     IsProcessorFeaturePresent(0xADDR);

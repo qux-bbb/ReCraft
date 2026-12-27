@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void sub_140002c10_l1(void) {
     r9 = (int64)(*(u32*)((r8 + 0xADDR)));
     r10 = r8;

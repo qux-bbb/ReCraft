@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void sub_1400065a0_l1(void) {
     eax = *(u32*)(rcx);
     rbx = rcx;

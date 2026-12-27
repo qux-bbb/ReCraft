@@ -1,4 +1,3 @@
-// L1 structure recovery (4 blocks)
 void _CreateFrameInfo_l1(void) {
     rbx = rcx;
     *(u64*)(rcx) = rdx;

@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void __do_global_dtors_aux_l1(void) {
     var_18 = ebp;
     var_14 = ebx;

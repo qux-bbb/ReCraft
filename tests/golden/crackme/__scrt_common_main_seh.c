@@ -1,4 +1,3 @@
-// L1 structure recovery (22 blocks)
 void __scrt_common_main_seh_l1(void) {
     sub_140001474(1);
     if (al == 0) {

@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void call_str_l1(void) {
     __x86.get_pc_thunk.bx();
     ebx += 0xADDR;

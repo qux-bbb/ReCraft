@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void sub_14000f5b8_l1(void) {
     rbx = rcx;
     SetThreadDpiAwarenessContext(-0xADDR);

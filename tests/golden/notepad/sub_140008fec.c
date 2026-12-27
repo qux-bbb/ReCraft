@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void sub_140008fec_l1(void) {
     rax = qword_ADDR;
     rbx = rcx;

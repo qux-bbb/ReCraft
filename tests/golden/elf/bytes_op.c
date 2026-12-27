@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void bytes_op_l1(void) {
     if (esi <= 0 /* signed */) {
         eax = 0;

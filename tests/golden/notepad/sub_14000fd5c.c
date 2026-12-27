@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void sub_14000fd5c_l1(void) {
     var_3c = 0;
     var_40 = 0;

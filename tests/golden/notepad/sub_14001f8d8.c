@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_14001f8d8_l1(void) {
     al = byte_ADDR;
     r9d = edx;

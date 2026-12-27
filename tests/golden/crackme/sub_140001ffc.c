@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void sub_140001ffc_l1(void) {
     rax = (int64)(*(u32*)(rdx));
     rax += rcx;

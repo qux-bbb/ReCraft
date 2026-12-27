@@ -1,4 +1,3 @@
-// L1 structure recovery (6 blocks)
 void sub_140001ef8_l1(void) {
     sub_1400022d4();
     if (al != 0) {

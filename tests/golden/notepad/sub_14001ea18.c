@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void sub_14001ea18_l1(void) {
     eax = 0;
     var_60 = 1;

@@ -1,4 +1,3 @@
-// L1 structure recovery (11 blocks)
 void sub_14000f91c_l1(void) {
     CommDlgExtendedError();
     r9d = eax;

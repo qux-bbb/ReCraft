@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_140023784_l1(void) {
     if (dword_ADDR > 4) {
         rdx = 0xADDR;

@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void atexit_l1(void) {
     _onexit(rcx);
     rax = -(rax);

@@ -1,4 +1,3 @@
-// L1 structure recovery (14 blocks)
 void sub_140004cb4_l1(void) {
     rbx = rcx;
     if (*(u64*)((rcx + 0xADDR)) == 0) {

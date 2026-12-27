@@ -1,4 +1,3 @@
-// L1 structure recovery (20 blocks)
 void sub_14000f1d0_l1(void) {
     if (edx == 0xADDR) {
         if (*(u32*)((r9 + 0xADDR)) == 0xADDR) {

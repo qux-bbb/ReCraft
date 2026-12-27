@@ -1,4 +1,3 @@
-// L1 structure recovery (17 blocks)
 void nested_loops_l1(void) {
     var_c = ebp;
     var_8 = esi;

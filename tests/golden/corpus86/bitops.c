@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void bitops_l1(void) {
     ecx = var_4;
     eax = (ecx >> 2);

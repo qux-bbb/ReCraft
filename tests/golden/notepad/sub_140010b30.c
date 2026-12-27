@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void sub_140010b30_l1(void) {
     rbx = rcx;
     GetLastError();

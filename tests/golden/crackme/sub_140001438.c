@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void sub_140001438_l1(void) {
     sub_140001ccc();
     if (eax == 0) {

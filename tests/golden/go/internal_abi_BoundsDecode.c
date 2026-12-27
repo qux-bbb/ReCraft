@@ -1,4 +1,3 @@
-// L1 structure recovery (11 blocks)
 void internal/abi.BoundsDecode_l1(void) {
     while (1) {
         if (rsp <= *(u64*)((r14 + 0xADDR))) {

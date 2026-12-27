@@ -1,4 +1,3 @@
-// L1 structure recovery (12 blocks)
 void sub_14000277c_l1(void) {
     ebp = *(u32*)((r8 + 0xADDR));
     r13 = rcx;

@@ -1,4 +1,3 @@
-// L1 structure recovery (9 blocks)
 void sub_140006f30_l1(void) {
     eax = (uint32)(*(u8*)(rdx));
     xmm0 = 0;

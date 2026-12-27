@@ -1,4 +1,3 @@
-// L1 structure recovery (25 blocks)
 void sub_14000f9f0_l1(void) {
     sub_14000fb98(1);
     SendMessageW(qword_ADDR, 0xADDR, 0, 0);

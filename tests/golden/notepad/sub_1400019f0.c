@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_1400019f0_l1(void) {
     if (rcx != qword_ADDR) {
         return sub_140001cf0();

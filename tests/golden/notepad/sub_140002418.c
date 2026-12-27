@@ -1,4 +1,3 @@
-// L1 structure recovery (20 blocks)
 void sub_140002418_l1(void) {
     __asm("cpuid");
     r8d = 0;

@@ -1,4 +1,3 @@
-// L1 structure recovery (14 blocks)
 void sub_140024aec_l1(void) {
     rdi = (rdx + 0xADDR);
     rsi = rdx;

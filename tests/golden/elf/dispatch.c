@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void dispatch_l1(void) {
     if (edi > 3) {
         eax = 0xADDR;

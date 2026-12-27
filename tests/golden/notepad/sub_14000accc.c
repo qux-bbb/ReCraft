@@ -1,4 +1,3 @@
-// L1 structure recovery (24 blocks)
 void sub_14000accc_l1(void) {
     rect = 0;
     GetClientRect(qword_ADDR, &rect);

@@ -1,4 +1,3 @@
-// L1 structure recovery (18 blocks)
 void sub_140020110_l1(void) {
     rbp = rcx;
     edx -= 0xADDR;

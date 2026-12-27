@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void __std_exception_copy_l1(void) {
     rdi = rdx;
     rbx = rcx;

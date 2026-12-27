@@ -113,10 +113,6 @@ fn structure_aarch64(session: &dyn SessionView, start: Address, l2: bool) -> Res
     let mut lines = Vec::new();
     match &info {
         Some(info) => {
-            lines.push(PseudoLine {
-                addr: start,
-                text: format!("// L2 structure recovery ({} blocks)", cfg.blocks.len()),
-            });
             if !info.args.is_empty() {
                 lines.push(PseudoLine {
                     addr: start,
@@ -129,10 +125,6 @@ fn structure_aarch64(session: &dyn SessionView, start: Address, l2: bool) -> Res
             });
         }
         None => {
-            lines.push(PseudoLine {
-                addr: start,
-                text: format!("// L1 structure recovery ({} blocks)", cfg.blocks.len()),
-            });
             lines.push(PseudoLine {
                 addr: start,
                 text: format!("void {name}_l1(void) {{"),
@@ -892,32 +884,13 @@ fn structure(
 /// clones (removing a tail could otherwise make a poorer cloned layout look preferable).
 fn finalize_structure(mut code: Pseudocode) -> Pseudocode {
     drop_trailing_dead_tail_after_top_level_return(&mut code.lines);
-    refresh_recovery_header(&mut code.lines);
+    drop_stale_loop_label_note(&mut code.lines);
     code
 }
 
-fn refresh_recovery_header(lines: &mut Vec<PseudoLine>) {
-    let gotos = lines
-        .iter()
-        .filter(|line| line.text.contains("goto loc_"))
-        .count();
-    if let Some(header) = lines
-        .iter_mut()
-        .find(|line| line.text.starts_with("// L2 structure recovery ("))
-    {
-        let mut base = header.text.trim_end_matches(')').to_owned();
-        if let Some(marker) = base.rfind(", ")
-            && base[marker + 2..].ends_with(" goto")
-        {
-            base.truncate(marker);
-        }
-        header.text = if gotos > 0 {
-            format!("{base}, {gotos} goto)")
-        } else {
-            format!("{base})")
-        };
-    }
-    if gotos == 0 {
+/// Remove the structurer's note about labelled loops once no fallback jump is left.
+fn drop_stale_loop_label_note(lines: &mut Vec<PseudoLine>) {
+    if lines.iter().all(|line| !line.text.contains("goto loc_")) {
         lines.retain(|line| {
             !line
                 .text
@@ -1352,14 +1325,6 @@ fn structure_once(
         ));
     }
     let mut lines = Vec::with_capacity(64);
-    lines.push(PseudoLine {
-        addr: start,
-        text: format!(
-            "// {} structure recovery ({} blocks)",
-            if info.is_some() { "L2" } else { "L1" },
-            cfg.blocks.len()
-        ),
-    });
     match &info {
         Some(info) => {
             if !info.args.is_empty() {
@@ -1597,14 +1562,6 @@ fn structure_once(
     if info.is_some()
         && let Some(frame) = entry_frame_size(session, &cfg)
     {
-        // Show the size of the stack frame in the header: it tells a reader how much local
-        // state the function keeps without walking the prologue.
-        if let Some(line) = lines
-            .iter_mut()
-            .find(|line| line.text.starts_with("// L2 structure recovery ("))
-        {
-            line.text = format!("{}, frame {frame:#x}", line.text.trim_end_matches(')')) + ")";
-        }
         name_stack_arguments(&mut lines, frame, parsed_proto.is_some());
     }
     mark("  stack args");
@@ -1678,30 +1635,12 @@ fn structure_once(
         fold_shared_return_into_branches(&mut lines);
     }
     // A loop whose early failure exits past its normal-exit success tail is represented by
-    // a flag + break instead of a cross-scope goto. Runs on both views before the fallback
-    // count/header is refreshed; L1 is also what `metrics` uses for its structured rate.
+    // a flag + break instead of a cross-scope goto. Runs on both views before the stale
+    // loop-label note is cleared; L1 is also what `metrics` uses for its structured rate.
     fold_loop_early_exit_to_flag(&mut lines);
-    // A function that still has jumps says so in the header: a reader can tell at a glance that
-    // this body could not be reduced to structured control flow.
-    let fallbacks = lines
-        .iter()
-        .filter(|line| line.text.contains("goto loc_"))
-        .count();
-    if fallbacks > 0
-        && let Some(header) = lines
-            .iter_mut()
-            .find(|line| line.text.starts_with("// L2 structure recovery ("))
-    {
-        header.text = format!("{}, {fallbacks} goto)", header.text.trim_end_matches(')'));
-    } else if fallbacks == 0 {
-        // The early-exit flag removed the last cross-scope goto; do not leave the emitter's
-        // "some loops keep labels" note above an ordinary, label-free loop.
-        lines.retain(|line| {
-            !line
-                .text
-                .starts_with("// some loops keep labels (an inner loop exits its parent)")
-        });
-    }
+    // The early-exit flag may have removed the last cross-scope goto; do not leave the
+    // emitter's "some loops keep labels" note above an ordinary, label-free loop.
+    drop_stale_loop_label_note(&mut lines);
     // IDA spells locals by their distance below the frame pointer. The printer names them by
     // rsp offset whenever `stack_layout` could not prove the frame (a `pop` mid-prologue, an
     // intrinsic that touches rsp …), so relabel with the frame size from the prologue.
@@ -15623,13 +15562,12 @@ mod tests {
         assert_eq!(lines[0].text, "    rect = 1;");
     }
     #[test]
-    fn a_jump_to_the_entry_labels_the_body_not_the_header() {
+    fn a_jump_to_the_entry_labels_the_body_below_the_signature() {
         let at = |text: &str, address: u64| PseudoLine {
             addr: Address::new(address),
             text: text.to_owned(),
         };
         let mut lines = vec![
-            at("// L2 structure recovery (2 blocks)", 0x1000),
             at("int32 sub_40(int64 arg1) {", 0x1000),
             at("    // entry comment", 0x1000),
             at("    eax = arg1;", 0x1000),
@@ -15637,12 +15575,11 @@ mod tests {
             at("}", 0x1010),
         ];
         materialize_missing_labels(&mut lines);
-        // The label belongs to the first statement, below the header and its comment.
-        assert_eq!(lines[0].text, "// L2 structure recovery (2 blocks)");
-        assert_eq!(lines[1].text, "int32 sub_40(int64 arg1) {");
-        assert_eq!(lines[2].text, "    // entry comment");
-        assert_eq!(lines[3].text, "    loc_1000:");
-        assert_eq!(lines[4].text, "    eax = arg1;");
+        // The label belongs to the first statement, below the signature and its comment.
+        assert_eq!(lines[0].text, "int32 sub_40(int64 arg1) {");
+        assert_eq!(lines[1].text, "    // entry comment");
+        assert_eq!(lines[2].text, "    loc_1000:");
+        assert_eq!(lines[3].text, "    eax = arg1;");
     }
     #[test]
     fn an_argument_spilled_once_is_that_argument() {

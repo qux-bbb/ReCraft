@@ -1,4 +1,3 @@
-// L1 structure recovery (22 blocks)
 void puts_l1(void) {
     var_60 = 0;
     var_70 = sil;

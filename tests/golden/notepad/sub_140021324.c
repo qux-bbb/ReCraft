@@ -1,4 +1,3 @@
-// L1 structure recovery (18 blocks)
 void sub_140021324_l1(void) {
     ebx = ecx;
     SetCursor(qword_ADDR);

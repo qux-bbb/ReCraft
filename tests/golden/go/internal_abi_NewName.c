@@ -1,4 +1,3 @@
-// L1 structure recovery (35 blocks)
 void internal/abi.NewName_l1(void) {
     while (1) {
         if (&var_8 <= *(u64*)((r14 + 0xADDR))) {

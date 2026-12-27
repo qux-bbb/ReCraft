@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_140022f54_l1(void) {
     var_50 = ecx;
     edx = dword_ADDR;

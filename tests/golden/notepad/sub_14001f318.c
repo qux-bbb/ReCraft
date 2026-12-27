@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void sub_14001f318_l1(void) {
     rbx = rcx;
     rcx = qword_ADDR;

@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void wide_probe_l1(void) {
     if (rcx == 0) {
         eax = 0xADDR;

@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void count_bits_l1(void) {
     eax = 0;
     do {

@@ -1,4 +1,3 @@
-// L1 structure recovery (14 blocks)
 void __vcrt_getptd_noexit_l1(void) {
     if (dword_ADDR != -1) {
         GetLastError();

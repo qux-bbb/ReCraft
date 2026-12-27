@@ -13,6 +13,12 @@
 
 ### 变更
 
+- **反编译正文不再打印内部结构横幅。** 每个函数开头的
+  `// L1/L2 structure recovery (N blocks[, M goto][, frame 0x…])` 已移除，函数签名直接作为
+  首行；`metrics`、`decompile --json` 与导出索引仍提供结构化/跳转统计，`// L2 params:`、
+  `// prototype:` 等有用注释保留。AArch64 与 x86 两条渲染路径一致，921 份 L1 golden
+  快照同步更新。
+
 - **AArch64 解码改用纯 Rust 的 Kuna SLEIGH 运行时，移除 Capstone/C 构建依赖。**
   `recraft-decode` 的 A64 适配层从 Capstone 换成 vendored 的 `kuna-base`/`kuna-num`/
   `kuna-sleigh`（Apache-2.0，来源见 `vendor/kuna/README.md`）与 Ghidra AArch64 SLEIGH

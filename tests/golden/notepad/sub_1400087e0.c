@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_1400087e0_l1(void) {
     xmm0 = *(__m128*)((rcx + 0xADDR));
     rbx = rdx;

@@ -400,7 +400,8 @@ TLS/pdata 访问器。CI 的 `cargo test --workspace` 会自动执行（约 0.06
   `return (uint32)v14;` 这一误导性返回值，`puts` 的返回值也与循环计数共用 `v14`。
 - 入口 `ebp = 3` 之后 `sub ebp, 1` 在 L1 里被印成 `ebp = &var_n1`（帧基址判定把这个计数器当成
   帧指针；L2 已折回 `v4 -= 1`）。
-- 在这之前 `main` 保留 `// L2 structure recovery (19 blocks, 5 goto)` 头，便于读者知道结构未收敛。
+- `main` 曾保留 `// L2 structure recovery (19 blocks, 5 goto)` 头；该内部横幅现已从正文移除，
+  结构是否收敛由正文的 `goto loc_` 与 `metrics` 反映。
 
 回归：`quality::tests::the_real_crackme_elf_main_reads_like_its_source` 钉住字面量内联、栈保护隐藏、
 `return 0` 与“没有 `return eax;`”；另有 `structuring` 的两个单测分别覆盖隐藏与“槽有别的读者时不隐藏”。

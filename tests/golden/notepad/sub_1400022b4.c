@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void sub_1400022b4_l1(void) {
     GetModuleHandleW(0);
     if (rax == 0) {

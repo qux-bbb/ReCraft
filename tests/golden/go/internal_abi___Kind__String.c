@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void internal/abi.(*Kind).String_l1(void) {
     while (1) {
         if (rsp <= *(u64*)((r14 + 0xADDR))) {

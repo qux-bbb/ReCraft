@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_140005ce0_l1(void) {
     rbp = *(u64*)((rcx + 8));
     rsi = rcx;

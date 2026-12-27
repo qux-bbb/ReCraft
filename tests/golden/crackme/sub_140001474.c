@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void sub_140001474_l1(void) {
     if (ecx == 0) {
         byte_ADDR = 1;

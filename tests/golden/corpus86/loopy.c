@@ -1,4 +1,3 @@
-// L1 structure recovery (4 blocks)
 void loopy_l1(void) {
     edi = var_c;
     ecx = 0;

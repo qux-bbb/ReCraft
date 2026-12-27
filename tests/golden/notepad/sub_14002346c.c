@@ -1,4 +1,3 @@
-// L1 structure recovery (10 blocks)
 void sub_14002346c_l1(void) {
     if (edx == 0) {
         if (dword_ADDR > 4) {

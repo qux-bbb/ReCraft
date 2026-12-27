@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void printf_l1(void) {
     var_58 = rdx;
     rdi = rcx;

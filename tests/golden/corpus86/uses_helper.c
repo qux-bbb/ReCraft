@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void uses_helper_l1(void) {
     eax = var_8;
     var_0 = eax;

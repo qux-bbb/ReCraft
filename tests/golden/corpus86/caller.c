@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void caller_l1(void) {
     eax = var_4;
     if (eax <= 0xADDR /* signed */) {

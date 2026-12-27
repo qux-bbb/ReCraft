@@ -1,4 +1,3 @@
-// L1 structure recovery (13 blocks)
 void sub_140004d94_l1(void) {
     ebx = dword_ADDR;
     if (ebx == 0) {

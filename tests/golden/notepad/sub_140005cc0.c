@@ -1,4 +1,3 @@
-// L1 structure recovery (53 blocks)
 void sub_140005cc0_l1(void) {
     edx = ecx;
     if (ecx > 0xADDR /* signed */) {

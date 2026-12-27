@@ -1,4 +1,3 @@
-// L1 structure recovery (21 blocks)
 void sub_14001eee0_l1(void) {
     hKey = 0;
     xmm0 = 0;

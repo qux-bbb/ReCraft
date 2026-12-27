@@ -1,4 +1,3 @@
-// L1 structure recovery (4 blocks)
 void sub_1400015f8_l1(void) {
     bl = cl;
     if (byte_ADDR == 0) {

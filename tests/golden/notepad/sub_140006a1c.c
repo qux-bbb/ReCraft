@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void sub_140006a1c_l1(void) {
     rbx = rcx;
     if (*(u8*)((rcx + 0xADDR)) != 0) {

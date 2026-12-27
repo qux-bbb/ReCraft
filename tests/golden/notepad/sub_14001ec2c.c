@@ -1,4 +1,3 @@
-// L1 structure recovery (6 blocks)
 void sub_14001ec2c_l1(void) {
     var_88 = r9;
     var_80 = r8b;

@@ -1,4 +1,3 @@
-// L1 structure recovery (38 blocks)
 void WinMain_l1(void) {
     xmm0 = 0;
     r14d = r9d;

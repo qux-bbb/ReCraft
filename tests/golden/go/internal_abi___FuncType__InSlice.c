@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void internal/abi.(*FuncType).InSlice_l1(void) {
     while (rsp <= *(u64*)((r14 + 0xADDR))) {
         var_30 = rax;

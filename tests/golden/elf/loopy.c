@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void loopy_l1(void) {
     if (edi <= 0 /* signed */) {
         eax = 0;

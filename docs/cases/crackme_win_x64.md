@@ -91,7 +91,6 @@ prototype-name improvements it reads like this (abridged):
 
 ```c
 // prototype: int main(void)
-// L1 structure recovery (12 blocks)
 int32 main(void) {
     printf((char*)"==========================================");
     printf((char*)"  Simple Crackme v2.0  (C edition)");

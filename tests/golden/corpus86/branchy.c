@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void branchy_l1(void) {
     edx = var_4;
     if (edx <= 0xADDR /* signed */) {

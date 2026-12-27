@@ -1,4 +1,3 @@
-// L1 structure recovery (9 blocks)
 void internal/abi.(*RegArgs).IntRegArgAddr_l1(void) {
     while (1) {
         if (rsp <= *(u64*)((r14 + 0xADDR))) {

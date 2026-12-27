@@ -1,4 +1,3 @@
-// L1 structure recovery (4 blocks)
 void deregister_tm_clones_l1(void) {
     __x86.get_pc_thunk.dx();
     edx += 0xADDR;

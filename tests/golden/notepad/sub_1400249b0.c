@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void sub_1400249b0_l1(void) {
     rbx = rdx;
     GetDlgItem();

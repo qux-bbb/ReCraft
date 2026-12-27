@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void sub_140002800_l1(void) {
     rax = "Unknown exception";
     rax = ((*(u64*)((rcx + 8)) != 0) ? *(u64*)((rcx + 8)) : rax);

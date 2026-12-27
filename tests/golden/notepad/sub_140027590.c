@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_140027590_l1(void) {
     if (byte_ADDR != 0) {
         rcx = off_140034c38;

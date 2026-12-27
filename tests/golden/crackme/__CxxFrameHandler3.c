@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void __CxxFrameHandler3_l1(void) {
     rbx = *(u64*)((r9 + 8));
     rdi = r9;

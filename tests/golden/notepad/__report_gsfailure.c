@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void __report_gsfailure_l1(void) {
     var_40 = rcx;
     IsProcessorFeaturePresent(0xADDR);

@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void __scrt_fastfail_l1(void) {
     ebx = ecx;
     IsProcessorFeaturePresent(0xADDR);

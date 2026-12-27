@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void type:.eq.internal/abi.UncommonType_l1(void) {
     ecx = *(u32*)(rax);
     if (*(u32*)(rbx) != ecx) {

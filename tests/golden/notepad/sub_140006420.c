@@ -1,4 +1,3 @@
-// L1 structure recovery (11 blocks)
 void sub_140006420_l1(void) {
     ebx = ecx;
     if (ecx < 0 /* signed */) {

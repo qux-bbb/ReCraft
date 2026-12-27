@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void sub_140025680_l1(void) {
     var_38 = 0;
     RoGetMatchingRestrictedErrorInfo();

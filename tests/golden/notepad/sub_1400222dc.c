@@ -1,4 +1,3 @@
-// L1 structure recovery (13 blocks)
 void sub_1400222dc_l1(void) {
     rax = -1;
     rsi = (rdx + 0xADDR);

@@ -3431,8 +3431,7 @@ mod tests {
         assert_eq!(parse_hex_address("401000"), Some(0x40_1000));
         assert_eq!(parse_hex_address("0x"), None);
 
-        let body =
-            "// L2 structure recovery (1 blocks)\nint32 sub_1030(void) {\n    return 1;\n}\n";
+        let body = "int32 sub_1030(void) {\n    return 1;\n}\n";
         assert_eq!(function_identifier(body).as_deref(), Some("sub_1030"));
         assert_eq!(
             function_identifier("int32 *ptr_fn(void) {"),
@@ -3445,7 +3444,6 @@ mod tests {
     #[test]
     fn decbench_export_spells_fixed_width_types_as_standard_c() {
         let body = concat!(
-            "// L2 structure recovery (1 blocks)\n",
             "int32 sub_1030(uint64 arg1) {\n",
             "    uint8 v1; // uint64 in a comment stays\n",
             "    v1 = (u32)*(u64*)(arg1);\n",

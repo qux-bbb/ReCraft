@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void internal/abi.Kind.String_l1(void) {
     ecx = (uint32)(al);
     rdx = qword_ADDR;

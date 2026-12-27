@@ -1,4 +1,3 @@
-// L1 structure recovery (71 blocks)
 void sub_140005d70_l1(void) {
 // some loops keep labels (an inner loop exits its parent)
     rax = *(u64*)((rcx + 8));

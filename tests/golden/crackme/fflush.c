@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void fflush_l1(void) {
     var_48 = rcx;
     if (rcx != 0) {

@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void sub_14000a234_l1(void) {
     eax = (uint32)(cl);
     esi = 0;

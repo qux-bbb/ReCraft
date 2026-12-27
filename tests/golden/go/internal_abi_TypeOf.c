@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void internal/abi.TypeOf_l1(void) {
     while (rsp <= *(u64*)((r14 + 0xADDR))) {
         var_18 = rax;

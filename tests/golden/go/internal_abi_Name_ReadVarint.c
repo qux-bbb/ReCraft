@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void internal/abi.Name.ReadVarint_l1(void) {
 // some loops keep labels (an inner loop exits its parent)
     while (1) {

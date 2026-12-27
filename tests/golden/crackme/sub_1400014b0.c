@@ -1,4 +1,3 @@
-// L1 structure recovery (12 blocks)
 void sub_1400014b0_l1(void) {
     ebx = ecx;
     if (byte_ADDR != 0) {

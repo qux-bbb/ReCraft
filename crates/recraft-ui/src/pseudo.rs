@@ -3911,7 +3911,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (handle, view) = open_rows(cx, declarative_rows());
         let focus = cx.update(|cx| view.read(cx).focus.clone());
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 5));
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
@@ -3958,7 +3958,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (handle, view) = open_rows(cx, declarative_rows());
         let focus = cx.update(|cx| view.read(cx).focus.clone());
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 5));
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
@@ -4017,7 +4017,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (handle, view) = open_rows(cx, declarative_rows());
         let focus = cx.update(|cx| view.read(cx).focus.clone());
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 5));
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
@@ -4073,8 +4073,8 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
-            // Row 6: `    v2 = (uint32)v1;` — click `v1`.
-            window.click_at(("pseudo-code", 6usize), column_offset(18.0), cx);
+            // Row 5: `    v2 = (uint32)v1;` — click `v1`.
+            window.click_at(("pseudo-code", 5usize), column_offset(18.0), cx);
             assert_eq!(view.read(cx).selected_var.as_deref(), Some("v1"));
             window.press("n", cx);
             let prompt = view.read(cx).prompt.clone().expect("N opens rename on v1");
@@ -4085,7 +4085,7 @@ mod tests {
 
             // A keyword is not a variable; N must not silently fall back to some
             // other token on the row after the user deliberately clicked here.
-            window.click_at(("pseudo-code", 6usize), column_offset(12.0), cx);
+            window.click_at(("pseudo-code", 5usize), column_offset(12.0), cx);
             assert_eq!(view.read(cx).selected_var, None);
             window.press("n", cx);
             assert!(
@@ -4103,7 +4103,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (handle, view) = open_rows(cx, declarative_rows());
         let focus = cx.update(|cx| view.read(cx).focus.clone());
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 5));
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
@@ -4140,7 +4140,7 @@ mod tests {
 
             // `V`'s stack-slot rename uses the same presentation.
             window.render_frame(cx);
-            window.click(("pseudo-row", 4usize), cx);
+            window.click(("pseudo-row", 3usize), cx);
             window.press("v", cx);
             window.render_frame(cx);
             let slot_card = window.find("pseudo-prompt-dialog").bounds();
@@ -4572,37 +4572,37 @@ mod tests {
             caret_at(view, cx, row, byte);
             cx.update(|cx| view.update(cx, |view, _| view.xref_target()))
         };
-        // Row 6 is `    v2 = (uint32)v1;`.
+        // Row 5 is `    v2 = (uint32)v1;`.
         assert_eq!(
-            target(&mut view, cx, 6, "v2", 0),
+            target(&mut view, cx, 5, "v2", 0),
             XrefTarget::Local("v2".to_owned())
         );
         assert_eq!(
-            target(&mut view, cx, 6, "v1", 0),
+            target(&mut view, cx, 5, "v1", 0),
             XrefTarget::Local("v1".to_owned())
         );
         assert_eq!(
-            target(&mut view, cx, 6, "uint32", 1),
+            target(&mut view, cx, 5, "uint32", 1),
             XrefTarget::Statement,
             "a type name has no cross-references"
         );
-        assert_eq!(target(&mut view, cx, 6, "=", 0), XrefTarget::Statement);
-        assert_eq!(target(&mut view, cx, 7, "return", 0), XrefTarget::Statement);
+        assert_eq!(target(&mut view, cx, 5, "=", 0), XrefTarget::Statement);
+        assert_eq!(target(&mut view, cx, 6, "return", 0), XrefTarget::Statement);
         assert_eq!(
-            target(&mut view, cx, 1, "sub_140001000", 0),
+            target(&mut view, cx, 0, "sub_140001000", 0),
             XrefTarget::Symbol {
                 name: "sub_140001000".to_owned(),
                 addr: Address(0x140001000),
             }
         );
         assert_eq!(
-            target(&mut view, cx, 1, "arg1", 1),
+            target(&mut view, cx, 0, "arg1", 1),
             XrefTarget::Local("arg1".to_owned()),
             "signature parameters are locals"
         );
         // The caret directly after a name still belongs to that name.
-        let end = texts[6].find("v2").expect("v2") + "v2".len();
-        caret_at(&mut view, cx, 6, end);
+        let end = texts[5].find("v2").expect("v2") + "v2".len();
+        caret_at(&mut view, cx, 5, end);
         assert_eq!(
             cx.update(|cx| view.update(cx, |view, _| view.xref_target())),
             XrefTarget::Local("v2".to_owned())
@@ -4622,7 +4622,7 @@ mod tests {
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
-            window.click_at(("pseudo-code", 6usize), column_offset(18.0), cx);
+            window.click_at(("pseudo-code", 5usize), column_offset(18.0), cx);
             assert_eq!(view.read(cx).selected_var.as_deref(), Some("v1"));
             window.press("x", cx);
         })
@@ -4651,7 +4651,7 @@ mod tests {
             },
             XrefRow {
                 addr: 0x140001004,
-                pseudo_row: Some(6),
+                pseudo_row: Some(5),
                 up: false,
                 kind: 'w',
                 kind_name: "write",
@@ -4718,7 +4718,7 @@ mod tests {
             commands,
             vec![Command::FollowXrefRow {
                 addr: Address(0x140001004),
-                row: 6,
+                row: 5,
             }]
         );
         assert!(!cx.update(|cx| view.read(cx).has_xrefs()));
@@ -4789,7 +4789,7 @@ mod tests {
             commands,
             vec![Command::FollowXrefRow {
                 addr: Address(0x140001004),
-                row: 6,
+                row: 5,
             }]
         );
     }
@@ -4994,7 +4994,7 @@ mod tests {
         let (decl_handle, decl_view) =
             open_rows_with(cx, declarative_rows(), BTreeMap::new(), Vec::new());
         let selected = cx.update(|cx| {
-            decl_view.update(cx, |view, cx| view.select_row(3, Address(0x140001000), cx))
+            decl_view.update(cx, |view, cx| view.select_row(2, Address(0x140001000), cx))
         });
         assert!(selected);
         let text = cx.update(|cx| decl_view.read(cx).cursor_row().map(|(_, text)| text));
@@ -5111,14 +5111,10 @@ mod tests {
         assert_eq!(comment.1.background_color, None);
     }
 
-    /// A realistic L2 body: header comment, signature, register and stack locals
-    /// (including the aggregate array form), then four body rows.
+    /// A realistic L2 body: signature, register and stack locals (including the
+    /// aggregate array form), then four body rows.
     fn declarative_rows() -> Vec<(u64, String)> {
         vec![
-            (
-                0x140001000,
-                "// L2 structure recovery (2 blocks)".to_owned(),
-            ),
             (0x140001000, "int64 sub_140001000(void* arg1) {".to_owned()),
             (
                 0x140001000,
@@ -5296,7 +5292,7 @@ mod tests {
         let rows = declarative_rows();
         assert_eq!(
             local_declarations(&rows),
-            Some((0x140001000, 2..5)),
+            Some((0x140001000, 1..4)),
             "the three declarations sit right below the signature"
         );
         // Without a signature, or when the body comes first, there is no block:
@@ -5421,25 +5417,25 @@ mod tests {
                 let texts = view.display_texts_for_test();
                 assert_eq!(
                     texts.len(),
-                    12,
+                    11,
                     "two continuations and one orphan were added"
                 );
                 assert!(texts[0].ends_with("// header"));
                 assert_eq!(texts[1], header_cont);
-                assert!(texts[8].ends_with("// return it"));
-                assert!(texts[9].ends_with("// more"));
-                assert_eq!(texts[11], "// orphan");
+                assert!(texts[7].ends_with("// return it"));
+                assert!(texts[8].ends_with("// more"));
+                assert_eq!(texts[10], "// orphan");
                 assert_eq!(
                     view.fold_index(),
-                    Some(3),
+                    Some(2),
                     "the toggle follows the first declaration's display row"
                 );
-                assert_eq!(view.rows[8].code(), "    return v2;");
+                assert_eq!(view.rows[7].code(), "    return v2;");
             });
         });
 
         // The cursor sits on the return statement's annotated row.
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 8));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 7));
         cx.update(|cx| {
             view.update(cx, |view, cx| {
                 view.set_local_declarations_collapsed(true, cx);
@@ -5448,14 +5444,14 @@ mod tests {
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
                 assert!(view.is_collapsed());
-                assert_eq!(view.display.len(), 10);
-                assert_eq!(view.display[3], Slot::Folded);
+                assert_eq!(view.display.len(), 9);
+                assert_eq!(view.display[2], Slot::Folded);
                 assert_eq!(
                     view.fold_index(),
-                    Some(3),
+                    Some(2),
                     "the collapsed toggle sits on the placeholder"
                 );
-                assert_eq!(view.cursor, 6, "the same statement stays under the cursor");
+                assert_eq!(view.cursor, 5, "the same statement stays under the cursor");
                 assert_eq!(
                     view.cursor_row().expect("annotated return").1,
                     "    return v2;  // return it"
@@ -5475,15 +5471,15 @@ mod tests {
         });
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
-                assert_eq!(view.cursor, 8);
-                assert_eq!(view.display.len(), 12);
-                assert!(view.display.contains(&Slot::Row(9)));
+                assert_eq!(view.cursor, 7);
+                assert_eq!(view.display.len(), 11);
+                assert!(view.display.contains(&Slot::Row(8)));
             })
         });
 
         // A cursor inside the declarations lands on the placeholder and expands
         // back to the first declaration, not to a raw-row index.
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 4));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 3));
         cx.update(|cx| {
             view.update(cx, |view, cx| {
                 view.set_local_declarations_collapsed(true, cx);
@@ -5491,7 +5487,7 @@ mod tests {
         });
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
-                assert_eq!(view.cursor, 3);
+                assert_eq!(view.cursor, 2);
                 assert_eq!(view.display[view.cursor], Slot::Folded);
             })
         });
@@ -5502,7 +5498,7 @@ mod tests {
         });
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
-                assert_eq!(view.cursor, 3);
+                assert_eq!(view.cursor, 2);
                 assert!(
                     view.cursor_row()
                         .expect("first declaration")
@@ -5534,7 +5530,7 @@ mod tests {
                 view.set_local_declarations_collapsed(false, cx);
             })
         });
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 11));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 10));
         cx.update(|cx| {
             view.update(cx, |view, cx| {
                 view.set_local_declarations_collapsed(true, cx);
@@ -5542,7 +5538,7 @@ mod tests {
         });
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
-                assert_eq!(view.cursor, 9);
+                assert_eq!(view.cursor, 8);
                 assert_eq!(view.cursor_row().expect("orphan comment").1, "// orphan");
             })
         });
@@ -5558,7 +5554,7 @@ mod tests {
         let mut comments = BTreeMap::from([(addr.0, "original note".to_owned())]);
         let (handle, view) = open_rows_with(cx, rows.clone(), comments.clone(), Vec::new());
         let focus = cx.update(|cx| view.read(cx).focus.clone());
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 7));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
@@ -5602,7 +5598,7 @@ mod tests {
         });
         cx.update(|cx| {
             assert_eq!(
-                view.read_with(cx, |view, _| view.display_texts_for_test()[7].clone()),
+                view.read_with(cx, |view, _| view.display_texts_for_test()[6].clone()),
                 "    return v2;  // edited"
             );
         });
@@ -5642,7 +5638,7 @@ mod tests {
                     cx,
                 );
                 assert_eq!(
-                    view.display_texts_for_test()[7],
+                    view.display_texts_for_test()[6],
                     "    return v2;",
                     "deleting removes the appended comment"
                 );
@@ -5725,7 +5721,7 @@ mod tests {
         let (handle, view) = open_rows(cx, declarative_rows());
         let focus = cx.update(|cx| view.read(cx).focus.clone());
         // Cursor on the first body statement below the three declarations.
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 5));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 4));
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
@@ -5735,16 +5731,16 @@ mod tests {
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
                 assert!(view.is_collapsed());
-                assert_eq!(view.declarations, Some(2..5));
-                assert_eq!(view.display.len(), 7, "three declarations become one row");
-                assert_eq!(view.display[2], Slot::Folded);
-                assert_eq!(view.display[3], Slot::Row(5));
-                assert_eq!(view.cursor, 3, "the cursor keeps naming the body statement");
+                assert_eq!(view.declarations, Some(1..4));
+                assert_eq!(view.display.len(), 6, "three declarations become one row");
+                assert_eq!(view.display[1], Slot::Folded);
+                assert_eq!(view.display[2], Slot::Row(4));
+                assert_eq!(view.cursor, 2, "the cursor keeps naming the body statement");
                 let (addr, text) = view.cursor_row().expect("body row");
                 assert_eq!(addr, Address(0x140001000));
                 assert_eq!(text, "    v1 = 0;");
                 assert_eq!(
-                    view.shown_row(2).expect("placeholder").text.as_ref(),
+                    view.shown_row(1).expect("placeholder").text.as_ref(),
                     COLLAPSED_ZH
                 );
             });
@@ -5757,8 +5753,8 @@ mod tests {
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
                 assert!(!view.is_collapsed());
-                assert_eq!(view.display.len(), 9);
-                assert_eq!(view.cursor, 5, "expanding puts the cursor back on v1 = 0;");
+                assert_eq!(view.display.len(), 8);
+                assert_eq!(view.cursor, 4, "expanding puts the cursor back on v1 = 0;");
                 let (_, text) = view.cursor_row().expect("body row");
                 assert_eq!(text, "    v1 = 0;");
             });
@@ -5773,7 +5769,7 @@ mod tests {
         let (handle, view) = open_rows(cx, declarative_rows());
         let focus = cx.update(|cx| view.read(cx).focus.clone());
         // Cursor on the second declaration row.
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 3));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 2));
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
@@ -5783,7 +5779,7 @@ mod tests {
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
                 assert_eq!(
-                    view.cursor, 2,
+                    view.cursor, 1,
                     "the declarations become the placeholder row"
                 );
                 let (addr, text) = view.cursor_row().expect("placeholder");
@@ -5798,7 +5794,7 @@ mod tests {
         .unwrap();
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
-                assert_eq!(view.cursor, 2);
+                assert_eq!(view.cursor, 1);
                 assert_eq!(
                     view.cursor_row().expect("first declaration").1,
                     "    uint64 v1;                                    // rbx"
@@ -5833,9 +5829,9 @@ mod tests {
                     cx,
                 );
                 assert!(view.is_collapsed());
-                assert_eq!(view.display.len(), 7);
+                assert_eq!(view.display.len(), 6);
                 assert_eq!(
-                    view.shown_row(2).expect("placeholder").text.as_ref(),
+                    view.shown_row(1).expect("placeholder").text.as_ref(),
                     COLLAPSED_EN
                 );
             });
@@ -5855,7 +5851,7 @@ mod tests {
                     cx,
                 );
                 assert!(!view.is_collapsed());
-                assert_eq!(view.display.len(), 9);
+                assert_eq!(view.display.len(), 8);
                 view.replace(
                     std::sync::Arc::new(rows),
                     BTreeMap::new(),
@@ -5864,7 +5860,7 @@ mod tests {
                     cx,
                 );
                 assert!(view.is_collapsed());
-                assert_eq!(view.display.len(), 7);
+                assert_eq!(view.display.len(), 6);
             });
         });
     }
@@ -5873,17 +5869,17 @@ mod tests {
     fn clicking_the_fold_box_toggles_without_moving_the_row_cursor(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let (handle, view) = open_rows(cx, declarative_rows());
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 5));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 4));
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click(("pseudo-fold", 2usize), cx);
+            window.click(("pseudo-fold", 1usize), cx);
         })
         .unwrap();
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
                 assert!(view.is_collapsed());
                 assert_eq!(
-                    view.cursor, 3,
+                    view.cursor, 2,
                     "the body row stays current, not the fold row"
                 );
                 assert_eq!(view.cursor_row().expect("body row").1, "    v1 = 0;");
@@ -5891,13 +5887,13 @@ mod tests {
         });
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click(("pseudo-fold", 2usize), cx);
+            window.click(("pseudo-fold", 1usize), cx);
         })
         .unwrap();
         cx.update(|cx| {
             view.read_with(cx, |view, _| {
                 assert!(!view.is_collapsed());
-                assert_eq!(view.cursor, 5);
+                assert_eq!(view.cursor, 4);
             });
         });
     }
@@ -5908,7 +5904,7 @@ mod tests {
         let (handle, view) = open_rows(cx, declarative_rows());
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.right_click(("pseudo-code", 5usize), cx);
+            window.right_click(("pseudo-code", 4usize), cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -5923,7 +5919,7 @@ mod tests {
         cx.update(|cx| assert!(view.read(cx).is_collapsed()));
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.right_click(("pseudo-code", 2usize), cx);
+            window.right_click(("pseudo-code", 1usize), cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -6265,7 +6261,7 @@ mod tests {
         cx.update(gpui_kit::init);
         let (handle, view) = open_rows(cx, declarative_rows());
         let focus = cx.update(|cx| view.read(cx).focus.clone());
-        cx.update(|cx| view.update(cx, |view, _| view.cursor = 7));
+        cx.update(|cx| view.update(cx, |view, _| view.cursor = 6));
         cx.update_window(handle.into(), |_, window, cx| {
             window.focus(&focus, cx);
             window.render_frame(cx);
@@ -6467,8 +6463,8 @@ mod tests {
             |column: f32| gpui_kit::point(px(10.0) + px(12.0) * 0.6 * (column + 0.5), px(8.0));
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            // Row 6: `    v2 = (uint32)v1;` — click the `v2` token at column 4.
-            window.click_at(("pseudo-code", 6usize), column_offset(4.0), cx);
+            // Row 5: `    v2 = (uint32)v1;` — click the `v2` token at column 4.
+            window.click_at(("pseudo-code", 5usize), column_offset(4.0), cx);
             assert_eq!(view.read(cx).selected_var.as_deref(), Some("v2"));
             let selected_rows: Vec<usize> = view
                 .read(cx)
@@ -6478,7 +6474,7 @@ mod tests {
                 .filter(|(_, row)| !row.variable_occurrences("v2").is_empty())
                 .map(|(index, _)| index)
                 .collect();
-            assert_eq!(selected_rows, vec![3, 6, 7]);
+            assert_eq!(selected_rows, vec![2, 5, 6]);
             let wash = selection_wash();
             let highlighted: Vec<(usize, String)> = view
                 .read(cx)
@@ -6494,14 +6490,14 @@ mod tests {
                 .collect();
             assert_eq!(highlighted.len(), 3);
             assert!(highlighted.iter().all(|(_, text)| text == "v2"));
-            assert!(highlighted.iter().any(|(index, _)| *index == 7));
+            assert!(highlighted.iter().any(|(index, _)| *index == 6));
 
             // Clicking a keyword (`uint32`) is not a variable: selection clears.
-            window.click_at(("pseudo-code", 6usize), column_offset(12.0), cx);
+            window.click_at(("pseudo-code", 5usize), column_offset(12.0), cx);
             assert_eq!(view.read(cx).selected_var, None);
 
             // Clicking `v1` on the same row selects it instead.
-            window.click_at(("pseudo-code", 6usize), column_offset(18.0), cx);
+            window.click_at(("pseudo-code", 5usize), column_offset(18.0), cx);
             assert_eq!(view.read(cx).selected_var.as_deref(), Some("v1"));
             let v1_rows: Vec<usize> = view
                 .read(cx)
@@ -6511,7 +6507,7 @@ mod tests {
                 .filter(|(_, row)| !row.variable_occurrences("v1").is_empty())
                 .map(|(index, _)| index)
                 .collect();
-            assert_eq!(v1_rows, vec![2, 5, 6]);
+            assert_eq!(v1_rows, vec![1, 4, 5]);
 
             // Keyboard navigation clears the explicit selection.
             window.press("down", cx);

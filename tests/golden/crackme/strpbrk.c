@@ -1,4 +1,3 @@
-// L1 structure recovery (70 blocks)
 void strpbrk_l1(void) {
     r10 = rdx;
     rsi = 0xADDR;

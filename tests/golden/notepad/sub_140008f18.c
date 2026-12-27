@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void sub_140008f18_l1(void) {
     if (rdx != 0) {
         rdi = rdx;

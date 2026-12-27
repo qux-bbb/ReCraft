@@ -1,4 +1,3 @@
-// L1 structure recovery (1 blocks)
 void sub_140002eb0_l1(void) {
     var_20 = xmm0;
     var_30 = xmm1;

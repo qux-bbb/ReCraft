@@ -1129,10 +1129,7 @@ mod tests {
         let text = pseudo["result"]["content"][0]["text"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert!(
-            parsed["text"]
-                .as_str()
-                .unwrap()
-                .contains("structure recovery"),
+            parsed["text"].as_str().unwrap().contains("_l1(void) {"),
             "unexpected pseudocode: {text}"
         );
 

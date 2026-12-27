@@ -1,4 +1,3 @@
-// L1 structure recovery (14 blocks)
 void sub_14001fa28_l1(void) {
     esi = ecx;
     xmm0 = 0;

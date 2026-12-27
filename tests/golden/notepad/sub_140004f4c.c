@@ -1,4 +1,3 @@
-// L1 structure recovery (57 blocks)
 void sub_140004f4c_l1(void) {
     var_c8 = r9;
     eax = (uint32)(*(u16*)((rcx + 6)));

@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void internal/abi.Name.IsBlank_l1(void) {
     while (rsp <= *(u64*)((r14 + 0xADDR))) {
         runtime.morestack_noctxt();

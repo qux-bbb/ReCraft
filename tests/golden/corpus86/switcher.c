@@ -1,4 +1,3 @@
-// L1 structure recovery (8 blocks)
 void switcher_l1(void) {
     eax = var_4;
     if (eax > 4) {

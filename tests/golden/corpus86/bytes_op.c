@@ -1,4 +1,3 @@
-// L1 structure recovery (13 blocks)
 void bytes_op_l1(void) {
     var_c = ebx;
     ebx = var_18;

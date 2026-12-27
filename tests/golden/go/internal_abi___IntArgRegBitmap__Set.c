@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void internal/abi.(*IntArgRegBitmap).Set_l1(void) {
     rcx = rbx;
     rbx >>= 0xADDR;

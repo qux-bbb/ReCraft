@@ -1,4 +1,3 @@
-// L1 structure recovery (9 blocks)
 void internal/abi.writeVarint_l1(void) {
     ecx = 0;
     while (1) {

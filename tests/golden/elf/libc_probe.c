@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void libc_probe_l1(void) {
     malloc(0xADDR);
     if (rax == 0) {

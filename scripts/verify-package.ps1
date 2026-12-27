@@ -104,7 +104,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'packaged analyze failed' }
     $pseudo = & $exe decompile $project --addr entry --l2
     if ($LASTEXITCODE -ne 0) { throw 'packaged decompile failed' }
-    Assert-Contains ($pseudo -join "`n") '// L2 structure recovery' 'pseudocode output'
+    $pseudoText = $pseudo -join "`n"
+    Assert-Contains $pseudoText '{' 'pseudocode output'
+    if ($pseudoText -match 'structure recovery' -or $pseudoText -match '_l1\(void\)') {
+        throw 'packaged decompile is not the clean L2 rendering'
+    }
 
     $provider = & $exe ai provider
     Assert-Contains ($provider -join "`n") 'state=disabled' 'AI provider defaults offline'

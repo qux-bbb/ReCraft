@@ -1,4 +1,3 @@
-// L1 structure recovery (35 blocks)
 void __isa_available_init_l1(void) {
     ecx = 0;
     __asm("cpuid");

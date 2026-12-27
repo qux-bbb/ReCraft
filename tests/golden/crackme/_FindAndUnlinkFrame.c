@@ -1,4 +1,3 @@
-// L1 structure recovery (7 blocks)
 void _FindAndUnlinkFrame_l1(void) {
     rdi = rcx;
     __vcrt_getptd(rcx);

@@ -1,4 +1,3 @@
-// L1 structure recovery (9 blocks)
 void sub_140008c2c_l1(void) {
     if (r8 != 0) {
         rsi = r8;

@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void sub_140025470_l1(void) {
     rdi = rcx;
     ebx = edx;

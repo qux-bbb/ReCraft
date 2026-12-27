@@ -1,4 +1,3 @@
-// L1 structure recovery (9 blocks)
 void sub_140005e90_l1(void) {
     edi = (uint32)(r8b);
     rax = off_1400354d8;

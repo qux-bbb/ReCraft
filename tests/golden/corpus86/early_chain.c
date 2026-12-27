@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void early_chain_l1(void) {
     eax = var_4;
     ecx = var_8;

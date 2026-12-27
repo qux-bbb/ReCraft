@@ -1,4 +1,3 @@
-// L1 structure recovery (5 blocks)
 void type:.eq.internal/abi.ITab_l1(void) {
     rcx = *(u64*)(rax);
     if (*(u64*)(rbx) != rcx) {

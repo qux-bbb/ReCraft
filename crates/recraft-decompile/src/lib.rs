@@ -1455,7 +1455,7 @@ fn local_declaration_name(text: &str) -> Option<String> {
 
 /// Parameter names of a rendered signature line, or `None` when the row is not one.
 fn signature_params(text: &str) -> Option<Vec<String>> {
-    // A `// L2 structure recovery` or `// prototype: …` row is not the signature.
+    // A `// prototype: …` row is not the signature.
     let code = text.split("//").next().unwrap_or(text).trim_end();
     let head = code.strip_suffix('{')?.trim_end();
     let open = head.find('(')?;
@@ -3234,7 +3234,6 @@ mod tests {
         };
 
         let listing = lines(&[
-            "// L2 structure recovery (1 blocks)",
             "// L2 params: arg1, arg2",
             "int32 sub_1400030a8(int32* arg1, int64 arg2, void* arg3) {",
             "    uint64 v1;                                    // rax",

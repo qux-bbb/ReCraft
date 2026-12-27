@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void sub_140001f3c_l1(void) {
     if (rcx != rdx) {
         rdx += 9;

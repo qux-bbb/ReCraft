@@ -1,4 +1,3 @@
-// L1 structure recovery (9 blocks)
 void sub_14000b340_l1(void) {
     r9d = 0xADDR;
     do {

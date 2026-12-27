@@ -1,4 +1,3 @@
-// L1 structure recovery (1620 blocks)
 void sub_140013154_l1(void) {
 // some loops keep labels (an inner loop exits its parent)
     rbp = &var_100;

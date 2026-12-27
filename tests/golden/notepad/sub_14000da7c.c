@@ -1,4 +1,3 @@
-// L1 structure recovery (161 blocks)
 void sub_14000da7c_l1(void) {
     rbp = &var_100;
     esi = 0;

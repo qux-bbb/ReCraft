@@ -1,4 +1,3 @@
-// L1 structure recovery (15 blocks)
 void sub_1400081ac_l1(void) {
     edi = *(u32*)((rcx + 0xADDR));
     ebp = 0;

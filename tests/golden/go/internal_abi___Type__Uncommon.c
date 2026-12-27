@@ -1,4 +1,3 @@
-// L1 structure recovery (4 blocks)
 void internal/abi.(*Type).Uncommon_l1(void) {
     if (rsp <= *(u64*)((r14 + 0xADDR))) return sub_140001634();
     var_8 = rbp;

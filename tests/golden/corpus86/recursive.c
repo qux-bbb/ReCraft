@@ -1,4 +1,3 @@
-// L1 structure recovery (3 blocks)
 void recursive_l1(void) {
     var_4 = esi;
     esi = var_c;
