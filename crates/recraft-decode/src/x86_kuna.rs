@@ -13,11 +13,13 @@ use std::rc::Rc;
 use kuna_base::address::Address as SleighAddress;
 use kuna_base::error::KunaResult;
 use kuna_base::space::AddrSpace;
+use kuna_num::opcodes::OpCode;
+use kuna_num::pcoderaw::VarnodeData;
 use kuna_sleigh::globalcontext::ContextInternal;
 use kuna_sleigh::kuna_operandpieces::{PieceKind, StructuredAssembly};
 use kuna_sleigh::loadimage::LoadImage;
 use kuna_sleigh::sleigh::Sleigh;
-use kuna_sleigh::translate::Translate;
+use kuna_sleigh::translate::{PcodeEmit, Translate};
 use recraft_common::Address;
 
 use crate::{DecodedInsn, DecodedOperand, FlowKind, Mode};
@@ -54,6 +56,139 @@ impl LoadImage for DecodeImage {
         }
         Ok(())
     }
+}
+
+/// Register read/write effects derived from Kuna p-code.
+#[derive(Clone, Default)]
+struct PcodeEffects {
+    reads: BTreeSet<String>,
+    writes: BTreeSet<String>,
+}
+
+/// Collects the register varnodes touched by one instruction's p-code.
+///
+/// The neutral model reports general registers and FS/GS segment registers, matching
+/// what the old iced-backed `InstructionInfoFactory` path exposed. Flag registers,
+/// instruction pointers, Kuna's internal segment-base registers and the p-code temporary
+/// space are filtered; p-code's explicit 32-bit zero-extensions are folded back into
+/// their parent GPR writes.
+struct PcodeEffectEmitter<'a> {
+    sleigh: &'a Sleigh,
+    mode: Mode,
+    effects: PcodeEffects,
+    /// Register varnodes already written by an earlier p-code op in this instruction.
+    written_raw: BTreeSet<String>,
+}
+
+impl<'a> PcodeEffectEmitter<'a> {
+    fn new(sleigh: &'a Sleigh, mode: Mode) -> Self {
+        Self {
+            sleigh,
+            mode,
+            effects: PcodeEffects::default(),
+            written_raw: BTreeSet::new(),
+        }
+    }
+
+    fn finish(self) -> PcodeEffects {
+        self.effects
+    }
+
+    fn note(&mut self, varnode: &VarnodeData, write: bool) {
+        let Some(space) = varnode.space.as_ref() else {
+            return;
+        };
+        if space.get_name() != "register" {
+            return;
+        }
+        let raw = self
+            .sleigh
+            .base()
+            .get_register_name(space, varnode.offset, varnode.size as i32);
+        if raw.is_empty() {
+            return;
+        }
+        let raw_name = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        if is_ignored_pcode_register(&raw_name) {
+            return;
+        }
+        if !write && self.written_raw.contains(&raw_name) {
+            // The p-code sequence wrote this exact varnode earlier in the same
+            // instruction; this read is an internal dependency (for example the
+            // EAX input of the ZEXT that writes RAX after `mov eax, ebx`).
+            return;
+        }
+        let mut name = raw_name.clone();
+        if let Some(segment) = raw_name.strip_suffix("_offset") {
+            name = segment.to_owned();
+        } else if let Some((base, _)) = raw_name.split_once('_')
+            && ["xmm", "ymm", "zmm"]
+                .iter()
+                .any(|prefix| base.starts_with(prefix))
+        {
+            // SLEIGH models vector registers as per-lane subregisters in p-code.
+            // The neutral model names the architectural vector register as a whole.
+            name = base.to_owned();
+        }
+        if write {
+            if self.mode == Mode::X64 && varnode.size == 4 && is_x86_register_name(&name) {
+                name = parent_register(&name);
+            }
+            self.written_raw.insert(raw_name);
+            self.effects.writes.insert(name);
+        } else {
+            self.effects.reads.insert(name);
+        }
+    }
+}
+
+impl PcodeEmit for PcodeEffectEmitter<'_> {
+    fn dump(
+        &mut self,
+        _addr: &SleighAddress,
+        _opcode: OpCode,
+        outvar: Option<&VarnodeData>,
+        vars: &[VarnodeData],
+    ) {
+        for varnode in vars {
+            self.note(varnode, false);
+        }
+        if let Some(outvar) = outvar {
+            self.note(outvar, true);
+        }
+    }
+}
+
+fn is_ignored_pcode_register(name: &str) -> bool {
+    matches!(
+        name,
+        "cf" | "f1"
+            | "pf"
+            | "f3"
+            | "af"
+            | "f5"
+            | "zf"
+            | "sf"
+            | "tf"
+            | "if"
+            | "df"
+            | "of"
+            | "iopl"
+            | "nt"
+            | "f15"
+            | "rf"
+            | "vm"
+            | "ac"
+            | "vif"
+            | "vip"
+            | "id"
+            | "rflags"
+            | "eflags"
+            | "flags"
+            | "rip"
+            | "eip"
+            | "ip"
+    )
 }
 
 struct X86Engine {
@@ -102,11 +237,30 @@ impl X86Engine {
         })
     }
 
-    fn decode(&mut self, bytes: [u8; MAX_X86_INSN_LEN], addr: u64) -> Option<StructuredAssembly> {
+    fn decode(
+        &mut self,
+        bytes: [u8; MAX_X86_INSN_LEN],
+        addr: u64,
+        mode: Mode,
+    ) -> Option<(StructuredAssembly, Option<PcodeEffects>)> {
         self.base.set(addr);
         *self.bytes.borrow_mut() = bytes;
         let address = SleighAddress::new(Rc::clone(&self.space), addr);
-        self.sleigh.print_assembly_structured(&address).ok()
+        let assembly = self.sleigh.print_assembly_structured(&address).ok()?;
+        // `one_instruction` commits context transitions. The disassembly cache is keyed
+        // by address, so keep this decorator side-effect-free for later arbitrary decodes.
+        let snapshot = self.sleigh.kuna_context_snapshot();
+        let (pcode_result, pcode) = {
+            let mut emitter = PcodeEffectEmitter::new(&self.sleigh, mode);
+            let result = self.sleigh.one_instruction(&mut emitter, &address);
+            (result, emitter.finish())
+        };
+        self.sleigh.kuna_restore_context(&snapshot);
+        let pcode = pcode_result
+            .ok()
+            .filter(|length| *length > 0 && *length == assembly.length)
+            .map(|_| pcode);
+        Some((assembly, pcode))
     }
 }
 
@@ -115,22 +269,31 @@ thread_local! {
     static X86_32: RefCell<Option<X86Engine>> = const { RefCell::new(None) };
 }
 
-fn decode_assembly(bytes: &[u8], addr: Address, mode: Mode) -> Option<StructuredAssembly> {
+struct DecodedAssembly {
+    assembly: StructuredAssembly,
+    pcode: Option<PcodeEffects>,
+}
+
+fn decode_assembly(bytes: &[u8], addr: Address, mode: Mode) -> Option<DecodedAssembly> {
     if bytes.is_empty() {
         return None;
     }
     let mut image = [0u8; MAX_X86_INSN_LEN];
     let available = bytes.len().min(MAX_X86_INSN_LEN);
     image[..available].copy_from_slice(&bytes[..available]);
-    let assembly = match mode {
-        Mode::X64 => X86_64.with(|slot| decode_with_slot(slot, X86Engine::new_x86_64, image, addr)),
-        Mode::X86 => X86_32.with(|slot| decode_with_slot(slot, X86Engine::new_x86_32, image, addr)),
+    let (assembly, pcode) = match mode {
+        Mode::X64 => {
+            X86_64.with(|slot| decode_with_slot(slot, X86Engine::new_x86_64, image, addr, mode))
+        }
+        Mode::X86 => {
+            X86_32.with(|slot| decode_with_slot(slot, X86Engine::new_x86_32, image, addr, mode))
+        }
     }?;
     let length = usize::try_from(assembly.length).ok()?;
     if length == 0 || length > available {
         return None;
     }
-    Some(assembly)
+    Some(DecodedAssembly { assembly, pcode })
 }
 
 fn decode_with_slot(
@@ -138,12 +301,13 @@ fn decode_with_slot(
     init: fn() -> Option<X86Engine>,
     image: [u8; MAX_X86_INSN_LEN],
     addr: Address,
-) -> Option<StructuredAssembly> {
+    mode: Mode,
+) -> Option<(StructuredAssembly, Option<PcodeEffects>)> {
     let mut slot = slot.borrow_mut();
     if slot.is_none() {
         *slot = init();
     }
-    slot.as_mut()?.decode(image, addr.get())
+    slot.as_mut()?.decode(image, addr.get(), mode)
 }
 
 /// One Kuna-decoded x86 instruction, including Kuna's own display text.
@@ -171,7 +335,8 @@ pub struct X86KunaInsn {
 /// Returns `None` when SLEIGH cannot initialize or the decoded length exceeds the
 /// supplied bytes.
 pub fn decode_x86_full(bytes: &[u8], addr: Address, mode: Mode) -> Option<X86KunaInsn> {
-    let assembly = decode_assembly(bytes, addr, mode)?;
+    let decoded = decode_assembly(bytes, addr, mode)?;
+    let assembly = decoded.assembly;
     let raw_mnemonic = assembly.mnemonic.to_ascii_lowercase();
     let display_body = assembly.body.to_ascii_lowercase();
     let has_rep_prefix = [".rep", ".repe", ".repne"]
@@ -193,7 +358,7 @@ pub fn decode_x86_full(bytes: &[u8], addr: Address, mode: Mode) -> Option<X86Kun
     let available = bytes.len().min(MAX_X86_INSN_LEN);
     raw[..available].copy_from_slice(&bytes[..available]);
     Some(X86KunaInsn {
-        decoded: decode_structured(&assembly, addr),
+        decoded: decode_structured(&assembly, decoded.pcode.as_ref(), addr),
         mode,
         display_mnemonic: raw_mnemonic,
         display_body,
@@ -259,7 +424,11 @@ fn operand_groups(assembly: &StructuredAssembly) -> Vec<OperandGroup> {
     groups
 }
 
-fn decode_structured(assembly: &StructuredAssembly, addr: Address) -> DecodedInsn {
+fn decode_structured(
+    assembly: &StructuredAssembly,
+    pcode: Option<&PcodeEffects>,
+    addr: Address,
+) -> DecodedInsn {
     let raw_mnemonic = assembly.mnemonic.to_ascii_lowercase();
     let groups = operand_groups(assembly);
     let mut operands: Vec<DecodedOperand> = groups.iter().map(parse_operand).collect();
@@ -280,11 +449,25 @@ fn decode_structured(assembly: &StructuredAssembly, addr: Address) -> DecodedIns
     } else {
         None
     };
-    let (reads, writes) = effects(&raw_mnemonic, &operands);
+    let mnemonic = canonical_mnemonic(&raw_mnemonic);
+    let (reads, writes) = if mnemonic == "nop" {
+        (Vec::new(), Vec::new())
+    } else if let Some(pcode) = pcode {
+        let mut reads = pcode.reads.clone();
+        remove_zero_idiom_reads(&mnemonic, &operands, &mut reads);
+        (
+            reads.into_iter().collect(),
+            pcode.writes.iter().cloned().collect(),
+        )
+    } else {
+        // p-code translation should cover every valid instruction; keep the old
+        // operand-shaped fallback only for the rare decoder/translator disagreement.
+        fallback_effects(&raw_mnemonic, &operands)
+    };
     DecodedInsn {
         addr,
         len: assembly.length as u8,
-        mnemonic: canonical_mnemonic(&raw_mnemonic),
+        mnemonic,
         flow,
         branch_target,
         operands,
@@ -654,7 +837,43 @@ fn register_32(name: &str) -> String {
     .to_owned()
 }
 
-fn effects(mnemonic: &str, operands: &[DecodedOperand]) -> (Vec<String>, Vec<String>) {
+/// Remove the architecturally special zero-idiom read that p-code still models explicitly
+/// (`xor eax, eax` writes a constant zero without depending on the old value).
+fn remove_zero_idiom_reads(
+    mnemonic: &str,
+    operands: &[DecodedOperand],
+    reads: &mut BTreeSet<String>,
+) {
+    if !matches!(
+        mnemonic,
+        "xor"
+            | "sub"
+            | "pxor"
+            | "xorps"
+            | "xorpd"
+            | "vxorps"
+            | "vxorpd"
+            | "vpxor"
+            | "vpxord"
+            | "vpxorq"
+    ) {
+        return;
+    }
+    let (
+        Some(DecodedOperand::Register { name: first, .. }),
+        Some(DecodedOperand::Register { name: second, .. }),
+    ) = (operands.first(), operands.get(1))
+    else {
+        return;
+    };
+    if first.eq_ignore_ascii_case(second) {
+        reads.remove(&first.to_ascii_lowercase());
+    }
+}
+
+/// Operand-shaped effect extraction retained only for the rare case where Kuna's
+/// disassembler accepts an instruction but its p-code translator rejects it.
+fn fallback_effects(mnemonic: &str, operands: &[DecodedOperand]) -> (Vec<String>, Vec<String>) {
     let mut reads = BTreeSet::new();
     let mut writes = BTreeSet::new();
     if mnemonic == "nop" {
@@ -802,4 +1021,241 @@ fn effects(mnemonic: &str, operands: &[DecodedOperand]) -> (Vec<String>, Vec<Str
         writes.insert("ss".to_owned());
     }
     (reads.into_iter().collect(), writes.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Emit<'a> {
+        sleigh: &'a Sleigh,
+        lines: Vec<String>,
+    }
+
+    impl Emit<'_> {
+        fn show(&self, varnode: &VarnodeData) -> String {
+            let space = varnode
+                .space
+                .as_ref()
+                .map(|space| space.get_name())
+                .unwrap_or("none");
+            let name = varnode
+                .space
+                .as_ref()
+                .filter(|space| space.get_name() == "register")
+                .map(|space| {
+                    String::from_utf8_lossy(&self.sleigh.base().get_register_name(
+                        space,
+                        varnode.offset,
+                        varnode.size as i32,
+                    ))
+                    .into_owned()
+                })
+                .unwrap_or_default();
+            format!("{space}:{}:{}[{name}]", varnode.offset, varnode.size)
+        }
+    }
+
+    impl PcodeEmit for Emit<'_> {
+        fn dump(
+            &mut self,
+            _addr: &SleighAddress,
+            opcode: OpCode,
+            outvar: Option<&VarnodeData>,
+            vars: &[VarnodeData],
+        ) {
+            let out = outvar
+                .map(|varnode| self.show(varnode))
+                .unwrap_or_else(|| "-".to_owned());
+            let inputs = vars
+                .iter()
+                .map(|varnode| self.show(varnode))
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.lines.push(format!("  {opcode:?} {out} <- [{inputs}]"));
+        }
+    }
+
+    #[test]
+    fn pcode_emitter_produces_operations_for_samples() {
+        let samples: &[(&str, Mode, &[u8])] = &[
+            ("mov eax, ebx", Mode::X64, &[0x89, 0xd8]),
+            ("xor eax, eax", Mode::X64, &[0x31, 0xc0]),
+            ("push rbp", Mode::X64, &[0x55]),
+            ("pop rbp", Mode::X64, &[0x5d]),
+            ("call rel32", Mode::X64, &[0xe8, 0, 0, 0, 0]),
+            ("ret", Mode::X64, &[0xc3]),
+            ("add rax, rcx", Mode::X64, &[0x48, 0x01, 0xc8]),
+            ("mul rcx", Mode::X64, &[0x48, 0xf7, 0xe1]),
+            ("div rcx", Mode::X64, &[0x48, 0xf7, 0xf1]),
+            ("cmpxchg [rcx], rax", Mode::X64, &[0x48, 0x0f, 0xb1, 0x01]),
+            ("rep movsb", Mode::X64, &[0xf3, 0xa4]),
+            ("rdtsc", Mode::X64, &[0x0f, 0x31]),
+            ("cpuid", Mode::X64, &[0x0f, 0xa2]),
+            (
+                "lock xadd [rcx], rax",
+                Mode::X64,
+                &[0xf0, 0x48, 0x0f, 0xc1, 0x01],
+            ),
+            (
+                "lea rax, [rbx+rcx*4+8]",
+                Mode::X64,
+                &[0x48, 0x8d, 0x44, 0x8b, 0x08],
+            ),
+            ("lea eax, [rcx+1]", Mode::X64, &[0x8d, 0x41, 0x01]),
+            ("mov eax, [rbx]", Mode::X64, &[0x8b, 0x03]),
+            ("mov [rax], rbx", Mode::X64, &[0x48, 0x89, 0x18]),
+            ("movsx eax, bl", Mode::X64, &[0x0f, 0xbe, 0xc3]),
+            ("movzx eax, bl", Mode::X64, &[0x0f, 0xb6, 0xc3]),
+            ("cdqe", Mode::X64, &[0x48, 0x98]),
+            ("sbb rax, rcx", Mode::X64, &[0x48, 0x19, 0xc8]),
+            ("test eax, eax", Mode::X64, &[0x85, 0xc0]),
+            ("jmp rax", Mode::X64, &[0xff, 0xe0]),
+            ("iretd", Mode::X64, &[0xcf]),
+            ("mov eax, fs:[eax]", Mode::X86, &[0x64, 0x8b, 0x00]),
+        ];
+        for (label, mode, bytes) in samples {
+            let engine = match mode {
+                Mode::X64 => X86Engine::new_x86_64().expect("x64 engine"),
+                Mode::X86 => X86Engine::new_x86_32().expect("x86 engine"),
+            };
+            let mut image = [0u8; MAX_X86_INSN_LEN];
+            image[..bytes.len()].copy_from_slice(bytes);
+            engine.base.set(0x1000);
+            *engine.bytes.borrow_mut() = image;
+            let address = SleighAddress::new(Rc::clone(&engine.space), 0x1000);
+            let snapshot = engine.sleigh.kuna_context_snapshot();
+            let mut emit = Emit {
+                sleigh: &engine.sleigh,
+                lines: Vec::new(),
+            };
+            let length = engine
+                .sleigh
+                .one_instruction(&mut emit, &address)
+                .expect("p-code translation");
+            engine.sleigh.kuna_restore_context(&snapshot);
+            assert_eq!(length as usize, bytes.len(), "{label}: p-code length");
+            assert!(!emit.lines.is_empty(), "{label}: produced no p-code");
+        }
+    }
+
+    #[test]
+    fn pcode_effects_match_expected_registers() {
+        let samples: &[(&str, Mode, &[u8])] = &[
+            ("mov eax, ebx", Mode::X64, &[0x89, 0xd8]),
+            ("xor eax, eax", Mode::X64, &[0x31, 0xc0]),
+            ("push rbp", Mode::X64, &[0x55]),
+            ("pop rbp", Mode::X64, &[0x5d]),
+            ("call rel32", Mode::X64, &[0xe8, 0, 0, 0, 0]),
+            ("ret", Mode::X64, &[0xc3]),
+            ("add rax, rcx", Mode::X64, &[0x48, 0x01, 0xc8]),
+            ("mul rcx", Mode::X64, &[0x48, 0xf7, 0xe1]),
+            ("div rcx", Mode::X64, &[0x48, 0xf7, 0xf1]),
+            ("cmpxchg [rcx], rax", Mode::X64, &[0x48, 0x0f, 0xb1, 0x01]),
+            ("rep movsb", Mode::X64, &[0xf3, 0xa4]),
+            ("rdtsc", Mode::X64, &[0x0f, 0x31]),
+            ("cpuid", Mode::X64, &[0x0f, 0xa2]),
+            (
+                "lock xadd [rcx], rax",
+                Mode::X64,
+                &[0xf0, 0x48, 0x0f, 0xc1, 0x01],
+            ),
+            (
+                "lea rax, [rbx+rcx*4+8]",
+                Mode::X64,
+                &[0x48, 0x8d, 0x44, 0x8b, 0x08],
+            ),
+            ("mov eax, [rbx]", Mode::X64, &[0x8b, 0x03]),
+            ("mov [rax], rbx", Mode::X64, &[0x48, 0x89, 0x18]),
+            ("movsx eax, bl", Mode::X64, &[0x0f, 0xbe, 0xc3]),
+            ("movzx eax, bl", Mode::X64, &[0x0f, 0xb6, 0xc3]),
+            ("cdqe", Mode::X64, &[0x48, 0x98]),
+            ("sbb rax, rcx", Mode::X64, &[0x48, 0x19, 0xc8]),
+            ("test eax, eax", Mode::X64, &[0x85, 0xc0]),
+            ("jmp rax", Mode::X64, &[0xff, 0xe0]),
+            ("mov eax, fs:[rax]", Mode::X64, &[0x64, 0x8b, 0x00]),
+            ("mov ax, bx", Mode::X64, &[0x66, 0x89, 0xd8]),
+            ("mov al, bl", Mode::X64, &[0x88, 0xd8]),
+            ("pxor xmm0, xmm0", Mode::X64, &[0x66, 0x0f, 0xef, 0xc0]),
+            ("add eax, ecx", Mode::X64, &[0x01, 0xc8]),
+            ("sub eax, eax", Mode::X64, &[0x29, 0xc0]),
+            ("xchg eax, ebx", Mode::X64, &[0x93]),
+            ("leave", Mode::X64, &[0xc9]),
+            ("mov esp, eax", Mode::X64, &[0x89, 0xc4]),
+            ("x86 mov eax, fs:[eax]", Mode::X86, &[0x64, 0x8b, 0x00]),
+            ("x86 push ebp", Mode::X86, &[0x55]),
+            ("x86 add eax, ecx", Mode::X86, &[0x01, 0xc8]),
+        ];
+        for (label, mode, bytes) in samples {
+            let insn = decode_x86_full(bytes, Address::new(0x1000), *mode).expect("decode");
+            let (reads, writes): (&[&str], &[&str]) = match *label {
+                "mov eax, ebx" => (&["ebx"], &["rax"]),
+                "xor eax, eax" | "sub eax, eax" => (&[], &["rax"]),
+                "pxor xmm0, xmm0" => (&[], &["xmm0"]),
+                "push rbp" => (&["rbp", "rsp"], &["rsp"]),
+                "pop rbp" => (&["rsp"], &["rbp", "rsp"]),
+                "call rel32" | "ret" => (&["rsp"], &["rsp"]),
+                "add rax, rcx" | "sbb rax, rcx" => (&["rax", "rcx"], &["rax"]),
+                "mul rcx" => (&["rax", "rcx"], &["rax", "rdx"]),
+                "div rcx" => (&["rax", "rcx", "rdx"], &["rax", "rdx"]),
+                "cmpxchg [rcx], rax" | "lock xadd [rcx], rax" => (&["rax", "rcx"], &["rax"]),
+                "rep movsb" => (&["rcx", "rdi", "rsi"], &["rcx", "rdi", "rsi"]),
+                "rdtsc" => (&[], &["rax", "rdx"]),
+                "cpuid" => (&["eax"], &["rax", "rbx", "rcx", "rdx"]),
+                "lea rax, [rbx+rcx*4+8]" => (&["rbx", "rcx"], &["rax"]),
+                "lea eax, [rcx+1]" => (&["rcx"], &["rax"]),
+                "mov eax, [rbx]" => (&["rbx"], &["rax"]),
+                "mov [rax], rbx" => (&["rax", "rbx"], &[]),
+                "movsx eax, bl" | "movzx eax, bl" => (&["bl"], &["rax"]),
+                "cdqe" => (&["eax"], &["rax"]),
+                "test eax, eax" => (&["eax"], &[]),
+                "jmp rax" => (&["rax"], &[]),
+                "iretd" => (&["rsp"], &["cs", "rsp"]),
+                "mov eax, fs:[rax]" => (&["fs", "rax"], &["rax"]),
+                "mov ax, bx" => (&["bx"], &["ax"]),
+                "mov al, bl" => (&["bl"], &["al"]),
+                "add eax, ecx" => (&["eax", "ecx"], &["rax"]),
+                "xchg eax, ebx" => (&["eax", "ebx"], &["rax", "rbx"]),
+                "leave" => (&["rbp"], &["rbp", "rsp"]),
+                "mov esp, eax" => (&["eax"], &["rsp"]),
+                "x86 mov eax, fs:[eax]" => (&["eax", "fs"], &["eax"]),
+                "x86 push ebp" => (&["ebp", "esp"], &["esp"]),
+                "x86 add eax, ecx" => (&["eax", "ecx"], &["eax"]),
+                other => panic!("missing expected effects for {other}"),
+            };
+            let actual_reads: Vec<&str> = insn.decoded.reads.iter().map(String::as_str).collect();
+            let actual_writes: Vec<&str> = insn.decoded.writes.iter().map(String::as_str).collect();
+            assert_eq!(actual_reads, reads, "{label}: reads");
+            assert_eq!(actual_writes, writes, "{label}: writes");
+        }
+    }
+
+    #[test]
+    fn pcode_covers_the_corpus_fixture() {
+        let bytes = include_bytes!("../tests/fixtures/x86-corpus-text.bin");
+        let mut offset = 0usize;
+        let mut count = 0usize;
+        while offset < bytes.len() {
+            let addr = Address::new(0x1_4000_1000 + offset as u64);
+            let Some(decoded) = decode_assembly(&bytes[offset..], addr, Mode::X64) else {
+                break;
+            };
+            let Some(len) = usize::try_from(decoded.assembly.length).ok() else {
+                break;
+            };
+            if len == 0 {
+                break;
+            }
+            assert!(
+                decoded.pcode.is_some(),
+                "p-code missing at {addr}: {}",
+                decoded.assembly.mnemonic
+            );
+            let structured = decode_structured(&decoded.assembly, decoded.pcode.as_ref(), addr);
+            assert_eq!(structured.addr, addr);
+            offset += len;
+            count += 1;
+        }
+        assert_eq!(count, 596);
+    }
 }

@@ -2,7 +2,8 @@
 
 状态：**试验分支 `x86-kuna-spike`，未合入 main**。目标 B 已完成：默认 x86/x64
 后端为 Kuna SLEIGH，`iced-x86` 已从 Cargo 清单与 `Cargo.lock` 移除。下面第 3–10
-节保留迁移过程的测量与差异收敛记录，第 11 节是最终迁移与验收结果。
+节保留迁移过程的测量与差异收敛记录，第 11 节是最终迁移与验收结果，第 12 节记录
+随后的 p-code 效果集迁移。
 
 ## 问题
 
@@ -368,6 +369,37 @@ $env:RECRAFT_X86_BACKEND = 'kuna'
 - 解码/neutral/IR/格式化的回归测试改用 Kuna-only fixture；覆盖 x86-32 与 x86-64、
   FS/GS 段访问、sign-ext 立即数、short/REP/绝对内存符号、CFG 文本一致性。
 
+### 12. 用 Kuna p-code 替换 x86 效果启发式
+
+第一阶段 p-code 工作已完成：
+
+- `recraft-decode` 新增 `PcodeEffectEmitter`，通过 `Sleigh::one_instruction` 读取每条
+  指令的 `OpCode`/`outvar`/输入 varnode，使用 Kuna 的寄存器名映射提取真实
+  `reads`/`writes`。每次翻译前保存上下文快照、翻译后恢复，避免 p-code 的上下文
+  commit 污染按地址渲染的解码缓存。
+- 归一化处理：过滤 flags 与 RIP/EIP/IP；`FS_OFFSET`/`GS_OFFSET` 映射为 `fs`/`gs`；
+  SLEIGH 的 XMM/YMM/ZMM lane 子寄存器折叠回完整向量寄存器；64 位模式下 32 位
+  写入折叠为父寄存器；同一指令内先写后读的寄存器 varnode 视为内部依赖，不计入
+  输入；保留 `xor/sub/pxor` 等 zero-idiom 的“只写不读”语义；`nop` 保持零效果。
+- 旧的 `effects` 启发式保留为 `fallback_effects`，仅在 Kuna 结构化解码成功但 p-code
+  翻译失败的异常情况下兜底；corpus fixture 的 596 条指令全部走 p-code（0 fallback）。
+- 回归测试覆盖 37 条代表性 x86/x86-64 指令（含 mul/div、cmpxchg、xadd、字符串、
+  rdtsc/cpuid、段访问、32 位模式、zero-idiom 与部分寄存器写入）的精确 reads/writes；
+  corpus fixture 596 条指令逐条断言 p-code 可用。
+- 与旧启发式/iced 的预期差异：LEA 使用真实地址宽度（旧启发式会把 `[rcx]` 误报为
+  `ecx`）；`iretd` 按 p-code 写 `cs`/`rsp`（旧启发式写 `ss`/`rsp`）；`cpuid` 的
+  `ecx` 条件读未出现在 Kuna p-code 中；flags 和指令指针仍不进入 neutral 的
+  general-register 效果集。
+
+验收结果：
+
+- 935 份 golden 在默认 Kuna 下仍全部匹配；全 workspace 测试通过。
+- decode 32 项单元测试 + 3 项集成测试通过；`pcode_covers_the_corpus_fixture` 断言
+  596/596 条指令均返回 p-code。
+- 性能代价：多出一次 SLEIGH p-code 解析后，同机 crackme 全新分析约 **173.7 →
+  358.4 ms（debug）**、**151.9 → 316.5 ms（release）**；后续性能阶段需要优化
+  结构化汇编与 p-code 的双重解析（或按需/lazy 效果计算）。
+
 ## 还缺什么
 
 iced 依赖已经移除，默认 Kuna 路径通过现有 golden 门槛；后续主要是语义精度、
@@ -378,25 +410,26 @@ iced 依赖已经移除，默认 Kuna 路径通过现有 golden 门槛；后续�
    `Memory { base, index, scale, disp, size }` 对象；现在适配器已能从文本重建，
    但 multi-byte NOP 宽度等编码信息仍会丢失；sign-ext imm8 已在 lifter 侧用原始
    字节恢复，但 neutral 字段仍保留 Kuna 的无符号位模式。
-2. **效果集（寄存器读写、flags、调用破坏）还只是启发式。** 当前适配器没有消费
-   p-code；在 held-out 上 reads/writes 约 99.25%/99.44%，缺口是 GS 段读取、
-   `cmpxchg`/string/mul/div/cpuid/rdtsc 隐式效果、部分 `cmov` 语义等。要成为
-   neutral 后端应改为 p-code 推导，而“p-code → 可读 IR/寄存器效果”的翻译本身
-   就是下一阶段的大工程。
+2. **p-code 效果集已接入，但 flags 尚未暴露。** 当前 `reads`/`writes` 只保存一般
+   寄存器与 FS/GS 段寄存器，主动过滤了 CF/ZF/OF/PF 等 flags；`cpuid` 的 `ecx`
+   条件读等个别 iced/Kuna p-code 语义差异仍需后续确认。下一阶段可增加独立的 flags
+   效果字段，而不是塞进 general-register 列表。
 3. **覆盖面**：8 套 golden（935 份）在默认 Kuna 下全部匹配；解码探针历史记录覆盖
    corpus.exe 596 条 + 三个 held-out 共 63,050 条。尚未覆盖 AVX/AVX-512、非法指令
    与异常路径的专门用例；x86-16 不在 ReCraft 范围内。
-4. **性能**：Kuna SLEIGH 结构化解码比原 iced 解码更重；新路径已在 Session/快照按
-   地址缓存，但还需要针对真实 corpus 的端到端分析与 UI 基准做进一步优化。
+4. **性能**：Kuna SLEIGH 结构化解码本身比原 iced 解码更重；本轮又增加一次 p-code
+   解析，crackme 分析约 316 ms（release）。Session/快照缓存已按地址复用结果，
+   下一步应优化结构化汇编与 p-code 的双重解析，并建立分析/UI/批量反编译基准。
 
 ## 建议
 
 - 合并前保持现有 935 份 golden、workspace tests/clippy/fmt、license 与 UI/CLI
   构建作为回归门槛；默认后端已经是 Kuna，不再有 iced 回退依赖。
-- 下一阶段建议用 p-code 替代启发式效果集（尤其 flags/隐式寄存器），补 NOP 宽度、
-  段前缀与 sign-ext 立即数的 neutral 元数据，并补充 AVX/非法指令用例。
+- 下一阶段建议：先为 flags 增加独立的 neutral 字段（复用 p-code），再优化
+  `StructuredAssembly` 与 p-code 的双重 SLEIGH 解析（或按需计算效果），并补充
+  AVX/非法指令用例与 NOP 宽度、sign-ext 立即数等编码元数据。
 - 性能收尾：为分析、列表/UI 与批量反编译分别建立端到端基准；当前 Session 和快照
-  已缓存 Kuna 解码结果，缓存/批量解码仍可继续优化。
+  已缓存 Kuna 解码结果，但 p-code 效果解析使单条解码成本上升，需优先 profiling。
 
 ## 试验分支文件
 
