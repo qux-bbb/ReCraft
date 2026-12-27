@@ -463,7 +463,8 @@ impl Shell {
     }
 
     /// IDA's pane shortcuts: F2 functions, F3 names, F6 imports, F8 segments,
-    /// F9 hex, F10 AI. Selecting by name reuses the key the dock persists under.
+    /// F9 hex, F10 AI, Shift+F12 strings. Selecting by name reuses the key the
+    /// dock persists under.
     /// Run one dropdown item.
     fn run_menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
@@ -2100,6 +2101,7 @@ impl Render for Shell {
                         cx.stop_propagation();
                         return;
                     }
+                    let shift = event.keystroke.modifiers.shift;
                     let target = match key {
                         "f2" => Some(Pane::Functions),
                         "f3" => Some(Pane::Names),
@@ -2108,6 +2110,8 @@ impl Render for Shell {
                         "f9" => Some(Pane::Hex),
                         "f10" => Some(Pane::Ai),
                         "f5" => Some(Pane::Pseudo),
+                        // IDA's Strings window is Shift+F12; a bare F12 is not a ReCraft command.
+                        "f12" if shift => Some(Pane::Strings),
                         // NOTE: IDA's Tab toggle is not bound here: gpui uses Tab for focus
                         // traversal and never delivers it to this handler.
                         _ => None,
@@ -4723,6 +4727,70 @@ mod tests {
             cx.update(|cx| shell.read(cx).last_focused),
             Some(Pane::Pseudo)
         );
+    }
+
+    /// IDA's Strings window is Shift+F12. A closed Strings pane must be re-docked
+    /// and brought to the front, while a bare F12 does nothing.
+    #[gpui_kit::test]
+    fn shift_f12_reopens_and_focuses_the_strings_pane(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (handle, shell) = open_shell(cx);
+        let focus = cx.update(|cx| shell.read(cx).focus.clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            window.render_frame(cx);
+            shell.update(cx, |shell, cx| shell.close_pane(Pane::Strings, window, cx));
+            window.render_frame(cx);
+            assert!(
+                !shell.read(cx).open_panes(cx).contains(&Pane::Strings),
+                "closing should drop the Strings tab"
+            );
+            window.focus(&focus, cx);
+            window.press("f12", cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            assert!(
+                !shell.open_panes(cx).contains(&Pane::Strings),
+                "bare F12 must not reopen Strings"
+            );
+            assert_ne!(shell.last_focused, Some(Pane::Strings));
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("shift-f12", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            assert!(
+                shell.open_panes(cx).contains(&Pane::Strings),
+                "Shift+F12 must re-dock the closed Strings pane"
+            );
+            assert!(
+                shell.displayed_panes(cx).contains(&Pane::Strings),
+                "Shift+F12 must bring Strings to the front"
+            );
+            assert_eq!(shell.last_focused, Some(Pane::Strings));
+        });
+        // Pressing it again while Strings is already the active tab (and now holds
+        // keyboard focus) keeps a single instance rather than adding a duplicate tab.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.press("shift-f12", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let shell = shell.read(cx);
+            let tabs = shell
+                .open_panes(cx)
+                .into_iter()
+                .filter(|kind| *kind == Pane::Strings)
+                .count();
+            assert_eq!(tabs, 1, "Shift+F12 must not duplicate the Strings pane");
+            assert_eq!(shell.last_focused, Some(Pane::Strings));
+        });
     }
 
     /// IDA's Tab flips the focused listing to the Decompile tab (ADR-017 D5).

@@ -76,7 +76,7 @@
    （导入 / 打开两个入口）。
 3. **密度**：函数列表「名字 · 段+偏移 · 长度」、字符串四列、xref 常驻标签，均已按 IDA 对齐
    （逐项证据见 [ADR-018](adr/ADR-018-gpui-presentation-parity.md)）。
-4. **可访问性**：面板快捷键（F2/F3/F5/F6/F8/F9/F10、Tab）与 `Ctrl+P` 命令面板可用；
+4. **可访问性**：面板快捷键（F2/F3/F5/F6/F8/F9/F10、Shift+F12、Tab）与 `Ctrl+P` 命令面板可用；
    仅图标按钮带 tooltip。
 
 验收方式：`cargo test -p recraft-ui`（headless 交互回归 + 本地夹具用例）、
