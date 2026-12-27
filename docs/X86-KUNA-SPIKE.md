@@ -1,9 +1,9 @@
 # x86 Kuna SLEIGH 可行性试验（spike）
 
-状态：**试验分支 `x86-kuna-spike`，未合入 main，不改变生产 x86 解码路径**。
-基点为 `main` 的 `1086d8c`。生产 x86 仍使用 `iced-x86`；本分支只新增了独立探针、
-影子对比测试、vendored x86-64 SLEIGH 规格与试验数据，以及一个未接入生产路径的
-最小 `Kuna x86-64 → neutral DecodedInsn` 适配器原型。
+状态：**试验分支 `x86-kuna-spike`，未合入 main**。默认 x86 仍走 `iced-x86`。本分支
+新增了独立探针、影子对比测试、vendored x86-64 SLEIGH 规格、试验数据，以及一个
+最小 `Kuna x86-64 → neutral DecodedInsn` 适配器；第一版已通过环境变量开关接入
+x86-64 反汇编列表/neutral 解码（见第 7 节，x86 lifter/CFG/反编译仍未切换）。
 
 ## 问题
 
@@ -113,8 +113,9 @@ mnemonic、flow、branch target、operands、reads、writes）。实现要点：
   `.lock`/`.rep` 后缀、`r8b..r15b` → `r8l..r15l` 等。
 - reads/writes 目前是**从显式操作数推导的启发式**（move/算术/移位/栈/返回/zero
   idiom 等），不是 p-code 推导。
-- 它**没有**接入 `decode()`、`SessionView::decoded_at` 或任何生产分析路径；
-  `lib.rs` 只是把该模块公开给测试/后续试验使用。
+- 第一版已通过环境变量开关接入 x86-64 的 `SessionView::decoded_at` 与
+  `Session::disasm`（见第 7 节）；它仍**没有**接入 `decode()` / iced `Insn` /
+  `insn_at`，x86 lifter、CFG 与反编译仍消费 iced 元数据。
 
 同一 `corpus.exe` 的 596 条指令对 iced `Insn::neutral()` 做全字段对比：
 
@@ -189,6 +190,48 @@ cargo test -p recraft-decode --release --test x86_kuna_probe `
     bench_kuna_adapter_vs_iced_neutral -- --ignored --nocapture
 ```
 
+### 7. 第一版可试用接入：Kuna x86-64 反汇编开关
+
+在 spike 分支上已经加入第一版可试用接入，默认完全向后兼容：
+
+- 环境变量 **`RECRAFT_X86_BACKEND=kuna`**（大小写不敏感）启用；未设置或值为
+  `iced` 时仍走原来的 iced-x86。仅 `Arch::X64` 生效，x86 32-bit 与 AArch64 不变。
+- `SessionView::decoded_at` / `Session::decoded_at`：x64 经
+  `x86_kuna::decode_x86_64` 生成 neutral；`SessionSnapshot` 的默认 `decoded_at`
+  也走同一开关。
+- `Session::disasm`：x64 经 `x86_kuna::decode_x86_64_full` 显示 Kuna 原始小写
+  mnemonic/body；直接分支目标名以 `  ; <symbol>` 追加；literal comment 暂时为空。
+  CLI `disasm` 和 GUI 列表都走这里。
+- **未切换**：`decode()`、iced `Insn`/`insn_at`、x86 lifter（`recraft-ir`）、
+  x86 CFG 与反编译器仍消费 iced 指令。`recraft-cli decompile ... --addr entry`
+  在开关前后 L0/L2 输出**逐字节相同**（crackme 已对比）。
+
+可直接看到的效果（crackme.exe 的 `entry`，同一地址）：
+
+```text
+iced: sub rsp, 28h                 kuna: sub rsp,0x28
+      call sub_140001678                 call 0x140001678  ; sub_140001678
+      je  short loc_140001466            jz   0x140001466
+      mov rax, gs:30h                    mov rax,qword ptr gs:[0x30]
+```
+
+开关模式在 crackme 的 CLI 反汇编上验证：入口前 25 行的地址序列一致；`--count
+2000` 时两边产出的 2,076 个地址行序列一致（Kuna 指令长度与 iced 匹配）。显示差异
+主要来自 Kuna 原始风格：`0x` 十六进制、`qword ptr`/`byte ptr`、`jz` 这类别名、
+逗号后无空格。CLI 中直接分支符号以注释形式追加。
+
+试用：
+
+```powershell
+cd D:\files\projects\ReCraft\.agents\worktrees\x86-kuna-spike
+$env:RECRAFT_X86_BACKEND = 'kuna'
+.\target\debug\recraft-cli.exe disasm corpus\build\real\crackme\crackme.rcraft --count 30
+.\target\debug\recraft.exe   # 打开同一项目后看反汇编列表
+```
+
+TODO/边界：Kuna 模式没有 literal（字符串字面量）注释；其反汇编文本未追随 iced 的
+IDA 格式。x86 的反编译输出目前仍是 iced 路径，不反映 Kuna 解码差异。
+
 ## 还缺什么
 
 解码本身、p-code 与最小 neutral 适配器的首轮验证通过，但离“替换 x86 解码器”还有
@@ -216,19 +259,21 @@ cargo test -p recraft-decode --release --test x86_kuna_probe `
 ## 建议
 
 - **现在不要把生产 x86 路径切换到 Kuna**，保持 iced-x86 和现有 789 份 golden 门槛。
-- 最小 adapter 的字段结果（held-out 全部字段 98.5%，len/mnemonic/flow/target
-  100%）说明已经跨过“能否重建 neutral 形状”的门槛。下一阶段可以做真正的
-  **neutral 后端切换原型**：用 p-code 替代启发式效果集，补段前缀/立即数编码信息，
-  把 `SessionView::decoded_at` 及依赖 neutral 的消费者切到可切换后端，然后跑
-  真实 corpus 的端到端分析/反编译/metrics/goldens；在此之前不动生产 x86。
+- 第一版已通过 opt-in `RECRAFT_X86_BACKEND=kuna` 接到 x86-64 的反汇编/neutral
+  路径，可以先看真实列表效果；生产默认仍保持 iced。
+- 若要继续到反编译也能看到 Kuna 的结果，下一阶段是把 x86 lifter/CFG 从 iced
+  元数据迁到 neutral/Kuna（先用 p-code 替代启发式效果集），然后跑真实 corpus 的
+  端到端分析/反编译/metrics/goldens。在迁移完成前，x86 反编译输出仍是 iced。
 - 如果目标只是“去 C/Capstone 依赖”，x86 已经满足（iced-x86 是纯 Rust）；Kuna
   换 x86 的额外收益需要另外论证。
 
 ## 试验分支文件
 
 - `vendor/kuna/specs/Ghidra/Processors/x86/`：x86 SLEIGH 规格与 `x86-64.sla`
-- `crates/recraft-decode/src/x86_kuna.rs`：未接入生产的最小 Kuna x86-64 →
-  `DecodedInsn` 适配器原型
+- `crates/recraft-decode/src/x86_kuna.rs`：Kuna x86-64 → `DecodedInsn` 适配器及
+  Kuna 展示文本入口
+- `crates/recraft-core/src/view.rs`、`session.rs`：`RECRAFT_X86_BACKEND=kuna`
+  开关、x64 neutral 解码与反汇编列表接入
 - `crates/recraft-decode/tests/x86_kuna_probe.rs`：上下文/样例/影子对比/基准探针
 - `crates/recraft-decode/tests/fixtures/x86-corpus-text.bin`：来源可追溯的 x64
   `corpus.exe .text` 前缀数据与 README

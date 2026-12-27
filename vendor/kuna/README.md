@@ -19,7 +19,8 @@ at commit `5e8f99d69ea16ba9064c5769cb9459dafd8e8de0` (2026-12-25, release v1.102
   targets agree; raw p-code was also produced for every measured instruction).
   `crates/recraft-decode/src/x86_kuna.rs` holds the experimental neutral adapter
   (not wired into `decode()`); see `docs/X86-KUNA-SPIKE.md` for field and timing
-  results. To
+  results. The opt-in `RECRAFT_X86_BACKEND=kuna` switch uses it for x86-64
+  listing/neutral decoding; x86 lifting and decompilation still use iced. To
   decode x86-64 rather than 16-bit/compatibility mode, apply the
   `x86-64.pspec` defaults: `longMode=1`, `addrsize=2`, `opsize=1`, `rexprefix=0`
   (`Sleigh::set_context_default`).
