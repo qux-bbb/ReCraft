@@ -25,7 +25,7 @@ ReCraft 最初的想法来自项目所有者使用 IDA Pro 时的几个痛点（
 | 4 | v1 目标文件 | PE（x64 + Win32 x86）与 ELF（i386 + x86-64）；ARM64/固件后置 |
 | 5 | 架构 | headless core + 命令总线 + MCP + UI 客户端 |
 | 6 | UI | gpui-kit 原生（无 webview），现代观感，形态像 IDA |
-| 7 | 反编译 | **自研 L1**，不集成 Ghidra / RetDec |
+| 7 | 反编译 | **自研 L1**（提升/结构恢复/伪 C 生成），不集成 Ghidra / RetDec 的反编译器；解码用 Kuna SLEIGH + Ghidra 规格（2026-12-27 起） |
 | 8 | 脚本 | v1 仅 CLI + MCP；插件/脚本宿主后置 |
 | 9 | 动态分析 | v1 不做 |
 | 10 | AI | 原生 MCP；LLM 命名、解释、自然语言查询 |
@@ -577,7 +577,7 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 | ADR-012 | 多窗口 | 已定 |
 | ADR-013 | 纯 AGPL-3.0-only，DCO 取代 CLA，取消商业许可 | 已定 |
 | ADR-014 | MCP 写工具走 Command 总线可 undo（部分取代 ADR-008；当前改为默认开启、`--read-only` 关闭） | 已定 |
-| ADR-015 | 保留 iced 作为 x86 后端；新增中立 `DecodedInsn` 边界；ARM64 用 Kuna SLEIGH 纯 Rust 运行时（2026-12-27 从 capstone 切换） | 已定 |
+| ADR-015 | 新增中立 `DecodedInsn` 边界；x86/x64 与 ARM64 均用 Kuna SLEIGH 纯 Rust 运行时（ARM64 2026-12-27 从 capstone 切换；x86 同日起用 Kuna、移除 iced） | 已定 |
 | ADR-016 | GUI 迁到 gpui-kit（平行 crate，egui 冻结） | 已完成（ADR-019 收尾） |
 | ADR-017 | gpui 与 egui 的功能对齐清单（22 项） | 已完成 |
 | ADR-018 | gpui 表现层对齐（导航条、四列、状态栏、标签） | 已完成 |

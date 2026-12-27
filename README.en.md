@@ -16,8 +16,7 @@ UI**. So ReCraft chose to be:
 
 - **Open source and free**: AGPL-3.0-only, auditable, and yours to modify;
 - **MCP out of the box**: a built-in MCP server that both the GUI and the CLI expose to AI clients;
-- **Chinese-first**: Simplified Chinese by default, with English available;
-- **Its own decompiler**: built in-house, not integrated from IDA, Ghidra, RetDec, or other external decompilers.
+- **Chinese-first**: Simplified Chinese by default, with English available.
 
 
 ## Screenshots
