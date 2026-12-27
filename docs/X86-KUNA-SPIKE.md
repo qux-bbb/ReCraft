@@ -3,7 +3,8 @@
 状态：**试验分支 `x86-kuna-spike`，未合入 main**。默认 x86 仍走 `iced-x86`。本分支
 新增了独立探针、影子对比测试、vendored x86-64 SLEIGH 规格、试验数据，以及一个
 最小 `Kuna x86-64 → neutral DecodedInsn` 适配器；第一版已通过环境变量开关接入
-x86-64 反汇编列表/neutral 解码（见第 7 节，x86 lifter/CFG/反编译仍未切换）。
+x86-64 反汇编列表/neutral 解码（第 7 节），第二版又把 x86 lifter 与 CFG 接入
+Kuna（第 8 节）。默认仍使用 iced。
 
 ## 问题
 
@@ -202,9 +203,9 @@ cargo test -p recraft-decode --release --test x86_kuna_probe `
 - `Session::disasm`：x64 经 `x86_kuna::decode_x86_64_full` 显示 Kuna 原始小写
   mnemonic/body；直接分支目标名以 `  ; <symbol>` 追加；literal comment 暂时为空。
   CLI `disasm` 和 GUI 列表都走这里。
-- **未切换**：`decode()`、iced `Insn`/`insn_at`、x86 lifter（`recraft-ir`）、
-  x86 CFG 与反编译器仍消费 iced 指令。`recraft-cli decompile ... --addr entry`
-  在开关前后 L0/L2 输出**逐字节相同**（crackme 已对比）。
+- 第 7 节仅描述列表/neutral 第一版；紧随其后的第 8 节已经把 x86 lifter 与 CFG
+  在 Kuna 模式下切到 neutral。`decode()`、iced `Insn`/`insn_at` 以及部分反编译
+  启发式仍消费 iced 指令。
 
 可直接看到的效果（crackme.exe 的 `entry`，同一地址）：
 
@@ -230,40 +231,81 @@ $env:RECRAFT_X86_BACKEND = 'kuna'
 ```
 
 TODO/边界：Kuna 模式没有 literal（字符串字面量）注释；其反汇编文本未追随 iced 的
-IDA 格式。x86 的反编译输出目前仍是 iced 路径，不反映 Kuna 解码差异。
+IDA 格式。x86 反编译的 lifter/CFG 接入见第 8 节。
+
+### 8. 第二版：x86 lifter 与 CFG 接入 Kuna
+
+`RECRAFT_X86_BACKEND=kuna` 现在还会切换 x86 反编译的核心路径：
+
+- 新增 `crates/recraft-ir/src/x86_insn.rs`：内部 `X86InsnView` 抽象出 lifter 需要
+  的操作数/内存/立即数/流动信息，原 `Lifter` 逻辑同时服务 iced `Insn` 和新的
+  `KunaInsn`（`Lifter::lift_kuna`）。`KunaInsn` 只把 neutral 操作数映射成 iced 的
+  `Mnemonic`/`OpKind`/`Register` **分类枚举**，不调用 iced 解码器。
+- `KunaInsn` 保留 Kuna 的 FS/GS 段前缀、REP/LOCK 标记，并把内联汇编回退文本规范化
+  成 iced 风格（`lock cmpxchg ...`、不带 `qword ptr`、标准逗号/空格），使下游
+  `_InterlockedCompareExchange*` 等重写规则继续生效。
+- `lift_block`、`pseudocode_l0`、`l2::lift_function`、`quality` 的 x86 路径都增加
+  Kuna 输入分支。
+- `build_cfg` 把 neutral CFG builder 同时用于 AArch64 和 x64 Kuna；x64 neutral 侧
+  补了 Pattern A（绝对指针表）和 Pattern B（MSVC 32 位 image-relative 表）的跳转表
+  识别与 selector 回溯。x64 Kuna CFG 因此恢复了 `strpbrk` 的 70 个块/91 个 goto
+  （曾退化成 23 个块/2 个 goto），现在该函数 L2 输出与 iced 完全一致。
+- 仍未切换：`decode()`、iced `Insn`/`insn_at`，以及 prologue/frame/signature 等
+  仍直接查询 iced `insn_at` 的反编译启发式；它们继续辅助 Kuna 模式下的反编译。
+
+验证结果（crackme，`recraft-cli decompile --l2`）：
+
+- `recraft-ir` 67 项测试通过，新增 iced/Kuna 等价性测试覆盖探针的 13 条指令序列和
+  FS 段访问（两种输入 lift 出的 `LiftedInsn` 与表达式 arena 完全一致）。
+- crackme 全部 495 个函数：**401 个 L2 输出与 iced 逐字节相同，94 个不同，0 个命令
+  失败**。差异主要是 Kuna 把 32 位逻辑立即数表示为 `0xffffffff` 而 iced 的立即数
+  形式给出 `-1`（低位比特/语义相同，但会影响化简/打印）、未建模分支的内联文本
+  少 `short`，以及部分变量类型/内联汇编风格差异。
+- L2 lint：两种模式都退出 0、0 findings；iced 22 条 warnings/14 个函数，Kuna 25 条/
+  15 个函数（均为 raw-register advisory）。
+- metrics：两者都是 495 函数、465 structured/495（0.93939）、6 个 switch；
+  Kuna 覆盖率 0.98577 vs iced 0.98582，intrinsic 338 vs 337。
+
+同样的试用方式，直接看 Kuna 反编译：
+
+```powershell
+$env:RECRAFT_X86_BACKEND = 'kuna'
+.\target\debug\recraft-cli.exe decompile corpus\build\real\crackme\crackme.rcraft --addr entry --l2
+```
 
 ## 还缺什么
 
-解码本身、p-code 与最小 neutral 适配器的首轮验证通过，但离“替换 x86 解码器”还有
-明显距离：
+解码、p-code、neutral 适配器和第一版 lifter/CFG 接入都已经跑通，但离“替换 x86
+解码器”还有明显距离：
 
 1. **操作数的类型化模型仍是从文本重建的。** `StructuredAssembly` 的 pieces 是
    文本、寄存器、常量和地址的平铺序列（带根操作数索引），没有现成的
    `Memory { base, index, scale, disp, size }` 对象；现在适配器已能从文本重建，
-   但 multi-byte NOP 宽度、符号扩展 imm8、段前缀等编码信息仍会丢失。
-   ReCraft 的 x86 CFG/跳转表、prologue 扫描、lifter 还依赖这些 iced 元数据。
+  但 multi-byte NOP 宽度、符号扩展 imm8、段前缀等编码信息仍会丢失。
+   x86 CFG（含跳转表）和 lifter 已经能在 neutral 上工作；prologue/frame/signature
+   等仍直接查询 iced 元数据的启发式还需要继续迁。
 2. **效果集（寄存器读写、flags、调用破坏）还只是启发式。** 当前适配器没有消费
    p-code；在 held-out 上 reads/writes 约 99.25%/99.44%，缺口是 GS 段读取、
    `cmpxchg`/string/mul/div/cpuid/rdtsc 隐式效果、部分 `cmov` 语义等。要成为
    neutral 后端应改为 p-code 推导，而“p-code → 可读 IR/寄存器效果”的翻译本身
    就是下一阶段的大工程。
-3. **x86 现有主路径的 iced 耦合**：4 个 crate、14 个文件、约 185 处引用，包括
-   `lift.rs` 的指令族实现、跳转表/prologue/Delphi/Go 启发式、启动代码/签名、L2/
-   structuring。它们不会因为解码器换 Kuna 就自动复用。
+3. **x86 仍有 iced 耦合**：`Lifter` 沿用 iced 的 `Mnemonic`/`OpKind`/`Register`
+   分类枚举（不调用 iced 解码器）；prologue/frame/signature 等启发式、启动代码与
+   部分 structuring/L2 判断仍通过 `insn_at` 查询 iced。它们尚未全部迁到 neutral。
 4. **覆盖面仍然有限**：目前只有 `corpus.exe` 596 条 + 三个 held-out 共 63,050 条
    （总计 63,646 条 iced 有效指令）；尚未覆盖 AVX/AVX-512、x86-32/兼容模式、非法
-   指令、异常路径；没有做 goldens/lint/metrics 的 x86 端到端对比。
+   指令、异常路径；crackme 已做 lint/metrics 对比，但完整 golden 和其他语料还没有。
 5. **性能**：完整 neutral 适配器约 2,096 ns/指令，为 iced neutral 的 3.6 倍；
    仍需真实 corpus 的端到端分析/反编译/UI 基准来判断是否可接受。
 
 ## 建议
 
 - **现在不要把生产 x86 路径切换到 Kuna**，保持 iced-x86 和现有 789 份 golden 门槛。
-- 第一版已通过 opt-in `RECRAFT_X86_BACKEND=kuna` 接到 x86-64 的反汇编/neutral
-  路径，可以先看真实列表效果；生产默认仍保持 iced。
-- 若要继续到反编译也能看到 Kuna 的结果，下一阶段是把 x86 lifter/CFG 从 iced
-  元数据迁到 neutral/Kuna（先用 p-code 替代启发式效果集），然后跑真实 corpus 的
-  端到端分析/反编译/metrics/goldens。在迁移完成前，x86 反编译输出仍是 iced。
+- opt-in `RECRAFT_X86_BACKEND=kuna` 现在同时覆盖 x86-64 的列表、neutral、lifter
+  和 CFG；可以直接对比真实反汇编/反编译效果。生产默认仍保持 iced。
+- 下一阶段若要继续：用 p-code 替代启发式效果集，补 32 位立即数/前缀的编码精度，
+  迁移仍走 iced 的 prologue/frame/signature 等启发式，然后跑全 corpus 与 goldens
+  的端到端对比。
 - 如果目标只是“去 C/Capstone 依赖”，x86 已经满足（iced-x86 是纯 Rust）；Kuna
   换 x86 的额外收益需要另外论证。
 
@@ -274,6 +316,12 @@ IDA 格式。x86 的反编译输出目前仍是 iced 路径，不反映 Kuna 解
   Kuna 展示文本入口
 - `crates/recraft-core/src/view.rs`、`session.rs`：`RECRAFT_X86_BACKEND=kuna`
   开关、x64 neutral 解码与反汇编列表接入
+- `crates/recraft-ir/src/x86_insn.rs`、`lift.rs`：`X86InsnView`/`KunaInsn`、lifter
+  的 iced/Kuna 双输入入口
+- `crates/recraft-ir/src/reg.rs`：neutral 寄存器名 → `RegView`（`from_name`）
+- `crates/recraft-analysis/src/cfg.rs`：neutral CFG 推广到 x64 Kuna + 跳转表识别
+- `crates/recraft-decompile/src/lib.rs`、`l2.rs`、`quality.rs`：lifter/CFG 的 Kuna
+  分支
 - `crates/recraft-decode/tests/x86_kuna_probe.rs`：上下文/样例/影子对比/基准探针
 - `crates/recraft-decode/tests/fixtures/x86-corpus-text.bin`：来源可追溯的 x64
   `corpus.exe .text` 前缀数据与 README
