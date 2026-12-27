@@ -34,6 +34,10 @@ pub use neutral::{DecodedInsn, DecodedOperand, ShiftKind, condition_name};
 pub mod aarch64;
 pub use aarch64::decode_aarch64;
 
+// Spike-only x86-64 adapter over the vendored Kuna SLEIGH runtime. It is not
+// connected to `decode()` or SessionView; see docs/X86-KUNA-SPIKE.md.
+pub mod x86_kuna;
+
 // The iced formatter methods live on a trait; bring it into scope under `_` so it
 // does not collide with our own `Formatter` wrapper.
 use iced_x86::Formatter as _;

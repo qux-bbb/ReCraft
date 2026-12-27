@@ -436,3 +436,267 @@ fn bench_kuna_vs_iced_decode() {
         pcode.as_nanos() as f64 / iced.as_nanos() as f64
     );
 }
+
+/// Fairer spike benchmark: compare the whole neutral path, not just decode.
+///
+/// iced is measured from a pre-decoded `Insn` (the production session caches
+/// `Insn`s), so only `neutral()` is timed. Kuna runs the complete experimental
+/// `decode_x86_64` adapter (structured decode + text/pieces parsing + heuristics).
+/// `iced decode+neutral` is also shown for context.
+#[test]
+#[ignore = "release-mode spike benchmark"]
+fn bench_kuna_adapter_vs_iced_neutral() {
+    use recraft_decode::x86_kuna::decode_x86_64;
+    use recraft_decode::{Mode, decode};
+
+    let mut decoder = Decoder::with_ip(64, CORPUS_TEXT, CORPUS_TEXT_VA, DecoderOptions::NONE);
+    let mut boundaries = Vec::new();
+    let mut offset = 0usize;
+    while offset < CORPUS_TEXT.len() {
+        decoder.set_position(offset).expect("set decoder position");
+        decoder.set_ip(CORPUS_TEXT_VA + offset as u64);
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            break;
+        }
+        boundaries.push((offset, instruction.len()));
+        offset += instruction.len();
+    }
+    let addresses: Vec<_> = boundaries
+        .iter()
+        .map(|(offset, _)| recraft_common::Address::new(CORPUS_TEXT_VA + *offset as u64))
+        .collect();
+    let iced_insns: Vec<_> = boundaries
+        .iter()
+        .zip(&addresses)
+        .map(|(&(offset, _), &address)| {
+            decode(&CORPUS_TEXT[offset..], address, Mode::X64).expect("iced decode")
+        })
+        .collect();
+    let iterations = 200usize;
+    let decoded = boundaries.len() * iterations;
+
+    for insn in &iced_insns {
+        let _ = std::hint::black_box(insn.neutral());
+    }
+    let start = Instant::now();
+    for _ in 0..iterations {
+        for insn in &iced_insns {
+            let _ = std::hint::black_box(insn.neutral());
+        }
+    }
+    let iced_neutral = start.elapsed();
+
+    let start = Instant::now();
+    for _ in 0..iterations {
+        for &(offset, _) in &boundaries {
+            let address = recraft_common::Address::new(CORPUS_TEXT_VA + offset as u64);
+            let _ = std::hint::black_box(
+                decode(&CORPUS_TEXT[offset..], address, Mode::X64)
+                    .expect("iced decode")
+                    .neutral(),
+            );
+        }
+    }
+    let iced_decode_neutral = start.elapsed();
+
+    for &(offset, _) in &boundaries {
+        let address = recraft_common::Address::new(CORPUS_TEXT_VA + offset as u64);
+        let _ = std::hint::black_box(
+            decode_x86_64(&CORPUS_TEXT[offset..], address).expect("Kuna adapter"),
+        );
+    }
+    let start = Instant::now();
+    for _ in 0..iterations {
+        for &(offset, _) in &boundaries {
+            let address = recraft_common::Address::new(CORPUS_TEXT_VA + offset as u64);
+            let _ = std::hint::black_box(
+                decode_x86_64(&CORPUS_TEXT[offset..], address).expect("Kuna adapter"),
+            );
+        }
+    }
+    let kuna_adapter = start.elapsed();
+
+    println!("neutral bench: {decoded} instructions");
+    println!(
+        "  iced neutral() from cache: {iced_neutral:?} ({:.0} ns/insn)",
+        iced_neutral.as_nanos() as f64 / decoded as f64
+    );
+    println!(
+        "  iced decode+neutral: {iced_decode_neutral:?} ({:.0} ns/insn)",
+        iced_decode_neutral.as_nanos() as f64 / decoded as f64
+    );
+    println!(
+        "  kuna full adapter: {kuna_adapter:?} ({:.0} ns/insn, {:.1}x iced neutral)",
+        kuna_adapter.as_nanos() as f64 / decoded as f64,
+        kuna_adapter.as_nanos() as f64 / iced_neutral.as_nanos() as f64
+    );
+}
+
+struct AdapterShadow {
+    total: usize,
+    matching: std::collections::BTreeMap<&'static str, usize>,
+    samples: std::collections::BTreeMap<&'static str, Vec<String>>,
+}
+
+impl AdapterShadow {
+    fn count(&self, kind: &str) -> usize {
+        self.matching.get(kind).copied().unwrap_or(0)
+    }
+}
+
+fn adapter_shadow_fields(label: &str, text: &[u8], va: u64) -> AdapterShadow {
+    use std::collections::BTreeMap;
+
+    use recraft_decode::x86_kuna::decode_x86_64;
+    use recraft_decode::{Mode, decode};
+
+    let mut decoder = Decoder::with_ip(64, text, va, DecoderOptions::NONE);
+    let mut offset = 0usize;
+    let mut total = 0usize;
+    let mut matching = BTreeMap::new();
+    let mut samples: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+    let mut push_sample = |kind: &'static str, detail: String| {
+        let entries = samples.entry(kind).or_default();
+        if entries.len() < 5 {
+            entries.push(detail);
+        }
+    };
+    while offset < text.len() {
+        decoder.set_position(offset).expect("set decoder position");
+        decoder.set_ip(va + offset as u64);
+        if decoder.decode().is_invalid() {
+            break;
+        }
+        let address = recraft_common::Address::new(va + offset as u64);
+        let iced = decode(&text[offset..], address, Mode::X64).expect("iced production decode");
+        let expected = iced.neutral();
+        let Some(actual) = decode_x86_64(&text[offset..], address) else {
+            push_sample(
+                "decode",
+                format!("+{offset:#x}: Kuna adapter returned None"),
+            );
+            offset += iced.len() as usize;
+            total += 1;
+            continue;
+        };
+        total += 1;
+        let fields: [(&'static str, bool, String); 7] = [
+            (
+                "len",
+                actual.len == expected.len,
+                format!("iced {} kuna {}", expected.len, actual.len),
+            ),
+            (
+                "mnemonic",
+                actual.mnemonic == expected.mnemonic,
+                format!("iced {:?} kuna {:?}", expected.mnemonic, actual.mnemonic),
+            ),
+            (
+                "flow",
+                actual.flow == expected.flow,
+                format!("iced {:?} kuna {:?}", expected.flow, actual.flow),
+            ),
+            (
+                "branch_target",
+                actual.branch_target == expected.branch_target,
+                format!(
+                    "iced {:?} kuna {:?}",
+                    expected.branch_target, actual.branch_target
+                ),
+            ),
+            (
+                "operands",
+                actual.operands == expected.operands,
+                format!("iced {:?} kuna {:?}", expected.operands, actual.operands),
+            ),
+            (
+                "reads",
+                actual.reads == expected.reads,
+                format!("iced {:?} kuna {:?}", expected.reads, actual.reads),
+            ),
+            (
+                "writes",
+                actual.writes == expected.writes,
+                format!("iced {:?} kuna {:?}", expected.writes, actual.writes),
+            ),
+        ];
+        let all = fields.iter().all(|(_, same, _)| *same);
+        for (kind, same, detail) in fields {
+            if same {
+                *matching.entry(kind).or_insert(0usize) += 1;
+            } else {
+                push_sample(kind, format!("+{offset:#x}: {detail}"));
+            }
+        }
+        if all {
+            *matching.entry("all_fields").or_insert(0usize) += 1;
+        }
+        offset += iced.len() as usize;
+    }
+    let shadow = AdapterShadow {
+        total,
+        matching,
+        samples,
+    };
+    println!(
+        "adapter fields ({label}): total={} len={} mnemonic={} flow={} target={} operands={} reads={} writes={} all={}",
+        shadow.total,
+        shadow.count("len"),
+        shadow.count("mnemonic"),
+        shadow.count("flow"),
+        shadow.count("branch_target"),
+        shadow.count("operands"),
+        shadow.count("reads"),
+        shadow.count("writes"),
+        shadow.count("all_fields")
+    );
+    for (kind, entries) in &shadow.samples {
+        for entry in entries {
+            println!("  [{kind}] {entry}");
+        }
+    }
+    shadow
+}
+
+#[test]
+fn x86_kuna_adapter_matches_iced_neutral_fields_on_corpus() {
+    let shadow = adapter_shadow_fields("corpus fixture", CORPUS_TEXT, CORPUS_TEXT_VA);
+    assert!(shadow.total > 500, "sweep stopped too early");
+    for field in [
+        "len",
+        "mnemonic",
+        "flow",
+        "branch_target",
+        "reads",
+        "writes",
+    ] {
+        assert_eq!(
+            shadow.count(field),
+            shadow.total,
+            "adapter {field} mismatch"
+        );
+    }
+    // Two known text-only limitations on this corpus: a multi-byte NOP memory
+    // width and a sign-extended imm8 rendered as a positive 32-bit constant.
+    assert!(
+        shadow.count("operands") >= shadow.total - 2,
+        "adapter operand mismatch"
+    );
+    assert!(
+        shadow.count("all_fields") >= shadow.total - 2,
+        "adapter neutral mismatch"
+    );
+}
+
+#[test]
+#[ignore = "needs RECRAFT_X86_HELDOUT_TEXT and RECRAFT_X86_HELDOUT_VA; run locally against corpus/build"]
+fn x86_kuna_adapter_held_out_shadow() {
+    let path = std::env::var("RECRAFT_X86_HELDOUT_TEXT").expect("RECRAFT_X86_HELDOUT_TEXT");
+    let va_text =
+        std::env::var("RECRAFT_X86_HELDOUT_VA").unwrap_or_else(|_| "140001000".to_owned());
+    let va = u64::from_str_radix(va_text.trim_start_matches("0x"), 16).expect("held-out VA");
+    let text = std::fs::read(&path).expect("held-out .text");
+    let shadow = adapter_shadow_fields(&path, &text, va);
+    assert!(shadow.total > 0, "held-out sweep decoded nothing");
+}
