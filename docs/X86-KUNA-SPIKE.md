@@ -255,6 +255,8 @@ IDA 格式。x86 反编译的 lifter/CFG 接入见第 8 节。
 
 验证结果（crackme，`recraft-cli decompile --l2`）：
 
+> 以下是第二版刚接入时的基线；第 9 节修复了其中的格式/常量差异，最终结果以第 9 节为准。
+
 - `recraft-ir` 67 项测试通过，新增 iced/Kuna 等价性测试覆盖探针的 13 条指令序列和
   FS 段访问（两种输入 lift 出的 `LiftedInsn` 与表达式 arena 完全一致）。
 - crackme 全部 495 个函数：**401 个 L2 输出与 iced 逐字节相同，94 个不同，0 个命令
@@ -273,6 +275,42 @@ $env:RECRAFT_X86_BACKEND = 'kuna'
 .\target\debug\recraft-cli.exe decompile corpus\build\real\crackme\crackme.rcraft --addr entry --l2
 ```
 
+### 9. 差异收敛：32 位立即数、内存宽度与内联汇编文本
+
+第 8 节接入时，旧 corpus 工程（495 个函数）的 iced/Kuna L2 输出有 94 个函数不同。
+本轮按差异分类修复：
+
+- **32 位立即数符号恢复**：Kuna 把 sign-extended imm8 表示为正的 32 位位模式
+  （例如 `or r9d, -1` 变成 `0xffffffff`），lifter 因此无法做 `x | -1` 等化简。
+  `KunaInsn::immediate_value` 现在结合指令尾部的原始字节区分 imm8 与 imm32/imm16，
+  只在目标是 16/32 位且指令以 imm8 结尾时恢复符号扩展；`mov eax, 0xffffffff`、
+  imm32 形式的 `or r9d, 0xffffffff` 仍保持无符号位模式。
+- **缺失内存宽度**：`bts [rcx], eax` 这类 Kuna constructor 不打印内存 size keyword。
+  adapter 现在在“只有一个未定宽内存操作数 + 一个已定宽寄存器操作数”时，用寄存器
+  宽度补全内存宽度（`lea` 除外）；否则 lifter 会因 `memory_size_bytes` 为空而回退
+  成 `__asm`。
+- **内联汇编文本**：短分支才追加 `short`，并且只对直接近分支追加（间接 `jmp rax`
+  不加）；`rep stos*` 的隐式寄存器目标补成 `[rdi]`；内存表达式去掉 `*1` 并把
+  `+-` 规范为 `-`。这些文本会进入未建模指令的 `Stmt::Intrinsic`，下游结构改写
+  依赖其 iced 风格。
+
+验证结果：
+
+- 旧 corpus 工程（495 个函数）：**495/495 个 L2 输出与 iced 逐字节相同，0 差异、
+  0 失败**（此前是 401 相同 / 94 差异）。旧工程是预分析项目；同一 SHA-256 的 exe
+  重新 analyze 后得到 518 个函数。
+- 重新 analyze 的 `crackme_win_x64.exe`（518 个函数）：修复过程中差异数
+  **11 → 3 → 0**；最终 **518/518 个 L2 输出逐字节相同，0 失败**。`main` 的
+  L0/L1/L2 均已一致。
+- L2 lint：两种模式输出**完全一致**，退出 0、518 个函数、0 findings、23 条
+  raw-register warnings / 15 个函数。
+- metrics：两种模式输出**完全一致**：coverage 0.98593、23,952 条指令、
+  337 条 intrinsic、488/518 structured（0.94208）、6 个 switch。
+- `recraft-ir` 70 项测试通过；`x86_insn` 新增了 sign-ext 立即数、short/REP asm
+  文本和 BTS 缺失宽度等回归测试。
+- 门禁：`cargo fmt --check`、workspace clippy、license、`cargo test --workspace`、
+  UI/CLI 构建全部通过。
+
 ## 还缺什么
 
 解码、p-code、neutral 适配器和第一版 lifter/CFG 接入都已经跑通，但离“替换 x86
@@ -281,7 +319,8 @@ $env:RECRAFT_X86_BACKEND = 'kuna'
 1. **操作数的类型化模型仍是从文本重建的。** `StructuredAssembly` 的 pieces 是
    文本、寄存器、常量和地址的平铺序列（带根操作数索引），没有现成的
    `Memory { base, index, scale, disp, size }` 对象；现在适配器已能从文本重建，
-  但 multi-byte NOP 宽度、符号扩展 imm8、段前缀等编码信息仍会丢失。
+   但 multi-byte NOP 宽度等编码信息仍会丢失；sign-ext imm8 已在 lifter 侧用原始
+   字节恢复，但 neutral 字段仍保留 Kuna 的无符号位模式。
    x86 CFG（含跳转表）和 lifter 已经能在 neutral 上工作；prologue/frame/signature
    等仍直接查询 iced 元数据的启发式还需要继续迁。
 2. **效果集（寄存器读写、flags、调用破坏）还只是启发式。** 当前适配器没有消费
@@ -302,10 +341,11 @@ $env:RECRAFT_X86_BACKEND = 'kuna'
 
 - **现在不要把生产 x86 路径切换到 Kuna**，保持 iced-x86 和现有 789 份 golden 门槛。
 - opt-in `RECRAFT_X86_BACKEND=kuna` 现在同时覆盖 x86-64 的列表、neutral、lifter
-  和 CFG；可以直接对比真实反汇编/反编译效果。生产默认仍保持 iced。
-- 下一阶段若要继续：用 p-code 替代启发式效果集，补 32 位立即数/前缀的编码精度，
-  迁移仍走 iced 的 prologue/frame/signature 等启发式，然后跑全 corpus 与 goldens
-  的端到端对比。
+  和 CFG，crackme 的 L2 输出已在 iced/Kuna 两种模式下完全一致；生产默认仍保持
+  iced。
+- 下一阶段若要继续：用 p-code 替代启发式效果集，迁移仍走 iced 的
+  prologue/frame/signature 等启发式，补 NOP 宽度/段前缀等剩余 neutral 字段，
+  然后跑全 corpus 与 goldens 的端到端对比。
 - 如果目标只是“去 C/Capstone 依赖”，x86 已经满足（iced-x86 是纯 Rust）；Kuna
   换 x86 的额外收益需要另外论证。
 
