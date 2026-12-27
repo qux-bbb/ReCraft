@@ -15,7 +15,7 @@ use recraft_common::{Address, Result};
 use recraft_core::Session;
 use recraft_core::{SessionView, x86_kuna_enabled};
 use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind, Formatter, Insn};
-use recraft_ir::{Reg, RegView, from_iced, from_name};
+use recraft_ir::{Reg, RegView, from_name};
 
 const MAX_FUNCTION_INSTRUCTIONS: usize = 20_000;
 const MAX_TABLE_ENTRIES: usize = 256;
@@ -1035,6 +1035,9 @@ pub(crate) fn stack_jump_target_neutral(
 /// Trace the table-index register back through simple `mov dst, src` moves so the
 /// emitted `switch` can name the original selector (often an argument).
 fn trace_selector(raw: &[RawInsn], at: usize, index: Register) -> Option<RegView> {
+    fn from_iced(register: Register) -> Option<RegView> {
+        from_name(&format!("{register:?}").to_ascii_lowercase())
+    }
     let current = from_iced(index)?;
     for earlier in (at.saturating_sub(12)..at).rev() {
         let insn = raw[earlier].insn;

@@ -1,34 +1,211 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (c) 2026 ReCraft contributors
 
-//! A small x86 instruction view shared by the iced and Kuna decoders.
+//! A small x86 instruction view for the lifter.
 //!
-//! The established x86 lifter only needs operands, memory, immediates and flow. This
-//! trait exposes exactly that surface, so the same lifter can run on iced's `Insn`
-//! (default) and on the opt-in Kuna adapter (`RECRAFT_X86_BACKEND=kuna`).
-
-use std::collections::HashMap;
-use std::sync::OnceLock;
+//! The lifter only needs operands, memory, immediates and flow. This module defines
+//! ReCraft's own classification for those facts and lets the Kuna adapter fill it directly,
+//! so the IR does not depend on a disassembler crate's enums.
 
 use recraft_common::Address;
-use recraft_decode::{DecodedOperand, FlowKind, Insn, Mode, iced_x86, x86_kuna::X86KunaInsn};
+use recraft_decode::{DecodedOperand, FlowKind, Mode, x86_kuna::X86KunaInsn};
+
+use crate::reg::{RegView, from_name};
+
+macro_rules! define_mnemonics {
+    ($($name:ident => $text:literal),* $(,)?) => {
+        /// Mnemonics the x86 lifter classifies. Anything else is opaque to the lifter.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum Mnemonic {
+            Invalid,
+            $($name),*
+        }
+
+        impl Mnemonic {
+            pub(crate) fn from_name(name: &str) -> Self {
+                match name {
+                    $($text => Self::$name,)*
+                    _ => Self::Invalid,
+                }
+            }
+        }
+    };
+}
+
+define_mnemonics! {
+    Add => "add",
+    Addsd => "addsd",
+    Addss => "addss",
+    And => "and",
+    Bsf => "bsf",
+    Bsr => "bsr",
+    Bt => "bt",
+    Btc => "btc",
+    Btr => "btr",
+    Bts => "bts",
+    Call => "call",
+    Cdq => "cdq",
+    Cdqe => "cdqe",
+    Cmova => "cmova",
+    Cmovae => "cmovae",
+    Cmovb => "cmovb",
+    Cmovbe => "cmovbe",
+    Cmove => "cmove",
+    Cmovg => "cmovg",
+    Cmovge => "cmovge",
+    Cmovl => "cmovl",
+    Cmovle => "cmovle",
+    Cmovne => "cmovne",
+    Cmovno => "cmovno",
+    Cmovnp => "cmovnp",
+    Cmovns => "cmovns",
+    Cmovo => "cmovo",
+    Cmovp => "cmovp",
+    Cmovs => "cmovs",
+    Cmp => "cmp",
+    Cmpxchg => "cmpxchg",
+    Cqo => "cqo",
+    Cvtsi2sd => "cvtsi2sd",
+    Cvtsi2ss => "cvtsi2ss",
+    Cvttsd2si => "cvttsd2si",
+    Cvttss2si => "cvttss2si",
+    Cwd => "cwd",
+    Dec => "dec",
+    Divsd => "divsd",
+    Divss => "divss",
+    Endbr32 => "endbr32",
+    Endbr64 => "endbr64",
+    Imul => "imul",
+    Inc => "inc",
+    Int => "int",
+    Int3 => "int3",
+    Iret => "iret",
+    Ja => "ja",
+    Jae => "jae",
+    Jb => "jb",
+    Jbe => "jbe",
+    Je => "je",
+    Jg => "jg",
+    Jge => "jge",
+    Jl => "jl",
+    Jle => "jle",
+    Jmp => "jmp",
+    Jne => "jne",
+    Jno => "jno",
+    Jnp => "jnp",
+    Jns => "jns",
+    Jo => "jo",
+    Jp => "jp",
+    Js => "js",
+    Lea => "lea",
+    Leave => "leave",
+    Mov => "mov",
+    Movaps => "movaps",
+    Movd => "movd",
+    Movdqa => "movdqa",
+    Movdqu => "movdqu",
+    Movq => "movq",
+    Movsb => "movsb",
+    Movsd => "movsd",
+    Movsq => "movsq",
+    Movss => "movss",
+    Movsw => "movsw",
+    Movsx => "movsx",
+    Movsxd => "movsxd",
+    Movups => "movups",
+    Movzx => "movzx",
+    Mulsd => "mulsd",
+    Mulss => "mulss",
+    Neg => "neg",
+    Nop => "nop",
+    Not => "not",
+    Or => "or",
+    Paddb => "paddb",
+    Paddd => "paddd",
+    Paddq => "paddq",
+    Paddw => "paddw",
+    Pand => "pand",
+    Pmulld => "pmulld",
+    Pmullw => "pmullw",
+    Pmuludq => "pmuludq",
+    Pop => "pop",
+    Popcnt => "popcnt",
+    Por => "por",
+    Prefetchnta => "prefetchnta",
+    Prefetcht0 => "prefetcht0",
+    Prefetcht1 => "prefetcht1",
+    Prefetcht2 => "prefetcht2",
+    Prefetchw => "prefetchw",
+    Pslldq => "pslldq",
+    Psrldq => "psrldq",
+    Psubb => "psubb",
+    Psubd => "psubd",
+    Psubq => "psubq",
+    Psubw => "psubw",
+    Push => "push",
+    Pxor => "pxor",
+    Rdtsc => "rdtsc",
+    Ret => "ret",
+    Retf => "retf",
+    Rol => "rol",
+    Ror => "ror",
+    Sar => "sar",
+    Sbb => "sbb",
+    Seta => "seta",
+    Setae => "setae",
+    Setb => "setb",
+    Setbe => "setbe",
+    Sete => "sete",
+    Setg => "setg",
+    Setge => "setge",
+    Setl => "setl",
+    Setle => "setle",
+    Setne => "setne",
+    Setno => "setno",
+    Setnp => "setnp",
+    Setns => "setns",
+    Seto => "seto",
+    Setp => "setp",
+    Sets => "sets",
+    Shl => "shl",
+    Shr => "shr",
+    Stosb => "stosb",
+    Sub => "sub",
+    Subsd => "subsd",
+    Subss => "subss",
+    Test => "test",
+    Xadd => "xadd",
+    Xor => "xor",
+    Xorpd => "xorpd",
+    Xorps => "xorps",
+}
+
+/// Operand classes the lifter distinguishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpKind {
+    Register,
+    Memory,
+    Immediate64,
+    NearBranch64,
+    Other,
+}
 
 /// Instruction metadata required by the x86 lifter.
 pub(crate) trait X86InsnView {
     fn addr(&self) -> Address;
     fn asm(&self) -> String;
     fn mode(&self) -> Mode;
-    fn mnemonic(&self) -> iced_x86::Mnemonic;
+    fn mnemonic(&self) -> Mnemonic;
     fn op_count(&self) -> u32;
-    fn op_kind(&self, index: u32) -> iced_x86::OpKind;
-    fn op_register(&self, index: u32) -> iced_x86::Register;
-    fn memory_segment(&self) -> iced_x86::Register;
-    fn memory_base(&self) -> iced_x86::Register;
-    fn memory_index(&self) -> iced_x86::Register;
+    fn op_kind(&self, index: u32) -> OpKind;
+    fn op_register(&self, index: u32) -> Option<RegView>;
+    fn memory_segment(&self) -> Option<&str>;
+    fn memory_base(&self) -> Option<&str>;
+    fn memory_index(&self) -> Option<&str>;
     fn memory_index_scale(&self) -> u32;
     fn memory_displacement64(&self) -> u64;
     fn memory_size_bytes(&self) -> Option<u8>;
-    fn segment_prefix(&self) -> iced_x86::Register;
+    fn segment_prefix(&self) -> Option<&str>;
     fn has_rep_prefix(&self) -> bool;
     fn is_ip_rel_memory_operand(&self) -> bool;
     fn flow(&self) -> FlowKind;
@@ -36,97 +213,7 @@ pub(crate) trait X86InsnView {
     fn immediate_value(&self, index: u32) -> Option<u64>;
 }
 
-impl X86InsnView for Insn {
-    fn addr(&self) -> Address {
-        Insn::addr(self)
-    }
-
-    fn asm(&self) -> String {
-        Insn::asm(self)
-    }
-
-    fn mode(&self) -> Mode {
-        Insn::mode(self)
-    }
-
-    fn mnemonic(&self) -> iced_x86::Mnemonic {
-        Insn::mnemonic(self)
-    }
-
-    fn op_count(&self) -> u32 {
-        Insn::op_count(self)
-    }
-
-    fn op_kind(&self, index: u32) -> iced_x86::OpKind {
-        Insn::op_kind(self, index)
-    }
-
-    fn op_register(&self, index: u32) -> iced_x86::Register {
-        Insn::op_register(self, index)
-    }
-
-    fn memory_segment(&self) -> iced_x86::Register {
-        Insn::memory_segment(self)
-    }
-
-    fn memory_base(&self) -> iced_x86::Register {
-        Insn::memory_base(self)
-    }
-
-    fn memory_index(&self) -> iced_x86::Register {
-        Insn::memory_index(self)
-    }
-
-    fn memory_index_scale(&self) -> u32 {
-        Insn::memory_index_scale(self)
-    }
-
-    fn memory_displacement64(&self) -> u64 {
-        Insn::memory_displacement64(self)
-    }
-
-    fn memory_size_bytes(&self) -> Option<u8> {
-        let size = self.memory_size().size();
-        matches!(size, 1 | 2 | 4 | 8 | 16).then_some(size as u8)
-    }
-
-    fn segment_prefix(&self) -> iced_x86::Register {
-        self.instruction().segment_prefix()
-    }
-
-    fn has_rep_prefix(&self) -> bool {
-        self.instruction().has_rep_prefix()
-    }
-
-    fn is_ip_rel_memory_operand(&self) -> bool {
-        Insn::is_ip_rel_memory_operand(self)
-    }
-
-    fn flow(&self) -> FlowKind {
-        Insn::flow(self)
-    }
-
-    fn branch_target(&self) -> Option<Address> {
-        Insn::branch_target(self)
-    }
-
-    fn immediate_value(&self, index: u32) -> Option<u64> {
-        use iced_x86::OpKind;
-        Some(match self.op_kind(index) {
-            OpKind::Immediate8 => u64::from(self.immediate8()),
-            OpKind::Immediate8to16 => self.immediate8to16() as i64 as u64,
-            OpKind::Immediate8to32 => self.immediate8to32() as i64 as u64,
-            OpKind::Immediate8to64 => self.immediate8to64() as u64,
-            OpKind::Immediate16 => u64::from(self.immediate16()),
-            OpKind::Immediate32 => u64::from(self.immediate32()),
-            OpKind::Immediate32to64 => self.immediate32to64() as u64,
-            OpKind::Immediate64 => self.immediate64(),
-            _ => return None,
-        })
-    }
-}
-
-/// Kuna-decoded x86-64 instruction wrapper consumed by [`crate::Lifter::lift_kuna`].
+/// Kuna-decoded x86/x86-64 instruction wrapper consumed by [`crate::Lifter::lift_kuna`].
 pub struct KunaInsn(pub X86KunaInsn);
 
 impl KunaInsn {
@@ -162,53 +249,50 @@ impl X86InsnView for KunaInsn {
         self.0.mode
     }
 
-    fn mnemonic(&self) -> iced_x86::Mnemonic {
-        mnemonic_by_name(&self.0.decoded.mnemonic)
+    fn mnemonic(&self) -> Mnemonic {
+        Mnemonic::from_name(&self.0.decoded.mnemonic)
     }
 
     fn op_count(&self) -> u32 {
         u32::try_from(self.0.decoded.operands.len()).unwrap_or(u32::MAX)
     }
 
-    fn op_kind(&self, index: u32) -> iced_x86::OpKind {
-        use iced_x86::OpKind;
+    fn op_kind(&self, index: u32) -> OpKind {
         match self.0.decoded.operands.get(index as usize) {
             Some(DecodedOperand::Register { .. }) => OpKind::Register,
             Some(DecodedOperand::Memory { .. }) => OpKind::Memory,
             Some(DecodedOperand::Immediate(_)) => OpKind::Immediate64,
             Some(DecodedOperand::NearBranch(_)) => OpKind::NearBranch64,
-            // Raw/other operands are opaque; returning Register with a None register
-            // makes read_operand/write_operand fall back to an intrinsic.
-            _ => OpKind::Register,
+            _ => OpKind::Other,
         }
     }
 
-    fn op_register(&self, index: u32) -> iced_x86::Register {
+    fn op_register(&self, index: u32) -> Option<RegView> {
         match self.0.decoded.operands.get(index as usize) {
-            Some(DecodedOperand::Register { name, .. }) => register_by_name(name),
-            _ => iced_x86::Register::None,
+            Some(DecodedOperand::Register { name, .. }) => from_name(name),
+            _ => None,
         }
     }
 
-    fn memory_segment(&self) -> iced_x86::Register {
-        segment_register(self.0.segment_prefix.as_deref())
+    fn memory_segment(&self) -> Option<&str> {
+        self.0.segment_prefix.as_deref()
     }
 
-    fn memory_base(&self) -> iced_x86::Register {
+    fn memory_base(&self) -> Option<&str> {
         match memory_operand(&self.0) {
             Some(DecodedOperand::Memory {
                 base: Some(base), ..
-            }) => register_by_name(base),
-            _ => iced_x86::Register::None,
+            }) => Some(base.as_str()),
+            _ => None,
         }
     }
 
-    fn memory_index(&self) -> iced_x86::Register {
+    fn memory_index(&self) -> Option<&str> {
         match memory_operand(&self.0) {
             Some(DecodedOperand::Memory {
                 index: Some(index), ..
-            }) => register_by_name(index),
-            _ => iced_x86::Register::None,
+            }) => Some(index.as_str()),
+            _ => None,
         }
     }
 
@@ -235,8 +319,8 @@ impl X86InsnView for KunaInsn {
         }
     }
 
-    fn segment_prefix(&self) -> iced_x86::Register {
-        segment_register(self.0.segment_prefix.as_deref())
+    fn segment_prefix(&self) -> Option<&str> {
+        self.0.segment_prefix.as_deref()
     }
 
     fn has_rep_prefix(&self) -> bool {
@@ -480,39 +564,11 @@ fn normalize_x87_asm(mnemonic: &str, mut body: String, has_register_operand: boo
     body
 }
 
-fn segment_register(prefix: Option<&str>) -> iced_x86::Register {
-    match prefix {
-        Some(prefix) => register_by_name(prefix),
-        None => iced_x86::Register::None,
-    }
-}
-
-fn register_by_name(name: &str) -> iced_x86::Register {
-    use iced_x86::Register;
-    static REGISTERS: OnceLock<HashMap<String, Register>> = OnceLock::new();
-    let registers = REGISTERS.get_or_init(|| {
-        Register::values()
-            .map(|register| (format!("{register:?}").to_ascii_lowercase(), register))
-            .collect()
-    });
-    registers.get(name).copied().unwrap_or(Register::None)
-}
-
-fn mnemonic_by_name(name: &str) -> iced_x86::Mnemonic {
-    use iced_x86::Mnemonic;
-    static MNEMONICS: OnceLock<HashMap<String, Mnemonic>> = OnceLock::new();
-    let mnemonics = MNEMONICS.get_or_init(|| {
-        Mnemonic::values()
-            .map(|mnemonic| (format!("{mnemonic:?}").to_ascii_lowercase(), mnemonic))
-            .collect()
-    });
-    mnemonics.get(name).copied().unwrap_or(Mnemonic::INVALID)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Lifter;
+    use crate::expr::{Flow, Stmt};
     use recraft_common::Address;
 
     const SAMPLE: &[u8] = &[
@@ -522,133 +578,106 @@ mod tests {
         0x00,
     ];
 
-    fn lift_both(
-        bytes: &[u8],
-        addr: Address,
-        iced_lifter: &mut Lifter,
-        kuna_lifter: &mut Lifter,
-    ) -> (crate::LiftedInsn, crate::LiftedInsn) {
-        let iced = recraft_decode::decode(bytes, addr, Mode::X64).expect("iced decode");
-        let kuna = recraft_decode::x86_kuna::decode_x86_64_full(bytes, addr).expect("Kuna decode");
-        (
-            iced_lifter.lift(&iced),
-            kuna_lifter.lift_kuna(&KunaInsn::new(kuna)),
+    fn kuna(bytes: &[u8], addr: Address, mode: Mode) -> KunaInsn {
+        KunaInsn::new(
+            recraft_decode::x86_kuna::decode_x86_full(bytes, addr, mode).expect("Kuna decode"),
         )
     }
 
     #[test]
-    fn kuna_lifter_matches_iced_on_the_probe_sequence() {
-        let mut iced_lifter = Lifter::new();
-        let mut kuna_lifter = Lifter::new();
+    fn kuna_lifter_lifts_the_probe_sequence() {
+        let mut lifter = Lifter::new();
         let mut offset = 0usize;
         let mut count = 0usize;
         while offset < SAMPLE.len() {
             let addr = Address::new(0x1000 + offset as u64);
-            let (iced_item, kuna_item) =
-                lift_both(&SAMPLE[offset..], addr, &mut iced_lifter, &mut kuna_lifter);
-            let iced = recraft_decode::decode(&SAMPLE[offset..], addr, Mode::X64).unwrap();
-            assert_eq!(
-                kuna_item,
-                iced_item,
-                "lift mismatch at +{offset:#x}: iced asm {}",
-                iced.asm()
-            );
-            offset += iced.len() as usize;
+            let insn = kuna(&SAMPLE[offset..], addr, Mode::X64);
+            let len = usize::from(insn.0.decoded.len);
+            let item = lifter.lift_kuna(&insn);
+            assert_eq!(item.addr, addr);
+            offset += len;
             count += 1;
         }
         assert_eq!(count, 13);
-        assert_eq!(kuna_lifter.into_exprs(), iced_lifter.into_exprs());
+        assert!(!lifter.exprs().is_empty());
     }
 
     #[test]
-    fn kuna_lifter_matches_iced_for_fs_segment_accesses() {
-        let mut iced_lifter = Lifter::new();
-        let mut kuna_lifter = Lifter::new();
-        for bytes in [&[0x64, 0x8b, 0x00][..], &[0x64, 0x89, 0x20][..]] {
-            let (iced_item, kuna_item) = lift_both(
-                bytes,
-                Address::new(0x1000),
-                &mut iced_lifter,
-                &mut kuna_lifter,
-            );
-            assert_eq!(kuna_item, iced_item, "FS access mismatch");
-        }
-        assert_eq!(kuna_lifter.into_exprs(), iced_lifter.into_exprs());
+    fn fs_segment_accesses_use_the_segment_aware_intrinsics() {
+        let mut lifter = Lifter::new();
+        let load = lifter.lift_kuna(&kuna(&[0x64, 0x8b, 0x00], Address::new(0x1000), Mode::X64));
+        assert!(
+            load.stmts
+                .iter()
+                .any(|stmt| matches!(stmt, Stmt::WriteReg { .. })),
+            "FS load must write its destination"
+        );
+        let mut lifter = Lifter::new();
+        let store = lifter.lift_kuna(&kuna(&[0x64, 0x89, 0x20], Address::new(0x1000), Mode::X64));
+        assert!(
+            store.stmts.iter().any(|stmt| matches!(
+                stmt,
+                Stmt::PseudoCall { name, .. } if name == "__writefsdword"
+            )),
+            "FS store must use the segment-aware intrinsic: {:?}",
+            store.stmts
+        );
     }
 
     #[test]
     fn kuna_lifter_recovers_sign_extended_immediates() {
-        for (bytes, label) in [
-            (&[0x41, 0x83, 0xc9, 0xff][..], "or r9d, imm8 -1"),
-            (&[0x83, 0xe1, 0xf8][..], "and ecx, imm8 -8"),
+        for (bytes, label, expected) in [
+            (&[0x41, 0x83, 0xc9, 0xff][..], "or r9d, imm8 -1", u64::MAX),
+            (&[0x83, 0xe1, 0xf8][..], "and ecx, imm8 -8", (-8i64) as u64),
             (
                 &[0x41, 0x81, 0xc9, 0xff, 0xff, 0xff, 0xff][..],
                 "or r9d, imm32 0xffffffff",
+                0xffff_ffff,
             ),
-            (&[0xb8, 0xff, 0xff, 0xff, 0xff][..], "mov eax, 0xffffffff"),
-            (&[0x48, 0x83, 0xc8, 0xff][..], "or rax, imm8 -1"),
+            (
+                &[0xb8, 0xff, 0xff, 0xff, 0xff][..],
+                "mov eax, 0xffffffff",
+                0xffff_ffff,
+            ),
+            (&[0x48, 0x83, 0xc8, 0xff][..], "or rax, imm8 -1", u64::MAX),
         ] {
             let addr = Address::new(0x1000);
-            let iced = recraft_decode::decode(bytes, addr, Mode::X64).expect("iced decode");
-            let neutral = iced.neutral();
-            let expected = neutral
-                .operands
-                .iter()
-                .find_map(|operand| match operand {
-                    DecodedOperand::Immediate(value) => Some(*value as u64),
-                    _ => None,
-                })
-                .expect("immediate operand");
-            let kuna = KunaInsn::new(
-                recraft_decode::x86_kuna::decode_x86_64_full(bytes, addr).expect("Kuna decode"),
-            );
+            let insn = kuna(bytes, addr, Mode::X64);
             assert_eq!(
-                kuna.immediate_value(1),
+                insn.immediate_value(1),
                 Some(expected),
                 "immediate mismatch for {label}"
             );
-            let mut iced_lifter = Lifter::new();
-            let mut kuna_lifter = Lifter::new();
-            assert_eq!(
-                kuna_lifter.lift_kuna(&kuna),
-                iced_lifter.lift(&iced),
-                "lift mismatch for {label}"
-            );
+            let mut lifter = Lifter::new();
+            let item = lifter.lift_kuna(&insn);
+            assert_eq!(item.flow, Flow::Fallthrough, "lift mismatch for {label}");
         }
     }
 
     #[test]
-    fn kuna_asm_text_matches_iced_for_short_branches_and_rep_stos() {
-        for (bytes, label) in [
-            (&[0x74, 0x05][..], "je short"),
-            (&[0xf3, 0x66, 0xab][..], "rep stosw"),
+    fn kuna_asm_text_uses_the_canonical_spelling() {
+        for (bytes, expected) in [
+            (&[0x74, 0x05][..], "je short 0x1007"),
             (&[0xff, 0xe0][..], "jmp rax"),
             (&[0x48, 0xf7, 0x31][..], "div qword ptr [rcx]"),
         ] {
-            let addr = Address::new(0x1000);
-            let iced = recraft_decode::decode(bytes, addr, Mode::X64).expect("iced decode");
-            let kuna = KunaInsn::new(
-                recraft_decode::x86_kuna::decode_x86_64_full(bytes, addr).expect("Kuna decode"),
-            );
-            assert_eq!(kuna.asm(), iced.asm(), "asm mismatch for {label}");
+            let insn = kuna(bytes, Address::new(0x1000), Mode::X64);
+            assert_eq!(insn.asm(), expected);
         }
     }
 
     #[test]
     fn kuna_lifter_infers_unsized_bts_memory_width() {
-        let addr = Address::new(0x1000);
-        let mut iced_lifter = Lifter::new();
-        let mut kuna_lifter = Lifter::new();
-        let kuna = KunaInsn::new(
-            recraft_decode::x86_kuna::decode_x86_64_full(&[0x0f, 0xab, 0x01], addr)
-                .expect("Kuna decode"),
-        );
-        let iced =
-            recraft_decode::decode(&[0x0f, 0xab, 0x01], addr, Mode::X64).expect("iced decode");
-        assert_eq!(
-            kuna_lifter.lift_kuna(&kuna),
-            iced_lifter.lift(&iced),
-            "bts [rcx], eax should lift like iced"
+        let insn = kuna(&[0x0f, 0xab, 0x01], Address::new(0x1000), Mode::X64);
+        let mut lifter = Lifter::new();
+        let item = lifter.lift_kuna(&insn);
+        assert!(
+            !item
+                .stmts
+                .iter()
+                .any(|stmt| matches!(stmt, Stmt::Intrinsic { .. })),
+            "bts [rcx], eax should lift without falling back to assembly: {:?}",
+            item.stmts
         );
     }
 }

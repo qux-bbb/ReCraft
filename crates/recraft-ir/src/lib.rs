@@ -21,5 +21,5 @@ pub use expr::{
     BinOp, Builtin, CondKind, Expr, ExprId, Flow, Lifted, LiftedInsn, Stmt, UnOp, cond_name,
 };
 pub use lift::{CallAbi, Lifter};
-pub use reg::{Reg, RegView, from_iced, from_name};
+pub use reg::{Reg, RegView, from_name};
 pub use x86_insn::KunaInsn;

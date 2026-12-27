@@ -6,10 +6,7 @@
 //! `al`, `ax`, `eax` and `rax` are all views of [`Reg::Rax`], which is what makes
 //! partial-register handling explicit instead of a pile of special cases later.
 
-use recraft_decode::iced_x86;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::OnceLock;
 
 /// General-purpose and SSE registers. XMM views are only used by the lifter to keep
 /// SIMD/float code out of the intrinsic fallback; their arithmetic prints lane-wise.
@@ -351,114 +348,72 @@ impl RegView {
     }
 }
 
-/// Convert an iced register into a ReCraft register view, if it is a GPR.
-pub fn from_iced(register: iced_x86::Register) -> Option<RegView> {
-    use Reg::*;
-    use iced_x86::Register as R;
-    let (base, width, offset) = match register {
-        R::RAX => (Rax, 8, 0),
-        R::EAX => (Rax, 4, 0),
-        R::AX => (Rax, 2, 0),
-        R::AL => (Rax, 1, 0),
-        R::AH => (Rax, 1, 8),
-        R::RCX => (Rcx, 8, 0),
-        R::ECX => (Rcx, 4, 0),
-        R::CX => (Rcx, 2, 0),
-        R::CL => (Rcx, 1, 0),
-        R::CH => (Rcx, 1, 8),
-        R::RDX => (Rdx, 8, 0),
-        R::EDX => (Rdx, 4, 0),
-        R::DX => (Rdx, 2, 0),
-        R::DL => (Rdx, 1, 0),
-        R::DH => (Rdx, 1, 8),
-        R::RBX => (Rbx, 8, 0),
-        R::EBX => (Rbx, 4, 0),
-        R::BX => (Rbx, 2, 0),
-        R::BL => (Rbx, 1, 0),
-        R::BH => (Rbx, 1, 8),
-        R::RSP => (Rsp, 8, 0),
-        R::ESP => (Rsp, 4, 0),
-        R::SP => (Rsp, 2, 0),
-        R::SPL => (Rsp, 1, 0),
-        R::RBP => (Rbp, 8, 0),
-        R::EBP => (Rbp, 4, 0),
-        R::BP => (Rbp, 2, 0),
-        R::BPL => (Rbp, 1, 0),
-        R::RSI => (Rsi, 8, 0),
-        R::ESI => (Rsi, 4, 0),
-        R::SI => (Rsi, 2, 0),
-        R::SIL => (Rsi, 1, 0),
-        R::RDI => (Rdi, 8, 0),
-        R::EDI => (Rdi, 4, 0),
-        R::DI => (Rdi, 2, 0),
-        R::DIL => (Rdi, 1, 0),
-        R::R8 => (R8, 8, 0),
-        R::R8D => (R8, 4, 0),
-        R::R8W => (R8, 2, 0),
-        R::R8L => (R8, 1, 0),
-        R::R9 => (R9, 8, 0),
-        R::R9D => (R9, 4, 0),
-        R::R9W => (R9, 2, 0),
-        R::R9L => (R9, 1, 0),
-        R::R10 => (R10, 8, 0),
-        R::R10D => (R10, 4, 0),
-        R::R10W => (R10, 2, 0),
-        R::R10L => (R10, 1, 0),
-        R::R11 => (R11, 8, 0),
-        R::R11D => (R11, 4, 0),
-        R::R11W => (R11, 2, 0),
-        R::R11L => (R11, 1, 0),
-        R::R12 => (R12, 8, 0),
-        R::R12D => (R12, 4, 0),
-        R::R12W => (R12, 2, 0),
-        R::R12L => (R12, 1, 0),
-        R::R13 => (R13, 8, 0),
-        R::R13D => (R13, 4, 0),
-        R::R13W => (R13, 2, 0),
-        R::R13L => (R13, 1, 0),
-        R::R14 => (R14, 8, 0),
-        R::R14D => (R14, 4, 0),
-        R::R14W => (R14, 2, 0),
-        R::R14L => (R14, 1, 0),
-        R::R15 => (R15, 8, 0),
-        R::R15D => (R15, 4, 0),
-        R::R15W => (R15, 2, 0),
-        R::R15L => (R15, 1, 0),
-        R::XMM0 => (Xmm0, 16, 0),
-        R::XMM1 => (Xmm1, 16, 0),
-        R::XMM2 => (Xmm2, 16, 0),
-        R::XMM3 => (Xmm3, 16, 0),
-        R::XMM4 => (Xmm4, 16, 0),
-        R::XMM5 => (Xmm5, 16, 0),
-        R::XMM6 => (Xmm6, 16, 0),
-        R::XMM7 => (Xmm7, 16, 0),
-        R::XMM8 => (Xmm8, 16, 0),
-        R::XMM9 => (Xmm9, 16, 0),
-        R::XMM10 => (Xmm10, 16, 0),
-        R::XMM11 => (Xmm11, 16, 0),
-        R::XMM12 => (Xmm12, 16, 0),
-        R::XMM13 => (Xmm13, 16, 0),
-        R::XMM14 => (Xmm14, 16, 0),
-        R::XMM15 => (Xmm15, 16, 0),
-        _ => return None,
-    };
-    Some(RegView::new(base, width, offset))
-}
-
-/// Convert a lower-case register name from the neutral decoder into a view.
+/// Convert a lower-case register name from a decoder into a view.
+///
+/// Both iced's names (`r8l`) and SLEIGH/Kuna's names (`r8b`) for the extended
+/// low-byte registers are accepted.
 pub fn from_name(name: &str) -> Option<RegView> {
-    static NAMES: OnceLock<HashMap<String, RegView>> = OnceLock::new();
-    let names = NAMES.get_or_init(|| {
-        iced_x86::Register::values()
-            .filter_map(|register| {
-                Some((
-                    format!("{register:?}").to_ascii_lowercase(),
-                    from_iced(register)?,
-                ))
-            })
-            .collect()
-    });
-    names.get(name).copied()
+    const X86: [Reg; 32] = [
+        Reg::Rax,
+        Reg::Rcx,
+        Reg::Rdx,
+        Reg::Rbx,
+        Reg::Rsp,
+        Reg::Rbp,
+        Reg::Rsi,
+        Reg::Rdi,
+        Reg::R8,
+        Reg::R9,
+        Reg::R10,
+        Reg::R11,
+        Reg::R12,
+        Reg::R13,
+        Reg::R14,
+        Reg::R15,
+        Reg::Xmm0,
+        Reg::Xmm1,
+        Reg::Xmm2,
+        Reg::Xmm3,
+        Reg::Xmm4,
+        Reg::Xmm5,
+        Reg::Xmm6,
+        Reg::Xmm7,
+        Reg::Xmm8,
+        Reg::Xmm9,
+        Reg::Xmm10,
+        Reg::Xmm11,
+        Reg::Xmm12,
+        Reg::Xmm13,
+        Reg::Xmm14,
+        Reg::Xmm15,
+    ];
+    for (index, &register) in X86.iter().enumerate() {
+        if name == register.name64() {
+            return Some(RegView::new(register, if index < 16 { 8 } else { 16 }, 0));
+        }
+    }
+    for width in [4u8, 2, 1] {
+        for &register in &X86[..16] {
+            if name == register.name_width(width) {
+                return Some(RegView::new(register, width, 0));
+            }
+        }
+    }
+    if let Some(number) = name
+        .strip_prefix('r')
+        .and_then(|rest| rest.strip_suffix('l'))
+        .and_then(|digits| digits.parse::<u8>().ok())
+        && (8..=15).contains(&number)
+    {
+        return Some(RegView::new(X86[usize::from(number)], 1, 0));
+    }
+    match name {
+        "ah" => Some(RegView::new(Reg::Rax, 1, 8)),
+        "ch" => Some(RegView::new(Reg::Rcx, 1, 8)),
+        "dh" => Some(RegView::new(Reg::Rdx, 1, 8)),
+        "bh" => Some(RegView::new(Reg::Rbx, 1, 8)),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -477,19 +432,12 @@ mod tests {
     }
 
     #[test]
-    fn maps_iced_registers() {
-        assert_eq!(
-            from_iced(iced_x86::Register::EAX),
-            Some(RegView::new(Reg::Rax, 4, 0))
-        );
-        assert_eq!(
-            from_iced(iced_x86::Register::R15W),
-            Some(RegView::new(Reg::R15, 2, 0))
-        );
-        assert_eq!(
-            from_iced(iced_x86::Register::XMM0),
-            Some(RegView::new(Reg::Xmm0, 16, 0))
-        );
-        assert_eq!(from_iced(iced_x86::Register::MM0), None);
+    fn maps_neutral_register_names() {
+        assert_eq!(from_name("eax"), Some(RegView::new(Reg::Rax, 4, 0)));
+        assert_eq!(from_name("r15w"), Some(RegView::new(Reg::R15, 2, 0)));
+        assert_eq!(from_name("xmm0"), Some(RegView::new(Reg::Xmm0, 16, 0)));
+        assert_eq!(from_name("r8b"), Some(RegView::new(Reg::R8, 1, 0)));
+        assert_eq!(from_name("r8l"), Some(RegView::new(Reg::R8, 1, 0)));
+        assert_eq!(from_name("mm0"), None);
     }
 }

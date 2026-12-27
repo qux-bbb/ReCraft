@@ -13,22 +13,20 @@
 
 use std::collections::BTreeMap;
 
-use recraft_decode::{Insn, iced_x86};
-
 use crate::x86_insn::{KunaInsn, X86InsnView};
 
 use crate::expr::{BinOp, Builtin, CondKind, Expr, ExprId, Flow, LiftedInsn, Stmt, UnOp};
-use crate::reg::{Reg, RegView, from_iced};
+use crate::reg::{Reg, RegView, from_name};
 
 /// Register view of the instruction's destination, when that destination is a register.
 ///
 /// Flags that describe a write are read at a later branch, when the destination already
 /// holds the result; naming that register is the only spelling that still matches.
 fn written_register_view(insn: &dyn X86InsnView) -> Option<RegView> {
-    if insn.op_kind(0) != iced_x86::OpKind::Register {
+    if insn.op_kind(0) != crate::x86_insn::OpKind::Register {
         return None;
     }
-    from_iced(insn.op_register(0))
+    insn.op_register(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,18 +198,13 @@ impl Lifter {
         self.push(Expr::Reg(view))
     }
 
-    /// Lift one iced instruction.
-    pub fn lift(&mut self, insn: &Insn) -> LiftedInsn {
-        self.lift_view(insn)
-    }
-
-    /// Lift one Kuna-decoded x86-64 instruction through the same IR builder.
+    /// Lift one Kuna-decoded x86/x86-64 instruction through the shared IR builder.
     pub fn lift_kuna(&mut self, insn: &KunaInsn) -> LiftedInsn {
         self.lift_view(insn)
     }
 
     fn lift_view(&mut self, insn: &dyn X86InsnView) -> LiftedInsn {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
         let mut stmts = Vec::new();
         let addr = insn.addr();
         let flow = match insn.mnemonic() {
@@ -469,10 +462,10 @@ impl Lifter {
     }
 
     fn read_operand(&mut self, insn: &dyn X86InsnView, index: u32) -> Option<ExprId> {
-        use iced_x86::OpKind;
+        use crate::x86_insn::OpKind;
         match insn.op_kind(index) {
             OpKind::Register => {
-                let view = from_iced(insn.op_register(index))?;
+                let view = insn.op_register(index)?;
                 Some(self.reg(view))
             }
             OpKind::Memory => {
@@ -481,13 +474,12 @@ impl Lifter {
                 // `gs:0x28` (PE), and on Windows x86 `fs:[0]` is the SEH chain. Reading it
                 // through the documented MSVC intrinsic keeps the value flow instead of an
                 // opaque `__asm` (which also stops the frame/epilogue recognizers).
-                let segment = insn.segment_prefix();
-                if matches!(segment, iced_x86::Register::FS | iced_x86::Register::GS) {
+                if let Some(segment @ ("fs" | "gs")) = insn.segment_prefix() {
                     let kind = match (segment, insn.memory_size_bytes()?) {
-                        (iced_x86::Register::GS, 8) => Builtin::ReadGsqword,
-                        (iced_x86::Register::FS, 8) => Builtin::ReadFsqword,
-                        (iced_x86::Register::GS, 4) => Builtin::ReadGsdword,
-                        (iced_x86::Register::FS, 4) => Builtin::ReadFsdword,
+                        ("gs", 8) => Builtin::ReadGsqword,
+                        ("fs", 8) => Builtin::ReadFsqword,
+                        ("gs", 4) => Builtin::ReadGsdword,
+                        ("fs", 4) => Builtin::ReadFsdword,
                         _ => return None,
                     };
                     let arg = self.memory_address(insn)?;
@@ -500,14 +492,7 @@ impl Lifter {
                 let addr = self.memory_address(insn)?;
                 Some(self.push(Expr::Load { addr, size }))
             }
-            OpKind::Immediate8
-            | OpKind::Immediate8to16
-            | OpKind::Immediate8to32
-            | OpKind::Immediate8to64
-            | OpKind::Immediate16
-            | OpKind::Immediate32
-            | OpKind::Immediate32to64
-            | OpKind::Immediate64 => {
+            OpKind::Immediate64 => {
                 let value = insn.immediate_value(index)?;
                 Some(self.constant(value))
             }
@@ -522,10 +507,10 @@ impl Lifter {
         value: ExprId,
         stmts: &mut Vec<Stmt>,
     ) -> bool {
-        use iced_x86::OpKind;
+        use crate::x86_insn::OpKind;
         match insn.op_kind(index) {
             OpKind::Register => {
-                let Some(view) = from_iced(insn.op_register(index)) else {
+                let Some(view) = insn.op_register(index) else {
                     return false;
                 };
                 self.write_view(view, value, stmts);
@@ -535,15 +520,9 @@ impl Lifter {
                 let Some(size) = insn.memory_size_bytes() else {
                     return false;
                 };
-                let segment = insn.memory_segment();
-                if matches!(segment, iced_x86::Register::FS | iced_x86::Register::GS) {
+                if let Some(segment @ ("fs" | "gs")) = insn.memory_segment() {
                     let Some(addr) = self.memory_address(insn) else {
                         return false;
-                    };
-                    let prefix = if segment == iced_x86::Register::FS {
-                        "fs"
-                    } else {
-                        "gs"
                     };
                     let width = match size {
                         1 => "byte",
@@ -553,7 +532,7 @@ impl Lifter {
                         _ => return false,
                     };
                     stmts.push(Stmt::PseudoCall {
-                        name: format!("__write{prefix}{width}"),
+                        name: format!("__write{segment}{width}"),
                         args: vec![addr, value],
                     });
                     // Installing/restoring an SEH/TLS link commonly happens after pushes
@@ -580,10 +559,9 @@ impl Lifter {
     }
 
     fn note_x86_stack_store(&mut self, insn: &dyn X86InsnView, value: ExprId) {
-        use iced_x86::Register;
-        if insn.memory_base() != Register::ESP
-            || insn.memory_index() != Register::None
-            || matches!(insn.memory_segment(), Register::FS | Register::GS)
+        if insn.memory_base() != Some("esp")
+            || insn.memory_index().is_some()
+            || matches!(insn.memory_segment(), Some("fs" | "gs"))
         {
             return;
         }
@@ -618,9 +596,8 @@ impl Lifter {
     }
 
     fn memory_address(&mut self, insn: &dyn X86InsnView) -> Option<ExprId> {
-        use iced_x86::Register as R;
         let segment = insn.memory_segment();
-        if !matches!(segment, R::None | R::DS | R::SS | R::FS | R::GS) {
+        if !matches!(segment, None | Some("ds" | "ss" | "fs" | "gs")) {
             // FS/GS addresses are modelled as their offset; callers wrap the load/store
             // in the segment-aware intrinsic. Other segments are still opaque.
             return None;
@@ -638,25 +615,23 @@ impl Lifter {
         } else {
             i64::from(displacement_raw as u32 as i32)
         };
-        let base = insn.memory_base();
-        let index = insn.memory_index();
         let scale = insn.memory_index_scale();
-        let base_expr = if base == R::None {
-            None
-        } else {
-            Some(self.reg(from_iced(base)?))
+        let base_expr = match insn.memory_base() {
+            None => None,
+            Some(base) => Some(self.reg(from_name(base)?)),
         };
-        let index_expr = if index == R::None {
-            None
-        } else {
-            let view = from_iced(index)?;
-            let index_expr = self.reg(view);
-            let scale_expr = self.constant(u64::from(scale));
-            Some(self.push(Expr::Bin {
-                op: BinOp::Mul,
-                lhs: index_expr,
-                rhs: scale_expr,
-            }))
+        let index_expr = match insn.memory_index() {
+            None => None,
+            Some(index) => {
+                let view = from_name(index)?;
+                let index_expr = self.reg(view);
+                let scale_expr = self.constant(u64::from(scale));
+                Some(self.push(Expr::Bin {
+                    op: BinOp::Mul,
+                    lhs: index_expr,
+                    rhs: scale_expr,
+                }))
+            }
         };
         let sum = match (base_expr, index_expr) {
             (Some(base_expr), Some(index_expr)) => Some(self.push(Expr::Bin {
@@ -731,7 +706,7 @@ impl Lifter {
     }
 
     fn lift_binary(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
         let op = match insn.mnemonic() {
             M::Add => BinOp::Add,
             M::Sub => BinOp::Sub,
@@ -768,7 +743,7 @@ impl Lifter {
     }
 
     fn lift_inc_dec(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
         let op = if insn.mnemonic() == M::Inc {
             BinOp::Add
         } else {
@@ -797,7 +772,7 @@ impl Lifter {
 
     /// `bsf`/`bsr`/`popcnt`: one operand in, one operand out, no flags we model.
     fn lift_bit_scan(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
         let op = match insn.mnemonic() {
             M::Bsf => UnOp::Ctz,
             M::Bsr => UnOp::Bsr,
@@ -815,7 +790,7 @@ impl Lifter {
     }
 
     fn lift_unary(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
         let op = if insn.mnemonic() == M::Neg {
             UnOp::Neg
         } else {
@@ -845,7 +820,7 @@ impl Lifter {
     }
 
     fn lift_shift(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
         let op = match insn.mnemonic() {
             M::Shl => BinOp::Shl,
             M::Shr => BinOp::Shr,
@@ -897,10 +872,10 @@ impl Lifter {
         index: u32,
         float_size: u8,
     ) -> Option<ExprId> {
-        use iced_x86::OpKind;
+        use crate::x86_insn::OpKind;
         match insn.op_kind(index) {
             OpKind::Register => {
-                let view = from_iced(insn.op_register(index))?;
+                let view = insn.op_register(index)?;
                 Some(self.reg(view))
             }
             OpKind::Memory => {
@@ -922,10 +897,10 @@ impl Lifter {
         float_size: u8,
         stmts: &mut Vec<Stmt>,
     ) -> bool {
-        use iced_x86::OpKind;
+        use crate::x86_insn::OpKind;
         match insn.op_kind(index) {
             OpKind::Register => {
-                let Some(view) = from_iced(insn.op_register(index)) else {
+                let Some(view) = insn.op_register(index) else {
                     return false;
                 };
                 stmts.push(Stmt::WriteReg { reg: view, value });
@@ -994,7 +969,7 @@ impl Lifter {
     /// Float <-> integer conversions: modelled as a cast; flag state is dropped because
     /// these instructions do not update EFLAGS.
     fn lift_convert(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
         let float_size = float_operand_size(insn);
         let source = match insn.mnemonic() {
             // Float -> integer: source is a float operand.
@@ -1195,7 +1170,7 @@ impl Lifter {
     }
 
     fn lift_cdq(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
         let width = match insn.mnemonic() {
             M::Cqo => 8u8,
             M::Cwd => 2,
@@ -1226,12 +1201,15 @@ impl Lifter {
     /// `cmpxchg dst, src` compares `dst` with the accumulator (al/ax/eax/rax) and leaves a
     /// full comparison in the flags: `je` right after it means "the exchange happened".
     fn lift_cmpxchg_flags(&mut self, insn: &dyn X86InsnView) {
+        use crate::x86_insn::OpKind;
         let Some(destination) = self.read_operand(insn, 0) else {
             self.last_cmp = None;
             return;
         };
         let size = match insn.op_kind(0) {
-            iced_x86::OpKind::Register => insn.op_register(0).size(),
+            OpKind::Register => insn
+                .op_register(0)
+                .map_or(8, |view| usize::from(view.width)),
             _ => insn.memory_size_bytes().map_or(8, usize::from),
         };
         let accumulator = self.reg(RegView::new(Reg::Rax, size as u8, 0));
@@ -1275,13 +1253,17 @@ impl Lifter {
     }
 
     fn lift_bit_modify(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
+        use crate::x86_insn::OpKind;
         let (Some(target), Some(bit)) = (self.read_operand(insn, 0), self.read_operand(insn, 1))
         else {
             return self.intrinsic(insn, stmts);
         };
         let width_bits = match insn.op_kind(0) {
-            iced_x86::OpKind::Register => (insn.op_register(0).size() * 8) as u64,
+            OpKind::Register => match insn.op_register(0) {
+                Some(view) => u64::from(view.width) * 8,
+                None => return self.intrinsic(insn, stmts),
+            },
             _ => insn
                 .memory_size_bytes()
                 .map_or(64, |bytes| u64::from(bytes) * 8),
@@ -1389,9 +1371,9 @@ impl Lifter {
     /// `imul r/m32`: signed `edx:eax = eax * src`. The full product fits in `i64`, so the
     /// high half is a shift instead of an intrinsic.
     fn lift_imul_one(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::OpKind;
+        use crate::x86_insn::OpKind;
         let size = match insn.op_kind(0) {
-            OpKind::Register => from_iced(insn.op_register(0)).map(|view| view.width),
+            OpKind::Register => insn.op_register(0).map(|view| view.width),
             OpKind::Memory => insn.memory_size_bytes(),
             _ => None,
         };
@@ -1469,14 +1451,9 @@ impl Lifter {
     /// `rep stosb`: fill `rcx` bytes at `rdi` with `al`. The fill is a `memset`, and the
     /// pointer/counter updates are written back so later code sees them.
     fn lift_stosb(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::Register;
-        let (Some(rdi), Some(al), Some(rcx)) = (
-            from_iced(Register::RDI).map(|view| self.reg(view)),
-            from_iced(Register::AL).map(|view| self.reg(view)),
-            from_iced(Register::RCX).map(|view| self.reg(view)),
-        ) else {
-            return self.intrinsic(insn, stmts);
-        };
+        let rdi = self.reg(RegView::full(Reg::Rdi));
+        let al = self.reg(RegView::new(Reg::Rax, 1, 0));
+        let rcx = self.reg(RegView::full(Reg::Rcx));
         if insn.has_rep_prefix() {
             stmts.push(Stmt::PseudoCall {
                 name: "memset".to_owned(),
@@ -1490,12 +1467,8 @@ impl Lifter {
                 rhs: rcx,
             });
             let zero = self.constant(0);
-            if let Some(view) = from_iced(Register::RDI) {
-                self.write_view(view, advanced, stmts);
-            }
-            if let Some(view) = from_iced(Register::RCX) {
-                self.write_view(view, zero, stmts);
-            }
+            self.write_view(RegView::full(Reg::Rdi), advanced, stmts);
+            self.write_view(RegView::full(Reg::Rcx), zero, stmts);
         } else {
             stmts.push(Stmt::Store {
                 addr: rdi,
@@ -1508,9 +1481,7 @@ impl Lifter {
                 lhs: rdi,
                 rhs: one,
             });
-            if let Some(view) = from_iced(Register::RDI) {
-                self.write_view(view, advanced, stmts);
-            }
+            self.write_view(RegView::full(Reg::Rdi), advanced, stmts);
         }
         Flow::Fallthrough
     }
@@ -1520,20 +1491,23 @@ impl Lifter {
     /// updates are applied so later code sees the post-copy registers. 32-bit images use
     /// ESI/EDI/ECX, 64-bit images RSI/RDI/RCX.
     fn lift_movs(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::Mnemonic as M;
-        use iced_x86::Register;
-        let (source, destination, counter) = if insn.mode().is_64() {
-            (Register::RSI, Register::RDI, Register::RCX)
+        use crate::x86_insn::Mnemonic as M;
+        let (source_register, destination_register, counter_register) = if insn.mode().is_64() {
+            (
+                RegView::full(Reg::Rsi),
+                RegView::full(Reg::Rdi),
+                RegView::full(Reg::Rcx),
+            )
         } else {
-            (Register::ESI, Register::EDI, Register::ECX)
+            (
+                RegView::new(Reg::Rsi, 4, 0),
+                RegView::new(Reg::Rdi, 4, 0),
+                RegView::new(Reg::Rcx, 4, 0),
+            )
         };
-        let (Some(src), Some(dst), Some(count)) = (
-            from_iced(source).map(|view| self.reg(view)),
-            from_iced(destination).map(|view| self.reg(view)),
-            from_iced(counter).map(|view| self.reg(view)),
-        ) else {
-            return self.intrinsic(insn, stmts);
-        };
+        let src = self.reg(source_register);
+        let dst = self.reg(destination_register);
+        let count = self.reg(counter_register);
         let element_size = match insn.mnemonic() {
             M::Movsb => 1u64,
             M::Movsw => 2,
@@ -1562,56 +1536,39 @@ impl Lifter {
             lhs: src,
             rhs: bytes,
         });
-        if let Some(view) = from_iced(destination) {
-            self.write_view(view, dst_advance, stmts);
-        }
-        if let Some(view) = from_iced(source) {
-            self.write_view(view, src_advance, stmts);
-        }
-        if let Some(view) = from_iced(counter) {
-            self.write_view(view, zero, stmts);
-        }
+        self.write_view(destination_register, dst_advance, stmts);
+        self.write_view(source_register, src_advance, stmts);
+        self.write_view(counter_register, zero, stmts);
         Flow::Fallthrough
     }
 
     /// `rdtsc`: the timestamp counter into `edx:eax`.
     fn lift_rdtsc(&mut self, _insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::Register;
         let tsc = self.push(Expr::Builtin {
             kind: Builtin::Rdtsc,
             arg: None,
         });
-        if let Some(view) = from_iced(Register::RAX) {
-            self.write_view(view, tsc, stmts);
-        }
+        self.write_view(RegView::full(Reg::Rax), tsc, stmts);
         // The high half is the same counter shifted right by 32, so the printed `rax`
         // read refers to the value just written.
         let shift = self.constant(32);
-        let Some(tsc) = from_iced(Register::RAX).map(|view| self.reg(view)) else {
-            return Flow::Fallthrough;
-        };
+        let tsc = self.reg(RegView::full(Reg::Rax));
         let high = self.push(Expr::Bin {
             op: BinOp::Shr,
             lhs: tsc,
             rhs: shift,
         });
-        if let Some(view) = from_iced(Register::RDX) {
-            self.write_view(view, high, stmts);
-        }
+        self.write_view(RegView::full(Reg::Rdx), high, stmts);
         Flow::Fallthrough
     }
 
     /// `int 0x29` (Windows fast-fail): the code is in `ecx`, and the instruction does not
     /// return, so only the call itself is rendered.
     fn lift_fast_fail(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::Register;
         if insn.op_count() == 0 || insn.immediate_value(0) != Some(0x29) {
             return self.intrinsic(insn, stmts);
         }
-        let Some(view) = from_iced(Register::ECX) else {
-            return self.intrinsic(insn, stmts);
-        };
-        let code = self.reg(view);
+        let code = self.reg(RegView::new(Reg::Rcx, 4, 0));
         stmts.push(Stmt::PseudoCall {
             name: "__fastfail".to_owned(),
             args: vec![code],
@@ -1621,7 +1578,7 @@ impl Lifter {
 
     /// `prefetch*` is a hint: keep the address, drop the opaque mnemonic.
     fn lift_prefetch(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::Mnemonic as M;
+        use crate::x86_insn::Mnemonic as M;
         let Some(addr) = self.memory_address(insn) else {
             return self.intrinsic(insn, stmts);
         };
@@ -1640,7 +1597,7 @@ impl Lifter {
     }
 
     fn lift_xadd(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::OpKind;
+        use crate::x86_insn::OpKind;
         let (Some(destination), Some(source)) =
             (self.read_operand(insn, 0), self.read_operand(insn, 1))
         else {
@@ -1657,7 +1614,7 @@ impl Lifter {
         // Read the destination as it is *after* the store: a register holds the sum, a
         // memory slot must be reloaded (the old value is the new value minus the source).
         let after = match insn.op_kind(0) {
-            OpKind::Register => match from_iced(insn.op_register(0)) {
+            OpKind::Register => match insn.op_register(0) {
                 Some(view) => self.reg(view),
                 None => return self.intrinsic(insn, stmts),
             },
@@ -1768,11 +1725,12 @@ impl Lifter {
     }
 
     fn lift_pop(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
-        use iced_x86::OpKind;
+        use crate::x86_insn::OpKind;
         let size = Self::pointer_size(insn);
         // `pop rsp` has order-dependent semantics; keep it as assembly.
         if insn.op_kind(0) == OpKind::Register
-            && crate::reg::from_iced(insn.op_register(0))
+            && insn
+                .op_register(0)
                 .is_some_and(|view| view.base == crate::reg::Reg::Rsp)
         {
             return self.intrinsic(insn, stmts);
@@ -1844,8 +1802,8 @@ fn expr_reads_reg(exprs: &[Expr], expr: ExprId, reg: Reg) -> bool {
     }
 }
 
-fn condition_of(mnemonic: iced_x86::Mnemonic) -> Option<CondKind> {
-    use iced_x86::Mnemonic as M;
+fn condition_of(mnemonic: crate::x86_insn::Mnemonic) -> Option<CondKind> {
+    use crate::x86_insn::Mnemonic as M;
     Some(match mnemonic {
         // iced canonicalizes aliases (jz -> je), so only the primary names exist.
         M::Je => CondKind::Eq,
@@ -1868,8 +1826,8 @@ fn condition_of(mnemonic: iced_x86::Mnemonic) -> Option<CondKind> {
     })
 }
 
-fn cmov_condition_of(mnemonic: iced_x86::Mnemonic) -> Option<CondKind> {
-    use iced_x86::Mnemonic as M;
+fn cmov_condition_of(mnemonic: crate::x86_insn::Mnemonic) -> Option<CondKind> {
+    use crate::x86_insn::Mnemonic as M;
     Some(match mnemonic {
         M::Cmove => CondKind::Eq,
         M::Cmovne => CondKind::Ne,
@@ -1891,8 +1849,8 @@ fn cmov_condition_of(mnemonic: iced_x86::Mnemonic) -> Option<CondKind> {
     })
 }
 
-fn set_condition_of(mnemonic: iced_x86::Mnemonic) -> Option<CondKind> {
-    use iced_x86::Mnemonic as M;
+fn set_condition_of(mnemonic: crate::x86_insn::Mnemonic) -> Option<CondKind> {
+    use crate::x86_insn::Mnemonic as M;
     Some(match mnemonic {
         M::Sete => CondKind::Eq,
         M::Setne => CondKind::Ne,
@@ -1915,15 +1873,15 @@ fn set_condition_of(mnemonic: iced_x86::Mnemonic) -> Option<CondKind> {
 }
 
 fn destination_width(insn: &dyn X86InsnView) -> Option<u8> {
-    if insn.op_kind(0) != iced_x86::OpKind::Register {
+    if insn.op_kind(0) != crate::x86_insn::OpKind::Register {
         return None;
     }
-    from_iced(insn.op_register(0)).map(|view| view.width)
+    insn.op_register(0).map(|view| view.width)
 }
 
 /// Scalar float operand width for an SSE instruction (4 = f32, 8 = f64).
 fn float_operand_size(insn: &dyn X86InsnView) -> u8 {
-    use iced_x86::Mnemonic as M;
+    use crate::x86_insn::Mnemonic as M;
     match insn.mnemonic() {
         M::Movsd | M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Cvttsd2si | M::Cvtsi2sd => 8,
         _ => 4,
@@ -1932,29 +1890,38 @@ fn float_operand_size(insn: &dyn X86InsnView) -> u8 {
 
 /// Convenience: lift one instruction decoded from `bytes` at `ip` (x64).
 #[cfg(test)]
+fn decode_test(
+    bytes: &[u8],
+    ip: recraft_common::Address,
+    mode: recraft_decode::Mode,
+) -> Option<KunaInsn> {
+    recraft_decode::x86_kuna::decode_x86_full(bytes, ip, mode).map(KunaInsn::new)
+}
+
+#[cfg(test)]
 fn lift_one(bytes: &[u8], ip: u64) -> (Lifter, LiftedInsn) {
-    let insn = recraft_decode::decode(
+    let insn = decode_test(
         bytes,
         recraft_common::Address::new(ip),
         recraft_decode::Mode::X64,
     )
     .expect("decoded");
     let mut lifter = Lifter::new();
-    let item = lifter.lift(&insn);
+    let item = lifter.lift_kuna(&insn);
     (lifter, item)
 }
 
 /// Convenience: lift one instruction decoded from `bytes` at `ip` in 32-bit mode.
 #[cfg(test)]
 fn lift_x86_one(bytes: &[u8], ip: u64) -> (Lifter, LiftedInsn) {
-    let insn = recraft_decode::decode(
+    let insn = decode_test(
         bytes,
         recraft_common::Address::new(ip),
         recraft_decode::Mode::X86,
     )
     .expect("decoded");
     let mut lifter = Lifter::new();
-    let item = lifter.lift(&insn);
+    let item = lifter.lift_kuna(&insn);
     (lifter, item)
 }
 
@@ -1974,14 +1941,14 @@ mod tests {
     #[test]
     fn endbr64_lifts_to_nothing() {
         // f3 0f 1e fa: the CET landing pad Ubuntu's gcc puts at every entry.
-        let insn = recraft_decode::decode(
+        let insn = decode_test(
             &[0xf3, 0x0f, 0x1e, 0xfa],
             Address::new(0x1000),
             recraft_decode::Mode::X64,
         )
         .expect("endbr64 decoded");
         let mut lifter = Lifter::new();
-        let item = lifter.lift(&insn);
+        let item = lifter.lift_kuna(&insn);
         assert!(matches!(item.flow, Flow::Fallthrough));
         assert!(item.stmts.is_empty(), "endbr64 must not produce statements");
     }
@@ -1989,21 +1956,21 @@ mod tests {
     #[test]
     fn test_flags_support_signed_conditional_jumps() {
         // test ecx, ecx ; jle rel8
-        let test = recraft_decode::decode(
+        let test = decode_test(
             &[0x85, 0xc9],
             Address::new(0x1000),
             recraft_decode::Mode::X64,
         )
         .expect("test decoded");
-        let jle = recraft_decode::decode(
+        let jle = decode_test(
             &[0x7e, 0x05],
             Address::new(0x1002),
             recraft_decode::Mode::X64,
         )
         .expect("jle decoded");
         let mut lifter = Lifter::new();
-        lifter.lift(&test);
-        let item = lifter.lift(&jle);
+        lifter.lift_kuna(&test);
+        let item = lifter.lift_kuna(&jle);
         match item.flow {
             Flow::CondGoto { cond, .. } => match lifter.expr(cond) {
                 Expr::Cmp { kind, .. } => assert_eq!(*kind, CondKind::SignedLe),
@@ -2073,21 +2040,21 @@ mod tests {
     #[test]
     fn sbb_with_itself_materialises_the_carry_flag() {
         // cmp eax, 5; sbb ecx, ecx — lift both, the state carries the comparison.
-        let cmp = recraft_decode::decode(
+        let cmp = decode_test(
             &[0x83, 0xf8, 0x05],
             Address::new(0x1000),
             recraft_decode::Mode::X64,
         )
         .expect("decoded");
-        let sbb = recraft_decode::decode(
+        let sbb = decode_test(
             &[0x19, 0xc9],
             Address::new(0x1003),
             recraft_decode::Mode::X64,
         )
         .expect("decoded");
         let mut lifter = Lifter::new();
-        lifter.lift(&cmp);
-        let item = lifter.lift(&sbb);
+        lifter.lift_kuna(&cmp);
+        let item = lifter.lift_kuna(&sbb);
         let Some(Stmt::WriteReg { reg, value }) = item.stmts.last() else {
             panic!("unexpected stmts {:?}", item.stmts);
         };
@@ -2298,13 +2265,13 @@ mod tests {
         assert!(item.stmts.is_empty());
         assert_eq!(item.flow, Flow::Fallthrough);
 
-        let insn = recraft_decode::decode(
+        let insn = decode_test(
             &[0x74, 0x05],
             Address::new(0x1004),
             recraft_decode::Mode::X64,
         )
         .unwrap();
-        let jcc = lifter.lift(&insn);
+        let jcc = lifter.lift_kuna(&insn);
         match jcc.flow {
             Flow::CondGoto { cond, target } => {
                 assert_eq!(target, Address::new(0x100b));
@@ -2433,11 +2400,9 @@ mod tests {
         // call +0 ; je +5: the branch consumes the callee's (unknown) flags.
         let mut lifter = Lifter::new();
         let mode = recraft_decode::Mode::X86;
-        lifter.lift(
-            &recraft_decode::decode(&[0xe8, 0, 0, 0, 0], Address::new(0x1000), mode).unwrap(),
-        );
-        let item = lifter
-            .lift(&recraft_decode::decode(&[0x74, 0x05], Address::new(0x1005), mode).unwrap());
+        lifter.lift_kuna(&decode_test(&[0xe8, 0, 0, 0, 0], Address::new(0x1000), mode).unwrap());
+        let item =
+            lifter.lift_kuna(&decode_test(&[0x74, 0x05], Address::new(0x1005), mode).unwrap());
         assert!(
             item.stmts
                 .iter()
@@ -2458,14 +2423,14 @@ mod tests {
         let mut lifter = Lifter::new();
         let mode = recraft_decode::Mode::X86;
         let insns = [
-            recraft_decode::decode(&[0x6a, 0x01], Address::new(0x1000), mode).unwrap(),
-            recraft_decode::decode(&[0xe8, 0, 0, 0, 0], Address::new(0x1002), mode).unwrap(),
-            recraft_decode::decode(&[0x6a, 0x02], Address::new(0x1007), mode).unwrap(),
-            recraft_decode::decode(&[0xe8, 0, 0, 0, 0], Address::new(0x1009), mode).unwrap(),
+            decode_test(&[0x6a, 0x01], Address::new(0x1000), mode).unwrap(),
+            decode_test(&[0xe8, 0, 0, 0, 0], Address::new(0x1002), mode).unwrap(),
+            decode_test(&[0x6a, 0x02], Address::new(0x1007), mode).unwrap(),
+            decode_test(&[0xe8, 0, 0, 0, 0], Address::new(0x1009), mode).unwrap(),
         ];
         let mut calls = Vec::new();
         for insn in insns {
-            let item = lifter.lift(&insn);
+            let item = lifter.lift_kuna(&insn);
             for stmt in item.stmts {
                 if let Stmt::Call { args, .. } = stmt {
                     calls.push(args);
@@ -2484,10 +2449,10 @@ mod tests {
         // A direct store into the outgoing argument area is the next argument too:
         // mov [esp], esi ; call +0
         let mode = recraft_decode::Mode::X86;
-        let own = recraft_decode::decode(&[0x89, 0x34, 0x24], Address::new(0x2000), mode).unwrap();
-        lifter.lift(&own);
-        let call = recraft_decode::decode(&[0xe8, 0, 0, 0, 0], Address::new(0x2003), mode).unwrap();
-        let item = lifter.lift(&call);
+        let own = decode_test(&[0x89, 0x34, 0x24], Address::new(0x2000), mode).unwrap();
+        lifter.lift_kuna(&own);
+        let call = decode_test(&[0xe8, 0, 0, 0, 0], Address::new(0x2003), mode).unwrap();
+        let item = lifter.lift_kuna(&call);
         let args = item
             .stmts
             .iter()
@@ -2553,21 +2518,21 @@ mod tests {
 
     #[test]
     fn cmov_uses_the_lazy_comparison_and_keeps_flags() {
-        let cmp = recraft_decode::decode(
+        let cmp = decode_test(
             &[0x3b, 0xc3],
             Address::new(0x1000),
             recraft_decode::Mode::X64,
         )
         .expect("cmp");
-        let cmov = recraft_decode::decode(
+        let cmov = decode_test(
             &[0x0f, 0x45, 0xc3],
             Address::new(0x1002),
             recraft_decode::Mode::X64,
         )
         .expect("cmovne");
         let mut lifter = Lifter::new();
-        lifter.lift(&cmp);
-        let item = lifter.lift(&cmov);
+        lifter.lift_kuna(&cmp);
+        let item = lifter.lift_kuna(&cmov);
         assert!(
             item.stmts
                 .iter()
@@ -2585,21 +2550,21 @@ mod tests {
     #[test]
     fn setcc_uses_tracked_flags() {
         // cmp eax, ecx ; sete al
-        let cmp = recraft_decode::decode(
+        let cmp = decode_test(
             &[0x39, 0xc8],
             recraft_common::Address::new(0x1000),
             recraft_decode::Mode::X64,
         )
         .expect("cmp decodes");
-        let setcc = recraft_decode::decode(
+        let setcc = decode_test(
             &[0x0f, 0x94, 0xc0],
             recraft_common::Address::new(0x1002),
             recraft_decode::Mode::X64,
         )
         .expect("sete decodes");
         let mut lifter = Lifter::new();
-        lifter.lift(&cmp);
-        let item = lifter.lift(&setcc);
+        lifter.lift_kuna(&cmp);
+        let item = lifter.lift_kuna(&setcc);
         assert!(
             matches!(item.stmts[0], Stmt::WriteReg { .. }),
             "sete should write a register: {:?}",
@@ -2610,21 +2575,21 @@ mod tests {
     #[test]
     fn sign_flags_feed_branches() {
         // add eax, ecx ; js rel8
-        let add = recraft_decode::decode(
+        let add = decode_test(
             &[0x01, 0xc8],
             recraft_common::Address::new(0x1000),
             recraft_decode::Mode::X64,
         )
         .expect("add decodes");
-        let js = recraft_decode::decode(
+        let js = decode_test(
             &[0x78, 0x10],
             recraft_common::Address::new(0x1002),
             recraft_decode::Mode::X64,
         )
         .expect("js decodes");
         let mut lifter = Lifter::new();
-        lifter.lift(&add);
-        let branch = lifter.lift(&js);
+        lifter.lift_kuna(&add);
+        let branch = lifter.lift_kuna(&js);
         assert!(
             matches!(branch.flow, Flow::CondGoto { .. }),
             "add/js should produce a real condition: {:?}",
@@ -2640,21 +2605,21 @@ mod tests {
     #[test]
     fn bit_test_flags_feed_branches() {
         // bt rcx, rax ; jae rel8
-        let bt = recraft_decode::decode(
+        let bt = decode_test(
             &[0x48, 0x0f, 0xa3, 0xc1],
             recraft_common::Address::new(0x1000),
             recraft_decode::Mode::X64,
         )
         .expect("bt decodes");
-        let jae = recraft_decode::decode(
+        let jae = decode_test(
             &[0x73, 0x14],
             recraft_common::Address::new(0x1004),
             recraft_decode::Mode::X64,
         )
         .expect("jae decodes");
         let mut lifter = Lifter::new();
-        assert!(lifter.lift(&bt).stmts.is_empty());
-        let branch = lifter.lift(&jae);
+        assert!(lifter.lift_kuna(&bt).stmts.is_empty());
+        let branch = lifter.lift_kuna(&jae);
         assert!(
             matches!(branch.flow, Flow::CondGoto { .. }),
             "bt/jae should produce a real condition: {:?}",
@@ -2689,20 +2654,6 @@ mod tests {
 
     #[test]
     fn unaligned_simd_moves_are_lifted() {
-        let insn = recraft_decode::decode(
-            &[0x0f, 0x11, 0x02],
-            recraft_common::Address::new(0x1000),
-            recraft_decode::Mode::X64,
-        )
-        .unwrap();
-        eprintln!(
-            "debug: mnemonic={:?} size={:?} seg={:?} base={:?} mem_size_bytes={:?}",
-            insn.mnemonic(),
-            insn.memory_size(),
-            insn.memory_segment(),
-            insn.memory_base(),
-            insn.memory_size_bytes()
-        );
         // movups [rdx], xmm0
         let (_, store) = lift_one(&[0x0f, 0x11, 0x02], 0x1000);
         assert!(
