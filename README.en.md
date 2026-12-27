@@ -4,8 +4,20 @@
 
 [简体中文](README.md) | **English**
 
-ReCraft is a binary reverse-engineering tool: disassemble and decompile PE32/PE32+,
-ELF32/ELF64 and ARM64 (AArch64), with a built-in MCP server and AI assistant.
+ReCraft is a binary reverse-engineering tool. It supports PE32/PE32+ and ELF32/ELF64
+for x86, x64, and ARM64 (AArch64), with a built-in MCP server and AI assistant.
+
+
+## Why ReCraft
+
+ReCraft started from a few frustrations with IDA Pro: **it is expensive and comes with
+many restrictions**, **setting up MCP for it is inconvenient**, and **it has no Chinese
+UI**. So ReCraft chose to be:
+
+- **Open source and free**: AGPL-3.0-only, auditable, and yours to modify;
+- **MCP out of the box**: a built-in MCP server that both the GUI and the CLI expose to AI clients;
+- **Chinese-first**: Simplified Chinese by default, with English available;
+- **Its own decompiler**: built in-house, not integrated from IDA, Ghidra, RetDec, or other external decompilers.
 
 
 ## Screenshots

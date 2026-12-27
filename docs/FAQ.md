@@ -29,8 +29,8 @@ Command 总线，可 `Ctrl+Z` 撤销（DESIGN §9.1）。
 
 ## 5. 支持哪些格式？
 
-PE32+（x64）、PE32（x86），以及 ELF32（i386）与 ELF64（x86-64）。ARM64/固件/内存 dump 在
-路线图上（见 [docs/ROADMAP.md](ROADMAP.md)）。Go/Rust/C++ 运行时符号恢复已支持（pclntab、
+支持 PE32/PE32+ 与 ELF32/ELF64，覆盖 x86、x64 与 ARM64（AArch64）。固件/内存 dump 在路线图上
+（见 [docs/ROADMAP.md](ROADMAP.md)）。Go/Rust/C++ 运行时符号恢复已支持（pclntab、
 legacy hash、MSVC demangle）。
 
 ## 6. 1 GB 样本能打开吗？

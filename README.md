@@ -4,8 +4,19 @@
 
 **简体中文** | [English](README.en.md)
 
-ReCraft 是一个二进制逆向工具：反汇编与反编译 PE32/PE32+、ELF32/ELF64 与
+ReCraft 是一个二进制逆向工具：支持 PE32/PE32+ 和 ELF32/ELF64，覆盖 x86、x64 与
 ARM64（AArch64），内置 MCP 服务器和 AI 助手。
+
+
+## 为什么做 ReCraft
+
+起点是使用 IDA Pro 时的几个痛点：**太贵、约束多**，**配置 MCP 不方便**，**没有中文界面**。
+所以 ReCraft 选择了：
+
+- **开源、免费**：AGPL-3.0-only，源码可审计、可自己修改；
+- **MCP 开箱即用**：内置 MCP 服务器，GUI 和命令行都能直接接入 AI 客户端；
+- **中文优先**：默认简体中文界面，可切换 English；
+- **自研反编译器**：不集成 IDA、Ghidra、RetDec 等外部反编译器。
 
 
 ## 截图
