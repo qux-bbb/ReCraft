@@ -136,6 +136,8 @@ pub struct X86KunaInsn {
     pub has_rep_prefix: bool,
     /// Kuna spells a LOCK prefix as a `.lock` mnemonic suffix.
     pub has_lock_prefix: bool,
+    /// The raw encoded bytes (the first `decoded.len` entries are valid).
+    pub raw: [u8; MAX_X86_INSN_LEN],
 }
 
 /// Decode one x86-64 instruction with Kuna and keep Kuna's original display text.
@@ -162,6 +164,9 @@ pub fn decode_x86_64_full(bytes: &[u8], addr: Address) -> Option<X86KunaInsn> {
     .into_iter()
     .find_map(|(needle, register)| display_body.contains(needle).then_some(register))
     .map(str::to_owned);
+    let mut raw = [0u8; MAX_X86_INSN_LEN];
+    let available = bytes.len().min(MAX_X86_INSN_LEN);
+    raw[..available].copy_from_slice(&bytes[..available]);
     Some(X86KunaInsn {
         decoded: decode_structured(&assembly, addr),
         display_mnemonic: raw_mnemonic,
@@ -169,6 +174,7 @@ pub fn decode_x86_64_full(bytes: &[u8], addr: Address) -> Option<X86KunaInsn> {
         segment_prefix,
         has_rep_prefix,
         has_lock_prefix,
+        raw,
     })
 }
 
@@ -223,7 +229,8 @@ fn operand_groups(assembly: &StructuredAssembly) -> Vec<OperandGroup> {
 fn decode_structured(assembly: &StructuredAssembly, addr: Address) -> DecodedInsn {
     let raw_mnemonic = assembly.mnemonic.to_ascii_lowercase();
     let groups = operand_groups(assembly);
-    let operands: Vec<DecodedOperand> = groups.iter().map(parse_operand).collect();
+    let mut operands: Vec<DecodedOperand> = groups.iter().map(parse_operand).collect();
+    infer_missing_memory_size(&raw_mnemonic, &mut operands);
     let flow = classify_flow(&raw_mnemonic, &operands);
     let branch_target = if matches!(
         flow,
@@ -250,6 +257,39 @@ fn decode_structured(assembly: &StructuredAssembly, addr: Address) -> DecodedIns
         operands,
         reads,
         writes,
+    }
+}
+
+/// Some x86 SLEIGH constructors (for example `bts [rcx], eax`) print no size keyword
+/// for a memory destination, even though iced records the memory width. When there is
+/// exactly one unsized memory operand and a sized register operand, the register width
+/// is the memory width for these register/memory forms. `lea` is excluded because its
+/// effective address has no memory access width.
+fn infer_missing_memory_size(mnemonic: &str, operands: &mut [DecodedOperand]) {
+    if mnemonic == "lea" {
+        return;
+    }
+    let unsized_memories = operands
+        .iter()
+        .filter(|operand| matches!(operand, DecodedOperand::Memory { size: 0, .. }))
+        .count();
+    if unsized_memories != 1 {
+        return;
+    }
+    let Some(size) = operands.iter().find_map(|operand| match operand {
+        DecodedOperand::Register { size, .. } if matches!(*size, 1 | 2 | 4 | 8 | 16) => Some(*size),
+        _ => None,
+    }) else {
+        return;
+    };
+    for operand in operands {
+        if let DecodedOperand::Memory {
+            size: memory_size, ..
+        } = operand
+            && *memory_size == 0
+        {
+            *memory_size = size;
+        }
     }
 }
 

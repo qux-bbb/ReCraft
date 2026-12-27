@@ -262,10 +262,48 @@ impl X86InsnView for KunaInsn {
 
     fn immediate_value(&self, index: u32) -> Option<u64> {
         match self.0.decoded.operands.get(index as usize) {
-            Some(DecodedOperand::Immediate(value)) => Some(*value as u64),
+            Some(DecodedOperand::Immediate(value)) => Some(kuna_immediate_value(&self.0, *value)),
             _ => None,
         }
     }
+}
+
+/// Recover the sign extension iced records in its `Immediate8to32`/`Immediate8to16`
+/// operand kinds. Kuna's SLEIGH constants for 32/16-bit destinations are printed as
+/// unsigned bit patterns (`or r9d, -1` becomes `0xffffffff`), which changes the
+/// decompiler's simplification even though the low bits are the same.
+///
+/// A sign-extended immediate is the final byte of the instruction (imm8) rather than
+/// its final four/two bytes (imm32/imm16). Checking the encoding lets us recover the
+/// iced-style value without changing ordinary `mov r32, 0xffffffff` forms.
+fn kuna_immediate_value(inner: &X86KunaInsn, value: i64) -> u64 {
+    let value = value as u64;
+    let width = match inner.decoded.operands.first() {
+        Some(DecodedOperand::Register { size, .. }) | Some(DecodedOperand::Memory { size, .. }) => {
+            *size
+        }
+        _ => 0,
+    };
+    let len = usize::from(inner.decoded.len).min(inner.raw.len());
+    let raw = &inner.raw[..len];
+    if width == 4 && value > 0x7fff_ffff && value <= 0xffff_ffff {
+        let whole = raw
+            .get(len.saturating_sub(4)..)
+            .filter(|tail| tail.len() == 4)
+            .map(|tail| u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+        if whole != Some(value as u32) && raw.last() == Some(&(value as u8)) {
+            return (value as u32 as i32 as i64) as u64;
+        }
+    } else if width == 2 && value > 0x7fff && value <= 0xffff {
+        let whole = raw
+            .get(len.saturating_sub(2)..)
+            .filter(|tail| tail.len() == 2)
+            .map(|tail| u16::from_le_bytes([tail[0], tail[1]]));
+        if whole != Some(value as u16) && raw.last() == Some(&(value as u8)) {
+            return (value as u16 as i16 as i64) as u64;
+        }
+    }
+    value
 }
 
 fn memory_operand(inner: &X86KunaInsn) -> Option<&DecodedOperand> {
@@ -288,7 +326,20 @@ fn kuna_asm_text(inner: &X86KunaInsn) -> String {
         text.push_str("rep ");
     }
     text.push_str(&inner.decoded.mnemonic);
-    let body = kuna_asm_body(&inner.display_body);
+    // iced's default Formatter writes `je short ...` for an 8-bit relative branch;
+    // Kuna's text omits `short`. This only affects unmodelled-flag intrinsics.
+    let direct_branch = inner
+        .decoded
+        .operands
+        .iter()
+        .any(|operand| matches!(operand, DecodedOperand::NearBranch(_)));
+    if direct_branch && inner.decoded.len == 2 && inner.decoded.mnemonic.starts_with('j') {
+        text.push_str(" short");
+    }
+    let mut body = kuna_asm_body(&inner.display_body);
+    if inner.decoded.mnemonic.starts_with("stos") && !body.is_empty() && !body.starts_with('[') {
+        body = format!("[{body}]");
+    }
     if !body.is_empty() {
         text.push(' ');
         text.push_str(&body);
@@ -319,6 +370,11 @@ fn kuna_asm_body(body: &str) -> String {
     for scale in ["1", "2", "4", "8"] {
         body = body.replace(&format!("*0x{scale}"), &format!("*{scale}"));
     }
+    body = body
+        .replace("*1+", "+")
+        .replace("*1-", "-")
+        .replace("*1]", "]")
+        .replace("+-", "-");
     body.replace(',', ", ")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -419,5 +475,80 @@ mod tests {
             assert_eq!(kuna_item, iced_item, "FS access mismatch");
         }
         assert_eq!(kuna_lifter.into_exprs(), iced_lifter.into_exprs());
+    }
+
+    #[test]
+    fn kuna_lifter_recovers_sign_extended_immediates() {
+        for (bytes, label) in [
+            (&[0x41, 0x83, 0xc9, 0xff][..], "or r9d, imm8 -1"),
+            (&[0x83, 0xe1, 0xf8][..], "and ecx, imm8 -8"),
+            (
+                &[0x41, 0x81, 0xc9, 0xff, 0xff, 0xff, 0xff][..],
+                "or r9d, imm32 0xffffffff",
+            ),
+            (&[0xb8, 0xff, 0xff, 0xff, 0xff][..], "mov eax, 0xffffffff"),
+            (&[0x48, 0x83, 0xc8, 0xff][..], "or rax, imm8 -1"),
+        ] {
+            let addr = Address::new(0x1000);
+            let iced = recraft_decode::decode(bytes, addr, Mode::X64).expect("iced decode");
+            let neutral = iced.neutral();
+            let expected = neutral
+                .operands
+                .iter()
+                .find_map(|operand| match operand {
+                    DecodedOperand::Immediate(value) => Some(*value as u64),
+                    _ => None,
+                })
+                .expect("immediate operand");
+            let kuna = KunaInsn::new(
+                recraft_decode::x86_kuna::decode_x86_64_full(bytes, addr).expect("Kuna decode"),
+            );
+            assert_eq!(
+                kuna.immediate_value(1),
+                Some(expected),
+                "immediate mismatch for {label}"
+            );
+            let mut iced_lifter = Lifter::new();
+            let mut kuna_lifter = Lifter::new();
+            assert_eq!(
+                kuna_lifter.lift_kuna(&kuna),
+                iced_lifter.lift(&iced),
+                "lift mismatch for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn kuna_asm_text_matches_iced_for_short_branches_and_rep_stos() {
+        for (bytes, label) in [
+            (&[0x74, 0x05][..], "je short"),
+            (&[0xf3, 0x66, 0xab][..], "rep stosw"),
+            (&[0xff, 0xe0][..], "jmp rax"),
+        ] {
+            let addr = Address::new(0x1000);
+            let iced = recraft_decode::decode(bytes, addr, Mode::X64).expect("iced decode");
+            let kuna = KunaInsn::new(
+                recraft_decode::x86_kuna::decode_x86_64_full(bytes, addr).expect("Kuna decode"),
+            );
+            assert_eq!(kuna.asm(), iced.asm(), "asm mismatch for {label}");
+        }
+    }
+
+    #[test]
+    fn kuna_lifter_infers_unsized_bts_memory_width() {
+        let addr = Address::new(0x1000);
+        let mut iced_lifter = Lifter::new();
+        let mut kuna_lifter = Lifter::new();
+        let kuna = KunaInsn::new(
+            recraft_decode::x86_kuna::decode_x86_64_full(&[0x0f, 0xab, 0x01], addr)
+                .expect("Kuna decode"),
+        );
+        let iced =
+            recraft_decode::decode(&[0x0f, 0xab, 0x01], addr, Mode::X64).expect("iced decode");
+        assert_eq!(
+            kuna_lifter.lift_kuna(&kuna),
+            iced_lifter.lift(&iced),
+            "bts [rcx], eax should lift like iced"
+        );
     }
 }
