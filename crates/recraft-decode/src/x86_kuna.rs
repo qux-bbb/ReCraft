@@ -7,7 +7,7 @@
 //! compiled from the vendored Ghidra specifications (see `vendor/kuna/README.md`).
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use kuna_base::address::Address as SleighAddress;
@@ -63,6 +63,153 @@ impl LoadImage for DecodeImage {
 struct PcodeEffects {
     reads: BTreeSet<String>,
     writes: BTreeSet<String>,
+}
+
+/// Cache key for p-code register effects.
+///
+/// Displacements, immediates and branch targets do not change which registers p-code
+/// reads or writes, so they are normalized to shapes. Mode, mnemonic, segment override
+/// and REP/LOCK kinds are kept because they can change the effect set.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PcodeEffectKey {
+    mode: Mode,
+    mnemonic: String,
+    /// Leading legacy/REX/VEX/EVEX prefix bytes. This captures address-size and
+    /// operand-size overrides that can change implicit registers even when the printed
+    /// operands (for example on string instructions) are empty.
+    prefix: Vec<u8>,
+    rep: u8,
+    lock: bool,
+    segment: Option<String>,
+    operands: Vec<PcodeOperandShape>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum PcodeOperandShape {
+    Register {
+        name: String,
+        size: u8,
+    },
+    Immediate,
+    Memory {
+        base: Option<String>,
+        index: Option<String>,
+        scale: u8,
+        size: u8,
+    },
+    NearBranch,
+    Shift {
+        kind: String,
+        amount: u8,
+    },
+    Condition(u8),
+    Raw(String),
+}
+
+impl PcodeEffectKey {
+    fn new(
+        mode: Mode,
+        insn: &DecodedInsn,
+        rep: u8,
+        lock: bool,
+        segment: Option<&str>,
+        bytes: &[u8],
+    ) -> Self {
+        let operands = insn
+            .operands
+            .iter()
+            .map(|operand| match operand {
+                DecodedOperand::Register { name, size } => PcodeOperandShape::Register {
+                    name: name.clone(),
+                    size: *size,
+                },
+                DecodedOperand::Immediate(_) => PcodeOperandShape::Immediate,
+                DecodedOperand::Memory {
+                    base,
+                    index,
+                    scale,
+                    size,
+                    ..
+                } => PcodeOperandShape::Memory {
+                    base: base.clone(),
+                    index: index.clone(),
+                    scale: *scale,
+                    size: *size,
+                },
+                DecodedOperand::NearBranch(_) => PcodeOperandShape::NearBranch,
+                DecodedOperand::Shift { kind, amount } => PcodeOperandShape::Shift {
+                    kind: kind.as_str().to_owned(),
+                    amount: *amount,
+                },
+                DecodedOperand::Condition(code) => PcodeOperandShape::Condition(*code),
+                DecodedOperand::Raw(text) => PcodeOperandShape::Raw(text.clone()),
+            })
+            .collect();
+        Self {
+            mode,
+            mnemonic: insn.mnemonic.clone(),
+            prefix: pcode_prefix_signature(bytes, mode),
+            rep,
+            lock,
+            segment: segment.map(str::to_owned),
+            operands,
+        }
+    }
+}
+
+const PCODE_EFFECT_CACHE_LIMIT: usize = 16_384;
+
+thread_local! {
+    static PCODE_EFFECT_CACHE: RefCell<HashMap<PcodeEffectKey, PcodeEffects>> =
+        RefCell::new(HashMap::new());
+}
+
+#[cfg(test)]
+fn clear_pcode_effect_cache() {
+    PCODE_EFFECT_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn rep_prefix_kind(raw_mnemonic: &str) -> u8 {
+    if raw_mnemonic.ends_with(".repne") {
+        3
+    } else if raw_mnemonic.ends_with(".repe") {
+        2
+    } else if raw_mnemonic.ends_with(".rep") {
+        1
+    } else {
+        0
+    }
+}
+
+fn pcode_prefix_signature(bytes: &[u8], mode: Mode) -> Vec<u8> {
+    let mut signature = Vec::new();
+    let mut index = 0usize;
+    while let Some(&byte) = bytes.get(index) {
+        let legacy = matches!(
+            byte,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x66 | 0x67 | 0xf0 | 0xf2 | 0xf3
+        );
+        let rex = mode == Mode::X64 && (0x40..=0x4f).contains(&byte);
+        if !legacy && !rex {
+            break;
+        }
+        signature.push(byte);
+        index += 1;
+    }
+    if mode == Mode::X64 {
+        let vex_len = match bytes.get(index) {
+            Some(0xc5) => Some(2),
+            Some(0xc4) => Some(3),
+            Some(0x62) => Some(4),
+            _ => None,
+        };
+        if let Some(length) = vex_len
+            && let Some(prefix) = bytes.get(index..index + length)
+        {
+            signature.extend_from_slice(prefix);
+        }
+    }
+    signature
 }
 
 /// Collects the register varnodes touched by one instruction's p-code.
@@ -237,16 +384,23 @@ impl X86Engine {
         })
     }
 
-    fn decode(
-        &mut self,
-        bytes: [u8; MAX_X86_INSN_LEN],
-        addr: u64,
-        mode: Mode,
-    ) -> Option<(StructuredAssembly, Option<PcodeEffects>)> {
+    fn decode(&mut self, bytes: [u8; MAX_X86_INSN_LEN], addr: u64) -> Option<StructuredAssembly> {
         self.base.set(addr);
         *self.bytes.borrow_mut() = bytes;
         let address = SleighAddress::new(Rc::clone(&self.space), addr);
-        let assembly = self.sleigh.print_assembly_structured(&address).ok()?;
+        self.sleigh.print_assembly_structured(&address).ok()
+    }
+
+    fn pcode_effects(
+        &self,
+        bytes: [u8; MAX_X86_INSN_LEN],
+        addr: u64,
+        mode: Mode,
+        expected_length: i32,
+    ) -> Option<PcodeEffects> {
+        self.base.set(addr);
+        *self.bytes.borrow_mut() = bytes;
+        let address = SleighAddress::new(Rc::clone(&self.space), addr);
         // `one_instruction` commits context transitions. The disassembly cache is keyed
         // by address, so keep this decorator side-effect-free for later arbitrary decodes.
         let snapshot = self.sleigh.kuna_context_snapshot();
@@ -256,11 +410,10 @@ impl X86Engine {
             (result, emitter.finish())
         };
         self.sleigh.kuna_restore_context(&snapshot);
-        let pcode = pcode_result
+        pcode_result
             .ok()
-            .filter(|length| *length > 0 && *length == assembly.length)
-            .map(|_| pcode);
-        Some((assembly, pcode))
+            .filter(|length| *length > 0 && *length == expected_length)
+            .map(|_| pcode)
     }
 }
 
@@ -269,31 +422,22 @@ thread_local! {
     static X86_32: RefCell<Option<X86Engine>> = const { RefCell::new(None) };
 }
 
-struct DecodedAssembly {
-    assembly: StructuredAssembly,
-    pcode: Option<PcodeEffects>,
-}
-
-fn decode_assembly(bytes: &[u8], addr: Address, mode: Mode) -> Option<DecodedAssembly> {
+fn decode_assembly(bytes: &[u8], addr: Address, mode: Mode) -> Option<StructuredAssembly> {
     if bytes.is_empty() {
         return None;
     }
     let mut image = [0u8; MAX_X86_INSN_LEN];
     let available = bytes.len().min(MAX_X86_INSN_LEN);
     image[..available].copy_from_slice(&bytes[..available]);
-    let (assembly, pcode) = match mode {
-        Mode::X64 => {
-            X86_64.with(|slot| decode_with_slot(slot, X86Engine::new_x86_64, image, addr, mode))
-        }
-        Mode::X86 => {
-            X86_32.with(|slot| decode_with_slot(slot, X86Engine::new_x86_32, image, addr, mode))
-        }
+    let assembly = match mode {
+        Mode::X64 => X86_64.with(|slot| decode_with_slot(slot, X86Engine::new_x86_64, image, addr)),
+        Mode::X86 => X86_32.with(|slot| decode_with_slot(slot, X86Engine::new_x86_32, image, addr)),
     }?;
     let length = usize::try_from(assembly.length).ok()?;
     if length == 0 || length > available {
         return None;
     }
-    Some(DecodedAssembly { assembly, pcode })
+    Some(assembly)
 }
 
 fn decode_with_slot(
@@ -301,13 +445,82 @@ fn decode_with_slot(
     init: fn() -> Option<X86Engine>,
     image: [u8; MAX_X86_INSN_LEN],
     addr: Address,
-    mode: Mode,
-) -> Option<(StructuredAssembly, Option<PcodeEffects>)> {
+) -> Option<StructuredAssembly> {
     let mut slot = slot.borrow_mut();
     if slot.is_none() {
         *slot = init();
     }
-    slot.as_mut()?.decode(image, addr.get(), mode)
+    slot.as_mut()?.decode(image, addr.get())
+}
+
+fn decode_pcode_effects_uncached(
+    bytes: &[u8],
+    addr: Address,
+    mode: Mode,
+    expected_length: i32,
+) -> Option<PcodeEffects> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut image = [0u8; MAX_X86_INSN_LEN];
+    let available = bytes.len().min(MAX_X86_INSN_LEN);
+    image[..available].copy_from_slice(&bytes[..available]);
+    match mode {
+        Mode::X64 => X86_64.with(|slot| {
+            pcode_with_slot(
+                slot,
+                X86Engine::new_x86_64,
+                image,
+                addr,
+                mode,
+                expected_length,
+            )
+        }),
+        Mode::X86 => X86_32.with(|slot| {
+            pcode_with_slot(
+                slot,
+                X86Engine::new_x86_32,
+                image,
+                addr,
+                mode,
+                expected_length,
+            )
+        }),
+    }
+}
+
+fn pcode_with_slot(
+    slot: &RefCell<Option<X86Engine>>,
+    init: fn() -> Option<X86Engine>,
+    image: [u8; MAX_X86_INSN_LEN],
+    addr: Address,
+    mode: Mode,
+    expected_length: i32,
+) -> Option<PcodeEffects> {
+    let mut slot = slot.borrow_mut();
+    if slot.is_none() {
+        *slot = init();
+    }
+    slot.as_ref()?
+        .pcode_effects(image, addr.get(), mode, expected_length)
+}
+
+fn cached_pcode_effects(
+    key: &PcodeEffectKey,
+    compute: impl FnOnce() -> Option<PcodeEffects>,
+) -> Option<PcodeEffects> {
+    if let Some(effects) = PCODE_EFFECT_CACHE.with(|cache| cache.borrow().get(key).cloned()) {
+        return Some(effects);
+    }
+    let effects = compute()?;
+    PCODE_EFFECT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= PCODE_EFFECT_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(key.clone(), effects.clone());
+    });
+    Some(effects)
 }
 
 /// One Kuna-decoded x86 instruction, including Kuna's own display text.
@@ -335,8 +548,7 @@ pub struct X86KunaInsn {
 /// Returns `None` when SLEIGH cannot initialize or the decoded length exceeds the
 /// supplied bytes.
 pub fn decode_x86_full(bytes: &[u8], addr: Address, mode: Mode) -> Option<X86KunaInsn> {
-    let decoded = decode_assembly(bytes, addr, mode)?;
-    let assembly = decoded.assembly;
+    let assembly = decode_assembly(bytes, addr, mode)?;
     let raw_mnemonic = assembly.mnemonic.to_ascii_lowercase();
     let display_body = assembly.body.to_ascii_lowercase();
     let has_rep_prefix = [".rep", ".repe", ".repne"]
@@ -357,8 +569,33 @@ pub fn decode_x86_full(bytes: &[u8], addr: Address, mode: Mode) -> Option<X86Kun
     let mut raw = [0u8; MAX_X86_INSN_LEN];
     let available = bytes.len().min(MAX_X86_INSN_LEN);
     raw[..available].copy_from_slice(&bytes[..available]);
+
+    // Parse the structured operands first: their shape (together with the prefix and
+    // mode) is all p-code register effects depend on. Reusing an effect entry avoids the
+    // second SLEIGH translation for repeated instruction shapes.
+    let empty_effects = PcodeEffects::default();
+    let mut decoded = decode_structured(&assembly, Some(&empty_effects), addr);
+    let key = PcodeEffectKey::new(
+        mode,
+        &decoded,
+        rep_prefix_kind(&raw_mnemonic),
+        has_lock_prefix,
+        segment_prefix.as_deref(),
+        bytes,
+    );
+    let pcode = cached_pcode_effects(&key, || {
+        decode_pcode_effects_uncached(bytes, addr, mode, i32::from(decoded.len))
+    });
+    if let Some(pcode) = pcode {
+        apply_pcode_effects(&mut decoded, &pcode);
+    } else {
+        let (reads, writes) = fallback_effects(&raw_mnemonic, &decoded.operands);
+        decoded.reads = reads;
+        decoded.writes = writes;
+    }
+
     Some(X86KunaInsn {
-        decoded: decode_structured(&assembly, decoded.pcode.as_ref(), addr),
+        decoded,
         mode,
         display_mnemonic: raw_mnemonic,
         display_body,
@@ -422,6 +659,18 @@ fn operand_groups(assembly: &StructuredAssembly) -> Vec<OperandGroup> {
     let mut groups: Vec<OperandGroup> = groups.into_values().collect();
     groups.sort_by_key(|group| group.first_span);
     groups
+}
+
+fn apply_pcode_effects(insn: &mut DecodedInsn, pcode: &PcodeEffects) {
+    if insn.mnemonic == "nop" {
+        insn.reads.clear();
+        insn.writes.clear();
+        return;
+    }
+    let mut reads = pcode.reads.clone();
+    remove_zero_idiom_reads(&insn.mnemonic, &insn.operands, &mut reads);
+    insn.reads = reads.into_iter().collect();
+    insn.writes = pcode.writes.iter().cloned().collect();
 }
 
 fn decode_structured(
@@ -1141,6 +1390,7 @@ mod tests {
 
     #[test]
     fn pcode_effects_match_expected_registers() {
+        clear_pcode_effect_cache();
         let samples: &[(&str, Mode, &[u8])] = &[
             ("mov eax, ebx", Mode::X64, &[0x89, 0xd8]),
             ("xor eax, eax", Mode::X64, &[0x31, 0xc0]),
@@ -1231,31 +1481,107 @@ mod tests {
     }
 
     #[test]
-    fn pcode_covers_the_corpus_fixture() {
+    fn pcode_covers_the_corpus_fixture_and_cache_matches_fresh() {
         let bytes = include_bytes!("../tests/fixtures/x86-corpus-text.bin");
+        clear_pcode_effect_cache();
         let mut offset = 0usize;
         let mut count = 0usize;
         while offset < bytes.len() {
             let addr = Address::new(0x1_4000_1000 + offset as u64);
-            let Some(decoded) = decode_assembly(&bytes[offset..], addr, Mode::X64) else {
+            let Some(assembly) = decode_assembly(&bytes[offset..], addr, Mode::X64) else {
                 break;
             };
-            let Some(len) = usize::try_from(decoded.assembly.length).ok() else {
+            let Some(len) = usize::try_from(assembly.length).ok() else {
                 break;
             };
             if len == 0 {
                 break;
             }
-            assert!(
-                decoded.pcode.is_some(),
-                "p-code missing at {addr}: {}",
-                decoded.assembly.mnemonic
+            let insn = decode_x86_full(&bytes[offset..], addr, Mode::X64).expect("decode");
+            let fresh = decode_pcode_effects_uncached(
+                &bytes[offset..],
+                addr,
+                Mode::X64,
+                i32::from(insn.decoded.len),
             );
-            let structured = decode_structured(&decoded.assembly, decoded.pcode.as_ref(), addr);
-            assert_eq!(structured.addr, addr);
+            let fresh =
+                fresh.unwrap_or_else(|| panic!("p-code missing at {addr}: {}", assembly.mnemonic));
+            let (expected_reads, expected_writes) = if insn.decoded.mnemonic == "nop" {
+                (Vec::new(), Vec::new())
+            } else {
+                let mut reads = fresh.reads.clone();
+                remove_zero_idiom_reads(&insn.decoded.mnemonic, &insn.decoded.operands, &mut reads);
+                (
+                    reads.into_iter().collect::<Vec<_>>(),
+                    fresh.writes.iter().cloned().collect::<Vec<_>>(),
+                )
+            };
+            assert_eq!(insn.decoded.reads, expected_reads, "cached reads at {addr}");
+            assert_eq!(
+                insn.decoded.writes, expected_writes,
+                "cached writes at {addr}"
+            );
             offset += len;
             count += 1;
         }
         assert_eq!(count, 596);
+    }
+
+    fn assert_pcode_cache_matches_fresh(label: &str, bytes: &[u8], addr: Address, mode: Mode) {
+        let insn = decode_x86_full(bytes, addr, mode).expect("decode");
+        let fresh = decode_pcode_effects_uncached(bytes, addr, mode, i32::from(insn.decoded.len))
+            .unwrap_or_else(|| panic!("{label}: p-code missing"));
+        let (expected_reads, expected_writes) = if insn.decoded.mnemonic == "nop" {
+            (Vec::new(), Vec::new())
+        } else {
+            let mut reads = fresh.reads.clone();
+            remove_zero_idiom_reads(&insn.decoded.mnemonic, &insn.decoded.operands, &mut reads);
+            (
+                reads.into_iter().collect::<Vec<_>>(),
+                fresh.writes.iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(insn.decoded.reads, expected_reads, "{label}: reads");
+        assert_eq!(insn.decoded.writes, expected_writes, "{label}: writes");
+    }
+
+    #[test]
+    fn pcode_cache_distinguishes_prefixes_and_modes() {
+        clear_pcode_effect_cache();
+        let cases: &[(&str, Mode, u64, &[u8])] = &[
+            ("mov eax, [rax]", Mode::X64, 0x1000, &[0x8b, 0x00]),
+            ("mov eax, fs:[rax]", Mode::X64, 0x1000, &[0x64, 0x8b, 0x00]),
+            ("mov eax, [rax+8]", Mode::X64, 0x1000, &[0x8b, 0x40, 0x08]),
+            (
+                "mov eax, [rax+0x1234]",
+                Mode::X64,
+                0x2000,
+                &[0x8b, 0x80, 0x34, 0x12, 0x00, 0x00],
+            ),
+            (
+                "call rel32 targets differ",
+                Mode::X64,
+                0x1000,
+                &[0xe8, 0x10, 0, 0, 0],
+            ),
+            (
+                "call rel32 targets differ again",
+                Mode::X64,
+                0x5000,
+                &[0xe8, 0x00, 0x10, 0x00, 0x00],
+            ),
+            ("movsb", Mode::X64, 0x1000, &[0xa4]),
+            ("rep movsb", Mode::X64, 0x1000, &[0xf3, 0xa4]),
+            ("movsb addr32", Mode::X64, 0x1000, &[0x67, 0xa4]),
+            ("mov eax, 1", Mode::X64, 0x1000, &[0xb8, 1, 0, 0, 0]),
+            ("mov eax, 2", Mode::X64, 0x2000, &[0xb8, 2, 0, 0, 0]),
+            ("xor eax, eax", Mode::X64, 0x1000, &[0x31, 0xc0]),
+            ("xor eax, ebx", Mode::X64, 0x1000, &[0x31, 0xd8]),
+            ("x86 mov eax, [eax]", Mode::X86, 0x1000, &[0x8b, 0x00]),
+            ("x64 mov eax, [rax] again", Mode::X64, 0x3000, &[0x8b, 0x00]),
+        ];
+        for &(label, mode, addr, bytes) in cases {
+            assert_pcode_cache_matches_fresh(label, bytes, Address::new(addr), mode);
+        }
     }
 }

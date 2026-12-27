@@ -1,9 +1,9 @@
 # x86 Kuna SLEIGH 可行性试验（spike）
 
-状态：**试验分支 `x86-kuna-spike`，未合入 main**。目标 B 已完成：默认 x86/x64
-后端为 Kuna SLEIGH，`iced-x86` 已从 Cargo 清单与 `Cargo.lock` 移除。下面第 3–10
-节保留迁移过程的测量与差异收敛记录，第 11 节是最终迁移与验收结果，第 12 节记录
-随后的 p-code 效果集迁移。
+状态：目标 B 已完成并在**本地 `main`** 落地（未 push）。默认 x86/x64 后端为
+Kuna SLEIGH，`iced-x86` 已从 Cargo 清单与 `Cargo.lock` 移除。下面第 3–10 节保留
+迁移过程的测量与差异收敛记录，第 11 节是最终迁移与验收结果，第 12 节记录
+p-code 效果集迁移，第 13 节记录效果缓存的性能优化。
 
 ## 问题
 
@@ -396,9 +396,36 @@ $env:RECRAFT_X86_BACKEND = 'kuna'
 - 935 份 golden 在默认 Kuna 下仍全部匹配；全 workspace 测试通过。
 - decode 32 项单元测试 + 3 项集成测试通过；`pcode_covers_the_corpus_fixture` 断言
   596/596 条指令均返回 p-code。
-- 性能代价：多出一次 SLEIGH p-code 解析后，同机 crackme 全新分析约 **173.7 →
-  358.4 ms（debug）**、**151.9 → 316.5 ms（release）**；后续性能阶段需要优化
-  结构化汇编与 p-code 的双重解析（或按需/lazy 效果计算）。
+- 性能代价（形状缓存之前）：多出一次 SLEIGH p-code 解析后，同机 crackme 全新
+  分析约 **173.7 → 358.4 ms（debug）**、**151.9 → 316.5 ms（release）**；第 13 节
+  通过效果形状缓存把这项开销基本收回。
+
+### 13. p-code 效果形状缓存与性能收尾
+
+第 12 节的 p-code 翻译原本对每条指令都额外运行一次 SLEIGH，使分析耗时翻倍。
+优化如下：
+
+- 先解析结构化操作数，再根据指令形状构造 `PcodeEffectKey`：
+  - 模式（x86-32 / x86-64）、规范化 mnemonic；
+  - 前导 legacy/REX/VEX/EVEX 前缀字节（捕获 `66`/`67` 地址宽度、段/REP/LOCK 等
+    可能改变隐式寄存器的编码）；
+  - REP/REPE/REPNE 类别、LOCK、段覆盖；
+  - 操作数形状：寄存器名/宽度、立即数是否存在、内存 base/index/scale/size、
+    分支操作数类型（忽略位移、立即数值和分支目标，因为这些不改变寄存器效果）。
+- 使用线程本地 `HashMap<PcodeEffectKey, PcodeEffects>` 缓存（上限 16,384，满后清空）。
+  命中时跳过 p-code 翻译，只保留结构化汇编解析；未命中时才运行
+  `Sleigh::one_instruction` 并用上下文快照恢复引擎状态。
+- 新增缓存一致性测试：
+  - corpus fixture 596 条指令的缓存结果逐条对比“强制未缓存”的 p-code 结果；
+  - 覆盖相同形状不同位移/立即数/分支目标、FS 段覆盖、`rep movsb` vs `movsb`、
+    `67` 地址宽度前缀、x86-32 vs x86-64、`xor eax,eax` vs `xor eax,ebx` 等键隔离。
+- 性能结果（同机、crackme 全新分析，3 次运行）：
+  - debug：**181.6–189.1 ms**（p-code 无缓存 358.4 ms；缓存前基线约 173.7 ms）
+  - release：**153.0–159.4 ms**（p-code 无缓存 316.5 ms；缓存前基线约 151.9 ms）
+  - 相比无缓存恢复约 90% 以上的额外成本；与 p-code 之前的单次解析基线只差
+    约 5 ms。
+- 当前优化仍保留“形状首次出现时两次解析”的最坏情况；如果未来需要进一步降低
+  冷启动/全唯一形状负载，可考虑单次解析同时产出结构与 p-code，或全局共享缓存。
 
 ## 还缺什么
 
@@ -417,19 +444,17 @@ iced 依赖已经移除，默认 Kuna 路径通过现有 golden 门槛；后续�
 3. **覆盖面**：8 套 golden（935 份）在默认 Kuna 下全部匹配；解码探针历史记录覆盖
    corpus.exe 596 条 + 三个 held-out 共 63,050 条。尚未覆盖 AVX/AVX-512、非法指令
    与异常路径的专门用例；x86-16 不在 ReCraft 范围内。
-4. **性能**：Kuna SLEIGH 结构化解码本身比原 iced 解码更重；本轮又增加一次 p-code
-   解析，crackme 分析约 316 ms（release）。Session/快照缓存已按地址复用结果，
-   下一步应优化结构化汇编与 p-code 的双重解析，并建立分析/UI/批量反编译基准。
+4. **性能**：p-code 形状缓存把 crackme 分析拉回到约 153–159 ms（release），
+   接近 p-code 之前的 Kuna 基线；但每个新形状首次仍会做两次 SLEIGH 解析。
+   Session/快照、线程本地形状缓存之外，单次解析/全局共享缓存可作为后续优化。
 
 ## 建议
 
 - 合并前保持现有 935 份 golden、workspace tests/clippy/fmt、license 与 UI/CLI
   构建作为回归门槛；默认后端已经是 Kuna，不再有 iced 回退依赖。
-- 下一阶段建议：先为 flags 增加独立的 neutral 字段（复用 p-code），再优化
-  `StructuredAssembly` 与 p-code 的双重 SLEIGH 解析（或按需计算效果），并补充
-  AVX/非法指令用例与 NOP 宽度、sign-ext 立即数等编码元数据。
-- 性能收尾：为分析、列表/UI 与批量反编译分别建立端到端基准；当前 Session 和快照
-  已缓存 Kuna 解码结果，但 p-code 效果解析使单条解码成本上升，需优先 profiling。
+- 下一阶段建议：为 flags 增加独立的 neutral 字段（复用 p-code），补充
+  AVX/非法指令用例与 NOP 宽度、sign-ext 立即数等编码元数据；性能方面优先做
+  单次解析/全局缓存，并建立列表/UI/批量反编译基准。
 
 ## 试验分支文件
 
