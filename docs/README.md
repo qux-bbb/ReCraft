@@ -25,6 +25,7 @@
 | [cases/](cases/) | 真实样本案例（crackme Win64，含 SHA-256 与重建脚本） |
 | [ICON.md](ICON.md) | 图标概念与规范 |
 | REPORT-2026-*.md | 各阶段收尾报告（历史记录） |
+| [REPORT-2026-12-27-kuna-decompiler.md](REPORT-2026-12-27-kuna-decompiler.md) | Kuna 反编译器接入可行性调研（上游现状、CLI/库对比、许可与推荐路线） |
 | [adr/](adr/) | 架构决策记录 ADR-001…ADR-019（headless core、UI 框架、存储、许可等） |
 
 仓库根目录另有：README、CHANGELOG、CONTRIBUTING、SECURITY、TRADEMARK、LICENSE、NOTICE。
