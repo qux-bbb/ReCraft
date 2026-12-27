@@ -16,7 +16,10 @@ at commit `5e8f99d69ea16ba9064c5769cb9459dafd8e8de0` (2026-12-25, release v1.102
   not wired into ReCraft's production decoder; `crates/recraft-decode/tests/x86_kuna_probe.rs`
   loads it directly and shadows iced-x86 over the decodable 1,408-byte prefix of
   `corpus.exe`'s `.text` (596 instructions: lengths, flow class and direct branch
-  targets agree; raw p-code was also produced for every measured instruction). To
+  targets agree; raw p-code was also produced for every measured instruction).
+  `crates/recraft-decode/src/x86_kuna.rs` holds the experimental neutral adapter
+  (not wired into `decode()`); see `docs/X86-KUNA-SPIKE.md` for field and timing
+  results. To
   decode x86-64 rather than 16-bit/compatibility mode, apply the
   `x86-64.pspec` defaults: `longMode=1`, `addrsize=2`, `opsize=1`, `rexprefix=0`
   (`Sleigh::set_context_default`).

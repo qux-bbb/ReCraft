@@ -2,7 +2,8 @@
 
 状态：**试验分支 `x86-kuna-spike`，未合入 main，不改变生产 x86 解码路径**。
 基点为 `main` 的 `1086d8c`。生产 x86 仍使用 `iced-x86`；本分支只新增了独立探针、
-影子对比测试、vendored x86-64 SLEIGH 规格与试验数据。
+影子对比测试、vendored x86-64 SLEIGH 规格与试验数据，以及一个未接入生产路径的
+最小 `Kuna x86-64 → neutral DecodedInsn` 适配器原型。
 
 ## 问题
 
@@ -77,10 +78,10 @@ cargo test -p recraft-decode --test x86_kuna_probe
 | Kuna `one_instruction`（p-code） | 113.09 ms | 949 ns | 120× |
 
 这不是完全同口径的对比：iced 列只做 decode，没有格式化；Kuna 列包含打印/构造
-structured assembly，p-code 列包含生成原始 p-code。但数量级差距明显，而且
-iced 在 ReCraft 中还会叠加自己的格式化/lifting。这个结果说明：**即使 decode 语义
-可行，x86 全量换 Kuna 的性能风险也很大**，需要端到端基准（导入/分析/反编译/UI
-重解码）才能判断是否可接受。
+structured assembly，p-code 列包含生成原始 p-code。它说明的是 **decode 层实现
+成本**；iced 的 neutral 路径本身也包含较多的 `InstructionInfoFactory` 工作，所以
+真正迁移到 neutral 层的差距要小得多，见第 6 节（完整适配器约为 iced neutral 的
+3.6 倍，而不是 129 倍）。
 
 复现：
 
@@ -89,42 +90,145 @@ cargo test -p recraft-decode --release --test x86_kuna_probe `
     bench_kuna_vs_iced_decode -- --ignored --nocapture
 ```
 
+### 5. 最小 neutral 适配器原型与字段级对比
+
+`crates/recraft-decode/src/x86_kuna.rs` 是 spike 分支上的实验模块
+`recraft_decode::x86_kuna`，提供：
+
+```rust
+pub fn decode_x86_64(bytes: &[u8], addr: Address) -> Option<DecodedInsn>
+```
+
+它把 Kuna 的 `StructuredAssembly` 转成 ReCraft 的 neutral `DecodedInsn`（长度、
+mnemonic、flow、branch target、operands、reads、writes）。实现要点：
+
+- 与 A64 相同，每个线程缓存一个 Kuna `Sleigh`，内嵌 `x86-64.sla` 并应用
+  `x86-64.pspec` 的四个上下文默认值；这使它成为可实际重复调用的适配器，而不是
+  只能跑一次的手写探针。
+- 用 `StructuredAssembly.pieces` 的根 `operand` 索引分组，再按 body span 排序；
+  `Register` / `Constant` / `Address` piece 分别映射到 neutral 操作数。
+- 从 x86 文本重建 `Memory { base, index, scale, disp, size }`；对
+  Ghidra 把 RIP 相对基址折叠进绝对 displacement 的情况补回 `base: Some("rip")`。
+- 规范化 Kuna/Ghidra 与 iced 的命名差异：`Jcc`/`CMOVcc`/`SETcc` 条件别名、
+  `.lock`/`.rep` 后缀、`r8b..r15b` → `r8l..r15l` 等。
+- reads/writes 目前是**从显式操作数推导的启发式**（move/算术/移位/栈/返回/zero
+  idiom 等），不是 p-code 推导。
+- 它**没有**接入 `decode()`、`SessionView::decoded_at` 或任何生产分析路径；
+  `lib.rs` 只是把该模块公开给测试/后续试验使用。
+
+同一 `corpus.exe` 的 596 条指令对 iced `Insn::neutral()` 做全字段对比：
+
+| 字段 | 匹配 |
+|---|---:|
+| len | 596/596 |
+| mnemonic | 596/596 |
+| flow | 596/596 |
+| branch_target | 596/596 |
+| operands | 594/596 |
+| reads | 596/596 |
+| writes | 596/596 |
+| 全部字段一致 | 594/596（99.66%） |
+
+剩余 2 条都是**文本/pieces 丢失的编码信息**，不是 flow 或结构不兼容：
+
+1. `+0x316` 多字节 NOP 的内存宽度：iced `size=2`，Kuna structured 给 `size=4`。
+2. `+0x338` `and ecx, imm8` 的符号扩展：iced `Immediate(-8)`，Kuna
+   `Constant` 给出 `4294967288`（文本层没有 imm8 符号扩展信息）。
+
+为避免只对 596 条语料过拟合，还从 `main` 的 `corpus/build` 提取三个真实样本的
+`.text`（**不入库**，由环境变量指定原始 `.text` 与 VA）做 held-out 对比：
+
+| 样本 | 指令数 | operands | reads | writes | 全部字段 |
+|---|---:|---:|---:|---:|---:|
+| `crackme.exe` | 26,155 | 25,970 | 25,938 | 25,922 | 25,645 |
+| `naming.exe` | 13,303 | 13,227 | 13,247 | 13,250 | 13,140 |
+| `corpus-rust.dll` | 23,592 | 23,547 | 23,392 | 23,523 | 23,318 |
+| 合计 | 63,050 | 62,744（99.51%） | 62,577（99.25%） | 62,695（99.44%） | 62,103（98.50%） |
+
+三个 held-out 样本的 `len`、`mnemonic`、`flow`、`branch_target` 都是
+**63,050/63,050**。差异主要集中在：
+
+- operands：多字节 NOP 宽度、符号扩展 imm8（以及类似编码丢失）；
+- reads/writes：GS 等段前缀读取、`cmpxchg`/string/mul/div/cpuid/rdtsc 等隐式效果、
+  部分 `cmov` 语义，因为当前效果集是启发式而不是 p-code。
+
+这些结果说明：**结构化操作数/内存/分支的文本重建已经可行，但效果集需要改用
+p-code，段前缀与立即数编码信息需要额外通道/编码回退。**
+
+复现 held-out（先提取 `.text`，环境变量为示例）：
+
+```powershell
+# $text 是样本的 .text 原始字节；$va 是 .text 的 RVA + ImageBase
+$env:RECRAFT_X86_HELDOUT_TEXT = 'C:\temp\crackme.text.bin'
+$env:RECRAFT_X86_HELDOUT_VA = '0x140001000'
+cargo test -p recraft-decode --test x86_kuna_probe `
+    x86_kuna_adapter_held_out_shadow -- --ignored --nocapture
+```
+
+### 6. neutral 层吞吐量基准（release）
+
+同一组 596 条边界 × 200 次（119,200 条），单机单次结果。iced 从已缓存的 `Insn`
+调用 `neutral()`（生产中 `SessionView` 会缓存 `Insn`）；Kuna 列是完整适配器
+（structured decode + 文本/pieces 解析 + 启发式效果集）：
+
+| 路径 | 总耗时 | 每条 | 相对 iced neutral |
+|---|---:|---:|---:|
+| iced `neutral()`（从缓存 `Insn`） | 68.89 ms | 578 ns | 1× |
+| iced `decode + neutral`（未缓存） | 78.61 ms | 659 ns | 1.14× |
+| Kuna 完整适配器 | 249.86 ms | 2,096 ns | **3.6×** |
+
+所以迁移到 neutral 层的差距是约 **3.6 倍**，不是第 4 节 decode-only 对比显示的
+129 倍；后者主要是 iced 的 decode 极快而 Kuna structured decode 包含文本构造。
+3.6 倍仍是应认真处理的性能风险，但是否可接受必须看真实分析/反编译/UI 路径的
+端到端基准，不能只看 decode-only 微基准。
+
+复现：
+
+```powershell
+cargo test -p recraft-decode --release --test x86_kuna_probe `
+    bench_kuna_adapter_vs_iced_neutral -- --ignored --nocapture
+```
+
 ## 还缺什么
 
-解码本身与 p-code 的首轮验证通过，但离“替换 x86 解码器”还有明显距离：
+解码本身、p-code 与最小 neutral 适配器的首轮验证通过，但离“替换 x86 解码器”还有
+明显距离：
 
-1. **结构化操作数不是现成的 x86 操作数模型。** `StructuredAssembly` 的 pieces 是
-   文本、寄存器、常量和地址的平铺序列（带根操作数索引），没有
-   `Memory { base, index, scale, disp, size }` 这种类型化内存对象。像
-   `MOV RAX,qword ptr [RBP + 0x8]` 必须从文本/pieces 或 p-code 重新构造内存语义，
-   还要处理段前缀、RIP 相对、SIB、不同宽度寄存器等。ReCraft 的 x86 CFG/跳转表、
-   prologue 扫描、lifter 都依赖这些 iced 元数据。
-2. **效果集（寄存器读写、flags、调用破坏）**需要从 p-code 或手写规则得到。Kuna
-   SLEIGH 的文本/pieces 不直接给 ReCraft 现有的 `Insn` API；p-code 是可行方向，但
-   “p-code → 可读 IR/寄存器效果”的翻译本身就是大工程。
+1. **操作数的类型化模型仍是从文本重建的。** `StructuredAssembly` 的 pieces 是
+   文本、寄存器、常量和地址的平铺序列（带根操作数索引），没有现成的
+   `Memory { base, index, scale, disp, size }` 对象；现在适配器已能从文本重建，
+   但 multi-byte NOP 宽度、符号扩展 imm8、段前缀等编码信息仍会丢失。
+   ReCraft 的 x86 CFG/跳转表、prologue 扫描、lifter 还依赖这些 iced 元数据。
+2. **效果集（寄存器读写、flags、调用破坏）还只是启发式。** 当前适配器没有消费
+   p-code；在 held-out 上 reads/writes 约 99.25%/99.44%，缺口是 GS 段读取、
+   `cmpxchg`/string/mul/div/cpuid/rdtsc 隐式效果、部分 `cmov` 语义等。要成为
+   neutral 后端应改为 p-code 推导，而“p-code → 可读 IR/寄存器效果”的翻译本身
+   就是下一阶段的大工程。
 3. **x86 现有主路径的 iced 耦合**：4 个 crate、14 个文件、约 185 处引用，包括
    `lift.rs` 的指令族实现、跳转表/prologue/Delphi/Go 启发式、启动代码/签名、L2/
    structuring。它们不会因为解码器换 Kuna 就自动复用。
-4. **覆盖面还很小**：目前只验证了 `corpus.exe` 的 596 条指令和一个手写样例，尚未
-   覆盖 AVX/AVX-512、REP/段前缀、x86-32/兼容模式、非法指令、多指令边界和异常路径；
-   没有做 goldens/lint/metrics 的 x86 端到端对比。
-5. **性能**：见上表，Kuna structured decode 在本微基准里比 iced decode-only 慢约
-   两个数量级；这是当前最直接的 go/no-go 风险。
+4. **覆盖面仍然有限**：目前只有 `corpus.exe` 596 条 + 三个 held-out 共 63,050 条
+   （总计 63,646 条 iced 有效指令）；尚未覆盖 AVX/AVX-512、x86-32/兼容模式、非法
+   指令、异常路径；没有做 goldens/lint/metrics 的 x86 端到端对比。
+5. **性能**：完整 neutral 适配器约 2,096 ns/指令，为 iced neutral 的 3.6 倍；
+   仍需真实 corpus 的端到端分析/反编译/UI 基准来判断是否可接受。
 
 ## 建议
 
 - **现在不要把生产 x86 路径切换到 Kuna**，保持 iced-x86 和现有 789 份 golden 门槛。
-- 如果继续试验，下一步应是一个小型 **x86 Kuna → neutral DecodedInsn adapter**：
-  只做常见整数指令，产出内存/寄存器/分支/效果集并与 iced 的 `Insn` 做字段级对比，
-  同时量测 ReCraft 端到端分析/反编译耗时。只有 adapter 覆盖和性能都能接受，才值得
-  进入 lifter/CFG 迁移。
+- 最小 adapter 的字段结果（held-out 全部字段 98.5%，len/mnemonic/flow/target
+  100%）说明已经跨过“能否重建 neutral 形状”的门槛。下一阶段可以做真正的
+  **neutral 后端切换原型**：用 p-code 替代启发式效果集，补段前缀/立即数编码信息，
+  把 `SessionView::decoded_at` 及依赖 neutral 的消费者切到可切换后端，然后跑
+  真实 corpus 的端到端分析/反编译/metrics/goldens；在此之前不动生产 x86。
 - 如果目标只是“去 C/Capstone 依赖”，x86 已经满足（iced-x86 是纯 Rust）；Kuna
   换 x86 的额外收益需要另外论证。
 
 ## 试验分支文件
 
 - `vendor/kuna/specs/Ghidra/Processors/x86/`：x86 SLEIGH 规格与 `x86-64.sla`
+- `crates/recraft-decode/src/x86_kuna.rs`：未接入生产的最小 Kuna x86-64 →
+  `DecodedInsn` 适配器原型
 - `crates/recraft-decode/tests/x86_kuna_probe.rs`：上下文/样例/影子对比/基准探针
 - `crates/recraft-decode/tests/fixtures/x86-corpus-text.bin`：来源可追溯的 x64
   `corpus.exe .text` 前缀数据与 README
-
