@@ -8,6 +8,8 @@
 
 use recraft_decode::iced_x86;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// General-purpose and SSE registers. XMM views are only used by the lifter to keep
 /// SIMD/float code out of the intrinsic fallback; their arithmetic prints lane-wise.
@@ -441,6 +443,22 @@ pub fn from_iced(register: iced_x86::Register) -> Option<RegView> {
         _ => return None,
     };
     Some(RegView::new(base, width, offset))
+}
+
+/// Convert a lower-case register name from the neutral decoder into a view.
+pub fn from_name(name: &str) -> Option<RegView> {
+    static NAMES: OnceLock<HashMap<String, RegView>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        iced_x86::Register::values()
+            .filter_map(|register| {
+                Some((
+                    format!("{register:?}").to_ascii_lowercase(),
+                    from_iced(register)?,
+                ))
+            })
+            .collect()
+    });
+    names.get(name).copied()
 }
 
 #[cfg(test)]

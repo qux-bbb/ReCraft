@@ -41,5 +41,6 @@ pub use segments::{Perm, Segment, SegmentKind};
 pub use session::{FUNC_FLAG_AUTO, MakeStringOutcome, Session, UndoRecord, UndoReport};
 pub use snapshot::SessionSnapshot;
 pub use view::{
-    DisasmLine, FunctionInfo, STRING_KIND_USER, SessionView, StringEntry, StringOverride, XrefEntry,
+    DisasmLine, FunctionInfo, STRING_KIND_USER, SessionView, StringEntry, StringOverride,
+    XrefEntry, x86_kuna_enabled,
 };

@@ -211,28 +211,43 @@ pub(crate) fn lift_block(
             slots: BTreeMap::new(),
         });
     }
+    let use_kuna = session.arch() == recraft_core::Arch::X64 && recraft_core::x86_kuna_enabled();
     let mut lifter = Lifter::with_abi(call_abi(session));
     // Re-establish the comparison the preceding block left in the flags: a conditional
     // branch does not modify them, so a second branch at the start of this block tests the
     // same values. Lifting the pure `cmp`/`test`/`bt` again builds the condition in this
     // block's own expression arena (operands are still the same registers).
-    if let Some(source) = flag_source
-        && let Some(insn) = session.insn_at(source)?
-        && !insn.is_invalid()
-    {
-        lifter.lift(&insn);
+    if let Some(source) = flag_source {
+        if use_kuna {
+            if let Some(insn) = session.x86_kuna_insn_at(source)? {
+                lifter.lift_kuna(&recraft_ir::KunaInsn::new(insn));
+            }
+        } else if let Some(insn) = session.insn_at(source)?
+            && !insn.is_invalid()
+        {
+            lifter.lift(&insn);
+        }
     }
     let mut lifted: Vec<LiftedInsn> = Vec::new();
     let mut addr = start;
     while addr < end {
-        let Some(insn) = session.insn_at(addr)? else {
-            break;
+        let (item, next) = if use_kuna {
+            let Some(insn) = session.x86_kuna_insn_at(addr)? else {
+                break;
+            };
+            let insn = recraft_ir::KunaInsn::new(insn);
+            let next = insn.next_addr();
+            (lifter.lift_kuna(&insn), next)
+        } else {
+            let Some(insn) = session.insn_at(addr)? else {
+                break;
+            };
+            if insn.is_invalid() {
+                break;
+            }
+            let next = insn.next_addr();
+            (lifter.lift(&insn), next)
         };
-        if insn.is_invalid() {
-            break;
-        }
-        let item = lifter.lift(&insn);
-        let next = insn.next_addr();
         lifted.push(item);
         if next >= end || next <= addr {
             break;
@@ -1523,6 +1538,7 @@ pub fn pseudocode_l0(
     if session.arch() == recraft_core::Arch::Aarch64 {
         return pseudocode_l0_aarch64(session, start, max_insns);
     }
+    let use_kuna = session.arch() == recraft_core::Arch::X64 && recraft_core::x86_kuna_enabled();
     let mut lifter = Lifter::with_abi(call_abi(session));
     let mut lifted: Vec<LiftedInsn> = Vec::new();
     let mut targets: BTreeSet<u64> = BTreeSet::new();
@@ -1531,13 +1547,23 @@ pub fn pseudocode_l0(
     let mut end = start;
 
     for _ in 0..max_insns {
-        let Some(insn) = session.insn_at(addr)? else {
-            break;
+        let (item, next) = if use_kuna {
+            let Some(insn) = session.x86_kuna_insn_at(addr)? else {
+                break;
+            };
+            let insn = recraft_ir::KunaInsn::new(insn);
+            let next = insn.next_addr();
+            (lifter.lift_kuna(&insn), next)
+        } else {
+            let Some(insn) = session.insn_at(addr)? else {
+                break;
+            };
+            if insn.is_invalid() {
+                break;
+            }
+            let next = insn.next_addr();
+            (lifter.lift(&insn), next)
         };
-        if insn.is_invalid() {
-            break;
-        }
-        let item = lifter.lift(&insn);
         for stmt in &item.stmts {
             if let Stmt::Call { target, .. } = stmt {
                 calls.insert(target.get());
@@ -1547,7 +1573,7 @@ pub fn pseudocode_l0(
             targets.insert(target.get());
         }
         let stop = matches!(item.flow, Flow::Return | Flow::Goto(_));
-        end = insn.next_addr();
+        end = next;
         lifted.push(item);
         if stop {
             break;

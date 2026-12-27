@@ -13,9 +13,9 @@ use iced_x86::Register;
 use recraft_common::{Address, Result};
 #[cfg(test)]
 use recraft_core::Session;
-use recraft_core::SessionView;
+use recraft_core::{SessionView, x86_kuna_enabled};
 use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind, Formatter, Insn};
-use recraft_ir::{Reg, RegView, from_iced};
+use recraft_ir::{Reg, RegView, from_iced, from_name};
 
 const MAX_FUNCTION_INSTRUCTIONS: usize = 20_000;
 const MAX_TABLE_ENTRIES: usize = 256;
@@ -80,7 +80,13 @@ struct RawInsn {
 /// Build the CFG for `[start, end)`.
 pub fn build_cfg(session: &dyn SessionView, start: Address, end: Address) -> Result<Cfg> {
     if session.arch() == recraft_core::Arch::Aarch64 {
-        return build_cfg_aarch64(session, start, end);
+        return build_cfg_neutral(session, start, end, true);
+    }
+    if session.arch() == recraft_core::Arch::X64 && x86_kuna_enabled() {
+        // First Kuna step: reuse the neutral block/edge builder. x86 jump-table
+        // recovery is still only in the iced builder and will be ported after this
+        // vertical slice.
+        return build_cfg_neutral(session, start, end, false);
     }
     let mut raw: Vec<RawInsn> = Vec::new();
     let mut addr = start;
@@ -358,7 +364,7 @@ pub fn build_cfg(session: &dyn SessionView, start: Address, end: Address) -> Res
     })
 }
 
-/// One instruction of the backend-neutral AArch64 CFG.
+/// One instruction of the backend-neutral (AArch64 / Kuna x64) CFG.
 struct NeutralRaw {
     addr: Address,
     next: Address,
@@ -368,15 +374,20 @@ struct NeutralRaw {
     insn: DecodedInsn,
 }
 
-/// AArch64 CFG builder on the SLEIGH-backed neutral decoder.
+/// Backend-neutral CFG builder shared by AArch64 and the opt-in x64 Kuna backend.
 ///
 /// The x86 builder above is tied to iced: jump-table recovery, stack-return probes and the
-/// session's listing formatter all take iced instructions. A64 has only the neutral shape
-/// today, so this builder does the architecture-independent part: linear decode inside the
-/// function range, leaders at branch targets and after branch terminators, typed edges,
-/// and a reachability prune. Indirect branches (`br xN`) end a block without successors;
-/// until the A64 jump-table pass exists they are treated as exits, not as tables.
-fn build_cfg_aarch64(session: &dyn SessionView, start: Address, end: Address) -> Result<Cfg> {
+/// session's listing formatter all take iced instructions. This builder does the
+/// architecture-independent part: linear decode inside the function range, leaders at
+/// branch targets and after branch terminators, typed edges, and a reachability prune.
+/// A64 enables its jump-table pass; the first x64 Kuna slice has no jump-table recovery
+/// yet, so indirect branches end a block without successors there.
+fn build_cfg_neutral(
+    session: &dyn SessionView,
+    start: Address,
+    end: Address,
+    detect_a64_tables: bool,
+) -> Result<Cfg> {
     let mut raw: Vec<NeutralRaw> = Vec::new();
     let mut addr = start;
     while addr < end && raw.len() < MAX_FUNCTION_INSTRUCTIONS {
@@ -419,12 +430,26 @@ fn build_cfg_aarch64(session: &dyn SessionView, start: Address, end: Address) ->
     // absolute target, and `br xN` dispatches. Only patterns whose table contents are
     // in-function addresses are accepted; everything else stays an exit.
     let mut tables: BTreeMap<u64, JumpTable> = BTreeMap::new();
-    for index in 0..raw.len() {
-        if raw[index].flow != FlowKind::IndirectBranch {
-            continue;
+    if detect_a64_tables {
+        for index in 0..raw.len() {
+            if raw[index].flow != FlowKind::IndirectBranch {
+                continue;
+            }
+            if let Some(table) = detect_jump_table_aarch64(session, &raw, index, start, end) {
+                tables.insert(raw[index].addr.get(), table);
+            }
         }
-        if let Some(table) = detect_jump_table_aarch64(session, &raw, index, start, end) {
-            tables.insert(raw[index].addr.get(), table);
+    } else if session.arch() == recraft_core::Arch::X64 {
+        let image_base = session.image().image_base.get();
+        for index in 0..raw.len() {
+            if raw[index].flow != FlowKind::IndirectBranch {
+                continue;
+            }
+            if let Some(table) =
+                detect_jump_table_x64_neutral(session, &raw, index, start, end, image_base)
+            {
+                tables.insert(raw[index].addr.get(), table);
+            }
         }
     }
 
@@ -742,6 +767,136 @@ fn detect_jump_table_aarch64(
         targets,
         selector: a64_register_view(index_register),
     })
+}
+
+fn neutral_memory_operand(insn: &DecodedInsn) -> Option<&DecodedOperand> {
+    insn.operands
+        .iter()
+        .find(|operand| matches!(operand, DecodedOperand::Memory { .. }))
+}
+
+fn neutral_register_name(insn: &DecodedInsn, index: usize) -> Option<&str> {
+    match insn.operands.get(index)? {
+        DecodedOperand::Register { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+fn trace_selector_neutral(raw: &[NeutralRaw], at: usize, index_name: &str) -> Option<RegView> {
+    let current = from_name(index_name)?;
+    for earlier in (at.saturating_sub(12)..at).rev() {
+        let insn = &raw[earlier].insn;
+        let Some(destination) = neutral_register_name(insn, 0) else {
+            continue;
+        };
+        if from_name(destination).map(|view| view.base) != Some(current.base) {
+            continue;
+        }
+        let source_view = from_name(neutral_register_name(insn, 1)?)?;
+        if source_view.base != current.base {
+            return Some(source_view);
+        }
+    }
+    Some(current)
+}
+
+/// x86-64 jump-table recovery on neutral/Kuna instructions.
+///
+/// Pattern A is the direct `jmp [index*scale + table]` absolute table. Pattern B is
+/// MSVC's image-relative 32-bit table: `lea base, [image_base]; mov dst32, [base +
+/// index*4 + disp]; add dst, base; jmp dst`. This mirrors `detect_jump_table` above,
+/// but reads Kuna's neutral operands.
+fn detect_jump_table_x64_neutral(
+    session: &dyn SessionView,
+    raw: &[NeutralRaw],
+    jmp_index: usize,
+    start: Address,
+    end: Address,
+    image_base: u64,
+) -> Option<JumpTable> {
+    let jump = &raw[jmp_index].insn;
+    if let Some(DecodedOperand::Memory {
+        base,
+        index: Some(index_name),
+        disp,
+        ..
+    }) = neutral_memory_operand(jump)
+        && base.as_deref().is_none_or(|base| base == "rip")
+        && *disp != 0
+    {
+        let entry_size = if session.mode().is_64() { 8 } else { 4 };
+        if let Some(targets) = read_table(
+            session,
+            Address::new(*disp as u64),
+            entry_size,
+            0,
+            start,
+            end,
+        ) {
+            return Some(JumpTable {
+                targets,
+                selector: trace_selector_neutral(raw, jmp_index, index_name),
+            });
+        }
+    }
+
+    for index in (jmp_index.saturating_sub(10)..jmp_index).rev() {
+        let candidate = &raw[index].insn;
+        let Some(DecodedOperand::Memory {
+            base: Some(base),
+            index: Some(index_name),
+            scale,
+            disp,
+            ..
+        }) = neutral_memory_operand(candidate)
+        else {
+            continue;
+        };
+        if base == "rip" || (*scale != 4 && *scale != 8) {
+            continue;
+        }
+        for earlier in (jmp_index.saturating_sub(14)..index).rev() {
+            let lea = &raw[earlier].insn;
+            if lea.mnemonic != "lea" || neutral_register_name(lea, 0) != Some(base.as_str()) {
+                continue;
+            }
+            let Some(DecodedOperand::Memory {
+                base: lea_base,
+                index: None,
+                disp: lea_disp,
+                ..
+            }) = neutral_memory_operand(lea)
+            else {
+                continue;
+            };
+            if !matches!(lea_base.as_deref(), None | Some("rip")) {
+                continue;
+            }
+            if *lea_disp as u64 != image_base {
+                continue;
+            }
+            let table = image_base.wrapping_add(*disp as u64);
+            let (entry_size, relative_base) = if *scale == 4 {
+                (4usize, image_base)
+            } else {
+                (8usize, 0u64)
+            };
+            if let Some(targets) = read_table(
+                session,
+                Address::new(table),
+                entry_size,
+                relative_base,
+                start,
+                end,
+            ) {
+                return Some(JumpTable {
+                    targets,
+                    selector: trace_selector_neutral(raw, index, index_name),
+                });
+            }
+        }
+    }
+    None
 }
 
 /// Resolve the return-through-stack pattern used by Delphi exception epilogues:

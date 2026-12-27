@@ -16,7 +16,7 @@ use crate::segments::Segment;
 /// Default (unset/iced) keeps the existing iced-x86 path. This reads the environment
 /// each time because tests and sessions can outlive a single launch; it is only a
 /// temporary spike switch.
-pub(crate) fn x86_kuna_enabled() -> bool {
+pub fn x86_kuna_enabled() -> bool {
     std::env::var_os("RECRAFT_X86_BACKEND").is_some_and(|value| {
         value
             .to_str()
@@ -74,12 +74,24 @@ pub trait SessionView {
         &self,
         addr: Address,
     ) -> Result<Option<recraft_decode::DecodedInsn>> {
+        Ok(self.x86_kuna_insn_at(addr)?.map(|insn| insn.decoded))
+    }
+
+    /// Decode one x86-64 instruction through Kuna, keeping Kuna's display text and
+    /// segment/prefix metadata for the x86 lifter.
+    fn x86_kuna_insn_at(
+        &self,
+        addr: Address,
+    ) -> Result<Option<recraft_decode::x86_kuna::X86KunaInsn>> {
         let mut raw = [0u8; 15];
         let read = self.read_at(addr, &mut raw)?;
         if read == 0 {
             return Ok(None);
         }
-        Ok(recraft_decode::x86_kuna::decode_x86_64(&raw[..read], addr))
+        Ok(recraft_decode::x86_kuna::decode_x86_64_full(
+            &raw[..read],
+            addr,
+        ))
     }
 
     /// Formatter the listing renders through: IDA syntax with this project's symbol names.

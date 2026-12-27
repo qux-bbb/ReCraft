@@ -130,6 +130,12 @@ pub struct X86KunaInsn {
     pub display_mnemonic: String,
     /// Kuna's operand text, lower-cased for ReCraft's listing.
     pub display_body: String,
+    /// x86 segment override printed by Kuna (`es`, `cs`, `ss`, `ds`, `fs`, `gs`).
+    pub segment_prefix: Option<String>,
+    /// Kuna spells REP/REPE/REPNE as a `.rep`/`.repe`/`.repne` mnemonic suffix.
+    pub has_rep_prefix: bool,
+    /// Kuna spells a LOCK prefix as a `.lock` mnemonic suffix.
+    pub has_lock_prefix: bool,
 }
 
 /// Decode one x86-64 instruction with Kuna and keep Kuna's original display text.
@@ -139,10 +145,30 @@ pub struct X86KunaInsn {
 /// supplied bytes.
 pub fn decode_x86_64_full(bytes: &[u8], addr: Address) -> Option<X86KunaInsn> {
     let assembly = decode_assembly(bytes, addr)?;
+    let raw_mnemonic = assembly.mnemonic.to_ascii_lowercase();
+    let display_body = assembly.body.to_ascii_lowercase();
+    let has_rep_prefix = [".rep", ".repe", ".repne"]
+        .iter()
+        .any(|suffix| raw_mnemonic.ends_with(suffix));
+    let has_lock_prefix = raw_mnemonic.ends_with(".lock");
+    let segment_prefix = [
+        ("es:", "es"),
+        ("cs:", "cs"),
+        ("ss:", "ss"),
+        ("ds:", "ds"),
+        ("fs:", "fs"),
+        ("gs:", "gs"),
+    ]
+    .into_iter()
+    .find_map(|(needle, register)| display_body.contains(needle).then_some(register))
+    .map(str::to_owned);
     Some(X86KunaInsn {
         decoded: decode_structured(&assembly, addr),
-        display_mnemonic: assembly.mnemonic.to_ascii_lowercase(),
-        display_body: assembly.body.to_ascii_lowercase(),
+        display_mnemonic: raw_mnemonic,
+        display_body,
+        segment_prefix,
+        has_rep_prefix,
+        has_lock_prefix,
     })
 }
 

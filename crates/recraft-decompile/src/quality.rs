@@ -199,16 +199,25 @@ pub fn measure(session: &mut Session, limit: usize) -> Result<QualityReport> {
                 }
             }
         } else {
+            let use_kuna =
+                session.arch() == recraft_core::Arch::X64 && recraft_core::x86_kuna_enabled();
             let mut lifter = Lifter::new();
             for block in &cfg.blocks {
                 for cfg_insn in &block.insns {
-                    let Some(insn) = session.insn_at(cfg_insn.addr)? else {
-                        continue;
+                    let item = if use_kuna {
+                        let Some(insn) = session.x86_kuna_insn_at(cfg_insn.addr)? else {
+                            continue;
+                        };
+                        lifter.lift_kuna(&recraft_ir::KunaInsn::new(insn))
+                    } else {
+                        let Some(insn) = session.insn_at(cfg_insn.addr)? else {
+                            continue;
+                        };
+                        if insn.is_invalid() {
+                            continue;
+                        }
+                        lifter.lift(&insn)
                     };
-                    if insn.is_invalid() {
-                        continue;
-                    }
-                    let item = lifter.lift(&insn);
                     instructions += 1;
                     let mut hit_intrinsic = false;
                     for stmt in &item.stmts {

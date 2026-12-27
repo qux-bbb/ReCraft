@@ -15,6 +15,8 @@ use std::collections::BTreeMap;
 
 use recraft_decode::{Insn, iced_x86};
 
+use crate::x86_insn::{KunaInsn, X86InsnView};
+
 use crate::expr::{BinOp, Builtin, CondKind, Expr, ExprId, Flow, LiftedInsn, Stmt, UnOp};
 use crate::reg::{Reg, RegView, from_iced};
 
@@ -22,7 +24,7 @@ use crate::reg::{Reg, RegView, from_iced};
 ///
 /// Flags that describe a write are read at a later branch, when the destination already
 /// holds the result; naming that register is the only spelling that still matches.
-fn written_register_view(insn: &Insn) -> Option<RegView> {
+fn written_register_view(insn: &dyn X86InsnView) -> Option<RegView> {
     if insn.op_kind(0) != iced_x86::OpKind::Register {
         return None;
     }
@@ -198,8 +200,17 @@ impl Lifter {
         self.push(Expr::Reg(view))
     }
 
-    /// Lift one instruction.
+    /// Lift one iced instruction.
     pub fn lift(&mut self, insn: &Insn) -> LiftedInsn {
+        self.lift_view(insn)
+    }
+
+    /// Lift one Kuna-decoded x86-64 instruction through the same IR builder.
+    pub fn lift_kuna(&mut self, insn: &KunaInsn) -> LiftedInsn {
+        self.lift_view(insn)
+    }
+
+    fn lift_view(&mut self, insn: &dyn X86InsnView) -> LiftedInsn {
         use iced_x86::Mnemonic as M;
         let mut stmts = Vec::new();
         let addr = insn.addr();
@@ -210,7 +221,7 @@ impl Lifter {
             M::Rdtsc => self.lift_rdtsc(insn, &mut stmts),
             // `rep movs*`: string copy. This arm must precede the SSE `movsd`/`movss`
             // handlers below; the REP prefix is what distinguishes the string form.
-            M::Movsb | M::Movsw | M::Movsd | M::Movsq if insn.instruction().has_rep_prefix() => {
+            M::Movsb | M::Movsw | M::Movsd | M::Movsq if insn.has_rep_prefix() => {
                 self.lift_movs(insn, &mut stmts)
             }
             M::Mov | M::Movd | M::Movq | M::Movdqa | M::Movdqu | M::Movaps | M::Movups => {
@@ -452,12 +463,12 @@ impl Lifter {
         LiftedInsn { addr, stmts, flow }
     }
 
-    fn intrinsic(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn intrinsic(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         stmts.push(Stmt::Intrinsic { text: insn.asm() });
         Flow::Fallthrough
     }
 
-    fn read_operand(&mut self, insn: &Insn, index: u32) -> Option<ExprId> {
+    fn read_operand(&mut self, insn: &dyn X86InsnView, index: u32) -> Option<ExprId> {
         use iced_x86::OpKind;
         match insn.op_kind(index) {
             OpKind::Register => {
@@ -470,9 +481,9 @@ impl Lifter {
                 // `gs:0x28` (PE), and on Windows x86 `fs:[0]` is the SEH chain. Reading it
                 // through the documented MSVC intrinsic keeps the value flow instead of an
                 // opaque `__asm` (which also stops the frame/epilogue recognizers).
-                let segment = insn.instruction().segment_prefix();
+                let segment = insn.segment_prefix();
                 if matches!(segment, iced_x86::Register::FS | iced_x86::Register::GS) {
-                    let kind = match (segment, memory_size_bytes(insn)?) {
+                    let kind = match (segment, insn.memory_size_bytes()?) {
                         (iced_x86::Register::GS, 8) => Builtin::ReadGsqword,
                         (iced_x86::Register::FS, 8) => Builtin::ReadFsqword,
                         (iced_x86::Register::GS, 4) => Builtin::ReadGsdword,
@@ -485,7 +496,7 @@ impl Lifter {
                         arg: Some(arg),
                     }));
                 }
-                let size = memory_size_bytes(insn)?;
+                let size = insn.memory_size_bytes()?;
                 let addr = self.memory_address(insn)?;
                 Some(self.push(Expr::Load { addr, size }))
             }
@@ -497,7 +508,7 @@ impl Lifter {
             | OpKind::Immediate32
             | OpKind::Immediate32to64
             | OpKind::Immediate64 => {
-                let value = immediate_value(insn, index)?;
+                let value = insn.immediate_value(index)?;
                 Some(self.constant(value))
             }
             _ => None,
@@ -506,7 +517,7 @@ impl Lifter {
 
     fn write_operand(
         &mut self,
-        insn: &Insn,
+        insn: &dyn X86InsnView,
         index: u32,
         value: ExprId,
         stmts: &mut Vec<Stmt>,
@@ -521,7 +532,7 @@ impl Lifter {
                 true
             }
             OpKind::Memory => {
-                let Some(size) = memory_size_bytes(insn) else {
+                let Some(size) = insn.memory_size_bytes() else {
                     return false;
                 };
                 let segment = insn.memory_segment();
@@ -568,7 +579,7 @@ impl Lifter {
         }
     }
 
-    fn note_x86_stack_store(&mut self, insn: &Insn, value: ExprId) {
+    fn note_x86_stack_store(&mut self, insn: &dyn X86InsnView, value: ExprId) {
         use iced_x86::Register;
         if insn.memory_base() != Register::ESP
             || insn.memory_index() != Register::None
@@ -606,7 +617,7 @@ impl Lifter {
         }
     }
 
-    fn memory_address(&mut self, insn: &Insn) -> Option<ExprId> {
+    fn memory_address(&mut self, insn: &dyn X86InsnView) -> Option<ExprId> {
         use iced_x86::Register as R;
         let segment = insn.memory_segment();
         if !matches!(segment, R::None | R::DS | R::SS | R::FS | R::GS) {
@@ -680,7 +691,7 @@ impl Lifter {
         Some(value)
     }
 
-    fn lift_mov(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_mov(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         let Some(value) = self.read_operand(insn, 1) else {
             return self.intrinsic(insn, stmts);
         };
@@ -691,7 +702,7 @@ impl Lifter {
         }
     }
 
-    fn lift_movx(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>, signed: bool) -> Flow {
+    fn lift_movx(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>, signed: bool) -> Flow {
         let Some(value) = self.read_operand(insn, 1) else {
             return self.intrinsic(insn, stmts);
         };
@@ -708,7 +719,7 @@ impl Lifter {
         }
     }
 
-    fn lift_lea(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_lea(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         let Some(address) = self.memory_address(insn) else {
             return self.intrinsic(insn, stmts);
         };
@@ -719,7 +730,7 @@ impl Lifter {
         }
     }
 
-    fn lift_binary(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) {
+    fn lift_binary(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
         use iced_x86::Mnemonic as M;
         let op = match insn.mnemonic() {
             M::Add => BinOp::Add,
@@ -756,7 +767,7 @@ impl Lifter {
         }
     }
 
-    fn lift_inc_dec(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) {
+    fn lift_inc_dec(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
         use iced_x86::Mnemonic as M;
         let op = if insn.mnemonic() == M::Inc {
             BinOp::Add
@@ -785,7 +796,7 @@ impl Lifter {
     }
 
     /// `bsf`/`bsr`/`popcnt`: one operand in, one operand out, no flags we model.
-    fn lift_bit_scan(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) {
+    fn lift_bit_scan(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
         use iced_x86::Mnemonic as M;
         let op = match insn.mnemonic() {
             M::Bsf => UnOp::Ctz,
@@ -803,7 +814,7 @@ impl Lifter {
         }
     }
 
-    fn lift_unary(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) {
+    fn lift_unary(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
         use iced_x86::Mnemonic as M;
         let op = if insn.mnemonic() == M::Neg {
             UnOp::Neg
@@ -833,7 +844,7 @@ impl Lifter {
         }
     }
 
-    fn lift_shift(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) {
+    fn lift_shift(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) {
         use iced_x86::Mnemonic as M;
         let op = match insn.mnemonic() {
             M::Shl => BinOp::Shl,
@@ -868,7 +879,7 @@ impl Lifter {
         }
     }
 
-    fn lift_binary_plain(&mut self, insn: &Insn, op: BinOp, stmts: &mut Vec<Stmt>) {
+    fn lift_binary_plain(&mut self, insn: &dyn X86InsnView, op: BinOp, stmts: &mut Vec<Stmt>) {
         let (Some(lhs), Some(rhs)) = (self.read_operand(insn, 0), self.read_operand(insn, 1))
         else {
             stmts.push(Stmt::Intrinsic { text: insn.asm() });
@@ -880,7 +891,12 @@ impl Lifter {
         }
     }
 
-    fn read_operand_float(&mut self, insn: &Insn, index: u32, float_size: u8) -> Option<ExprId> {
+    fn read_operand_float(
+        &mut self,
+        insn: &dyn X86InsnView,
+        index: u32,
+        float_size: u8,
+    ) -> Option<ExprId> {
         use iced_x86::OpKind;
         match insn.op_kind(index) {
             OpKind::Register => {
@@ -900,7 +916,7 @@ impl Lifter {
 
     fn write_operand_float(
         &mut self,
-        insn: &Insn,
+        insn: &dyn X86InsnView,
         index: u32,
         value: ExprId,
         float_size: u8,
@@ -939,7 +955,12 @@ impl Lifter {
         }
     }
 
-    fn lift_mov_float(&mut self, insn: &Insn, float_size: u8, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_mov_float(
+        &mut self,
+        insn: &dyn X86InsnView,
+        float_size: u8,
+        stmts: &mut Vec<Stmt>,
+    ) -> Flow {
         let Some(value) = self.read_operand_float(insn, 1, float_size) else {
             return self.intrinsic(insn, stmts);
         };
@@ -950,7 +971,13 @@ impl Lifter {
         }
     }
 
-    fn lift_binary_float(&mut self, insn: &Insn, op: BinOp, float_size: u8, stmts: &mut Vec<Stmt>) {
+    fn lift_binary_float(
+        &mut self,
+        insn: &dyn X86InsnView,
+        op: BinOp,
+        float_size: u8,
+        stmts: &mut Vec<Stmt>,
+    ) {
         let (Some(lhs), Some(rhs)) = (
             self.read_operand_float(insn, 0, float_size),
             self.read_operand_float(insn, 1, float_size),
@@ -966,7 +993,7 @@ impl Lifter {
 
     /// Float <-> integer conversions: modelled as a cast; flag state is dropped because
     /// these instructions do not update EFLAGS.
-    fn lift_convert(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_convert(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::Mnemonic as M;
         let float_size = float_operand_size(insn);
         let source = match insn.mnemonic() {
@@ -999,7 +1026,7 @@ impl Lifter {
         }
     }
 
-    fn lift_cmp(&mut self, insn: &Insn, test: bool) {
+    fn lift_cmp(&mut self, insn: &dyn X86InsnView, test: bool) {
         let (Some(lhs), Some(rhs)) = (self.read_operand(insn, 0), self.read_operand(insn, 1))
         else {
             self.last_cmp = None;
@@ -1026,7 +1053,7 @@ impl Lifter {
         }
     }
 
-    fn lift_jcc(&mut self, insn: &Insn, kind: CondKind, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_jcc(&mut self, insn: &dyn X86InsnView, kind: CondKind, stmts: &mut Vec<Stmt>) -> Flow {
         let Some(target) = insn.branch_target() else {
             return self.intrinsic(insn, stmts);
         };
@@ -1138,7 +1165,7 @@ impl Lifter {
 
     /// `bt` only updates flags (CF = tested bit); the consuming branch rebuilds the bit
     /// test as an expression, so no statement is emitted here.
-    fn lift_bt(&mut self, insn: &Insn) {
+    fn lift_bt(&mut self, insn: &dyn X86InsnView) {
         match (self.read_operand(insn, 0), self.read_operand(insn, 1)) {
             (Some(lhs), Some(rhs)) => {
                 self.last_cmp = Some(CmpState {
@@ -1167,7 +1194,7 @@ impl Lifter {
         Flow::Fallthrough
     }
 
-    fn lift_cdq(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_cdq(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::Mnemonic as M;
         let width = match insn.mnemonic() {
             M::Cqo => 8u8,
@@ -1198,14 +1225,14 @@ impl Lifter {
 
     /// `cmpxchg dst, src` compares `dst` with the accumulator (al/ax/eax/rax) and leaves a
     /// full comparison in the flags: `je` right after it means "the exchange happened".
-    fn lift_cmpxchg_flags(&mut self, insn: &Insn) {
+    fn lift_cmpxchg_flags(&mut self, insn: &dyn X86InsnView) {
         let Some(destination) = self.read_operand(insn, 0) else {
             self.last_cmp = None;
             return;
         };
         let size = match insn.op_kind(0) {
             iced_x86::OpKind::Register => insn.op_register(0).size(),
-            _ => memory_size_bytes(insn).map_or(8, usize::from),
+            _ => insn.memory_size_bytes().map_or(8, usize::from),
         };
         let accumulator = self.reg(RegView::new(Reg::Rax, size as u8, 0));
         self.last_cmp = Some(CmpState {
@@ -1217,7 +1244,7 @@ impl Lifter {
 
     /// `sbb x, x` materialises the carry flag as `0`/`-1`: `x = CF ? -1 : 0`. The two-operand
     /// form with different operands subtracts with borrow and stays assembly.
-    fn lift_sbb(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_sbb(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         let (Some(destination), Some(source)) =
             (self.read_operand(insn, 0), self.read_operand(insn, 1))
         else {
@@ -1247,7 +1274,7 @@ impl Lifter {
         Flow::Fallthrough
     }
 
-    fn lift_bit_modify(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_bit_modify(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::Mnemonic as M;
         let (Some(target), Some(bit)) = (self.read_operand(insn, 0), self.read_operand(insn, 1))
         else {
@@ -1255,7 +1282,9 @@ impl Lifter {
         };
         let width_bits = match insn.op_kind(0) {
             iced_x86::OpKind::Register => (insn.op_register(0).size() * 8) as u64,
-            _ => memory_size_bytes(insn).map_or(64, |bytes| u64::from(bytes) * 8),
+            _ => insn
+                .memory_size_bytes()
+                .map_or(64, |bytes| u64::from(bytes) * 8),
         };
         // The CPU masks the bit index to the operand width; a constant index is folded at
         // lift time so the mask prints as one plain constant.
@@ -1330,7 +1359,7 @@ impl Lifter {
         }
     }
 
-    fn lift_imul(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_imul(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         // 2-operand: dst = dst * src; 3-operand: dst = src * imm. The one-operand form
         // writes rdx:rax; the 32-bit form fits a 64-bit intermediate and is lifted below,
         // larger widths stay an intrinsic (no portable 128-bit product).
@@ -1359,11 +1388,11 @@ impl Lifter {
 
     /// `imul r/m32`: signed `edx:eax = eax * src`. The full product fits in `i64`, so the
     /// high half is a shift instead of an intrinsic.
-    fn lift_imul_one(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_imul_one(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::OpKind;
         let size = match insn.op_kind(0) {
             OpKind::Register => from_iced(insn.op_register(0)).map(|view| view.width),
-            OpKind::Memory => memory_size_bytes(insn),
+            OpKind::Memory => insn.memory_size_bytes(),
             _ => None,
         };
         let Some(size) = size else {
@@ -1439,7 +1468,7 @@ impl Lifter {
     /// same expression re-reads the updated slot. No temporary is needed.
     /// `rep stosb`: fill `rcx` bytes at `rdi` with `al`. The fill is a `memset`, and the
     /// pointer/counter updates are written back so later code sees them.
-    fn lift_stosb(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_stosb(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::Register;
         let (Some(rdi), Some(al), Some(rcx)) = (
             from_iced(Register::RDI).map(|view| self.reg(view)),
@@ -1448,7 +1477,7 @@ impl Lifter {
         ) else {
             return self.intrinsic(insn, stmts);
         };
-        if insn.instruction().has_rep_prefix() {
+        if insn.has_rep_prefix() {
             stmts.push(Stmt::PseudoCall {
                 name: "memset".to_owned(),
                 args: vec![rdi, al, rcx],
@@ -1490,7 +1519,7 @@ impl Lifter {
     /// The block is printed as `memcpy(dst, src, count * size)` and the pointer/counter
     /// updates are applied so later code sees the post-copy registers. 32-bit images use
     /// ESI/EDI/ECX, 64-bit images RSI/RDI/RCX.
-    fn lift_movs(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_movs(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::Mnemonic as M;
         use iced_x86::Register;
         let (source, destination, counter) = if insn.mode().is_64() {
@@ -1546,7 +1575,7 @@ impl Lifter {
     }
 
     /// `rdtsc`: the timestamp counter into `edx:eax`.
-    fn lift_rdtsc(&mut self, _insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_rdtsc(&mut self, _insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::Register;
         let tsc = self.push(Expr::Builtin {
             kind: Builtin::Rdtsc,
@@ -1574,9 +1603,9 @@ impl Lifter {
 
     /// `int 0x29` (Windows fast-fail): the code is in `ecx`, and the instruction does not
     /// return, so only the call itself is rendered.
-    fn lift_fast_fail(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_fast_fail(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::Register;
-        if insn.op_count() == 0 || insn.immediate8() != 0x29 {
+        if insn.op_count() == 0 || insn.immediate_value(0) != Some(0x29) {
             return self.intrinsic(insn, stmts);
         }
         let Some(view) = from_iced(Register::ECX) else {
@@ -1591,7 +1620,7 @@ impl Lifter {
     }
 
     /// `prefetch*` is a hint: keep the address, drop the opaque mnemonic.
-    fn lift_prefetch(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_prefetch(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::Mnemonic as M;
         let Some(addr) = self.memory_address(insn) else {
             return self.intrinsic(insn, stmts);
@@ -1610,7 +1639,7 @@ impl Lifter {
         Flow::Fallthrough
     }
 
-    fn lift_xadd(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_xadd(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::OpKind;
         let (Some(destination), Some(source)) =
             (self.read_operand(insn, 0), self.read_operand(insn, 1))
@@ -1633,7 +1662,8 @@ impl Lifter {
                 None => return self.intrinsic(insn, stmts),
             },
             OpKind::Memory => {
-                let (Some(addr), Some(size)) = (self.memory_address(insn), memory_size_bytes(insn))
+                let (Some(addr), Some(size)) =
+                    (self.memory_address(insn), insn.memory_size_bytes())
                 else {
                     return self.intrinsic(insn, stmts);
                 };
@@ -1659,7 +1689,7 @@ impl Lifter {
         Flow::Fallthrough
     }
 
-    fn lift_cmov(&mut self, insn: &Insn, kind: CondKind, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_cmov(&mut self, insn: &dyn X86InsnView, kind: CondKind, stmts: &mut Vec<Stmt>) -> Flow {
         let Some(condition) = self.condition_expr(kind, false) else {
             return self.intrinsic(insn, stmts);
         };
@@ -1682,7 +1712,12 @@ impl Lifter {
     }
 
     /// `setcc r/m8`: write 0/1 from the tracked flag comparison (does not consume flags).
-    fn lift_setcc(&mut self, insn: &Insn, kind: CondKind, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_setcc(
+        &mut self,
+        insn: &dyn X86InsnView,
+        kind: CondKind,
+        stmts: &mut Vec<Stmt>,
+    ) -> Flow {
         let Some(condition) = self.condition_expr(kind, false) else {
             return self.intrinsic(insn, stmts);
         };
@@ -1698,11 +1733,11 @@ impl Lifter {
         }
     }
 
-    fn pointer_size(insn: &Insn) -> usize {
+    fn pointer_size(insn: &dyn X86InsnView) -> usize {
         if insn.mode().is_64() { 8 } else { 4 }
     }
 
-    fn lift_push(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_push(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         let size = Self::pointer_size(insn);
         let Some(value) = self.read_operand(insn, 0) else {
             return self.intrinsic(insn, stmts);
@@ -1732,7 +1767,7 @@ impl Lifter {
         Flow::Fallthrough
     }
 
-    fn lift_pop(&mut self, insn: &Insn, stmts: &mut Vec<Stmt>) -> Flow {
+    fn lift_pop(&mut self, insn: &dyn X86InsnView, stmts: &mut Vec<Stmt>) -> Flow {
         use iced_x86::OpKind;
         let size = Self::pointer_size(insn);
         // `pop rsp` has order-dependent semantics; keep it as assembly.
@@ -1879,7 +1914,7 @@ fn set_condition_of(mnemonic: iced_x86::Mnemonic) -> Option<CondKind> {
     })
 }
 
-fn destination_width(insn: &Insn) -> Option<u8> {
+fn destination_width(insn: &dyn X86InsnView) -> Option<u8> {
     if insn.op_kind(0) != iced_x86::OpKind::Register {
         return None;
     }
@@ -1887,35 +1922,12 @@ fn destination_width(insn: &Insn) -> Option<u8> {
 }
 
 /// Scalar float operand width for an SSE instruction (4 = f32, 8 = f64).
-fn float_operand_size(insn: &Insn) -> u8 {
+fn float_operand_size(insn: &dyn X86InsnView) -> u8 {
     use iced_x86::Mnemonic as M;
     match insn.mnemonic() {
         M::Movsd | M::Addsd | M::Subsd | M::Mulsd | M::Divsd | M::Cvttsd2si | M::Cvtsi2sd => 8,
         _ => 4,
     }
-}
-
-fn memory_size_bytes(insn: &Insn) -> Option<u8> {
-    let size = insn.memory_size().size();
-    match size {
-        1 | 2 | 4 | 8 | 16 => Some(size as u8),
-        _ => None,
-    }
-}
-
-fn immediate_value(insn: &Insn, index: u32) -> Option<u64> {
-    use iced_x86::OpKind;
-    Some(match insn.op_kind(index) {
-        OpKind::Immediate8 => u64::from(insn.immediate8()),
-        OpKind::Immediate8to16 => insn.immediate8to16() as i64 as u64,
-        OpKind::Immediate8to32 => insn.immediate8to32() as i64 as u64,
-        OpKind::Immediate8to64 => insn.immediate8to64() as u64,
-        OpKind::Immediate16 => u64::from(insn.immediate16()),
-        OpKind::Immediate32 => u64::from(insn.immediate32()),
-        OpKind::Immediate32to64 => insn.immediate32to64() as u64,
-        OpKind::Immediate64 => insn.immediate64(),
-        _ => return None,
-    })
 }
 
 /// Convenience: lift one instruction decoded from `bytes` at `ip` (x64).
@@ -2689,7 +2701,7 @@ mod tests {
             insn.memory_size(),
             insn.memory_segment(),
             insn.memory_base(),
-            memory_size_bytes(&insn)
+            insn.memory_size_bytes()
         );
         // movups [rdx], xmm0
         let (_, store) = lift_one(&[0x0f, 0x11, 0x02], 0x1000);
