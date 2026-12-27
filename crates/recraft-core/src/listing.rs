@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use recraft_common::{Address, AddressRange, Error, Result};
-use recraft_decode::{FlowKind, Formatter, Insn, Symbols};
+use recraft_decode::{FlowKind, Insn, Symbols};
 
 use crate::command::Command;
 use crate::flags::{CodeData, Flags, PAGE_BYTES};
@@ -490,25 +490,25 @@ pub fn xref_letter(session: &Session, xref: XrefEntry) -> Result<char> {
     {
         return Ok('o');
     }
-    let Some(insn) = session.insn_at(xref.from)? else {
+    let Some(insn) = session.decoded_at(xref.from)? else {
         return Ok('r');
     };
-    if insn.flow() != FlowKind::Next {
+    if insn.flow != FlowKind::Next {
         return Ok('j');
     }
-    let mut formatter = Formatter::new();
-    let (mnemonic, operands) = formatter.format_parts(&insn);
-    let mnemonic = mnemonic.to_ascii_lowercase();
-    if mnemonic == "lea" {
+    if insn.mnemonic == "lea" {
         return Ok('o');
     }
     const STORES: [&str; 13] = [
         "mov", "movzx", "movsx", "movsxd", "movaps", "movups", "movdqa", "movdqu", "movss",
         "movsd", "movq", "xchg", "cmpxchg",
     ];
-    let destination = operands.split(',').next().unwrap_or_default();
+    let destination_is_memory = matches!(
+        insn.operands.first(),
+        Some(recraft_decode::DecodedOperand::Memory { .. })
+    );
     Ok(
-        if destination.contains('[') && STORES.contains(&mnemonic.as_str()) {
+        if destination_is_memory && STORES.contains(&insn.mnemonic.as_str()) {
             'w'
         } else {
             'r'
@@ -888,14 +888,14 @@ impl Session {
     fn wide_data_access(&self, addr: Address) -> Option<usize> {
         let mut width = None;
         for xref in self.xrefs_to(addr).ok()? {
-            let Some(insn) = self.insn_at(xref.from).ok()? else {
+            let Some(insn) = self.decoded_at(xref.from).ok()? else {
                 continue;
             };
             // Direct operands name the address themselves; an indexed operand
             // (`[table + index*scale]`) reaches the item through its table base.
-            let references = if insn.memory_is_direct() {
-                Address::new(insn.memory_displacement64()) == addr
-            } else if let Some((table, _)) = insn.memory_indexed_table() {
+            let references = if let Some(target) = insn.direct_memory_address() {
+                Address::new(target) == addr
+            } else if let Some((table, _)) = insn.indexed_table_address() {
                 Address::new(table) == addr
             } else {
                 false
@@ -903,7 +903,7 @@ impl Session {
             if !references {
                 continue;
             }
-            let size = insn.memory_size().size();
+            let size = usize::from(insn.memory_operand_size().unwrap_or(0));
             if matches!(size, 2 | 4 | 8 | 16) && width.is_none_or(|current| size > current) {
                 width = Some(size);
             }
@@ -1037,7 +1037,7 @@ impl Session {
         } else if kind == CodeData::Code {
             // `C` forces a decode even outside an executable section; a byte that does not
             // decode still gets its own row, so the walk never stalls on it.
-            self.insn_at(addr)
+            self.decoded_at(addr)
                 .ok()?
                 .map_or(addr.get() + 1, |insn| insn.next_addr().get())
         } else if let Some((index, _)) = listing_string_at(hints.strings, addr) {
@@ -1049,7 +1049,7 @@ impl Session {
         } else if let Some((_, bytes)) = self.literal_data_bytes(hints, addr) {
             addr.get() + bytes.len() as u64 + 1
         } else if segment.perm.is_executable() {
-            self.insn_at(addr).ok()??.next_addr().get()
+            self.decoded_at(addr).ok()??.next_addr().get()
         } else if let Some(len) = self.short_literal_len_at(addr) {
             // A referenced short literal (`"\r\n"`) is its own item; the bytes after its
             // terminator are padding, not part of the same raw row.

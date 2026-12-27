@@ -125,6 +125,68 @@ pub struct DecodedInsn {
 }
 
 impl DecodedInsn {
+    /// Address of the following instruction (instruction end).
+    pub fn next_addr(&self) -> Address {
+        Address::new(self.addr.get().saturating_add(u64::from(self.len)))
+    }
+
+    /// The direct (base/index-free or RIP-relative) memory target.
+    pub fn direct_memory_address(&self) -> Option<u64> {
+        self.operands.iter().find_map(|operand| match operand {
+            DecodedOperand::Memory {
+                base,
+                index: None,
+                disp,
+                ..
+            } if matches!(base.as_deref(), None | Some("rip")) => Some(*disp as u64),
+            _ => None,
+        })
+    }
+
+    /// Indexed absolute/RIP-relative memory, i.e. `[table + index*scale]`.
+    pub fn indexed_table_address(&self) -> Option<(u64, u32)> {
+        self.operands.iter().find_map(|operand| match operand {
+            DecodedOperand::Memory {
+                base,
+                index: Some(_),
+                scale,
+                disp,
+                ..
+            } if matches!(base.as_deref(), None | Some("rip")) => {
+                Some((*disp as u64, u32::from(*scale)))
+            }
+            _ => None,
+        })
+    }
+
+    /// Width of the first memory operand, in bytes.
+    pub fn memory_operand_size(&self) -> Option<u8> {
+        self.operands.iter().find_map(|operand| match operand {
+            DecodedOperand::Memory { size, .. } => Some(*size),
+            _ => None,
+        })
+    }
+
+    /// Addresses this instruction's operands name as data: a direct/RIP-relative
+    /// memory target, an indexed table base, or a wide immediate.
+    pub fn data_operand_addresses(&self) -> Vec<u64> {
+        let mut addresses = Vec::new();
+        if let Some(target) = self.direct_memory_address() {
+            addresses.push(target);
+        } else if let Some((table, _)) = self.indexed_table_address() {
+            addresses.push(table);
+        }
+        for operand in &self.operands {
+            if let DecodedOperand::Immediate(value) = operand {
+                let value = *value as u64;
+                if value >= 0x1_0000 {
+                    addresses.push(value);
+                }
+            }
+        }
+        addresses
+    }
+
     /// Operands rendered in either syntax (registers as named by the backend, immediates as
     /// `#0x…`, direct targets as absolute addresses).
     pub fn operand_text(&self) -> String {

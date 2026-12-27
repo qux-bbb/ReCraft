@@ -2180,10 +2180,7 @@ impl Session {
             if candidate < lowest {
                 return Ok(None);
             }
-            let mut raw = [0u8; 15];
-            let read = self.read_at(Address::new(candidate), &mut raw)?;
-            if read > 0
-                && let Some(insn) = decode(&raw[..read], Address::new(candidate), self.mode)
+            if let Some(insn) = self.decoded_at(Address::new(candidate))?
                 && insn.next_addr() == addr
             {
                 return Ok(Some(Address::new(candidate)));
@@ -2237,7 +2234,7 @@ impl Session {
             if starts.len() > limit {
                 starts.pop_front();
             }
-            match self.insn_at(probe)? {
+            match self.decoded_at(probe)? {
                 Some(insn) => probe = insn.next_addr(),
                 None => break,
             }
@@ -2294,7 +2291,7 @@ impl Session {
     pub fn advance(&mut self, addr: Address, rows: usize) -> Result<Address> {
         let mut cursor = addr;
         for _ in 0..rows {
-            match self.insn_at(cursor)? {
+            match self.decoded_at(cursor)? {
                 Some(insn) if self.segment_containing(insn.next_addr()).is_some() => {
                     cursor = insn.next_addr();
                 }

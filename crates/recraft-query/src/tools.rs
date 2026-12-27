@@ -715,7 +715,7 @@ pub fn summary(session: &mut Session, arguments: &Value) -> Result<Value, String
             truncated = true;
             break;
         }
-        let Ok(Some(insn)) = session.insn_at(cursor) else {
+        let Ok(Some(insn)) = session.decoded_at(cursor) else {
             break;
         };
         instruction_count += 1;

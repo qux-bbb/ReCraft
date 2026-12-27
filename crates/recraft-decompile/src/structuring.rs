@@ -18,8 +18,8 @@ use recraft_common::{Address, Error, Result};
 #[cfg(test)]
 use recraft_core::Session;
 use recraft_core::SessionView;
-use recraft_decode::iced_x86;
-use recraft_ir::{Flow, Reg, RegView};
+use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind};
+use recraft_ir::{Flow, Reg, RegView, from_name};
 
 use crate::l2::{ReturnKind, X64_ARG_REGS, parse_prototype};
 use crate::{ArgNames, BlockLift, L2Info, PseudoLine, Pseudocode, lift_block};
@@ -421,29 +421,19 @@ fn prologue_frame_size(session: &dyn SessionView, start: Address) -> Option<i64>
     let mut saw_frame_pointer = false;
     let mut addr = start;
     for _ in 0..12 {
-        let insn = session.insn_at(addr).ok().flatten()?;
-        if insn.is_invalid() {
+        let insn = session.decoded_at(addr).ok().flatten()?;
+        if insn.flow == FlowKind::Invalid {
             return None;
         }
-        let mnemonic = insn.mnemonic();
-        if mnemonic == iced_x86::Mnemonic::Mov
-            && insn.op_register(0) == iced_x86::Register::RBP
-            && insn.op_register(1) == iced_x86::Register::RSP
+        let mnemonic = insn.mnemonic.as_str();
+        if mnemonic == "mov"
+            && register_name(&insn, 0) == Some("rbp")
+            && register_name(&insn, 1) == Some("rsp")
         {
             saw_frame_pointer = true;
         }
-        if saw_frame_pointer
-            && mnemonic == iced_x86::Mnemonic::Sub
-            && insn.op_register(0) == iced_x86::Register::RSP
-        {
-            let size = match insn.op_kind(1) {
-                iced_x86::OpKind::Immediate8 => i64::from(insn.immediate8()),
-                iced_x86::OpKind::Immediate32 => i64::from(insn.immediate32()),
-                iced_x86::OpKind::Immediate8to32 => i64::from(insn.immediate8to32()),
-                iced_x86::OpKind::Immediate8to64 => insn.immediate8to64(),
-                iced_x86::OpKind::Immediate32to64 => insn.immediate32to64(),
-                _ => return None,
-            };
+        if saw_frame_pointer && mnemonic == "sub" && register_name(&insn, 0) == Some("rsp") {
+            let size = immediate_operand(&insn)?;
             return (size > 0).then_some(size);
         }
         let next = insn.next_addr();
@@ -733,9 +723,9 @@ struct LocalArea {
 fn local_area(session: &dyn SessionView, cfg: &Cfg, is_64: bool) -> Option<LocalArea> {
     let word = if is_64 { 8i64 } else { 4 };
     let (stack_pointer, frame_pointer) = if is_64 {
-        (iced_x86::Register::RSP, iced_x86::Register::RBP)
+        ("rsp", "rbp")
     } else {
-        (iced_x86::Register::ESP, iced_x86::Register::EBP)
+        ("esp", "ebp")
     };
     let mut depth = 0i64;
     let mut saved = 0i64;
@@ -747,30 +737,31 @@ fn local_area(session: &dyn SessionView, cfg: &Cfg, is_64: bool) -> Option<Local
         if index >= 24 {
             break;
         }
-        let insn = session.insn_at(cfg_insn.addr).ok()??;
-        if insn.is_invalid() {
+        let insn = session.decoded_at(cfg_insn.addr).ok()??;
+        if insn.flow == FlowKind::Invalid {
             return None;
         }
-        match insn.mnemonic() {
-            iced_x86::Mnemonic::Push => {
+        match insn.mnemonic.as_str() {
+            "push" => {
                 if frame_pointer_depth.is_some() {
                     frame_pointer_depth = None;
                 }
                 depth += word;
                 saved += word;
             }
-            iced_x86::Mnemonic::Sub
-                if insn.op_register(0) == stack_pointer
+            "sub"
+                if register_name(&insn, 0) == Some(stack_pointer)
                     && let Some(size) = immediate_operand(&insn) =>
             {
                 depth += size;
             }
-            iced_x86::Mnemonic::Mov
-                if insn.op_register(0) == frame_pointer && insn.op_register(1) == stack_pointer =>
+            "mov"
+                if register_name(&insn, 0) == Some(frame_pointer)
+                    && register_name(&insn, 1) == Some(stack_pointer) =>
             {
                 frame_pointer_depth = Some(depth);
             }
-            iced_x86::Mnemonic::Nop | iced_x86::Mnemonic::Mov | iced_x86::Mnemonic::Lea => {}
+            "nop" | "mov" | "lea" => {}
             _ => break,
         }
     }
@@ -785,17 +776,22 @@ fn local_area(session: &dyn SessionView, cfg: &Cfg, is_64: bool) -> Option<Local
 }
 
 /// The immediate operand of an instruction whose first operand is a stack adjustment.
-fn immediate_operand(insn: &recraft_decode::Insn) -> Option<i64> {
-    Some(match insn.op_kind(1) {
-        iced_x86::OpKind::Immediate8 => i64::from(insn.immediate8()),
-        iced_x86::OpKind::Immediate8to32 => i64::from(insn.immediate8to32()),
-        iced_x86::OpKind::Immediate8to64 => insn.immediate8to64(),
-        iced_x86::OpKind::Immediate16 => i64::from(insn.immediate16()),
-        iced_x86::OpKind::Immediate32 => i64::from(insn.immediate32()),
-        iced_x86::OpKind::Immediate32to64 => insn.immediate32to64(),
-        iced_x86::OpKind::Immediate64 => insn.immediate64() as i64,
-        _ => return None,
-    })
+fn immediate_operand(insn: &DecodedInsn) -> Option<i64> {
+    match insn.operands.get(1)? {
+        DecodedOperand::Immediate(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn register_name(insn: &DecodedInsn, index: usize) -> Option<&str> {
+    match insn.operands.get(index)? {
+        DecodedOperand::Register { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+fn base_register(insn: &DecodedInsn, index: usize) -> Option<Reg> {
+    from_name(register_name(insn, index)?).map(|view| view.base)
 }
 
 /// C spelling of a slot width in bytes (see `SlotUse::width`).
@@ -1137,13 +1133,13 @@ fn structure_once(
             // Import thunks begin with a single `jmp`; their argument registers are
             // consumed by the real body, so infer from the destination instead.
             for _ in 0..4 {
-                let Some(insn) = session.insn_at(target_start).ok().flatten() else {
+                let Some(insn) = session.decoded_at(target_start).ok().flatten() else {
                     break;
                 };
-                if insn.mnemonic() != iced_x86::Mnemonic::Jmp {
+                if insn.mnemonic != "jmp" {
                     break;
                 }
-                let Some(next) = insn.branch_target() else {
+                let Some(next) = insn.branch_target else {
                     break;
                 };
                 let Some((next_start, next_end)) = ranges.get(&next.get()).copied() else {
@@ -3060,8 +3056,7 @@ fn infer_library_role_at(
 }
 
 fn library_facts(session: &dyn SessionView, start: Address, end: Address) -> Option<LibraryFacts> {
-    use iced_x86::{Mnemonic, OpKind, Register};
-    const ARGUMENTS: [Register; 4] = [Register::RCX, Register::RDX, Register::R8, Register::R9];
+    const ARGUMENTS: [Reg; 4] = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
     let mut facts = LibraryFacts::default();
     let mut written = [false; 4];
     // `alias` marks the registers that hold a copy of the incoming first argument.
@@ -3073,29 +3068,30 @@ fn library_facts(session: &dyn SessionView, start: Address, end: Address) -> Opt
         if address.get() >= end.get() {
             break;
         }
-        let insn = session.insn_at(address).ok().flatten()?;
+        let insn = session.decoded_at(address).ok().flatten()?;
         if facts.instructions == 0
-            && insn.mnemonic() == Mnemonic::Jmp
-            && let Some(target) = insn.branch_target()
+            && insn.mnemonic == "jmp"
+            && let Some(target) = insn.branch_target
         {
             facts.thunk = Some(target.get());
         }
-        if insn.mnemonic() == Mnemonic::Mov
-            && insn.op_count() > 1
-            && insn.op_kind(0) == OpKind::Memory
-            && insn.op_kind(1) == OpKind::Register
-            && insn.memory_size() == iced_x86::MemorySize::UInt8
+        if insn.mnemonic == "mov"
+            && matches!(
+                insn.operands.first(),
+                Some(DecodedOperand::Memory { size: 1, .. })
+            )
+            && matches!(insn.operands.get(1), Some(DecodedOperand::Register { .. }))
         {
             facts.byte_stores += 1;
         }
         facts.instructions += 1;
-        if insn.mnemonic() == Mnemonic::Mov
-            && insn.op_count() == 2
-            && insn.op_kind(0) == OpKind::Register
-            && insn.op_kind(1) == OpKind::Register
+        if insn.mnemonic == "mov"
+            && insn.operands.len() == 2
+            && matches!(insn.operands.first(), Some(DecodedOperand::Register { .. }))
+            && matches!(insn.operands.get(1), Some(DecodedOperand::Register { .. }))
         {
-            let destination = insn.op_register(0).full_register().number();
-            let source = insn.op_register(1).full_register().number();
+            let destination = base_register(&insn, 0)? as usize;
+            let source = base_register(&insn, 1)? as usize;
             if destination < 16 && source < 16 {
                 alias[destination] = alias[source];
                 if destination == 0 && alias[source] {
@@ -3103,43 +3099,31 @@ fn library_facts(session: &dyn SessionView, start: Address, end: Address) -> Opt
                 }
             }
         }
-        match insn.mnemonic() {
-            Mnemonic::Call => facts.calls += 1,
-            Mnemonic::Sbb => facts.sbb = true,
+        match insn.mnemonic.as_str() {
+            "call" => facts.calls += 1,
+            "sbb" => facts.sbb = true,
             _ => {}
         }
-        for index in 0..insn.op_count() {
-            let kind = insn.op_kind(index);
-            if matches!(
-                kind,
-                OpKind::Immediate8
-                    | OpKind::Immediate8to16
-                    | OpKind::Immediate8to32
-                    | OpKind::Immediate8to64
-                    | OpKind::Immediate16
-                    | OpKind::Immediate32
-                    | OpKind::Immediate32to64
-                    | OpKind::Immediate64
-            ) {
-                facts.immediates.insert(insn.immediate64());
-                facts.immediates.insert(u64::from(insn.immediate32()));
+        for (index, operand) in insn.operands.iter().enumerate() {
+            if let DecodedOperand::Immediate(value) = operand {
+                facts.immediates.insert(*value as u64);
+                facts.immediates.insert(u64::from(*value as u32));
             }
-            if kind != OpKind::Register {
+            if !matches!(operand, DecodedOperand::Register { .. }) {
                 continue;
             }
-            let register = insn.op_register(index).full_register();
+            let Some(register) = base_register(&insn, index) else {
+                continue;
+            };
             let Some(slot) = ARGUMENTS.iter().position(|argument| *argument == register) else {
                 continue;
             };
             // iced's access flags are not on the instruction itself; the first operand is a
             // destination except for the pure-read forms, and a destination that is not a
             // plain mov also reads its old value (sub rdx, rcx).
-            let mnemonic = insn.mnemonic();
-            let pure_read = matches!(mnemonic, Mnemonic::Cmp | Mnemonic::Test | Mnemonic::Push);
-            let write_only = matches!(
-                mnemonic,
-                Mnemonic::Mov | Mnemonic::Lea | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Pop
-            );
+            let mnemonic = insn.mnemonic.as_str();
+            let pure_read = matches!(mnemonic, "cmp" | "test" | "push");
+            let write_only = matches!(mnemonic, "mov" | "lea" | "movzx" | "movsx" | "pop");
             let reads = index > 0 || !write_only;
             let writes = index == 0 && !pure_read;
             if reads && !written[slot] {
@@ -3154,36 +3138,31 @@ fn library_facts(session: &dyn SessionView, start: Address, end: Address) -> Opt
     Some(facts)
 }
 pub(crate) fn is_variadic_target(session: &dyn SessionView, start: Address, end: Address) -> bool {
-    use iced_x86::{Mnemonic, OpKind, Register};
     // The four home-area slots of the x64 calling convention.
-    const HOME: [(u64, Register); 4] = [
-        (0x08, Register::RCX),
-        (0x10, Register::RDX),
-        (0x18, Register::R8),
-        (0x20, Register::R9),
-    ];
+    const HOME: [(u64, &str); 4] = [(0x08, "rcx"), (0x10, "rdx"), (0x18, "r8"), (0x20, "r9")];
     let mut spilled = 0u8;
     let mut address = start;
     for _ in 0..8 {
         if address.get() >= end.get() {
             break;
         }
-        let Ok(Some(insn)) = session.insn_at(address) else {
+        let Ok(Some(insn)) = session.decoded_at(address) else {
             return false;
         };
-        if insn.mnemonic() == Mnemonic::Mov
-            && insn.op_kind(0) == OpKind::Memory
-            && insn.memory_base() == Register::RSP
-            && insn.op_kind(1) == OpKind::Register
-        {
-            let displacement = insn.memory_displacement64();
-            let source = insn.op_register(1);
-            if let Some(slot) = HOME
+        if insn.mnemonic == "mov"
+            && let Some(DecodedOperand::Memory {
+                base: Some(base),
+                index: None,
+                disp,
+                ..
+            }) = insn.operands.first()
+            && base == "rsp"
+            && let Some(DecodedOperand::Register { name: source, .. }) = insn.operands.get(1)
+            && let Some(slot) = HOME
                 .iter()
-                .position(|(offset, register)| *offset == displacement && *register == source)
-            {
-                spilled |= 1 << slot;
-            }
+                .position(|(offset, register)| *offset == *disp as u64 && *register == source)
+        {
+            spilled |= 1 << slot;
         }
         address = insn.next_addr();
     }
@@ -3193,32 +3172,22 @@ pub(crate) fn is_variadic_target(session: &dyn SessionView, start: Address, end:
 fn entry_frame_size(session: &dyn SessionView, cfg: &Cfg) -> Option<u64> {
     let block = cfg.blocks.first()?;
     for cfg_insn in &block.insns {
-        let insn = session.insn_at(cfg_insn.addr).ok()??;
-        if insn.is_invalid() {
+        let insn = session.decoded_at(cfg_insn.addr).ok()??;
+        if insn.flow == FlowKind::Invalid {
             return None;
         }
-        match insn.mnemonic() {
-            iced_x86::Mnemonic::Sub
-                if insn.op_count() >= 2
-                    && insn.op_register(0) == iced_x86::Register::RSP
-                    && matches!(
-                        insn.op_kind(1),
-                        iced_x86::OpKind::Immediate8
-                            | iced_x86::OpKind::Immediate8to16
-                            | iced_x86::OpKind::Immediate8to32
-                            | iced_x86::OpKind::Immediate8to64
-                            | iced_x86::OpKind::Immediate16
-                            | iced_x86::OpKind::Immediate32
-                            | iced_x86::OpKind::Immediate32to64
-                            | iced_x86::OpKind::Immediate64
-                    ) =>
+        match insn.mnemonic.as_str() {
+            "sub"
+                if insn.operands.len() >= 2
+                    && register_name(&insn, 0) == Some("rsp")
+                    && matches!(insn.operands.get(1), Some(DecodedOperand::Immediate(_))) =>
             {
-                return u64::try_from(insn.immediate32to64()).ok();
+                return immediate_operand(&insn).and_then(|size| u64::try_from(size).ok());
             }
             // A push moves rsp by 8, so the frame offsets in the body would no longer be
             // relative to the value this scan returns.
-            iced_x86::Mnemonic::Push => return None,
-            iced_x86::Mnemonic::Nop | iced_x86::Mnemonic::Mov => continue,
+            "push" => return None,
+            "nop" | "mov" => continue,
             _ => return None,
         }
     }
@@ -6640,7 +6609,6 @@ fn flat_loop_headers_of(
 /// flags, so the second test compares the same operands; re-lifting `cmp`/`test`/`bt` there
 /// expresses the condition in the new block's own arena.
 fn block_flag_sources(session: &dyn SessionView, cfg: &Cfg) -> Result<Vec<Option<Address>>> {
-    use iced_x86::Mnemonic as M;
     let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); cfg.blocks.len()];
     for (index, block) in cfg.blocks.iter().enumerate() {
         for &(target, _) in &block.edges {
@@ -6651,10 +6619,10 @@ fn block_flag_sources(session: &dyn SessionView, cfg: &Cfg) -> Result<Vec<Option
     }
     let mut sources = vec![None; cfg.blocks.len()];
     for (index, block) in cfg.blocks.iter().enumerate() {
-        let Some(first) = session.insn_at(block.start)? else {
+        let Some(first) = session.decoded_at(block.start)? else {
             continue;
         };
-        if first.flow() != recraft_decode::FlowKind::ConditionalBranch {
+        if first.flow != FlowKind::ConditionalBranch {
             continue;
         }
         let Some(&predecessor) = predecessors[index].first() else {
@@ -6669,35 +6637,20 @@ fn block_flag_sources(session: &dyn SessionView, cfg: &Cfg) -> Result<Vec<Option
         let mut last: Option<Address> = None;
         let mut clobbered = false;
         while addr < cfg.blocks[predecessor].end {
-            let Some(insn) = session.insn_at(addr)? else {
+            let Some(insn) = session.decoded_at(addr)? else {
                 break;
             };
             let next = insn.next_addr();
             if next <= addr {
                 break;
             }
-            match insn.mnemonic() {
-                M::Cmp | M::Test | M::Bt => {
+            match insn.mnemonic.as_str() {
+                "cmp" | "test" | "bt" => {
                     last = Some(addr);
                     clobbered = false;
                 }
-                M::Add
-                | M::Sub
-                | M::And
-                | M::Or
-                | M::Xor
-                | M::Neg
-                | M::Inc
-                | M::Dec
-                | M::Shl
-                | M::Shr
-                | M::Sar
-                | M::Rol
-                | M::Ror
-                | M::Imul
-                | M::Mul
-                | M::Div
-                | M::Idiv => {
+                "add" | "sub" | "and" | "or" | "xor" | "neg" | "inc" | "dec" | "shl" | "shr"
+                | "sar" | "rol" | "ror" | "imul" | "mul" | "div" | "idiv" => {
                     clobbered = true;
                 }
                 _ => {}

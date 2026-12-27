@@ -12,7 +12,8 @@
 //! match byte for byte.
 
 use recraft_common::Address;
-use recraft_core::Session;
+use recraft_core::{Session, SessionView};
+use recraft_decode::DecodedOperand;
 
 /// Signatures shipped with the binary: the x64 Visual C++ static CRT set.
 ///
@@ -84,11 +85,11 @@ impl Signature {
 /// both export and match look through it to the implementation. Naming the thunk is what makes
 /// its call sites read like the source; the implementation carries the same name.
 pub fn thunk_target(session: &mut Session, start: Address) -> Option<Address> {
-    let insn = session.insn_at(start).ok().flatten()?;
-    if insn.mnemonic() != recraft_decode::iced_x86::Mnemonic::Jmp {
+    let insn = session.x86_kuna_insn_at(start).ok().flatten()?;
+    if insn.decoded.mnemonic != "jmp" {
         return None;
     }
-    let target = insn.branch_target()?;
+    let target = insn.decoded.branch_target?;
     (target.get() != start.get()).then_some(target)
 }
 
@@ -105,7 +106,6 @@ fn signature_range(session: &mut Session, start: Address, end: Address) -> (Addr
 
 /// Build the signature of a function head, wildcarding the bytes that encode an address.
 pub fn build(session: &mut Session, start: Address, end: Address, name: &str) -> Option<Signature> {
-    use recraft_decode::iced_x86::OpKind;
     let (start, end) = signature_range(session, start, end);
     let available = end.get().saturating_sub(start.get()) as usize;
     let length = available.min(SIGNATURE_BYTES);
@@ -117,33 +117,41 @@ pub fn build(session: &mut Session, start: Address, end: Address, name: &str) ->
     let mut address = start;
     while (address.get() - start.get()) < length as u64 {
         let offset = (address.get() - start.get()) as usize;
-        let Some(insn) = session.insn_at(address).ok().flatten() else {
+        let Some(insn) = session.x86_kuna_insn_at(address).ok().flatten() else {
             break;
         };
-        let len = insn.len() as usize;
+        let decoded = &insn.decoded;
+        let len = usize::from(decoded.len);
         if offset + len > length {
             break;
         }
         let mut tail = 0usize;
-        if insn.branch_target().is_some() {
+        if decoded.branch_target.is_some() {
             // `rel8` is one byte, `rel32` four.
             tail = tail.max(if len <= 2 { 1 } else { 4 });
         }
-        if insn.is_ip_rel_memory_operand() {
+        if decoded.operands.iter().any(|operand| {
+            matches!(
+                operand,
+                DecodedOperand::Memory {
+                    base: Some(base),
+                    ..
+                } if base == "rip"
+            )
+        }) {
             tail = tail.max(4);
         }
-        for index in 0..insn.op_count() {
-            let size: usize = match insn.op_kind(index) {
-                OpKind::Immediate8
-                | OpKind::Immediate8to16
-                | OpKind::Immediate8to32
-                | OpKind::Immediate8to64 => 1,
-                OpKind::Immediate16 => 2,
-                OpKind::Immediate32 | OpKind::Immediate32to64 => 4,
-                OpKind::Immediate64 => 8,
-                _ => 0,
-            };
-            if size > 0 && insn.immediate64() >= ADDRESS_LIKE_IMMEDIATE {
+        for operand in &decoded.operands {
+            if let DecodedOperand::Immediate(value) = operand
+                && *value >= ADDRESS_LIKE_IMMEDIATE as i64
+            {
+                // Wide immediates are `imm32` or `imm64`; an `imm8`/`imm16` cannot hold an
+                // address-sized value. Values above 32 bits must have used `imm64`.
+                let size = if (*value as u64) > u64::from(u32::MAX) {
+                    8
+                } else {
+                    4
+                };
                 tail = tail.max(size);
             }
         }
@@ -152,7 +160,7 @@ pub fn build(session: &mut Session, start: Address, end: Address, name: &str) ->
                 *byte = None;
             }
         }
-        address = insn.next_addr();
+        address = decoded.next_addr();
     }
     Some(Signature {
         name: name.to_owned(),

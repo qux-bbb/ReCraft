@@ -217,10 +217,10 @@ pub(crate) fn lift_block(
     // branch does not modify them, so a second branch at the start of this block tests the
     // same values. Lifting the pure `cmp`/`test`/`bt` again builds the condition in this
     // block's own expression arena (operands are still the same registers).
-    if let Some(source) = flag_source {
-        if let Some(insn) = session.x86_kuna_insn_at(source)? {
-            lifter.lift_kuna(&recraft_ir::KunaInsn::new(insn));
-        }
+    if let Some(source) = flag_source
+        && let Some(insn) = session.x86_kuna_insn_at(source)?
+    {
+        lifter.lift_kuna(&recraft_ir::KunaInsn::new(insn));
     }
     let mut lifted: Vec<LiftedInsn> = Vec::new();
     let mut addr = start;
@@ -3365,12 +3365,18 @@ mod tests {
     #[test]
     fn self_cancelling_setup_values_are_deferred_to_the_call() {
         let decode = |bytes: &[u8]| {
-            recraft_decode::decode(bytes, Address::new(0x1000), recraft_decode::Mode::X64)
-                .expect("decoded")
+            recraft_ir::KunaInsn::new(
+                recraft_decode::x86_kuna::decode_x86_full(
+                    bytes,
+                    Address::new(0x1000),
+                    recraft_decode::Mode::X64,
+                )
+                .expect("decoded"),
+            )
         };
         let mut lifter = Lifter::new();
-        let xor = lifter.lift(&decode(&[0x33, 0xd2])); // xor edx, edx
-        let nop = lifter.lift(&decode(&[0x90])); // nop
+        let xor = lifter.lift_kuna(&decode(&[0x33, 0xd2])); // xor edx, edx
+        let nop = lifter.lift_kuna(&decode(&[0x90])); // nop
         let exprs = lifter.into_exprs();
         let lifted = vec![xor, nop];
         let flat = vec![(0usize, 0usize), (1, 0)];
@@ -3392,7 +3398,7 @@ mod tests {
 
         // A plain copy keeps its source live.
         let mut lifter = Lifter::new();
-        let mov = lifter.lift(&decode(&[0x8b, 0xc1])); // mov eax, ecx
+        let mov = lifter.lift_kuna(&decode(&[0x8b, 0xc1])); // mov eax, ecx
         let exprs = lifter.into_exprs();
         let Stmt::WriteReg { value, .. } = &mov.stmts[0] else {
             panic!("mov must write a register");

@@ -3593,7 +3593,7 @@ fn analysis_landing(session: &Session) -> Address {
 /// loads, or the callee of a call. Only when the line names nothing (a plain register
 /// move, a `ret`) does the instruction's own address stand in.
 fn operand_target(session: &Session, addr: Address) -> Address {
-    let Ok(Some(insn)) = session.insn_at(addr) else {
+    let Ok(Some(insn)) = session.decoded_at(addr) else {
         return addr;
     };
     // Everything the instruction's operands name as data: direct/RIP-relative memory,
@@ -3606,7 +3606,7 @@ fn operand_target(session: &Session, addr: Address) -> Address {
             return target;
         }
     }
-    if let Some(target) = insn.branch_target()
+    if let Some(target) = insn.branch_target
         && session.segment_containing(target).is_some()
     {
         return target;
@@ -4045,11 +4045,11 @@ mod tests {
         for function in session.functions().ok()? {
             let mut at = function.start;
             while at < function.end && budget > 0 {
-                let Ok(Some(insn)) = session.insn_at(at) else {
+                let Ok(Some(insn)) = session.decoded_at(at) else {
                     break;
                 };
-                if insn.memory_is_direct() {
-                    let target = Address(insn.memory_displacement64());
+                if let Some(target) = insn.direct_memory_address() {
+                    let target = Address(target);
                     if session.string_at(target).is_ok_and(|text| text.is_some()) {
                         return Some((at, target));
                     }
