@@ -65,7 +65,7 @@ PE/ELF/`.rcraft`（默认不限制可访问目录，只需服务器进程有权�
 
 ## 10. 什么时候有公开预览？
 
-已经发布了：**0.4.0（技术预览，2026-12-20）** 的 zip / setup.exe 在
+已经发布了：**0.5.0（技术预览，2026-12-27）** 的 zip / setup.exe 在
 [GitHub Releases](https://github.com/qux-bbb/ReCraft/releases)，本版未签名（SmartScreen
 会提示），请用 `SHA256SUMS.txt` 校验。安装器使用 Inno Setup（一个 setup.exe 带简体中文/
 英文向导）；0.3.0 及更早发布的是 MSI，升级前先卸载旧 MSI。里程碑见

@@ -28,12 +28,12 @@
 ; Build without package.ps1 (any Inno Setup 6.3+ installation, run from the repo
 ; root; relative paths below are relative to this script's directory):
 ;
-;   ISCC.exe /DAppVersion=0.3.0 /DAppVersionNumeric=0.3.0.0 ^
-;     /DBinDir=..\..\dist\ReCraft-0.3.0 /DOutputDir=..\..\dist ^
-;     /DOutputBaseFilename=recraft-v0.3.0-windows-x64-setup ^
+;   ISCC.exe -DAppVersion=0.3.0 -DAppVersionNumeric=0.3.0.0 ^
+;     -DBinDir=..\..\dist\ReCraft-0.3.0 -DOutputDir=..\..\dist ^
+;     -DOutputBaseFilename=recraft-v0.3.0-windows-x64-setup ^
 ;     packaging\inno\recraft.iss
 ;
-; Wizard art is optional: pass /DWizardImage=... /DWizardSmallImage=... to use
+; Wizard art is optional: pass -DWizardImage=... -DWizardSmallImage=... to use
 ; the branded images package.ps1 generates from assets/recraft.png; without
 ; them Inno Setup's stock wizard images are used.
 

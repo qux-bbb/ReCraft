@@ -140,7 +140,7 @@ try {
             $artArgs = @()
             if (Test-Path -LiteralPath $artSource) {
                 New-InstallerArt $artSource $wizardImage $wizardSmallImage
-                $artArgs = @("/DWizardImage=$wizardImage", "/DWizardSmallImage=$wizardSmallImage")
+                $artArgs = @("-DWizardImage=$wizardImage", "-DWizardSmallImage=$wizardSmallImage")
             }
 
             $setupName = "recraft-v$Version-windows-x64-setup"
@@ -150,12 +150,12 @@ try {
             Write-Host "[package] iscc build (setup.exe, Inno Setup $shownVersion)"
             $isccArgs = @(
                 '/Qp'
-                "/DAppVersion=$Version"
-                "/DAppVersionNumeric=$versionNumeric"
-                "/DBinDir=$stage"
-                "/DOutputDir=$dist"
-                "/DOutputBaseFilename=$setupName"
-                "/DIconPath=$icon"
+                "-DAppVersion=$Version"
+                "-DAppVersionNumeric=$versionNumeric"
+                "-DBinDir=$stage"
+                "-DOutputDir=$dist"
+                "-DOutputBaseFilename=$setupName"
+                "-DIconPath=$icon"
             ) + $artArgs + @($iss)
             & $iscc @isccArgs
             if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compile failed (version 6.3 or newer is required)' }

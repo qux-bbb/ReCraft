@@ -79,14 +79,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-install.ps1 -
   的编译器不支持 `x64compatible`，脚本会跳过并在 `-RequireInstaller` 时报错。
 - **手动编译**（在仓库根目录执行；相对路径以脚本所在目录 `packaging\inno` 为基准）：
   ```powershell
-  ISCC.exe /DAppVersion=0.4.0 /DAppVersionNumeric=0.4.0.0 `
-    /DBinDir=..\..\dist\ReCraft-0.4.0 /DOutputDir=..\..\dist `
-    /DOutputBaseFilename=recraft-v0.4.0-windows-x64-setup `
+  ISCC.exe -DAppVersion=0.5.0 -DAppVersionNumeric=0.5.0.0 `
+    -DBinDir=..\..\dist\ReCraft-0.5.0 -DOutputDir=..\..\dist `
+    -DOutputBaseFilename=recraft-v0.5.0-windows-x64-setup `
     packaging\inno\recraft.iss
   ```
 - **静默安装/卸载**：
   ```powershell
-  .\recraft-v0.4.0-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- `
+  .\recraft-v0.5.0-windows-x64-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- `
     /LANG=chinesesimplified /DIR="D:\Tools\ReCraft" `
     /TASKS="addtopath,desktopicon,contextmenu"
   # 只关掉某一项：/MERGETASKS="!addtopath"；全不选：/TASKS=""
@@ -155,14 +155,14 @@ MSI 时代的完整干净机记录（2026-11-12，0.2.0 发布前）保留在 gi
 
 ## 发布清单
 
-下面是 0.4.0 这一轮的清单（版本号已经用户确认）；换版本时把 `0.4.0` / `v0.4.0` 整体替换即可。
+下面是 0.5.0 这一轮的清单（版本号已经用户确认）；换版本时把 `0.5.0` / `v0.5.0` 整体替换即可。
 每步都必须做完才进下一步，前一步不过不要在后一步上打补丁。
 
 ### 0. 前置
 
-- 版本号已由用户拍板：**0.4.0**（2026-12-20 用户确认）。没有这句话不动 `Cargo.toml`、不打标签、不建 Release。
+- 版本号已由用户拍板：**0.5.0**（2026-12-27 用户确认）。没有这句话不动 `Cargo.toml`、不打标签、不建 Release。
 - 工作区干净（`git status --short` 只剩本轮要提交的改动），本地提交全部就绪。
-- `git ls-remote --tags origin` 确认远端只有 `v0.1.0` / `v0.2.0` / `v0.3.0`，新标签 `v0.4.0`
+- `git ls-remote --tags origin` 确认远端只有 `v0.1.0` / `v0.2.0` / `v0.3.0` / `v0.4.0`，新标签 `v0.5.0`
   不会与历史号冲突（开发中期的 0.3.x/0.4.x 是已作废的本地标签，从未推送）。
 - Inno Setup 6.3+ 已安装（`ISCC.exe` 可被 `package.ps1` 找到）。
 
@@ -309,7 +309,8 @@ gh run watch <run-id> --exit-status
 **版本号由用户拍板**：`Cargo.toml` 的 `version` 每次改动、每个标签、每次 GitHub Release 前
 都必须先得到用户的明确同意，不得自行推进版本号（2026-11-15 约定；此前的 0.2.0→0.4.1 中间
 版本号因此被收回成单一的 0.2.0）。**0.3.0 已于 2026-11-22 经用户确认**，用于 0.2.0 之后的
-这一批；**0.4.0 已于 2026-12-20 经用户确认**，用于 gpui 成为唯一界面与 Inno Setup 安装包这一批。
+这一批；**0.4.0 已于 2026-12-20 经用户确认**，用于 gpui 成为唯一界面与 Inno Setup 安装包这一批；
+**0.5.0 已于 2026-12-27 经用户确认**，用于 Kuna 解码迁移、快捷键与反编译体验这一批。
 
 ## 限制
 

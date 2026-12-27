@@ -162,11 +162,11 @@ lint（L1+L2）与 160 份 golden，ELF 版跑全量 lint、结构化率与覆�
 ```powershell
 # release build + green zip + SHA256SUMS（不含安装包）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1 -NoInstaller
-#   → dist/recraft-v0.4.0-windows-x64.zip, dist/ReCraft-0.4.0/, dist/SHA256SUMS.txt
+#   → dist/recraft-v0.5.0-windows-x64.zip, dist/ReCraft-0.5.0/, dist/SHA256SUMS.txt
 
 # 检测到 Inno Setup 6.3+ 时同时生成 setup.exe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1
-#   → dist/recraft-v0.4.0-windows-x64-setup.exe
+#   → dist/recraft-v0.5.0-windows-x64-setup.exe
 #     (Inno Setup 6, 按机器装到 %ProgramFiles%\ReCraft, 一次 UAC)
 
 # 安装包：静态结构 + 载荷 + 安装/卸载（需提权提示符）
