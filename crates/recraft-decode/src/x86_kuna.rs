@@ -101,12 +101,7 @@ thread_local! {
     static X86_64: RefCell<Option<X86Engine>> = const { RefCell::new(None) };
 }
 
-/// Decode one x86-64 instruction into the neutral model using Kuna SLEIGH.
-///
-/// This is an experimental parity probe, not ReCraft's production x86 decoder.
-/// It intentionally returns `None` when SLEIGH cannot initialize or when the
-/// instruction length exceeds the supplied bytes.
-pub fn decode_x86_64(bytes: &[u8], addr: Address) -> Option<DecodedInsn> {
+fn decode_assembly(bytes: &[u8], addr: Address) -> Option<StructuredAssembly> {
     if bytes.is_empty() {
         return None;
     }
@@ -125,7 +120,38 @@ pub fn decode_x86_64(bytes: &[u8], addr: Address) -> Option<DecodedInsn> {
     if length == 0 || length > available {
         return None;
     }
-    Some(decode_structured(&assembly, addr))
+    Some(assembly)
+}
+
+/// One Kuna-decoded x86-64 instruction, including Kuna's own display text.
+pub struct X86KunaInsn {
+    pub decoded: DecodedInsn,
+    /// Kuna's mnemonic, lower-cased for ReCraft's listing.
+    pub display_mnemonic: String,
+    /// Kuna's operand text, lower-cased for ReCraft's listing.
+    pub display_body: String,
+}
+
+/// Decode one x86-64 instruction with Kuna and keep Kuna's original display text.
+///
+/// Used by the first integrated x86-64 listing mode (`RECRAFT_X86_BACKEND=kuna`).
+/// Returns `None` when SLEIGH cannot initialize or the decoded length exceeds the
+/// supplied bytes.
+pub fn decode_x86_64_full(bytes: &[u8], addr: Address) -> Option<X86KunaInsn> {
+    let assembly = decode_assembly(bytes, addr)?;
+    Some(X86KunaInsn {
+        decoded: decode_structured(&assembly, addr),
+        display_mnemonic: assembly.mnemonic.to_ascii_lowercase(),
+        display_body: assembly.body.to_ascii_lowercase(),
+    })
+}
+
+/// Decode one x86-64 instruction into the neutral model using Kuna SLEIGH.
+///
+/// This is an experimental decoder used behind the opt-in x86-64 backend switch;
+/// the default production path remains iced-x86.
+pub fn decode_x86_64(bytes: &[u8], addr: Address) -> Option<DecodedInsn> {
+    decode_x86_64_full(bytes, addr).map(|insn| insn.decoded)
 }
 
 struct OperandGroup {

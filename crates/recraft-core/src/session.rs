@@ -34,7 +34,8 @@ use crate::listing::{self, ListingHints, ListingSymbols, SharedSymbols};
 use crate::segments::{self, Segment};
 use crate::snapshot::SessionSnapshot;
 use crate::view::{
-    DisasmLine, FunctionInfo, STRING_KIND_USER, SessionView, StringEntry, StringOverride, XrefEntry,
+    DisasmLine, FunctionInfo, STRING_KIND_USER, SessionView, StringEntry, StringOverride,
+    XrefEntry, x86_kuna_enabled,
 };
 
 const IMAGE_PAGE_BYTES: u64 = 0x1_0000;
@@ -453,6 +454,9 @@ impl Session {
             }
             return Ok(recraft_decode::decode_aarch64(&raw, addr));
         }
+        if self.arch == Arch::X64 && x86_kuna_enabled() {
+            return self.decoded_x64_with_kuna_at(addr);
+        }
         Ok(self.insn_at(addr)?.map(|insn| insn.neutral()))
     }
 
@@ -492,6 +496,60 @@ impl Session {
                 len: decoded.len,
                 raw,
                 mnemonic: decoded.mnemonic,
+                operands,
+                name,
+                comment,
+                literal: None,
+                segment: segment.name,
+                xrefs: Vec::new(),
+                flags,
+            });
+            addr = Address::new(addr.get() + u64::from(decoded.len));
+        }
+        if count > 1 {
+            listing::attach_xref_comments(self, &mut lines)?;
+        }
+        Ok(lines)
+    }
+
+    /// x86-64 listing rows through the experimental Kuna backend.
+    ///
+    /// Opt-in via `RECRAFT_X86_BACKEND=kuna`; the default iced path is untouched.
+    fn disasm_x86_kuna(&mut self, start: Address, count: usize) -> Result<Vec<DisasmLine>> {
+        let mut lines = Vec::with_capacity(count.min(4096));
+        let mut addr = start;
+        for _ in 0..count {
+            let Some(segment) = self.segment_containing(addr).cloned() else {
+                break;
+            };
+            let flags = self.flags_at(addr)?;
+            if flags.kind == CodeData::Undefined {
+                break;
+            }
+            let mut raw = [0u8; 15];
+            let read = self.read_at(addr, &mut raw)?;
+            if read == 0 {
+                break;
+            }
+            let Some(insn) = recraft_decode::x86_kuna::decode_x86_64_full(&raw[..read], addr)
+            else {
+                break;
+            };
+            let decoded = insn.decoded;
+            let mut operands = insn.display_body;
+            if let Some(target) = decoded.branch_target
+                && let Some(target_name) = self.name_at(target)?
+            {
+                operands.push_str("  ; ");
+                operands.push_str(&target_name);
+            }
+            let name = self.name_at(addr)?;
+            let comment = self.comment_at(addr, CommentKind::Regular)?;
+            lines.push(DisasmLine {
+                addr,
+                len: decoded.len,
+                raw,
+                mnemonic: insn.display_mnemonic,
                 operands,
                 name,
                 comment,
@@ -2049,6 +2107,9 @@ impl Session {
         if self.arch == Arch::Aarch64 {
             return self.disasm_aarch64(start, count);
         }
+        if self.arch == Arch::X64 && x86_kuna_enabled() {
+            return self.disasm_x86_kuna(start, count);
+        }
         // IDA quotes the literal an instruction points at (`lea rcx, aEnterFlag; "Enter
         // flag: "`), so the listing needs the symbol table that resolves the operand, not
         // just the formatter that prints it.
@@ -2654,6 +2715,26 @@ mod tests {
         assert_eq!(lines[0].addr, entry);
         assert!(!lines[0].mnemonic.is_empty());
         assert_ne!(lines[0].len, 0);
+    }
+
+    #[test]
+    fn kuna_x86_listing_rows_match_iced_boundaries_and_lengths() {
+        let dir = TempDir::new().unwrap();
+        let Some(mut session) = fixture(&dir) else {
+            return;
+        };
+        let entry = session.entry_point();
+        let iced = session.disasm(entry, 16).unwrap();
+        let kuna = session.disasm_x86_kuna(entry, 16).unwrap();
+        assert!(!kuna.is_empty());
+        assert_eq!(kuna.len(), iced.len());
+        for (kuna, iced) in kuna.iter().zip(&iced) {
+            assert_eq!(kuna.addr, iced.addr);
+            assert_eq!(kuna.len, iced.len);
+            assert!(!kuna.mnemonic.is_empty());
+        }
+        let decoded = session.decoded_x64_with_kuna_at(entry).unwrap().unwrap();
+        assert_eq!(decoded.len, kuna[0].len);
     }
 
     #[test]

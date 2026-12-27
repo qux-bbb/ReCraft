@@ -11,6 +11,19 @@ use crate::command::StructDef;
 use crate::flags::Flags;
 use crate::segments::Segment;
 
+/// Opt-in switch for the first integrated Kuna x86-64 backend (`kuna`).
+///
+/// Default (unset/iced) keeps the existing iced-x86 path. This reads the environment
+/// each time because tests and sessions can outlive a single launch; it is only a
+/// temporary spike switch.
+pub(crate) fn x86_kuna_enabled() -> bool {
+    std::env::var_os("RECRAFT_X86_BACKEND").is_some_and(|value| {
+        value
+            .to_str()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("kuna"))
+    })
+}
+
 /// Everything rendering needs to read from a project, behind `&self`.
 ///
 /// [`crate::Session`] implements this directly, so a project can be rendered while it is
@@ -50,7 +63,23 @@ pub trait SessionView {
     /// The default adapts [`Self::insn_at`] (the x86 backend); AArch64 sessions override it
     /// because an A64 instruction has no iced counterpart.
     fn decoded_at(&self, addr: Address) -> Result<Option<recraft_decode::DecodedInsn>> {
+        if self.arch() == Arch::X64 && x86_kuna_enabled() {
+            return self.decoded_x64_with_kuna_at(addr);
+        }
         Ok(self.insn_at(addr)?.map(|insn| insn.neutral()))
+    }
+
+    /// Decode one x86-64 instruction through the opt-in Kuna adapter.
+    fn decoded_x64_with_kuna_at(
+        &self,
+        addr: Address,
+    ) -> Result<Option<recraft_decode::DecodedInsn>> {
+        let mut raw = [0u8; 15];
+        let read = self.read_at(addr, &mut raw)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        Ok(recraft_decode::x86_kuna::decode_x86_64(&raw[..read], addr))
     }
 
     /// Formatter the listing renders through: IDA syntax with this project's symbol names.

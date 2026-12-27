@@ -660,6 +660,27 @@ fn adapter_shadow_fields(label: &str, text: &[u8], va: u64) -> AdapterShadow {
 }
 
 #[test]
+fn x86_kuna_full_insn_keeps_kuna_display_text() {
+    use recraft_decode::x86_kuna::decode_x86_64_full;
+
+    let mov = decode_x86_64_full(&SAMPLE[8..], recraft_common::Address::new(BASE + 8))
+        .expect("Kuna decodes mov");
+    assert_eq!(mov.display_mnemonic, "mov");
+    assert_eq!(mov.display_body, "rax,qword ptr [rbp + 0x8]");
+    assert_eq!(mov.decoded.len, 4);
+
+    let jz = decode_x86_64_full(&SAMPLE[15..], recraft_common::Address::new(BASE + 15))
+        .expect("Kuna decodes jz");
+    assert_eq!(jz.display_mnemonic, "jz");
+    assert_eq!(jz.decoded.mnemonic, "je");
+    assert_eq!(jz.display_body, "0x1016");
+    assert_eq!(
+        jz.decoded.branch_target,
+        Some(recraft_common::Address::new(0x1016))
+    );
+}
+
+#[test]
 fn x86_kuna_adapter_matches_iced_neutral_fields_on_corpus() {
     let shadow = adapter_shadow_fields("corpus fixture", CORPUS_TEXT, CORPUS_TEXT_VA);
     assert!(shadow.total > 500, "sweep stopped too early");
