@@ -970,6 +970,68 @@ pub(crate) fn stack_jump_target(
     None
 }
 
+/// Neutral sibling of [`stack_jump_target`] for the Kuna-backed scan path.
+pub(crate) fn stack_jump_target_neutral(
+    insns: &[DecodedInsn],
+    jmp_index: usize,
+    start: u64,
+    end: u64,
+) -> Option<u64> {
+    let jmp = insns.get(jmp_index)?;
+    if jmp.flow != FlowKind::IndirectBranch {
+        return None;
+    }
+    let DecodedOperand::Register {
+        name: jump_register,
+        ..
+    } = jmp.operands.first()?
+    else {
+        return None;
+    };
+    let pop_index = jmp_index.checked_sub(1)?;
+    let pop = &insns[pop_index];
+    if pop.mnemonic != "pop" {
+        return None;
+    }
+    let DecodedOperand::Register {
+        name: pop_register, ..
+    } = pop.operands.first()?
+    else {
+        return None;
+    };
+    if pop_register != jump_register {
+        return None;
+    }
+    if Address::new(pop.addr.get().saturating_add(u64::from(pop.len))) != jmp.addr {
+        return None;
+    }
+
+    let mut argument_pushes = 0usize;
+    for candidate in insns[..pop_index].iter().rev().take(24) {
+        if matches!(
+            candidate.flow,
+            FlowKind::Return | FlowKind::UnconditionalBranch
+        ) {
+            break;
+        }
+        if candidate.mnemonic != "push" {
+            continue;
+        }
+        argument_pushes += 1;
+        if argument_pushes > 4 {
+            break;
+        }
+        let Some(DecodedOperand::Immediate(target)) = candidate.operands.first() else {
+            continue;
+        };
+        let target = *target as u64;
+        if target >= start && target < end {
+            return Some(target);
+        }
+    }
+    None
+}
+
 /// Trace the table-index register back through simple `mov dst, src` moves so the
 /// emitted `switch` can name the original selector (often an argument).
 fn trace_selector(raw: &[RawInsn], at: usize, index: Register) -> Option<RegView> {

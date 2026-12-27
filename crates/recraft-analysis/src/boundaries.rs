@@ -63,16 +63,16 @@ pub fn merge_pdata_functions(
         let mut last_flow = None;
         let mut steps = 0usize;
         while addr < range.end && steps < MAX_FRAGMENT_INSTRUCTIONS {
-            let Some(insn) = session.insn_at(addr)? else {
+            let Some(insn) = session.decoded_at(addr)? else {
                 break;
             };
-            let next = insn.next_addr();
+            let next = Address::new(addr.get().saturating_add(u64::from(insn.len)));
             if next <= addr {
                 break;
             }
-            last_flow = Some(insn.flow());
-            if insn.flow() == FlowKind::ConditionalBranch
-                && let Some(target) = insn.branch_target()
+            last_flow = Some(insn.flow);
+            if insn.flow == FlowKind::ConditionalBranch
+                && let Some(target) = insn.branch_target
             {
                 conditional_targets.entry(target.get()).or_insert(index);
             }

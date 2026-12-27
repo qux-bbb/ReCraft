@@ -23,9 +23,9 @@
 //! immediately followed by the call, and an SEH frame at the continuation).
 
 use recraft_common::Address;
-use recraft_core::{Format, Session};
-use recraft_decode::Insn;
-use recraft_decode::iced_x86::{Mnemonic, OpKind, Register};
+use recraft_core::{Format, Session, SessionView};
+use recraft_decode::x86_kuna::X86KunaInsn;
+use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind};
 
 /// Instructions inspected in the entry stub before giving up on the startup call.
 const MAX_STUB_INSTRUCTIONS: usize = 96;
@@ -45,18 +45,20 @@ pub fn find_delphi_main(session: &mut Session, entry: Address) -> Option<Address
         return None;
     }
 
-    let mut previous: Option<Insn> = None;
+    let mut previous: Option<X86KunaInsn> = None;
     let mut address = entry;
     for _ in 0..MAX_STUB_INSTRUCTIONS {
-        let insn = session.insn_at(address).ok().flatten()?;
-        if insn.is_invalid() {
+        let insn = session.x86_kuna_insn_at(address).ok().flatten()?;
+        if insn.decoded.flow == FlowKind::Invalid {
             return None;
         }
-        if insn.mnemonic() == Mnemonic::Call
-            && previous.is_some_and(is_init_table_load)
-            && previous.is_some_and(|load| load.next_addr() == insn.addr())
+        if insn.decoded.mnemonic == "call"
+            && previous.as_ref().is_some_and(is_init_table_load)
+            && previous
+                .as_ref()
+                .is_some_and(|load| next_addr(&load.decoded) == insn.decoded.addr)
         {
-            let continuation = insn.next_addr();
+            let continuation = next_addr(&insn.decoded);
             let in_code = segments
                 .iter()
                 .any(|segment| segment.perm.is_executable() && segment.contains(continuation));
@@ -64,8 +66,8 @@ pub fn find_delphi_main(session: &mut Session, entry: Address) -> Option<Address
                 return Some(continuation);
             }
         }
+        let next = next_addr(&insn.decoded);
         previous = Some(insn);
-        let next = insn.next_addr();
         if next <= address {
             break;
         }
@@ -74,17 +76,22 @@ pub fn find_delphi_main(session: &mut Session, entry: Address) -> Option<Address
     None
 }
 
+fn next_addr(insn: &DecodedInsn) -> Address {
+    Address::new(insn.addr.get().saturating_add(u64::from(insn.len)))
+}
+
 /// `mov eax, imm32`: the compiler loads the address of `TInitTable` before calling InitExe.
-fn is_init_table_load(insn: Insn) -> bool {
-    insn.mnemonic() == Mnemonic::Mov
-        && insn.op_count() >= 2
-        && insn.op_kind(0) == OpKind::Register
-        && insn.op_register(0) == Register::EAX
+fn is_init_table_load(insn: &X86KunaInsn) -> bool {
+    let decoded = &insn.decoded;
+    decoded.mnemonic == "mov"
         && matches!(
-            insn.op_kind(1),
-            OpKind::Immediate32 | OpKind::Immediate32to64
+            decoded.operands.first(),
+            Some(DecodedOperand::Register { name, .. }) if name == "eax"
         )
-        && insn.instruction().immediate(1) != 0
+        && matches!(
+            decoded.operands.get(1),
+            Some(DecodedOperand::Immediate(value)) if *value != 0
+        )
 }
 
 /// The inline main block opens with the SEH frame the compiler emits for its outermost
@@ -101,32 +108,44 @@ fn opens_with_seh_frame(
     let mut saw_fs_install = false;
     let mut address = start;
     for _ in 0..MAX_FRAME_INSTRUCTIONS {
-        let Some(insn) = session.insn_at(address).ok().flatten() else {
+        let Some(insn) = session.x86_kuna_insn_at(address).ok().flatten() else {
             break;
         };
-        if insn.is_invalid() {
+        let decoded = &insn.decoded;
+        if decoded.flow == FlowKind::Invalid {
             break;
         }
-        match insn.mnemonic() {
-            Mnemonic::Push => {
-                if insn.op_count() > 0 && insn.op_kind(0) == OpKind::Register {
-                    saw_saved_frame |= insn.op_register(0) == Register::EBP;
-                } else if insn.memory_segment() == Register::FS {
+        match decoded.mnemonic.as_str() {
+            "push" => match decoded.operands.first() {
+                Some(DecodedOperand::Register { name, .. }) => {
+                    saw_saved_frame |= name == "ebp";
+                }
+                Some(DecodedOperand::Memory { .. })
+                    if insn.segment_prefix.as_deref() == Some("fs") =>
+                {
                     saw_fs_push = true;
-                } else if let Some(target) = pushed_immediate(&insn) {
+                }
+                Some(DecodedOperand::Immediate(target)) => {
+                    let target = *target as u64;
                     saw_handler |= segments.iter().any(|segment| {
                         segment.perm.is_executable()
                             && target >= segment.range.start.get()
                             && target < segment.range.end.get()
                     });
                 }
-            }
-            Mnemonic::Mov
-                if insn.op_count() >= 2
-                    && insn.op_kind(0) == OpKind::Memory
-                    && insn.memory_segment() == Register::FS
-                    && insn.op_kind(1) == OpKind::Register
-                    && insn.op_register(1) == Register::ESP =>
+                _ => {}
+            },
+            "mov"
+                if decoded.operands.len() >= 2
+                    && matches!(
+                        decoded.operands.first(),
+                        Some(DecodedOperand::Memory { .. })
+                    )
+                    && insn.segment_prefix.as_deref() == Some("fs")
+                    && matches!(
+                        decoded.operands.get(1),
+                        Some(DecodedOperand::Register { name, .. }) if name == "esp"
+                    ) =>
             {
                 saw_fs_install = true;
             }
@@ -135,21 +154,11 @@ fn opens_with_seh_frame(
         if saw_saved_frame && saw_handler && saw_fs_push && saw_fs_install {
             return true;
         }
-        let next = insn.next_addr();
+        let next = next_addr(decoded);
         if next <= address {
             break;
         }
         address = next;
     }
     false
-}
-
-fn pushed_immediate(insn: &Insn) -> Option<u64> {
-    match insn.op_kind(0) {
-        OpKind::Immediate8to32 => Some(u64::from(insn.immediate8to32() as u32)),
-        OpKind::Immediate32 => Some(u64::from(insn.immediate32())),
-        OpKind::Immediate32to64 => Some(insn.immediate32to64() as u64),
-        OpKind::Immediate64 => Some(insn.immediate64()),
-        _ => None,
-    }
 }

@@ -25,8 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use recraft_common::Address;
 use recraft_core::Session;
-use recraft_decode::iced_x86::{Mnemonic, OpKind, Register};
-use recraft_decode::{FlowKind, Insn};
+use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind};
 
 use super::{AnalysisOptions, ImportTags, Known, scan_function};
 
@@ -142,15 +141,15 @@ fn scan_gap(
 ) -> recraft_common::Result<()> {
     let mut expect_start = true;
     while addr < gap_end && found.len() < MAX_PROLOGUE_FUNCTIONS && *budget > 0 {
-        let Some(insn) = session.insn_at(Address::new(addr))? else {
+        let Some(insn) = session.decoded_at(Address::new(addr))? else {
             *budget = budget.saturating_sub(1);
             addr += 1;
             expect_start = false;
             continue;
         };
-        let next = addr.saturating_add(u64::from(insn.len()).max(1));
+        let next = addr.saturating_add(u64::from(insn.len).max(1));
         *budget = budget.saturating_sub(next - addr);
-        if insn.is_invalid() {
+        if insn.flow == FlowKind::Invalid {
             addr = next;
             expect_start = false;
             continue;
@@ -171,7 +170,7 @@ fn scan_gap(
             expect_start = false;
         }
         if matches!(
-            insn.flow(),
+            insn.flow,
             FlowKind::Return | FlowKind::UnconditionalBranch | FlowKind::IndirectBranch
         ) {
             expect_start = true;
@@ -187,7 +186,7 @@ fn try_candidate(
     addr: u64,
     gap_end: u64,
 ) -> recraft_common::Result<Option<Address>> {
-    let Some(insn) = session.insn_at(Address::new(addr))? else {
+    let Some(insn) = session.decoded_at(Address::new(addr))? else {
         return Ok(None);
     };
     if !looks_like_prologue(&insn) {
@@ -226,49 +225,67 @@ fn try_candidate(
 
 /// Whether the instruction can open a function body. Deliberately narrow: a
 /// random opcode inside an operand must not qualify.
-pub(super) fn looks_like_prologue(insn: &Insn) -> bool {
-    match insn.mnemonic() {
-        Mnemonic::Push => is_callee_saved_push(insn),
+pub(super) fn looks_like_prologue(insn: &DecodedInsn) -> bool {
+    match insn.mnemonic.as_str() {
+        "push" => is_callee_saved_push(insn),
         // Frameless function that only reserves locals (`sub esp, 0x28`).
-        Mnemonic::Sub => {
-            is_stack_pointer(insn.op_register(0))
-                && insn.op_count() > 1
-                && is_immediate(insn.op_kind(1))
+        "sub" => {
+            is_stack_pointer(operand_register_name(insn, 0))
+                && insn.operands.len() > 1
+                && matches!(insn.operands.get(1), Some(DecodedOperand::Immediate(_)))
         }
         // Stack realignment / VLA prologue (`lea esp, [esp-0x10]`).
-        Mnemonic::Lea => {
-            insn.op_count() > 1
-                && is_stack_pointer(insn.op_register(0))
-                && is_stack_pointer(insn.memory_base())
+        "lea" => {
+            insn.operands.len() > 1
+                && is_stack_pointer(operand_register_name(insn, 0))
+                && is_stack_pointer(memory_base_name(insn))
         }
         // MSVC hotpatch entry (`mov edi, edi`).
-        Mnemonic::Mov => {
-            insn.op_count() == 2
-                && insn.op_register(0) == Register::EDI
-                && insn.op_register(1) == Register::EDI
+        "mov" => {
+            insn.operands.len() == 2
+                && operand_register_name(insn, 0) == Some("edi")
+                && operand_register_name(insn, 1) == Some("edi")
         }
         _ => false,
     }
 }
 
-fn is_callee_saved_push(insn: &Insn) -> bool {
-    insn.op_count() > 0
-        && insn.op_kind(0) == OpKind::Register
-        && matches!(
-            insn.op_register(0),
-            Register::EBP
-                | Register::EBX
-                | Register::ESI
-                | Register::EDI
-                | Register::RBP
-                | Register::RBX
-                | Register::RSI
-                | Register::RDI
-                | Register::R12
-                | Register::R13
-                | Register::R14
-                | Register::R15
+fn operand_register_name(insn: &DecodedInsn, index: usize) -> Option<&str> {
+    match insn.operands.get(index)? {
+        DecodedOperand::Register { name, .. } => Some(name),
+        _ => None,
+    }
+}
+
+fn memory_base_name(insn: &DecodedInsn) -> Option<&str> {
+    match insn
+        .operands
+        .iter()
+        .find(|operand| matches!(operand, DecodedOperand::Memory { .. }))?
+    {
+        DecodedOperand::Memory { base, .. } => base.as_deref(),
+        _ => None,
+    }
+}
+
+fn is_callee_saved_push(insn: &DecodedInsn) -> bool {
+    matches!(
+        operand_register_name(insn, 0),
+        Some(
+            "ebp"
+                | "ebx"
+                | "esi"
+                | "edi"
+                | "rbp"
+                | "rbx"
+                | "rsi"
+                | "rdi"
+                | "r12"
+                | "r13"
+                | "r14"
+                | "r15"
         )
+    )
 }
 
 /// A tiny leaf function (`mov eax, [esp+4]; inc eax; ret`) has no prologue, but a
@@ -278,18 +295,18 @@ fn is_callee_saved_push(insn: &Insn) -> bool {
 pub(super) fn looks_like_leaf(session: &mut Session, start: Address) -> bool {
     let mut address = start;
     for _ in 0..MAX_LEAF_INSTRUCTIONS {
-        let Some(insn) = session.insn_at(address).ok().flatten() else {
+        let Some(insn) = session.decoded_at(address).ok().flatten() else {
             return false;
         };
-        if insn.is_invalid() || is_data_decode_marker(insn.mnemonic()) {
+        if insn.flow == FlowKind::Invalid || is_data_decode_marker(&insn.mnemonic) {
             return false;
         }
-        match insn.flow() {
+        match insn.flow {
             FlowKind::Return => return true,
             FlowKind::Next => {}
             _ => return false,
         }
-        let next = insn.next_addr();
+        let next = Address::new(address.get().saturating_add(u64::from(insn.len)));
         if next <= address {
             return false;
         }
@@ -313,16 +330,16 @@ pub(super) fn looks_like_pointer_function(
     let mut address = start;
     let mut saw_push = false;
     for _ in 0..8 {
-        let Some(insn) = session.insn_at(address).ok().flatten() else {
+        let Some(insn) = session.decoded_at(address).ok().flatten() else {
             return false;
         };
-        if insn.is_invalid() || is_data_decode_marker(insn.mnemonic()) {
+        if insn.flow == FlowKind::Invalid || is_data_decode_marker(&insn.mnemonic) {
             return false;
         }
-        if insn.mnemonic() == Mnemonic::Push {
+        if insn.mnemonic == "push" {
             saw_push = true;
         }
-        match insn.flow() {
+        match insn.flow {
             FlowKind::Next => {}
             // A push wrapper ends by jumping to the shared helper (delayed imports).
             FlowKind::UnconditionalBranch | FlowKind::Return => return saw_push,
@@ -331,7 +348,7 @@ pub(super) fn looks_like_pointer_function(
             FlowKind::Call | FlowKind::IndirectCall if saw_push => return true,
             _ => break,
         }
-        let next = insn.next_addr();
+        let next = Address::new(address.get().saturating_add(u64::from(insn.len)));
         if next <= address {
             return false;
         }
@@ -367,68 +384,69 @@ pub(super) fn looks_like_pointer_function(
 
 /// Opcodes that practically never start ordinary compiler-emitted leaf code, but appear
 /// immediately when ASCII, pointer tables or resource bytes are decoded as instructions.
-pub(super) fn is_data_decode_marker(mnemonic: Mnemonic) -> bool {
+pub(super) fn is_data_decode_marker(mnemonic: &str) -> bool {
     matches!(
         mnemonic,
-        Mnemonic::In
-            | Mnemonic::Out
-            | Mnemonic::Insb
-            | Mnemonic::Insw
-            | Mnemonic::Insd
-            | Mnemonic::Outsb
-            | Mnemonic::Outsw
-            | Mnemonic::Outsd
-            | Mnemonic::Daa
-            | Mnemonic::Das
-            | Mnemonic::Aaa
-            | Mnemonic::Aas
-            | Mnemonic::Aam
-            | Mnemonic::Aad
-            | Mnemonic::Bound
-            | Mnemonic::Arpl
-            | Mnemonic::Popad
-            | Mnemonic::Pushad
-            | Mnemonic::Hlt
-            | Mnemonic::Int
-            | Mnemonic::Into
-            | Mnemonic::Iretd
-            | Mnemonic::Retf
-            | Mnemonic::Cli
-            | Mnemonic::Sti
+        "in" | "out"
+            | "insb"
+            | "insw"
+            | "insd"
+            | "outsb"
+            | "outsw"
+            | "outsd"
+            | "daa"
+            | "das"
+            | "aaa"
+            | "aas"
+            | "aam"
+            | "aad"
+            | "bound"
+            | "arpl"
+            | "popad"
+            | "pushad"
+            | "hlt"
+            | "int"
+            | "into"
+            | "iretd"
+            | "retf"
+            | "cli"
+            | "sti"
     )
 }
 
-fn is_stack_pointer(register: Register) -> bool {
-    matches!(register, Register::ESP | Register::RSP)
-}
-
-fn is_immediate(kind: OpKind) -> bool {
-    matches!(
-        kind,
-        OpKind::Immediate8
-            | OpKind::Immediate8to16
-            | OpKind::Immediate8to32
-            | OpKind::Immediate8to64
-            | OpKind::Immediate16
-            | OpKind::Immediate32
-            | OpKind::Immediate32to64
-            | OpKind::Immediate64
-    )
+fn is_stack_pointer(register: Option<&str>) -> bool {
+    matches!(register, Some("esp" | "rsp"))
 }
 
 /// Compiler padding between functions: no-op alignment and `int3` fill. MSVC/GCC
 /// align with multi-byte nops that iced decodes as instructions rather than
 /// `nop` (`lea esi, [esi]`, `xchg ax, ax`), so those count too.
-pub(super) fn is_padding(insn: &Insn) -> bool {
-    match insn.mnemonic() {
-        Mnemonic::Nop | Mnemonic::Int3 => true,
-        Mnemonic::Xchg => insn.op_count() == 2 && insn.op_register(0) == insn.op_register(1),
-        Mnemonic::Lea => {
-            insn.op_count() == 2
-                && insn.op_kind(1) == OpKind::Memory
-                && insn.memory_index() == Register::None
-                && insn.memory_displacement64() == 0
-                && insn.op_register(0) == insn.memory_base()
+pub(super) fn is_padding(insn: &DecodedInsn) -> bool {
+    match insn.mnemonic.as_str() {
+        "nop" | "int3" => true,
+        "xchg" => matches!(
+            (insn.operands.first(), insn.operands.get(1)),
+            (
+                Some(DecodedOperand::Register { name: first, .. }),
+                Some(DecodedOperand::Register { name: second, .. })
+            ) if first == second
+        ),
+        "lea" => {
+            let [
+                DecodedOperand::Register {
+                    name: destination, ..
+                },
+                DecodedOperand::Memory {
+                    base: Some(base),
+                    index: None,
+                    disp: 0,
+                    ..
+                },
+            ] = insn.operands.as_slice()
+            else {
+                return false;
+            };
+            destination == base
         }
         _ => false,
     }

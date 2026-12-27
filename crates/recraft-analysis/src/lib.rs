@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use recraft_common::{Address, AddressRange, Result};
 use recraft_core::Session;
-use recraft_decode::FlowKind;
+use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind};
 
 pub use api::{categorize, categorize_path};
 pub use boundaries::merge_pdata_functions;
@@ -455,14 +455,14 @@ pub fn analyze_with_options(
         // of ASCII and table bytes while keeping every genuine pointer-table target.
         if is_pe && !session.mode().is_64() {
             let target = Address::new(candidate);
-            let Ok(Some(insn)) = session.insn_at(target) else {
+            let Ok(Some(insn)) = session.decoded_at(target) else {
                 continue;
             };
-            if insn.is_invalid() {
+            if insn.flow == FlowKind::Invalid {
                 continue;
             }
-            let thunk = insn.mnemonic() == recraft_decode::iced_x86::Mnemonic::Jmp
-                && (insn.branch_target().is_some() || insn.flow() == FlowKind::IndirectBranch);
+            let thunk = insn.mnemonic == "jmp"
+                && (insn.branch_target.is_some() || insn.flow == FlowKind::IndirectBranch);
             if !prologue::looks_like_prologue(&insn)
                 && !thunk
                 && !prologue::looks_like_leaf(session, target)
@@ -622,8 +622,8 @@ pub fn analyze_with_options(
                 // function. Only direct calls are allowed to name a target that starts in
                 // padding here; a real neighbouring function is already a `.pdata` seed.
                 if !direct_call
-                    && let Ok(Some(insn)) = session.insn_at(target)
-                    && (insn.is_invalid() || prologue::is_padding(&insn))
+                    && let Ok(Some(insn)) = session.decoded_at(target)
+                    && (insn.flow == FlowKind::Invalid || prologue::is_padding(&insn))
                 {
                     continue;
                 }
@@ -855,7 +855,7 @@ fn scan_function(
     let mut data_refs = Vec::new();
     let mut api_refs = Vec::new();
     let mut leaving: BTreeSet<u64> = BTreeSet::new();
-    let mut scanned_insns: Vec<recraft_decode::Insn> = Vec::new();
+    let mut scanned_insns: Vec<DecodedInsn> = Vec::new();
     let mut local_instructions = 0usize;
     let mut returns = 0usize;
     let mut invalid_instructions = 0usize;
@@ -876,14 +876,14 @@ fn scan_function(
         if local_instructions >= max_instructions {
             break;
         }
-        let Some(insn) = session.insn_at(addr)? else {
+        let Some(insn) = session.decoded_at(addr)? else {
             continue;
         };
-        scanned_insns.push(insn);
-        if insn.is_invalid() {
+        scanned_insns.push(insn.clone());
+        if insn.flow == FlowKind::Invalid {
             invalid_instructions += 1;
         }
-        if crate::prologue::is_data_decode_marker(insn.mnemonic()) {
+        if crate::prologue::is_data_decode_marker(&insn.mnemonic) {
             data_like_instructions += 1;
         }
         local_instructions += 1;
@@ -891,13 +891,12 @@ fn scan_function(
         if local_instructions.is_multiple_of(1024) && options.cancelled() {
             return Err(recraft_common::Error::Cancelled);
         }
-        let next = insn.next_addr();
+        let next = Address::new(addr.get().saturating_add(u64::from(insn.len)));
         if next > max_end {
             max_end = next;
         }
 
-        if insn.memory_is_direct() {
-            let target = Address::new(insn.memory_displacement64());
+        if let Some(target) = direct_memory_address(&insn) {
             if target.get() != 0 && is_mapped(segments, target) {
                 data_refs.push((addr, target));
             }
@@ -906,10 +905,10 @@ fn scan_function(
             }
         }
 
-        match insn.flow() {
+        match insn.flow {
             FlowKind::Next => stack.push(next),
             FlowKind::Call => {
-                if let Some(target) = insn.branch_target() {
+                if let Some(target) = insn.branch_target {
                     // A call to a PLT stub is this sample's import reference.
                     if let Some((qualified, category)) = tags.plt.get(&target.get()) {
                         api_refs.push((addr, qualified.clone(), category.clone()));
@@ -924,7 +923,7 @@ fn scan_function(
                 stack.push(next);
             }
             FlowKind::ConditionalBranch => {
-                if let Some(target) = insn.branch_target() {
+                if let Some(target) = insn.branch_target {
                     jumps.push((addr, target));
                     if is_inside(limit, start, target) {
                         stack.push(target);
@@ -935,7 +934,7 @@ fn scan_function(
                 stack.push(next);
             }
             FlowKind::UnconditionalBranch => {
-                if let Some(target) = insn.branch_target() {
+                if let Some(target) = insn.branch_target {
                     jumps.push((addr, target));
                     if is_inside(limit, start, target) {
                         stack.push(target);
@@ -957,10 +956,10 @@ fn scan_function(
                 // `push continuation; ...; pop reg; jmp reg`. Resolve that well-known
                 // stack shape so the rest of the `try` body stays in the function and is
                 // walked by analysis (the CFG builder adds the matching block edge).
-                scanned_insns.sort_unstable_by_key(|insn| insn.addr().get());
+                scanned_insns.sort_unstable_by_key(|insn| insn.addr.get());
                 if let Ok(index) =
-                    scanned_insns.binary_search_by_key(&addr.get(), |insn| insn.addr().get())
-                    && let Some(target) = crate::cfg::stack_jump_target(
+                    scanned_insns.binary_search_by_key(&addr.get(), |insn| insn.addr.get())
+                    && let Some(target) = crate::cfg::stack_jump_target_neutral(
                         &scanned_insns,
                         index,
                         start.get(),
@@ -1000,6 +999,19 @@ fn is_inside(limit: Option<Address>, start: Address, target: Address) -> bool {
         Some(end) => target >= start && target < end,
         None => target >= start,
     }
+}
+
+/// Direct/RIP-relative memory targets, matching iced's `memory_is_direct`.
+fn direct_memory_address(insn: &DecodedInsn) -> Option<Address> {
+    insn.operands.iter().find_map(|operand| match operand {
+        DecodedOperand::Memory {
+            base,
+            index: None,
+            disp,
+            ..
+        } if matches!(base.as_deref(), None | Some("rip")) => Some(Address::new(*disp as u64)),
+        _ => None,
+    })
 }
 
 /// Persist discovered functions, names, xrefs and API tags into the session
@@ -1712,8 +1724,8 @@ mod tests {
         bytes
     }
 
-    fn decode_one(bytes: &[u8]) -> recraft_decode::Insn {
-        recraft_decode::decode(bytes, Address::new(0x1000), recraft_decode::Mode::X86)
+    fn decode_one(bytes: &[u8]) -> DecodedInsn {
+        recraft_decode::x86_kuna::decode_x86(bytes, Address::new(0x1000), recraft_decode::Mode::X86)
             .expect("fixture bytes decode")
     }
 
@@ -1821,10 +1833,12 @@ mod tests {
             .iter()
             .filter(|function| {
                 session
-                    .insn_at(function.start)
+                    .decoded_at(function.start)
                     .ok()
                     .flatten()
-                    .is_some_and(|insn| insn.is_invalid() || crate::prologue::is_padding(&insn))
+                    .is_some_and(|insn| {
+                        insn.flow == FlowKind::Invalid || crate::prologue::is_padding(&insn)
+                    })
             })
             .map(|function| function.start.get())
             .collect();

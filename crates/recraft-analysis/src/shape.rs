@@ -18,8 +18,7 @@
 
 use recraft_common::Address;
 use recraft_core::Session;
-use recraft_decode::iced_x86::{MemorySize, Mnemonic, OpKind, Register};
-use recraft_decode::{Insn, Mode};
+use recraft_decode::{DecodedInsn, DecodedOperand, Mode};
 
 /// Instructions the prologue scan walks before giving up on the frame.
 const PROLOGUE_LIMIT: usize = 16;
@@ -41,9 +40,12 @@ pub struct FunctionShape {
 /// Read the shape of the function at `[start, end)`.
 pub fn function_shape(session: &Session, start: Address, end: Address) -> FunctionShape {
     let pointer = if session.mode() == Mode::X64 { 8 } else { 4 };
-    let (frame_size, bp_frame) =
-        scan_frame(|addr| session.insn_at(addr).ok().flatten(), start, pointer);
-    let returns = scan_returns(|addr| session.insn_at(addr).ok().flatten(), start, end);
+    let (frame_size, bp_frame) = scan_frame(
+        |addr| session.decoded_at(addr).ok().flatten(),
+        start,
+        pointer,
+    );
+    let returns = scan_returns(|addr| session.decoded_at(addr).ok().flatten(), start, end);
     FunctionShape {
         frame_size,
         bp_frame,
@@ -55,7 +57,7 @@ pub fn function_shape(session: &Session, start: Address, end: Address) -> Functi
 /// the stack allocation. Returns the frame size (pushes + `sub`, IDA's `frsize`) and whether
 /// the prologue set up `rbp`.
 fn scan_frame(
-    mut insn_at: impl FnMut(Address) -> Option<Insn>,
+    mut insn_at: impl FnMut(Address) -> Option<DecodedInsn>,
     start: Address,
     pointer: u32,
 ) -> (Option<u32>, bool) {
@@ -68,19 +70,21 @@ fn scan_frame(
             break;
         };
         saw_instruction = true;
-        match insn.mnemonic() {
-            Mnemonic::Push => pushed += pointer,
+        match insn.mnemonic.as_str() {
+            "push" => pushed += pointer,
             // `mov rbp, rsp` (the frame pointer), or a home-area store such as
             // `mov [rsp+arg_0], rbx` that MSVC emits before the allocation.
-            Mnemonic::Mov => {
-                if is_frame_pointer(insn.op_register(0)) && is_stack_pointer(insn.op_register(1)) {
+            "mov" => {
+                if is_frame_pointer(operand_register_name(&insn, 0))
+                    && is_stack_pointer(operand_register_name(&insn, 1))
+                {
                     bp_frame = true;
                 } else if !stores_to_stack(&insn) {
                     break;
                 }
             }
-            Mnemonic::Sub => {
-                if is_stack_pointer(insn.op_register(0)) {
+            "sub" => {
+                if is_stack_pointer(operand_register_name(&insn, 0)) {
                     let Some(size) = immediate(&insn) else {
                         break;
                     };
@@ -90,28 +94,28 @@ fn scan_frame(
             }
             // `lea rsp, [rsp-N]` allocates like `sub rsp, N`; `and rsp, -16` aligns without
             // adding locals, so it neither ends the scan nor grows the frame.
-            Mnemonic::Lea => {
-                if is_stack_pointer(insn.op_register(0))
+            "lea" => {
+                if is_stack_pointer(operand_register_name(&insn, 0))
                     && let Some(size) = lea_stack_adjust(&insn)
                 {
                     return (Some(pushed.saturating_add(size)), bp_frame);
                 }
                 break;
             }
-            Mnemonic::And => {
-                if !is_stack_pointer(insn.op_register(0)) {
+            "and" => {
+                if !is_stack_pointer(operand_register_name(&insn, 0)) {
                     break;
                 }
             }
             // Padding before the prologue (`int3`, `nop`) is walked; the scan stops at the
             // first branch, call or return, which is where the prologue ends.
-            Mnemonic::Nop => {}
-            Mnemonic::Ret | Mnemonic::Retf | Mnemonic::Jmp | Mnemonic::Call | Mnemonic::Int3 => {
+            "nop" => {}
+            "ret" | "retf" | "jmp" | "call" | "int3" => {
                 break;
             }
             _ => break,
         }
-        let next = insn.next_addr();
+        let next = Address::new(addr.get().saturating_add(u64::from(insn.len)));
         if next <= addr {
             break;
         }
@@ -129,7 +133,7 @@ fn scan_frame(
 /// as instructions, but a stray `ret` byte only makes the answer more permissive, which is
 /// what IDA's `R` means for the overwhelming majority of functions.
 fn scan_returns(
-    mut insn_at: impl FnMut(Address) -> Option<Insn>,
+    mut insn_at: impl FnMut(Address) -> Option<DecodedInsn>,
     start: Address,
     end: Address,
 ) -> bool {
@@ -141,10 +145,10 @@ fn scan_returns(
         let Some(insn) = insn_at(addr) else {
             return false;
         };
-        if matches!(insn.mnemonic(), Mnemonic::Ret | Mnemonic::Retf) {
+        if matches!(insn.mnemonic.as_str(), "ret" | "retf") {
             return true;
         }
-        let next = insn.next_addr();
+        let next = Address::new(addr.get().saturating_add(u64::from(insn.len)));
         if next <= addr {
             return false;
         }
@@ -153,38 +157,49 @@ fn scan_returns(
     false
 }
 
-fn is_stack_pointer(register: Register) -> bool {
-    matches!(register, Register::RSP | Register::ESP | Register::SP)
+fn operand_register_name(insn: &DecodedInsn, index: usize) -> Option<&str> {
+    match insn.operands.get(index)? {
+        DecodedOperand::Register { name, .. } => Some(name),
+        _ => None,
+    }
 }
 
-fn is_frame_pointer(register: Register) -> bool {
-    matches!(register, Register::RBP | Register::EBP | Register::BP)
+fn is_stack_pointer(register: Option<&str>) -> bool {
+    matches!(register, Some("rsp" | "esp" | "sp"))
+}
+
+fn is_frame_pointer(register: Option<&str>) -> bool {
+    matches!(register, Some("rbp" | "ebp" | "bp"))
 }
 
 /// `mov [rsp+N], reg` / `mov [rbp-N], reg`: MSVC's home-area and saved-register spills.
-fn stores_to_stack(insn: &Insn) -> bool {
-    insn.op_kind(0) == OpKind::Memory
-        && is_stack_pointer(insn.memory_base())
-        && insn.memory_size() != MemorySize::Unknown
-        && insn.op_register(1) != Register::None
+fn stores_to_stack(insn: &DecodedInsn) -> bool {
+    let Some(DecodedOperand::Memory { base, size, .. }) = insn.operands.first() else {
+        return false;
+    };
+    is_stack_pointer(base.as_deref())
+        && *size != 0
+        && matches!(insn.operands.get(1), Some(DecodedOperand::Register { .. }))
 }
 
 /// Immediate of `sub rsp, N` / `sub esp, N`.
-fn immediate(insn: &Insn) -> Option<u32> {
-    match insn.op_kind(1) {
-        OpKind::Immediate8 => Some(u32::from(insn.immediate8())),
-        OpKind::Immediate8to32 => Some(insn.immediate8to32() as u32),
-        OpKind::Immediate8to64 => Some(insn.immediate8to64() as u32),
-        OpKind::Immediate32 => Some(insn.immediate32()),
-        OpKind::Immediate32to64 => Some(insn.immediate32to64() as u32),
+fn immediate(insn: &DecodedInsn) -> Option<u32> {
+    match insn.operands.get(1)? {
+        DecodedOperand::Immediate(value) => Some(*value as u32),
         _ => None,
     }
 }
 
 /// `lea rsp, [rsp-N]`: the allocation as a displacement (positive bytes).
-fn lea_stack_adjust(insn: &Insn) -> Option<u32> {
-    let displacement = insn.memory_displacement64();
-    let negative = 0u64.wrapping_sub(displacement);
+fn lea_stack_adjust(insn: &DecodedInsn) -> Option<u32> {
+    let DecodedOperand::Memory { disp, .. } = insn
+        .operands
+        .iter()
+        .find(|operand| matches!(operand, DecodedOperand::Memory { .. }))?
+    else {
+        return None;
+    };
+    let negative = 0u64.wrapping_sub(*disp as u64);
     (negative <= 0x1000_0000).then_some(negative as u32)
 }
 
@@ -192,11 +207,15 @@ fn lea_stack_adjust(insn: &Insn) -> Option<u32> {
 mod tests {
     use super::*;
 
-    fn decode_all(bytes: &[u8], base: Address, mode: Mode) -> impl FnMut(Address) -> Option<Insn> {
+    fn decode_all(
+        bytes: &[u8],
+        base: Address,
+        mode: Mode,
+    ) -> impl FnMut(Address) -> Option<DecodedInsn> {
         let bytes = bytes.to_vec();
         move |addr| {
             let offset = addr.get().checked_sub(base.get())? as usize;
-            recraft_decode::decode(&bytes[offset..], addr, mode)
+            recraft_decode::x86_kuna::decode_x86(&bytes[offset..], addr, mode)
         }
     }
 
