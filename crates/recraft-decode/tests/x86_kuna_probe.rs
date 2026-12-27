@@ -13,6 +13,7 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Instant;
 
 use kuna_base::address::Address;
 use kuna_base::error::KunaResult;
@@ -337,5 +338,101 @@ fn kuna_and_iced_agree_on_instruction_lengths_in_the_x64_corpus_text() {
         "{} p-code failures: {:?}",
         pcode_failures.len(),
         &pcode_failures[..pcode_failures.len().min(6)]
+    );
+}
+
+/// Rough throughput comparison for the spike (not a CI gate).
+///
+/// iced-x86's `decode()` is compared with Kuna's structured decode
+/// (`print_assembly_structured`, which also builds the text and operand pieces)
+/// and with Kuna's p-code emission on the same 596 instruction boundaries.
+/// Run in release:
+///
+/// ```text
+/// cargo test -p recraft-decode --release --test x86_kuna_probe \
+///     bench_kuna_vs_iced_decode -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "release-mode spike benchmark"]
+fn bench_kuna_vs_iced_decode() {
+    let (sleigh, space) = engine_at(CORPUS_TEXT, true, CORPUS_TEXT_VA);
+    let mut decoder = Decoder::with_ip(64, CORPUS_TEXT, CORPUS_TEXT_VA, DecoderOptions::NONE);
+    let mut boundaries = Vec::new();
+    let mut offset = 0usize;
+    while offset < CORPUS_TEXT.len() {
+        decoder.set_position(offset).expect("set decoder position");
+        decoder.set_ip(CORPUS_TEXT_VA + offset as u64);
+        let instruction = decoder.decode();
+        if instruction.is_invalid() {
+            break;
+        }
+        boundaries.push((offset, instruction.len()));
+        offset += instruction.len();
+    }
+    assert!(boundaries.len() > 500);
+
+    // Warm up the SLEIGH caches and the iced lookup tables before timing.
+    for &(offset, _) in &boundaries {
+        let _ = sleigh
+            .print_assembly_structured(&at_base(&space, CORPUS_TEXT_VA, offset))
+            .expect("warm up Kuna decode");
+    }
+    let mut operations = Ops::default();
+    let iterations = 200usize;
+
+    let start = Instant::now();
+    for _ in 0..iterations {
+        let mut decoder = Decoder::with_ip(64, CORPUS_TEXT, CORPUS_TEXT_VA, DecoderOptions::NONE);
+        for &(offset, length) in &boundaries {
+            decoder.set_position(offset).expect("set decoder position");
+            decoder.set_ip(CORPUS_TEXT_VA + offset as u64);
+            let instruction = decoder.decode();
+            assert_eq!(instruction.len(), length);
+        }
+    }
+    let iced = start.elapsed();
+
+    let start = Instant::now();
+    for _ in 0..iterations {
+        for &(offset, _) in &boundaries {
+            let assembly = sleigh
+                .print_assembly_structured(&at_base(&space, CORPUS_TEXT_VA, offset))
+                .expect("Kuna decode");
+            assert!(assembly.length > 0);
+        }
+    }
+    let kuna = start.elapsed();
+
+    let start = Instant::now();
+    for _ in 0..iterations {
+        for &(offset, _) in &boundaries {
+            operations.count = 0;
+            operations.opcodes.clear();
+            let address = at_base(&space, CORPUS_TEXT_VA, offset);
+            sleigh
+                .one_instruction(&mut operations, &address)
+                .expect("Kuna p-code");
+        }
+    }
+    let pcode = start.elapsed();
+
+    let decoded = boundaries.len() * iterations;
+    println!(
+        "shadow bench: {decoded} instructions ({} boundaries x {iterations})",
+        boundaries.len()
+    );
+    println!(
+        "  iced decode: {iced:?} ({:.0} ns/insn)",
+        iced.as_nanos() as f64 / decoded as f64
+    );
+    println!(
+        "  kuna structured decode: {kuna:?} ({:.0} ns/insn, {:.1}x iced)",
+        kuna.as_nanos() as f64 / decoded as f64,
+        kuna.as_nanos() as f64 / iced.as_nanos() as f64
+    );
+    println!(
+        "  kuna pcode: {pcode:?} ({:.0} ns/insn, {:.1}x iced)",
+        pcode.as_nanos() as f64 / decoded as f64,
+        pcode.as_nanos() as f64 / iced.as_nanos() as f64
     );
 }
