@@ -9,6 +9,8 @@
 开发记录（每条修复、每次指标变化、每个负结果）归档在
 [docs/CHANGELOG-0.1.0.md](docs/CHANGELOG-0.1.0.md)。
 
+## [Unreleased]
+
 ## [0.5.0] - 2026-12-27
 
 这一版把 x86/x64 与 AArch64 的解码统一到纯 Rust 的 Kuna SLEIGH 运行时（移除 iced-x86 与
