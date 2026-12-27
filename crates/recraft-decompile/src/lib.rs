@@ -22,7 +22,7 @@ use recraft_common::{Address, Error, Result};
 #[cfg(test)]
 use recraft_core::Session;
 use recraft_core::{SessionView, StructDef};
-use recraft_decode::iced_x86;
+use recraft_decode::DecodedOperand;
 use recraft_ir::{
     BinOp, CallAbi, Expr, ExprId, Flow, LiftedInsn, Lifter, Reg, RegView, Stmt, UnOp, cond_name,
 };
@@ -121,38 +121,39 @@ pub(crate) struct BlockLift {
 /// `__chkstk` saves `r10`/`r11` just below the stack pointer after subtracting the probe
 /// size, which no ordinary prologue does.
 pub(crate) fn is_stack_probe(session: &dyn SessionView, start: Address) -> Result<bool> {
-    let Some(first) = session.insn_at(start)? else {
+    let Some(first) = session.decoded_at(start)? else {
         return Ok(false);
     };
-    if first.mnemonic() != iced_x86::Mnemonic::Sub {
+    if first.mnemonic != "sub" {
         return Ok(false);
     }
-    let instruction = first.instruction();
-    if instruction.op0_kind() != iced_x86::OpKind::Register
-        || instruction.op0_register() != iced_x86::Register::RSP
-    {
+    if !matches!(
+        first.operands.first(),
+        Some(DecodedOperand::Register { name, .. }) if name == "rsp"
+    ) {
         return Ok(false);
     }
-    let mut addr = first.next_addr();
+    let mut addr = Address::new(start.get().saturating_add(u64::from(first.len)));
     for _ in 0..6 {
-        let Some(next) = session.insn_at(addr)? else {
+        let Some(next) = session.decoded_at(addr)? else {
             return Ok(false);
         };
-        if next.is_invalid() {
+        if next.flow == recraft_decode::FlowKind::Invalid {
             return Ok(false);
         }
-        let instruction = next.instruction();
-        if next.mnemonic() == iced_x86::Mnemonic::Mov
-            && instruction.op0_kind() == iced_x86::OpKind::Memory
-            && instruction.memory_base() == iced_x86::Register::RSP
+        if next.mnemonic == "mov"
             && matches!(
-                instruction.op1_register(),
-                iced_x86::Register::R10 | iced_x86::Register::R11
+                next.operands.first(),
+                Some(DecodedOperand::Memory { base: Some(base), .. }) if base == "rsp"
+            )
+            && matches!(
+                next.operands.get(1),
+                Some(DecodedOperand::Register { name, .. }) if name == "r10" || name == "r11"
             )
         {
             return Ok(true);
         }
-        addr = next.next_addr();
+        addr = Address::new(addr.get().saturating_add(u64::from(next.len)));
     }
     Ok(false)
 }

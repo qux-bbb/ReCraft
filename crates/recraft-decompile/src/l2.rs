@@ -16,7 +16,7 @@ use recraft_common::{Address, Result};
 #[cfg(test)]
 use recraft_core::Session;
 use recraft_core::{Arch, SessionView};
-use recraft_decode::iced_x86;
+use recraft_decode::{DecodedInsn, FlowKind};
 use recraft_ir::{BinOp, Expr, ExprId, Lifter, Reg, RegView, Stmt};
 
 /// Windows x64 integer argument registers, in declaration order.
@@ -669,15 +669,15 @@ fn detect_x86_abi(
     end: Address,
 ) -> Result<CallingConvention> {
     let mut addr = start;
-    let mut last = None;
+    let mut last: Option<DecodedInsn> = None;
     while addr < end {
-        let Some(insn) = session.insn_at(addr)? else {
+        let Some(insn) = session.decoded_at(addr)? else {
             break;
         };
-        if insn.is_invalid() {
+        if insn.flow == FlowKind::Invalid {
             break;
         }
-        let next = insn.next_addr();
+        let next = Address::new(addr.get().saturating_add(u64::from(insn.len)));
         last = Some(insn);
         if next <= addr || next >= end {
             break;
@@ -687,7 +687,7 @@ fn detect_x86_abi(
     let Some(insn) = last else {
         return Ok(CallingConvention::Cdecl);
     };
-    if insn.mnemonic() == iced_x86::Mnemonic::Ret && insn.op_count() > 0 {
+    if insn.mnemonic == "ret" && !insn.operands.is_empty() {
         return Ok(CallingConvention::Stdcall);
     }
     Ok(CallingConvention::Cdecl)
