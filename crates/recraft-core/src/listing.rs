@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use recraft_common::{Address, AddressRange, Error, Result};
-use recraft_decode::{FlowKind, Insn, Symbols};
+use recraft_decode::{DecodedInsn, FlowKind, Symbols};
 
 use crate::command::Command;
 use crate::flags::{CodeData, Flags, PAGE_BYTES};
@@ -377,7 +377,7 @@ fn in_ranges(ranges: &[(u64, u64)], address: u64) -> bool {
 
 /// IDA's trailing literal comment for one instruction: the quoted text of the first operand
 /// that points at a string literal (`"Enter flag: "`), if any.
-pub(crate) fn literal_comment(symbols: &ListingSymbols, insn: &Insn) -> Option<String> {
+pub(crate) fn literal_comment(symbols: &ListingSymbols, insn: &DecodedInsn) -> Option<String> {
     insn.data_operand_addresses()
         .into_iter()
         .find_map(|target| symbols.literal(target))

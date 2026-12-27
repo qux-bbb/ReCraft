@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use recraft_common::{Address, Result};
-use recraft_decode::{Insn, Mode, decode};
+use recraft_decode::{DecodedInsn, Mode, x86_kuna::X86KunaInsn};
 use recraft_format::{Arch, Format, Image};
 
 use crate::command::{StructDef, db_err};
@@ -42,11 +42,9 @@ pub struct SessionSnapshot {
     structs: HashMap<String, StructDef>,
     /// `(function, argument slot) -> struct name`.
     arg_types: HashMap<(u64, u8), String>,
-    /// Decoded instructions shareable by the rendering threads. A plain map is used
-    /// instead of `DecodeCache`: its LRU scan is O(cache size) per hit, which would
-    /// serialize every instruction lookup of every thread. Entries are never evicted;
+    /// Decoded instructions shareable by the rendering threads. Entries are never evicted;
     /// past the cap new decodes are simply not cached.
-    decoders: RwLock<HashMap<u64, Insn>>,
+    decoders: RwLock<HashMap<u64, X86KunaInsn>>,
 }
 
 impl SessionSnapshot {
@@ -145,14 +143,14 @@ impl SessionSnapshot {
         })
     }
 
-    fn lock_decoders(&self) -> RwLockReadGuard<'_, HashMap<u64, Insn>> {
+    fn lock_decoders(&self) -> RwLockReadGuard<'_, HashMap<u64, X86KunaInsn>> {
         // A panic while holding the cache poisons it; the map itself is still consistent.
         self.decoders
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn lock_decoders_mut(&self) -> RwLockWriteGuard<'_, HashMap<u64, Insn>> {
+    fn lock_decoders_mut(&self) -> RwLockWriteGuard<'_, HashMap<u64, X86KunaInsn>> {
         self.decoders
             .write()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -203,8 +201,8 @@ impl SessionView for SessionSnapshot {
         Ok(self.structs.get(name).cloned())
     }
 
-    fn insn_at(&self, addr: Address) -> Result<Option<Insn>> {
-        let cached = self.lock_decoders().get(&addr.get()).copied();
+    fn x86_kuna_insn_at(&self, addr: Address) -> Result<Option<X86KunaInsn>> {
+        let cached = self.lock_decoders().get(&addr.get()).cloned();
         if let Some(insn) = cached {
             return Ok(Some(insn));
         }
@@ -213,16 +211,29 @@ impl SessionView for SessionSnapshot {
         if read == 0 {
             return Ok(None);
         }
-        let Some(insn) = decode(&raw[..read], addr, self.mode) else {
+        let Some(insn) = recraft_decode::x86_kuna::decode_x86_full(&raw[..read], addr, self.mode)
+        else {
             return Ok(None);
         };
         {
             let mut decoded = self.lock_decoders_mut();
             if decoded.len() < MAX_DECODED_INSTRUCTIONS {
-                decoded.insert(addr.get(), insn);
+                decoded.insert(addr.get(), insn.clone());
             }
         }
         Ok(Some(insn))
+    }
+
+    fn decoded_at(&self, addr: Address) -> Result<Option<DecodedInsn>> {
+        if self.arch == Arch::Aarch64 {
+            let mut raw = [0u8; 4];
+            let read = self.read_at(addr, &mut raw)?;
+            if read < raw.len() {
+                return Ok(None);
+            }
+            return Ok(recraft_decode::decode_aarch64(&raw, addr));
+        }
+        Ok(self.x86_kuna_insn_at(addr)?.map(|insn| insn.decoded))
     }
 
     fn read_at(&self, addr: Address, out: &mut [u8]) -> Result<usize> {

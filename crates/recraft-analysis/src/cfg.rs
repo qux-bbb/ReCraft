@@ -9,12 +9,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use iced_x86::Register;
 use recraft_common::{Address, Result};
 #[cfg(test)]
 use recraft_core::Session;
-use recraft_core::{SessionView, x86_kuna_enabled};
-use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind, Formatter, Insn};
+use recraft_core::SessionView;
+use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind};
 use recraft_ir::{Reg, RegView, from_name};
 
 const MAX_FUNCTION_INSTRUCTIONS: usize = 20_000;
@@ -69,6 +68,7 @@ pub struct Cfg {
     pub jump_tables: BTreeMap<Address, JumpTable>,
 }
 
+#[cfg(any())]
 struct RawInsn {
     addr: Address,
     next: Address,
@@ -79,293 +79,306 @@ struct RawInsn {
 
 /// Build the CFG for `[start, end)`.
 pub fn build_cfg(session: &dyn SessionView, start: Address, end: Address) -> Result<Cfg> {
-    if session.arch() == recraft_core::Arch::Aarch64 {
-        return build_cfg_neutral(session, start, end, true);
-    }
-    if matches!(
-        session.arch(),
-        recraft_core::Arch::X86 | recraft_core::Arch::X64
-    ) && x86_kuna_enabled()
+    let cfg = build_cfg_neutral(session, start, end)?;
+    #[cfg(any())]
     {
-        // First Kuna step: reuse the neutral block/edge builder. x86 jump-table
-        // recovery is still only in the iced builder and will be ported after this
-        // vertical slice.
-        return build_cfg_neutral(session, start, end, false);
-    }
-    let mut raw: Vec<RawInsn> = Vec::new();
-    let mut addr = start;
-    while addr < end && raw.len() < MAX_FUNCTION_INSTRUCTIONS {
-        let Some(insn) = session.insn_at(addr)? else {
-            break;
-        };
-        let next = insn.next_addr();
-        if next <= addr {
-            break;
+        if session.arch() == recraft_core::Arch::Aarch64 {
+            return build_cfg_neutral(session, start, end, true);
         }
-        raw.push(RawInsn {
-            addr,
-            next,
-            flow: insn.flow(),
-            target: insn.branch_target(),
-            insn,
-        });
-        addr = next;
-    }
-    if raw.is_empty() {
-        return Ok(Cfg {
-            function: start,
-            entry: 0,
-            blocks: Vec::new(),
-            external: Vec::new(),
-            jump_tables: BTreeMap::new(),
-        });
-    }
-
-    // Jump tables: recognize indirect jumps fed by an indexed table load.
-    let image_base = session.image().image_base.get();
-    let mut tables: BTreeMap<u64, JumpTable> = BTreeMap::new();
-    for index in 0..raw.len() {
-        if raw[index].flow != FlowKind::IndirectBranch {
-            continue;
-        }
-        if let Some(table) = detect_jump_table(session, &raw, index, start, end, image_base) {
-            tables.insert(raw[index].addr.get(), table);
-        }
-    }
-
-    // Leaders: function entry, branch targets inside the range, the instruction after
-    // a branch, and every jump-table target.
-    let mut leaders: BTreeSet<u64> = BTreeSet::new();
-    leaders.insert(start.get());
-    for insn in &raw {
         if matches!(
-            insn.flow,
-            FlowKind::ConditionalBranch | FlowKind::UnconditionalBranch
-        ) {
-            if let Some(target) = insn.target
-                && target >= start
-                && target < end
-            {
-                leaders.insert(target.get());
-            }
-            if insn.next >= start && insn.next < end {
-                leaders.insert(insn.next.get());
-            }
+            session.arch(),
+            recraft_core::Arch::X86 | recraft_core::Arch::X64
+        ) && x86_kuna_enabled()
+        {
+            // First Kuna step: reuse the neutral block/edge builder. x86 jump-table
+            // recovery is still only in the iced builder and will be ported after this
+            // vertical slice.
+            return build_cfg_neutral(session, start, end, false);
         }
-    }
-    for table in tables.values() {
-        for target in &table.targets {
-            if *target >= start && *target < end {
-                leaders.insert(target.get());
-            }
-        }
-    }
-
-    // Split into blocks.
-    let mut blocks: Vec<BasicBlock> = Vec::new();
-    let mut current: Vec<usize> = Vec::new();
-    let flush = |current: &mut Vec<usize>, blocks: &mut Vec<BasicBlock>, raw: &[RawInsn]| {
-        if current.is_empty() {
-            return;
-        }
-        let first = current[0];
-        let last = *current.last().unwrap();
-        blocks.push(BasicBlock {
-            index: blocks.len(),
-            start: raw[first].addr,
-            end: raw[last].next,
-            insns: Vec::new(),
-            edges: Vec::new(),
-        });
-        current.clear();
-    };
-
-    for index in 0..raw.len() {
-        let insn = &raw[index];
-        if !current.is_empty() && leaders.contains(&insn.addr.get()) {
-            flush(&mut current, &mut blocks, &raw);
-        }
-        current.push(index);
-        let terminates = matches!(
-            insn.flow,
-            FlowKind::ConditionalBranch
-                | FlowKind::UnconditionalBranch
-                | FlowKind::IndirectBranch
-                | FlowKind::Return
-                | FlowKind::Interrupt
-                | FlowKind::Trap
-                | FlowKind::Invalid
-        );
-        let next_is_leader = index + 1 < raw.len() && leaders.contains(&raw[index + 1].addr.get());
-        if terminates || next_is_leader {
-            flush(&mut current, &mut blocks, &raw);
-        }
-    }
-    flush(&mut current, &mut blocks, &raw);
-
-    let mut by_start: BTreeMap<u64, usize> = BTreeMap::new();
-    for block in &blocks {
-        by_start.insert(block.start.get(), block.index);
-    }
-
-    // Fill instruction text and edges.
-    let instruction_index: BTreeMap<u64, usize> = raw
-        .iter()
-        .enumerate()
-        .map(|(index, insn)| (insn.addr.get(), index))
-        .collect();
-    let decoded: Vec<Insn> = raw.iter().map(|insn| insn.insn).collect();
-    let mut external: Vec<(Address, Address)> = Vec::new();
-
-    let mut new_blocks: Vec<BasicBlock> = Vec::with_capacity(blocks.len());
-    let mut formatter = session
-        .listing_formatter()
-        .unwrap_or_else(|_| Formatter::new());
-    for block in &blocks {
-        let (block_start, block_end) = (block.start, block.end);
-        let first = *instruction_index.get(&block_start.get()).unwrap_or(&0);
-        let mut cursor = first;
-        let mut count = 0usize;
-        while cursor < raw.len() && raw[cursor].addr < block_end {
-            cursor += 1;
-            count += 1;
-        }
-        // Format from the instructions decoded above instead of asking the session for a
-        // second linear disassembly: the text is the same, but rendering a function no
-        // longer costs three project queries per instruction.
-        let mut insns: Vec<CfgInsn> = Vec::with_capacity(count);
-        for raw_insn in raw.iter().skip(first).take(count) {
-            let insn = &raw_insn.insn;
-            // The listing formatter resolves names, so the graph prints the same text.
-            let (mnemonic, operands) = {
-                let (mnemonic, operands) = formatter.format_parts(insn);
-                (mnemonic.to_owned(), operands.to_owned())
+        let mut raw: Vec<RawInsn> = Vec::new();
+        let mut addr = start;
+        while addr < end && raw.len() < MAX_FUNCTION_INSTRUCTIONS {
+            let Some(insn) = session.insn_at(addr)? else {
+                break;
             };
-            insns.push(CfgInsn {
-                addr: raw_insn.addr,
-                text: format!("{mnemonic} {operands}").trim_end().to_owned(),
+            let next = insn.next_addr();
+            if next <= addr {
+                break;
+            }
+            raw.push(RawInsn {
+                addr,
+                next,
+                flow: insn.flow(),
+                target: insn.branch_target(),
+                insn,
+            });
+            addr = next;
+        }
+        if raw.is_empty() {
+            return Ok(Cfg {
+                function: start,
+                entry: 0,
+                blocks: Vec::new(),
+                external: Vec::new(),
+                jump_tables: BTreeMap::new(),
             });
         }
 
-        let last = raw
+        // Jump tables: recognize indirect jumps fed by an indexed table load.
+        let image_base = session.image().image_base.get();
+        let mut tables: BTreeMap<u64, JumpTable> = BTreeMap::new();
+        for index in 0..raw.len() {
+            if raw[index].flow != FlowKind::IndirectBranch {
+                continue;
+            }
+            if let Some(table) = detect_jump_table(session, &raw, index, start, end, image_base) {
+                tables.insert(raw[index].addr.get(), table);
+            }
+        }
+
+        // Leaders: function entry, branch targets inside the range, the instruction after
+        // a branch, and every jump-table target.
+        let mut leaders: BTreeSet<u64> = BTreeSet::new();
+        leaders.insert(start.get());
+        for insn in &raw {
+            if matches!(
+                insn.flow,
+                FlowKind::ConditionalBranch | FlowKind::UnconditionalBranch
+            ) {
+                if let Some(target) = insn.target
+                    && target >= start
+                    && target < end
+                {
+                    leaders.insert(target.get());
+                }
+                if insn.next >= start && insn.next < end {
+                    leaders.insert(insn.next.get());
+                }
+            }
+        }
+        for table in tables.values() {
+            for target in &table.targets {
+                if *target >= start && *target < end {
+                    leaders.insert(target.get());
+                }
+            }
+        }
+
+        // Split into blocks.
+        let mut blocks: Vec<BasicBlock> = Vec::new();
+        let mut current: Vec<usize> = Vec::new();
+        let flush = |current: &mut Vec<usize>, blocks: &mut Vec<BasicBlock>, raw: &[RawInsn]| {
+            if current.is_empty() {
+                return;
+            }
+            let first = current[0];
+            let last = *current.last().unwrap();
+            blocks.push(BasicBlock {
+                index: blocks.len(),
+                start: raw[first].addr,
+                end: raw[last].next,
+                insns: Vec::new(),
+                edges: Vec::new(),
+            });
+            current.clear();
+        };
+
+        for index in 0..raw.len() {
+            let insn = &raw[index];
+            if !current.is_empty() && leaders.contains(&insn.addr.get()) {
+                flush(&mut current, &mut blocks, &raw);
+            }
+            current.push(index);
+            let terminates = matches!(
+                insn.flow,
+                FlowKind::ConditionalBranch
+                    | FlowKind::UnconditionalBranch
+                    | FlowKind::IndirectBranch
+                    | FlowKind::Return
+                    | FlowKind::Interrupt
+                    | FlowKind::Trap
+                    | FlowKind::Invalid
+            );
+            let next_is_leader =
+                index + 1 < raw.len() && leaders.contains(&raw[index + 1].addr.get());
+            if terminates || next_is_leader {
+                flush(&mut current, &mut blocks, &raw);
+            }
+        }
+        flush(&mut current, &mut blocks, &raw);
+
+        let mut by_start: BTreeMap<u64, usize> = BTreeMap::new();
+        for block in &blocks {
+            by_start.insert(block.start.get(), block.index);
+        }
+        let decoded_insns: Vec<DecodedInsn> = raw.iter().map(|insn| insn.insn.clone()).collect();
+        let instruction_index: BTreeMap<u64, usize> = raw
             .iter()
-            .rev()
-            .find(|insn| insn.addr >= block_start && insn.addr < block_end);
-        let mut edges: Vec<(usize, EdgeKind)> = Vec::new();
-        if let Some(last) = last {
-            match last.flow {
-                FlowKind::ConditionalBranch => {
-                    if let Some(target) = last.target {
-                        if let Some(&index) = by_start.get(&target.get()) {
-                            edges.push((index, EdgeKind::Taken));
-                        } else {
-                            external.push((last.addr, target));
-                        }
-                    }
-                    if let Some(&index) = by_start.get(&last.next.get()) {
-                        edges.push((index, EdgeKind::NotTaken));
-                    }
-                }
-                FlowKind::UnconditionalBranch => {
-                    if let Some(target) = last.target {
-                        if let Some(&index) = by_start.get(&target.get()) {
-                            edges.push((index, EdgeKind::Unconditional));
-                        } else {
-                            external.push((last.addr, target));
-                        }
-                    }
-                }
-                FlowKind::IndirectBranch => {
-                    if let Some(table) = tables.get(&last.addr.get()) {
-                        for target in &table.targets {
+            .enumerate()
+            .map(|(index, insn)| (insn.addr.get(), index))
+            .collect();
+
+        // Fill instruction text and edges.
+        let instruction_index: BTreeMap<u64, usize> = raw
+            .iter()
+            .enumerate()
+            .map(|(index, insn)| (insn.addr.get(), index))
+            .collect();
+        let decoded: Vec<Insn> = raw.iter().map(|insn| insn.insn).collect();
+        let mut external: Vec<(Address, Address)> = Vec::new();
+
+        let mut new_blocks: Vec<BasicBlock> = Vec::with_capacity(blocks.len());
+        let mut formatter = session
+            .listing_formatter()
+            .unwrap_or_else(|_| Formatter::new());
+        for block in &blocks {
+            let (block_start, block_end) = (block.start, block.end);
+            let first = *instruction_index.get(&block_start.get()).unwrap_or(&0);
+            let mut cursor = first;
+            let mut count = 0usize;
+            while cursor < raw.len() && raw[cursor].addr < block_end {
+                cursor += 1;
+                count += 1;
+            }
+            // Format from the instructions decoded above instead of asking the session for a
+            // second linear disassembly: the text is the same, but rendering a function no
+            // longer costs three project queries per instruction.
+            let mut insns: Vec<CfgInsn> = Vec::with_capacity(count);
+            for raw_insn in raw.iter().skip(first).take(count) {
+                let insn = &raw_insn.insn;
+                // The listing formatter resolves names, so the graph prints the same text.
+                let (mnemonic, operands) = {
+                    let (mnemonic, operands) = formatter.format_parts(insn);
+                    (mnemonic.to_owned(), operands.to_owned())
+                };
+                insns.push(CfgInsn {
+                    addr: raw_insn.addr,
+                    text: format!("{mnemonic} {operands}").trim_end().to_owned(),
+                });
+            }
+
+            let last = raw
+                .iter()
+                .rev()
+                .find(|insn| insn.addr >= block_start && insn.addr < block_end);
+            let mut edges: Vec<(usize, EdgeKind)> = Vec::new();
+            if let Some(last) = last {
+                match last.flow {
+                    FlowKind::ConditionalBranch => {
+                        if let Some(target) = last.target {
                             if let Some(&index) = by_start.get(&target.get()) {
-                                edges.push((index, EdgeKind::JumpTable));
+                                edges.push((index, EdgeKind::Taken));
                             } else {
-                                external.push((last.addr, *target));
+                                external.push((last.addr, target));
                             }
                         }
-                    } else if let Some(&index) = instruction_index.get(&last.addr.get())
-                        && let Some(target) =
-                            stack_jump_target(&decoded, index, start.get(), end.get())
-                    {
-                        if let Some(&target_index) = by_start.get(&target) {
-                            edges.push((target_index, EdgeKind::Unconditional));
-                        } else {
-                            external.push((last.addr, Address::new(target)));
+                        if let Some(&index) = by_start.get(&last.next.get()) {
+                            edges.push((index, EdgeKind::NotTaken));
+                        }
+                    }
+                    FlowKind::UnconditionalBranch => {
+                        if let Some(target) = last.target {
+                            if let Some(&index) = by_start.get(&target.get()) {
+                                edges.push((index, EdgeKind::Unconditional));
+                            } else {
+                                external.push((last.addr, target));
+                            }
+                        }
+                    }
+                    FlowKind::IndirectBranch => {
+                        if let Some(table) = tables.get(&last.addr.get()) {
+                            for target in &table.targets {
+                                if let Some(&index) = by_start.get(&target.get()) {
+                                    edges.push((index, EdgeKind::JumpTable));
+                                } else {
+                                    external.push((last.addr, *target));
+                                }
+                            }
+                        } else if let Some(&index) = instruction_index.get(&last.addr.get())
+                            && let Some(target) =
+                                stack_jump_target(&decoded, index, start.get(), end.get())
+                        {
+                            if let Some(&target_index) = by_start.get(&target) {
+                                edges.push((target_index, EdgeKind::Unconditional));
+                            } else {
+                                external.push((last.addr, Address::new(target)));
+                            }
+                        }
+                    }
+                    FlowKind::Return | FlowKind::Interrupt | FlowKind::Trap | FlowKind::Invalid => {
+                    }
+                    _ => {
+                        if let Some(&index) = by_start.get(&last.next.get()) {
+                            edges.push((index, EdgeKind::Fallthrough));
                         }
                     }
                 }
-                FlowKind::Return | FlowKind::Interrupt | FlowKind::Trap | FlowKind::Invalid => {}
-                _ => {
-                    if let Some(&index) = by_start.get(&last.next.get()) {
-                        edges.push((index, EdgeKind::Fallthrough));
-                    }
+            }
+            edges.dedup();
+            new_blocks.push(BasicBlock {
+                index: block.index,
+                start: block_start,
+                end: block_end,
+                insns,
+                edges,
+            });
+        }
+        blocks = new_blocks;
+
+        let entry = blocks
+            .iter()
+            .position(|block| block.start == start)
+            .unwrap_or(0);
+
+        // The builder sweeps the whole `[start, end)` range linearly, so gaps that are not
+        // reachable from the entry (alignment padding, jump tables, data between blocks)
+        // show up as blocks too. Drop everything unreachable and renumber so the CFG only
+        // contains real code (this also keeps metrics/pseudocode from counting `int3`).
+        let mut reachable = vec![false; blocks.len()];
+        reachable[entry] = true;
+        let mut queue = vec![entry];
+        while let Some(index) = queue.pop() {
+            for (target, _) in &blocks[index].edges {
+                if !reachable[*target] {
+                    reachable[*target] = true;
+                    queue.push(*target);
                 }
             }
         }
-        edges.dedup();
-        new_blocks.push(BasicBlock {
-            index: block.index,
-            start: block_start,
-            end: block_end,
-            insns,
-            edges,
-        });
-    }
-    blocks = new_blocks;
-
-    let entry = blocks
-        .iter()
-        .position(|block| block.start == start)
-        .unwrap_or(0);
-
-    // The builder sweeps the whole `[start, end)` range linearly, so gaps that are not
-    // reachable from the entry (alignment padding, jump tables, data between blocks)
-    // show up as blocks too. Drop everything unreachable and renumber so the CFG only
-    // contains real code (this also keeps metrics/pseudocode from counting `int3`).
-    let mut reachable = vec![false; blocks.len()];
-    reachable[entry] = true;
-    let mut queue = vec![entry];
-    while let Some(index) = queue.pop() {
-        for (target, _) in &blocks[index].edges {
-            if !reachable[*target] {
-                reachable[*target] = true;
-                queue.push(*target);
+        let mut remap = vec![usize::MAX; blocks.len()];
+        let mut kept: Vec<BasicBlock> = Vec::new();
+        for (old, block) in blocks.iter().enumerate() {
+            if reachable[old] {
+                remap[old] = kept.len();
+                kept.push(block.clone());
             }
         }
-    }
-    let mut remap = vec![usize::MAX; blocks.len()];
-    let mut kept: Vec<BasicBlock> = Vec::new();
-    for (old, block) in blocks.iter().enumerate() {
-        if reachable[old] {
-            remap[old] = kept.len();
-            kept.push(block.clone());
-        }
-    }
-    for block in &mut kept {
-        block.index = remap[block.index];
-        let mut edges = Vec::with_capacity(block.edges.len());
-        for (target, kind) in &block.edges {
-            let target = remap[*target];
-            if target != usize::MAX {
-                edges.push((target, *kind));
+        for block in &mut kept {
+            block.index = remap[block.index];
+            let mut edges = Vec::with_capacity(block.edges.len());
+            for (target, kind) in &block.edges {
+                let target = remap[*target];
+                if target != usize::MAX {
+                    edges.push((target, *kind));
+                }
             }
+            block.edges = edges;
         }
-        block.edges = edges;
-    }
-    blocks = kept;
-    let entry = remap[entry];
+        blocks = kept;
+        let entry = remap[entry];
 
-    Ok(Cfg {
-        function: start,
-        entry,
-        blocks,
-        external,
-        jump_tables: tables
-            .into_iter()
-            .map(|(dispatch, table)| (Address::new(dispatch), table))
-            .collect(),
-    })
+        Ok(Cfg {
+            function: start,
+            entry,
+            blocks,
+            external,
+            jump_tables: tables
+                .into_iter()
+                .map(|(dispatch, table)| (Address::new(dispatch), table))
+                .collect(),
+        })
+    }
+    Ok(cfg)
 }
 
 /// One instruction of the backend-neutral (AArch64 / Kuna x64) CFG.
@@ -386,17 +399,39 @@ struct NeutralRaw {
 /// branch targets and after branch terminators, typed edges, and a reachability prune.
 /// A64 enables its jump-table pass; the first x64 Kuna slice has no jump-table recovery
 /// yet, so indirect branches end a block without successors there.
-fn build_cfg_neutral(
-    session: &dyn SessionView,
-    start: Address,
-    end: Address,
-    detect_a64_tables: bool,
-) -> Result<Cfg> {
+fn build_cfg_neutral(session: &dyn SessionView, start: Address, end: Address) -> Result<Cfg> {
+    let x86 = matches!(
+        session.arch(),
+        recraft_core::Arch::X86 | recraft_core::Arch::X64
+    );
+    let mut formatter = if x86 {
+        Some(session.listing_formatter()?)
+    } else {
+        None
+    };
     let mut raw: Vec<NeutralRaw> = Vec::new();
     let mut addr = start;
     while addr < end && raw.len() < MAX_FUNCTION_INSTRUCTIONS {
-        let Some(insn) = session.decoded_at(addr)? else {
-            break;
+        let (insn, text) = if let Some(formatter) = formatter.as_mut() {
+            let Some(insn) = session.x86_kuna_insn_at(addr)? else {
+                break;
+            };
+            let (mnemonic, operands) = {
+                let (mnemonic, operands) = formatter.format_parts(&insn);
+                (mnemonic.to_owned(), operands.to_owned())
+            };
+            let text = format!("{mnemonic} {operands}").trim_end().to_owned();
+            (insn.decoded, text)
+        } else {
+            let Some(insn) = session.decoded_at(addr)? else {
+                break;
+            };
+            let text = if insn.operands.is_empty() {
+                insn.mnemonic.clone()
+            } else {
+                format!("{} {}", insn.mnemonic, insn.operand_text())
+            };
+            (insn, text)
         };
         if insn.len == 0 {
             break;
@@ -405,11 +440,6 @@ fn build_cfg_neutral(
         if next <= addr {
             break;
         }
-        let text = if insn.operands.is_empty() {
-            insn.mnemonic.clone()
-        } else {
-            format!("{} {}", insn.mnemonic, insn.operand_text())
-        };
         raw.push(NeutralRaw {
             addr,
             next,
@@ -434,7 +464,7 @@ fn build_cfg_neutral(
     // absolute target, and `br xN` dispatches. Only patterns whose table contents are
     // in-function addresses are accepted; everything else stays an exit.
     let mut tables: BTreeMap<u64, JumpTable> = BTreeMap::new();
-    if detect_a64_tables {
+    if !x86 {
         for index in 0..raw.len() {
             if raw[index].flow != FlowKind::IndirectBranch {
                 continue;
@@ -443,10 +473,7 @@ fn build_cfg_neutral(
                 tables.insert(raw[index].addr.get(), table);
             }
         }
-    } else if matches!(
-        session.arch(),
-        recraft_core::Arch::X86 | recraft_core::Arch::X64
-    ) {
+    } else {
         let image_base = session.image().image_base.get();
         for index in 0..raw.len() {
             if raw[index].flow != FlowKind::IndirectBranch {
@@ -530,6 +557,12 @@ fn build_cfg_neutral(
     for block in &blocks {
         by_start.insert(block.start.get(), block.index);
     }
+    let decoded_insns: Vec<DecodedInsn> = raw.iter().map(|insn| insn.insn.clone()).collect();
+    let instruction_index: BTreeMap<u64, usize> = raw
+        .iter()
+        .enumerate()
+        .map(|(index, insn)| (insn.addr.get(), index))
+        .collect();
     let mut external: Vec<(Address, Address)> = Vec::new();
     let mut new_blocks: Vec<BasicBlock> = Vec::with_capacity(blocks.len());
     for block in &blocks {
@@ -581,6 +614,19 @@ fn build_cfg_neutral(
                             } else {
                                 external.push((last.addr, *target));
                             }
+                        }
+                    } else if let Some(&raw_index) = instruction_index.get(&last.addr.get())
+                        && let Some(target) = stack_jump_target_neutral(
+                            &decoded_insns,
+                            raw_index,
+                            start.get(),
+                            end.get(),
+                        )
+                    {
+                        if let Some(&target_index) = by_start.get(&target) {
+                            edges.push((target_index, EdgeKind::Unconditional));
+                        } else {
+                            external.push((last.addr, Address::new(target)));
                         }
                     }
                 }
@@ -913,6 +959,7 @@ fn detect_jump_table_x64_neutral(
 /// stdcall API that balances its own argument), so at the final `pop` it is the return
 /// address selected by the exception frame. Without this edge the whole `try` body after
 /// the epilogue is unreachable and disappears from decompilation.
+#[cfg(any())]
 pub(crate) fn stack_jump_target(
     insns: &[Insn],
     jmp_index: usize,
@@ -1034,6 +1081,7 @@ pub(crate) fn stack_jump_target_neutral(
 
 /// Trace the table-index register back through simple `mov dst, src` moves so the
 /// emitted `switch` can name the original selector (often an argument).
+#[cfg(any())]
 fn trace_selector(raw: &[RawInsn], at: usize, index: Register) -> Option<RegView> {
     fn from_iced(register: Register) -> Option<RegView> {
         from_name(&format!("{register:?}").to_ascii_lowercase())
@@ -1054,6 +1102,7 @@ fn trace_selector(raw: &[RawInsn], at: usize, index: Register) -> Option<RegView
     Some(current)
 }
 
+#[cfg(any())]
 fn detect_jump_table(
     session: &dyn SessionView,
     raw: &[RawInsn],

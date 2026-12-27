@@ -150,6 +150,7 @@ fn decode_with_slot(
 }
 
 /// One Kuna-decoded x86 instruction, including Kuna's own display text.
+#[derive(Clone)]
 pub struct X86KunaInsn {
     pub decoded: DecodedInsn,
     pub mode: Mode,
@@ -783,6 +784,25 @@ fn effects(mnemonic: &str, operands: &[DecodedOperand]) -> (Vec<String>, Vec<Str
         reads.insert("rbp".to_owned());
         writes.insert("rbp".to_owned());
         writes.insert("rsp".to_owned());
+    }
+    if matches!(mnemonic, "mul" | "div" | "idiv") {
+        let size = match operands.first() {
+            Some(DecodedOperand::Register { size, .. })
+            | Some(DecodedOperand::Memory { size, .. }) => *size,
+            _ => 8,
+        };
+        let (accumulator, extension) = match size {
+            1 => ("al", "ah"),
+            2 => ("ax", "dx"),
+            4 => ("eax", "edx"),
+            _ => ("rax", "rdx"),
+        };
+        reads.insert(accumulator.to_owned());
+        writes.insert(accumulator.to_owned());
+        writes.insert(extension.to_owned());
+        if mnemonic != "mul" {
+            reads.insert(extension.to_owned());
+        }
     }
     if mnemonic.starts_with("iret") {
         writes.insert("ss".to_owned());

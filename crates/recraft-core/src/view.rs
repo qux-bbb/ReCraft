@@ -4,25 +4,12 @@
 //! Read-only view types shared by the CLI, UI and MCP integrations.
 
 use recraft_common::{Address, Result};
-use recraft_decode::{Insn, Mode};
+use recraft_decode::Mode;
 use recraft_format::{Arch, Image};
 
 use crate::command::StructDef;
 use crate::flags::Flags;
 use crate::segments::Segment;
-
-/// Opt-in switch for the integrated Kuna x86 backend (`kuna`).
-///
-/// Default (unset/iced) keeps the existing iced-x86 path. This reads the environment
-/// each time because tests and sessions can outlive a single launch; it is only a
-/// temporary spike switch.
-pub fn x86_kuna_enabled() -> bool {
-    std::env::var_os("RECRAFT_X86_BACKEND").is_some_and(|value| {
-        value
-            .to_str()
-            .is_some_and(|value| value.trim().eq_ignore_ascii_case("kuna"))
-    })
-}
 
 /// Everything rendering needs to read from a project, behind `&self`.
 ///
@@ -55,21 +42,12 @@ pub trait SessionView {
     /// Struct layout bound to a function argument slot (`0` = first argument).
     fn struct_for_arg(&self, func: Address, slot: u8) -> Result<Option<StructDef>>;
 
-    /// Decode the instruction at `addr` (cached).
-    fn insn_at(&self, addr: Address) -> Result<Option<Insn>>;
-
     /// Decode one instruction through the backend-neutral model.
-    ///
-    /// The default adapts [`Self::insn_at`] (the x86 backend); AArch64 sessions override it
-    /// because an A64 instruction has no iced counterpart.
     fn decoded_at(&self, addr: Address) -> Result<Option<recraft_decode::DecodedInsn>> {
-        if matches!(self.arch(), Arch::X86 | Arch::X64) && x86_kuna_enabled() {
-            return self.decoded_x86_with_kuna_at(addr);
-        }
-        Ok(self.insn_at(addr)?.map(|insn| insn.neutral()))
+        self.decoded_x86_with_kuna_at(addr)
     }
 
-    /// Decode one x86/x86-64 instruction through the opt-in Kuna adapter.
+    /// Decode one x86/x86-64 instruction through the Kuna adapter.
     fn decoded_x86_with_kuna_at(
         &self,
         addr: Address,

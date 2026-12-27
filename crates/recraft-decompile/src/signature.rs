@@ -12,7 +12,7 @@
 //! match byte for byte.
 
 use recraft_common::Address;
-use recraft_core::{Session, SessionView};
+use recraft_core::Session;
 use recraft_decode::DecodedOperand;
 
 /// Signatures shipped with the binary: the x64 Visual C++ static CRT set.

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use recraft_common::{Address, AddressRange, Error, Result};
-use recraft_decode::{DecodeCache, Formatter, Insn, Mode, decode};
+use recraft_decode::{Formatter, Mode, x86_kuna::X86KunaInsn};
 use recraft_format::{Arch, Format, Image, PdataEntry};
 use recraft_storage::{JournalEntry, Project};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -34,14 +34,13 @@ use crate::listing::{self, ListingHints, ListingSymbols, SharedSymbols};
 use crate::segments::{self, Segment};
 use crate::snapshot::SessionSnapshot;
 use crate::view::{
-    DisasmLine, FunctionInfo, STRING_KIND_USER, SessionView, StringEntry, StringOverride,
-    XrefEntry, x86_kuna_enabled,
+    DisasmLine, FunctionInfo, STRING_KIND_USER, SessionView, StringEntry, StringOverride, XrefEntry,
 };
 
 const IMAGE_PAGE_BYTES: u64 = 0x1_0000;
 const IMAGE_CACHE_PAGES: usize = 512;
 const FLAGS_CACHE_PAGES: usize = 1024;
-const DECODE_CACHE_ENTRIES: usize = 65_536;
+const KUNA_CACHE_ENTRIES: usize = 65_536;
 
 /// `meta` key holding the serialized [`Image`].
 const IMAGE_META_KEY: &str = "image_meta";
@@ -184,7 +183,7 @@ pub struct Session {
     // with `&self`; rendering never mutates the project itself.
     image_cache: RefCell<ImageCache>,
     flags: FlagsStore,
-    decoders: RefCell<DecodeCache>,
+    kuna_decoders: RefCell<HashMap<u64, X86KunaInsn>>,
     /// Symbol table the listing renders through (names, function starts, mapped ranges).
     /// Rebuilt on the next listing after an edit; see [`Session::listing_symbols`].
     listing_symbols: RefCell<Option<Arc<ListingSymbols>>>,
@@ -237,7 +236,7 @@ impl Session {
             project,
             image_cache: RefCell::new(ImageCache::new(IMAGE_CACHE_PAGES)),
             flags: FlagsStore::new(FLAGS_CACHE_PAGES),
-            decoders: RefCell::new(DecodeCache::new(DECODE_CACHE_ENTRIES)),
+            kuna_decoders: RefCell::new(HashMap::new()),
             listing_symbols: RefCell::new(None),
             origin: "user".to_owned(),
         })
@@ -296,7 +295,7 @@ impl Session {
             project,
             image_cache: RefCell::new(ImageCache::new(IMAGE_CACHE_PAGES)),
             flags: FlagsStore::new(FLAGS_CACHE_PAGES),
-            decoders: RefCell::new(DecodeCache::new(DECODE_CACHE_ENTRIES)),
+            kuna_decoders: RefCell::new(HashMap::new()),
             listing_symbols: RefCell::new(None),
             origin: "user".to_owned(),
         })
@@ -421,14 +420,10 @@ impl Session {
         Ok(buffer)
     }
 
-    /// Decode the instruction at `addr` (cached).
-    pub fn insn_at(&self, addr: Address) -> Result<Option<Insn>> {
-        // AArch64 has no iced instruction; callers that need one instruction of any
-        // architecture use [`Self::decoded_at`].
-        if self.arch == Arch::Aarch64 {
-            return Ok(None);
-        }
-        if let Some(insn) = self.decoders.borrow_mut().get(addr) {
+    /// Decode one x86/x86-64 instruction through Kuna, keeping its display text and
+    /// prefix metadata. The cache is bounded and is cleared when the image changes.
+    pub fn x86_kuna_insn_at(&self, addr: Address) -> Result<Option<X86KunaInsn>> {
+        if let Some(insn) = self.kuna_decoders.borrow().get(&addr.get()).cloned() {
             return Ok(Some(insn));
         }
         let mut raw = [0u8; 15];
@@ -436,14 +431,18 @@ impl Session {
         if read == 0 {
             return Ok(None);
         }
-        let Some(insn) = decode(&raw[..read], addr, self.mode) else {
+        let Some(insn) = recraft_decode::x86_kuna::decode_x86_full(&raw[..read], addr, self.mode)
+        else {
             return Ok(None);
         };
-        self.decoders.borrow_mut().insert(insn);
+        let mut cache = self.kuna_decoders.borrow_mut();
+        if cache.len() < KUNA_CACHE_ENTRIES {
+            cache.insert(addr.get(), insn.clone());
+        }
         Ok(Some(insn))
     }
 
-    /// Decode one instruction through the backend-neutral model (x86: iced adapter,
+    /// Decode one instruction through the backend-neutral model (x86: Kuna,
     /// AArch64: yaxpeax-arm).
     pub fn decoded_at(&self, addr: Address) -> Result<Option<recraft_decode::DecodedInsn>> {
         if self.arch == Arch::Aarch64 {
@@ -454,10 +453,7 @@ impl Session {
             }
             return Ok(recraft_decode::decode_aarch64(&raw, addr));
         }
-        if matches!(self.arch, Arch::X86 | Arch::X64) && x86_kuna_enabled() {
-            return self.decoded_x86_with_kuna_at(addr);
-        }
-        Ok(self.insn_at(addr)?.map(|insn| insn.neutral()))
+        Ok(self.x86_kuna_insn_at(addr)?.map(|insn| insn.decoded))
     }
 
     /// AArch64 disassembly: the neutral decoder fills the same [`DisasmLine`] shape, so the
@@ -512,10 +508,10 @@ impl Session {
         Ok(lines)
     }
 
-    /// x86-64 listing rows through the experimental Kuna backend.
-    ///
-    /// Opt-in via `RECRAFT_X86_BACKEND=kuna`; the default iced path is untouched.
+    /// x86/x86-64 listing rows through the Kuna backend.
     fn disasm_x86_kuna(&mut self, start: Address, count: usize) -> Result<Vec<DisasmLine>> {
+        let symbols = self.listing_symbols()?;
+        let mut formatter = Formatter::ida(Some(Box::new(SharedSymbols(Arc::clone(&symbols)))));
         let mut lines = Vec::with_capacity(count.min(4096));
         let mut addr = start;
         for _ in 0..count {
@@ -526,40 +522,30 @@ impl Session {
             if flags.kind == CodeData::Undefined {
                 break;
             }
-            let mut raw = [0u8; 15];
-            let read = self.read_at(addr, &mut raw)?;
-            if read == 0 {
-                break;
-            }
-            let Some(insn) =
-                recraft_decode::x86_kuna::decode_x86_full(&raw[..read], addr, self.mode)
-            else {
+            let Some(insn) = self.x86_kuna_insn_at(addr)? else {
                 break;
             };
-            let decoded = insn.decoded;
-            let mut operands = insn.display_body;
-            if let Some(target) = decoded.branch_target
-                && let Some(target_name) = self.name_at(target)?
-            {
-                operands.push_str("  ; ");
-                operands.push_str(&target_name);
-            }
+            let (mnemonic, operands) = {
+                let (mnemonic, operands) = formatter.format_parts(&insn);
+                (mnemonic.to_owned(), operands.to_owned())
+            };
+            let literal = listing::literal_comment(&symbols, &insn.decoded);
             let name = self.name_at(addr)?;
             let comment = self.comment_at(addr, CommentKind::Regular)?;
             lines.push(DisasmLine {
                 addr,
-                len: decoded.len,
-                raw,
-                mnemonic: insn.display_mnemonic,
+                len: insn.decoded.len,
+                raw: insn.raw,
+                mnemonic,
                 operands,
                 name,
                 comment,
-                literal: None,
+                literal,
                 segment: segment.name,
                 xrefs: Vec::new(),
                 flags,
             });
-            addr = Address::new(addr.get() + u64::from(decoded.len));
+            addr = insn.decoded.next_addr();
         }
         if count > 1 {
             listing::attach_xref_comments(self, &mut lines)?;
@@ -1866,7 +1852,7 @@ impl Session {
             tx.commit().map_err(command::db_err)?;
         }
 
-        self.decoders.borrow_mut().clear();
+        self.kuna_decoders.borrow_mut().clear();
         self.clear_pseudocode_cache()?;
         Ok(commands.iter().map(Command::effect).collect())
     }
@@ -1979,7 +1965,7 @@ impl Session {
             tx.commit().map_err(command::db_err)?;
         }
 
-        self.decoders.borrow_mut().clear();
+        self.kuna_decoders.borrow_mut().clear();
         self.clear_pseudocode_cache()?;
         Ok(UndoReport {
             records,
@@ -2031,7 +2017,7 @@ impl Session {
             tx.commit().map_err(command::db_err)?;
         }
 
-        self.decoders.borrow_mut().clear();
+        self.kuna_decoders.borrow_mut().clear();
         self.clear_pseudocode_cache()?;
         Ok(Some(effect))
     }
@@ -2108,60 +2094,7 @@ impl Session {
         if self.arch == Arch::Aarch64 {
             return self.disasm_aarch64(start, count);
         }
-        if matches!(self.arch, Arch::X86 | Arch::X64) && x86_kuna_enabled() {
-            return self.disasm_x86_kuna(start, count);
-        }
-        // IDA quotes the literal an instruction points at (`lea rcx, aEnterFlag; "Enter
-        // flag: "`), so the listing needs the symbol table that resolves the operand, not
-        // just the formatter that prints it.
-        let symbols = self.listing_symbols()?;
-        let mut formatter = Formatter::ida(Some(Box::new(SharedSymbols(Arc::clone(&symbols)))));
-        let mut lines = Vec::with_capacity(count.min(4096));
-        let mut addr = start;
-        for _ in 0..count {
-            let Some(segment) = self.segment_containing(addr).cloned() else {
-                break;
-            };
-            // A byte the user undefined belongs to no item (IDA's `U`), so the sweep stops
-            // there instead of decoding it: the listing then renders raw bytes.
-            let flags = self.flags_at(addr)?;
-            if flags.kind == CodeData::Undefined {
-                break;
-            }
-            let Some(insn) = self.insn_at(addr)? else {
-                break;
-            };
-            let mut raw = [0u8; 15];
-            let read = self.read_at(addr, &mut raw)?;
-            if read == 0 {
-                break;
-            }
-            let (mnemonic, operands) = {
-                let (mnemonic, operands) = formatter.format_parts(&insn);
-                (mnemonic.to_owned(), operands.to_owned())
-            };
-            let literal = listing::literal_comment(&symbols, &insn);
-            let name = self.name_at(addr)?;
-            let comment = self.comment_at(addr, CommentKind::Regular)?;
-            lines.push(DisasmLine {
-                addr,
-                len: insn.len(),
-                raw,
-                mnemonic,
-                operands,
-                name,
-                comment,
-                literal,
-                segment: segment.name,
-                xrefs: Vec::new(),
-                flags,
-            });
-            addr = insn.next_addr();
-        }
-        if count > 1 {
-            listing::attach_xref_comments(self, &mut lines)?;
-        }
-        Ok(lines)
+        self.disasm_x86_kuna(start, count)
     }
 
     /// Address of the instruction that ends exactly at `addr` (its predecessor), if any.
@@ -2545,8 +2478,8 @@ impl SessionView for Session {
         Session::struct_for_arg(self, func, slot)
     }
 
-    fn insn_at(&self, addr: Address) -> Result<Option<Insn>> {
-        Session::insn_at(self, addr)
+    fn x86_kuna_insn_at(&self, addr: Address) -> Result<Option<X86KunaInsn>> {
+        Session::x86_kuna_insn_at(self, addr)
     }
 
     fn decoded_at(&self, addr: Address) -> Result<Option<recraft_decode::DecodedInsn>> {

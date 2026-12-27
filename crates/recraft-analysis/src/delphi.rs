@@ -23,7 +23,7 @@
 //! immediately followed by the call, and an SEH frame at the continuation).
 
 use recraft_common::Address;
-use recraft_core::{Format, Session, SessionView};
+use recraft_core::{Format, Session};
 use recraft_decode::x86_kuna::X86KunaInsn;
 use recraft_decode::{DecodedInsn, DecodedOperand, FlowKind};
 
