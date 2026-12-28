@@ -440,6 +440,8 @@ pub struct Workspace {
     /// Pseudo-C and CFG per address: jumping back to a function is common, and the
     /// decompiler is the expensive part of a jump (7–17 ms in debug).
     analysis_cache: std::collections::HashMap<u64, AnalysisCacheEntry>,
+    /// Kuna pseudo-C results, keyed by the anchor that produced them.
+    kuna_cache: std::collections::HashMap<u64, PseudoBody>,
     /// Experimental Kuna library backend (only compiled with `--features kuna`).
     kuna_backend: bool,
     pub pseudo: Rows,
@@ -722,6 +724,7 @@ impl Workspace {
             string_edit_focus: cx.focus_handle(),
             segments: Arc::new(Vec::new()),
             analysis_cache: std::collections::HashMap::new(),
+            kuna_cache: std::collections::HashMap::new(),
             // The menu toggle is the normal path; the env hook makes the
             // experimental backend selectable from scripts/screenshots.
             kuna_backend: cfg!(feature = "kuna")
@@ -923,8 +926,13 @@ impl Workspace {
         workspace.next_start = next;
         workspace.anchor = start;
         workspace.hex = Arc::new(hex_rows(&session, start));
-        let (pseudo, pseudo_literals, pseudo_title) =
-            pseudo_for_backend(&mut session, start, workspace.lang, workspace.kuna_backend);
+        let (pseudo, pseudo_literals, pseudo_title) = pseudo_for_backend(
+            &mut session,
+            start,
+            workspace.lang,
+            workspace.kuna_backend,
+            &mut workspace.kuna_cache,
+        );
         let pseudo_comments = pseudo_comments_for(&session, start, &pseudo);
         workspace.pseudo = Arc::new(pseudo);
         workspace.pseudo_title = pseudo_title;
@@ -2165,6 +2173,7 @@ impl Workspace {
                 elapsed_ms,
             } => {
                 self.analysis_cache.clear();
+                self.kuna_cache.clear();
                 if let Some(session) = self.session.take() {
                     // The worker committed function starts and names on its own connection:
                     // the listing's symbol table and every list snapshot must be rebuilt.
@@ -2324,6 +2333,7 @@ impl Workspace {
         };
         self.set_string_rows(rows);
         self.analysis_cache.clear();
+        self.kuna_cache.clear();
         self.refresh_after_edit(cx);
         cx.notify();
     }
@@ -2535,6 +2545,7 @@ impl Workspace {
     pub fn clear_analysis_cache(&mut self, cx: &mut Context<Self>) {
         self.retranslate_status();
         self.analysis_cache.clear();
+        self.kuna_cache.clear();
         self.reload(cx);
         // The graph is a snapshot too: its node titles and its header carry text.
         if let Some(session) = self.session.as_mut() {
@@ -2557,8 +2568,13 @@ impl Workspace {
         };
         let (items, next) = load_page(&self.strings_hint, session, anchor);
         self.next_start = next;
-        let (pseudo, pseudo_literals, pseudo_title) =
-            pseudo_for_backend(session, anchor, self.lang, kuna_backend);
+        let (pseudo, pseudo_literals, pseudo_title) = pseudo_for_backend(
+            session,
+            anchor,
+            self.lang,
+            kuna_backend,
+            &mut self.kuna_cache,
+        );
         let pseudo_comments = pseudo_comments_for(session, anchor, &pseudo);
         self.pseudo = Arc::new(pseudo);
         self.pseudo_title = pseudo_title;
@@ -2587,6 +2603,7 @@ impl Workspace {
     pub fn toggle_kuna_backend(&mut self, cx: &mut Context<Self>) {
         self.kuna_backend = !self.kuna_backend;
         self.analysis_cache.clear();
+        self.kuna_cache.clear();
         let (zh, en) = if self.kuna_backend {
             (
                 "反编译后端：Kuna（实验，只读）",
@@ -2986,8 +3003,13 @@ impl Workspace {
         let (pseudo, pseudo_literals, pseudo_title, graph) = match cached {
             Some(entry) => entry,
             None => {
-                let (pseudo, pseudo_literals, pseudo_title) =
-                    pseudo_for_backend(session, addr, self.lang, kuna_backend);
+                let (pseudo, pseudo_literals, pseudo_title) = pseudo_for_backend(
+                    session,
+                    addr,
+                    self.lang,
+                    kuna_backend,
+                    &mut self.kuna_cache,
+                );
                 let graph = graph_for(session, addr, self.lang);
                 let entry = (Arc::new(pseudo), pseudo_literals, pseudo_title, graph);
                 if self.analysis_cache.len() >= 32 {
@@ -3133,12 +3155,23 @@ fn parse_var_slot_token(token: &str) -> Option<i64> {
     i64::from_str_radix(hex, 16).ok()
 }
 
-fn pseudo_for_backend(session: &mut Session, at: Address, lang: Lang, kuna: bool) -> PseudoBody {
+fn pseudo_for_backend(
+    session: &mut Session,
+    at: Address,
+    lang: Lang,
+    kuna: bool,
+    cache: &mut std::collections::HashMap<u64, PseudoBody>,
+) -> PseudoBody {
     #[cfg(feature = "kuna")]
     if kuna {
-        return kuna_pseudo_for(session, at, lang);
+        if let Some(cached) = cache.get(&at.0) {
+            return cached.clone();
+        }
+        let body = kuna_pseudo_for(session, at, lang);
+        cache.insert(at.0, body.clone());
+        return body;
     }
-    let _ = kuna;
+    let _ = (kuna, cache);
     pseudo_for(session, at, lang)
 }
 
@@ -3181,12 +3214,14 @@ fn kuna_pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody
         }
     }
     let directives = recraft_kuna_decomp::session_directives(session, function_start.get());
-    match recraft_kuna_decomp::decompile_image_bytes_with_directives(
+    let local_hints = recraft_kuna_decomp::session_local_hints(session, function_start.get());
+    match recraft_kuna_decomp::decompile_image_bytes_with_hints(
         &image,
         function_start.get(),
         function_end,
         function_name.as_deref(),
         &directives,
+        &local_hints,
     ) {
         Ok(function) => {
             if let Some(error) = &function.error {

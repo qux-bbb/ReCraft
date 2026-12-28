@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use recraft_common::AddressRange;
+use recraft_common::{Address, AddressRange};
 use recraft_core::{CommentKind, Session, StructDef};
 
 include!(concat!(env!("OUT_DIR"), "/embedded_specs.rs"));
@@ -54,6 +54,29 @@ pub struct KunaInjectionReport {
     pub rejected: Vec<String>,
 }
 
+/// A variable Kuna reports for the decompiled function.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KunaVariable {
+    pub name: String,
+    pub type_name: String,
+    pub stack_offset: Option<i64>,
+    pub size: i64,
+    pub is_param: bool,
+    pub arg_index: Option<usize>,
+    pub line_numbers: Vec<usize>,
+    pub addresses: Vec<u64>,
+}
+
+/// ReCraft locals/parameters that need the symbol-scoped second pass because
+/// Kuna only knows their names after the first decompile.
+#[derive(Debug, Clone, Default)]
+pub struct KunaLocalHints {
+    /// `(argument slot, user struct name)` from ReCraft `apply-type`.
+    pub arg_structs: Vec<(usize, String)>,
+    /// `(ReCraft stack offset, user name)` from ReCraft stack-variable renames.
+    pub stack_renames: Vec<(i64, String)>,
+}
+
 /// Result of decompiling one function through the Kuna library.
 #[derive(Debug, Clone)]
 pub struct KunaDecompiledFunction {
@@ -69,7 +92,26 @@ pub struct KunaDecompiledFunction {
     pub tokens: Vec<KunaToken>,
     pub tokens_error: Option<String>,
     pub variables: usize,
+    pub variable_details: Vec<KunaVariable>,
     pub injection: KunaInjectionReport,
+}
+
+/// Collect the ReCraft locals/parameter hints for one function. These are the
+/// data that cannot be stated until Kuna has decompiled once and assigned its
+/// own variable names.
+pub fn session_local_hints(session: &Session, function: u64) -> KunaLocalHints {
+    let function = Address::new(function);
+    let mut hints = KunaLocalHints::default();
+    for slot in 0..16u8 {
+        match session.arg_type(function, slot) {
+            Ok(Some(name)) => hints.arg_structs.push((slot as usize, name)),
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if let Ok(names) = session.var_names(function) {
+        hints.stack_renames = names.into_iter().collect();
+    }
+    hints
 }
 
 /// Turn the current ReCraft project's names, function boundaries, user
@@ -248,6 +290,91 @@ fn materialize_embedded_specs() -> Result<PathBuf, String> {
     Ok(root)
 }
 
+/// Apply a named Kuna option, falling back to the upstream option database for
+/// options such as `errortoomanyinstructions` (the same split `kuna-cli` uses).
+fn apply_kuna_option(
+    program: &mut kuna_console::engine::ConsoleProgram,
+    name: &str,
+    value: &str,
+) -> Result<(), String> {
+    use kuna_decomp::options::{KUNA_OPTION_NAMES, OptionDatabase};
+
+    if KUNA_OPTION_NAMES.contains(&name) {
+        return program
+            .arch_mut()
+            .set_kuna_option(name, value)
+            .map(|_| ())
+            .map_err(|error| format!("Kuna option {name}: {error}"));
+    }
+    let id = program.registry().find_element(name, 0);
+    if id == 0 {
+        return Err(format!("unknown Kuna option: {name}"));
+    }
+    OptionDatabase::new()
+        .set(program.arch_mut(), id, value, "", "")
+        .map(|_| ())
+        .map_err(|error| format!("Kuna option {name}: {error}"))
+}
+
+/// Parameter identifiers from Kuna's printed signature line
+/// (`int4 f(void *a0, char **name)` → `["a0", "name"]`). Kuna's `VarInfo.name`
+/// is the internal `param_N` spelling, while symbol-scoped directives must use
+/// the printed identifier.
+fn signature_parameter_names(code: &str) -> Vec<String> {
+    let Some(first_line) = code.lines().next() else {
+        return Vec::new();
+    };
+    let Some(open) = first_line.find('(') else {
+        return Vec::new();
+    };
+    let Some(close) = first_line.rfind(')') else {
+        return Vec::new();
+    };
+    let inside = first_line.get(open + 1..close).unwrap_or("").trim();
+    if inside.is_empty() || inside == "void" {
+        return Vec::new();
+    }
+    let mut params = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut pieces = Vec::new();
+    for (index, ch) in inside.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                pieces.push(&inside[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    pieces.push(&inside[start..]);
+    for piece in pieces {
+        let piece = piece.trim();
+        if piece.is_empty() || piece == "..." || piece == "void" {
+            continue;
+        }
+        let identifier: String = piece
+            .chars()
+            .rev()
+            .take_while(|ch| *ch == '_' || ch.is_ascii_alphanumeric())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if !identifier.is_empty()
+            && identifier
+                .chars()
+                .next()
+                .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+        {
+            params.push(identifier);
+        }
+    }
+    params
+}
+
 /// Decompile one function through Kuna's in-process library.
 ///
 /// `binary` is the original PE/ELF file, not the ReCraft `.rcraft` project;
@@ -279,8 +406,29 @@ pub fn decompile_function_with_bounds_and_directives(
     name: Option<&str>,
     directives: &[String],
 ) -> Result<KunaDecompiledFunction, String> {
+    decompile_function_with_bounds_and_hints(
+        binary,
+        address,
+        end,
+        name,
+        directives,
+        &KunaLocalHints::default(),
+    )
+}
+
+/// Like [`decompile_function_with_bounds_and_directives`], and also passes
+/// ReCraft locals/parameter bindings through Kuna's symbol-scoped second pass.
+pub fn decompile_function_with_bounds_and_hints(
+    binary: &Path,
+    address: u64,
+    end: Option<u64>,
+    name: Option<&str>,
+    directives: &[String],
+    local_hints: &KunaLocalHints,
+) -> Result<KunaDecompiledFunction, String> {
     let name = name.map(str::to_owned);
     let directives = directives.to_vec();
+    let local_hints = local_hints.clone();
     let binary = binary
         .canonicalize()
         .map_err(|error| format!("cannot resolve {}: {error}", binary.display()))?;
@@ -292,7 +440,15 @@ pub fn decompile_function_with_bounds_and_directives(
         .name("recraft-kuna-decompiler".into())
         .stack_size(KUNA_STACK_BYTES)
         .spawn(move || {
-            decompile_on_thread(&binary, address, end, name.as_deref(), &specs, &directives)
+            decompile_on_thread(
+                &binary,
+                address,
+                end,
+                name.as_deref(),
+                &specs,
+                &directives,
+                &local_hints,
+            )
         })
         .map_err(|error| format!("cannot start Kuna decompiler thread: {error}"))?;
     handle
@@ -320,6 +476,25 @@ pub fn decompile_image_bytes_with_directives(
     name: Option<&str>,
     directives: &[String],
 ) -> Result<KunaDecompiledFunction, String> {
+    decompile_image_bytes_with_hints(
+        image,
+        address,
+        end,
+        name,
+        directives,
+        &KunaLocalHints::default(),
+    )
+}
+
+/// Like [`decompile_image_bytes_with_directives`], with ReCraft local hints.
+pub fn decompile_image_bytes_with_hints(
+    image: &[u8],
+    address: u64,
+    end: Option<u64>,
+    name: Option<&str>,
+    directives: &[String],
+    local_hints: &KunaLocalHints,
+) -> Result<KunaDecompiledFunction, String> {
     use std::io::Write as _;
 
     let mut file = tempfile::Builder::new()
@@ -331,7 +506,14 @@ pub fn decompile_image_bytes_with_directives(
         .map_err(|error| format!("cannot stage the image: {error}"))?;
     file.flush()
         .map_err(|error| format!("cannot stage the image: {error}"))?;
-    decompile_function_with_bounds_and_directives(file.path(), address, end, name, directives)
+    decompile_function_with_bounds_and_hints(
+        file.path(),
+        address,
+        end,
+        name,
+        directives,
+        local_hints,
+    )
 }
 
 fn decompile_on_thread(
@@ -341,6 +523,7 @@ fn decompile_on_thread(
     name: Option<&str>,
     specs: &str,
     directives: &[String],
+    local_hints: &KunaLocalHints,
 ) -> Result<KunaDecompiledFunction, String> {
     use kuna_console::engine::{EntrySelector, bootstrap_from_object};
     use kuna_console::project::{DecompileOptions, decompile_targets_with};
@@ -351,23 +534,20 @@ fn decompile_on_thread(
     // The same driver defaults `kuna decompile-all` injects for a decompiling
     // surface (see kuna-cli `driver_default_options_for_arch`).
     let non_x86_64 = !program.arch().archid.starts_with("x86:LE:64:");
-    // `errortoomanyinstructions` is an upstream-option-database entry, not a
-    // named Kuna option; leave it at its upstream default in this spike.
-    let mut defaults = vec![("listing", "on")];
+    // Mirror `kuna-cli`'s decompiling-surface driver defaults
+    // (`driver_default_options_for_arch`).
+    let mut defaults = vec![("errortoomanyinstructions", "off"), ("listing", "on")];
     if non_x86_64 {
         defaults.extend([("funcstart_patterns", "on"), ("aif", "on")]);
     }
     for (name, value) in defaults {
-        program
-            .arch_mut()
-            .set_kuna_option(name, value)
-            .map_err(|error| format!("Kuna option {name}: {error}"))?;
+        apply_kuna_option(&mut program, name, value)?;
     }
     program
         .commit_pending_analysis()
         .map_err(|error| format!("Kuna analysis failed: {error}"))?;
 
-    let requested = directives.len();
+    let mut requested = directives.len();
     let mut rejected = Vec::new();
     let mut parsed = Vec::new();
     for raw in directives {
@@ -380,6 +560,7 @@ fn decompile_on_thread(
         program.set_assertions(parsed);
         kuna_console::assertions::apply_program_scoped(&mut program);
     }
+    kuna_console::kuna_callwide::prepare(&mut program);
 
     let entry = match program.resolve_body_entry(&EntrySelector::Numeric(address)) {
         Ok(entry) => entry,
@@ -440,19 +621,101 @@ fn decompile_on_thread(
         single_target: true,
         ..DecompileOptions::default()
     };
-    let mut results = decompile_targets_with(&mut program, vec![entry], &options);
-    let result = results
+    let mut result = decompile_targets_with(&mut program, vec![entry.clone()], &options)
         .pop()
         .ok_or_else(|| "Kuna returned no result".to_owned())?;
+
+    // Symbol-scoped directives can only be built after the first decompile has
+    // assigned Kuna's own local/parameter names. The printed variable name can
+    // differ from `VarInfo.name` (`param_1` → `a0`), so resolve it through the
+    // token map emitted by `want_tokens`.
+    let first_outcomes = program.assertion_outcomes();
+    let signature_params = signature_parameter_names(result.code.as_deref().unwrap_or(""));
+    let printed_names: Vec<Option<String>> = (0..result.variables.len())
+        .map(|index| {
+            let variable = &result.variables[index];
+            if variable.is_param {
+                return variable
+                    .arg_index
+                    .and_then(|slot| signature_params.get(slot).cloned());
+            }
+            result.detail.as_ref().and_then(|detail| {
+                detail
+                    .tokens
+                    .iter()
+                    .find(|token| token.var == Some(index))
+                    .map(|token| token.text.clone())
+            })
+        })
+        .collect();
+    let printed_name = |index: usize| {
+        printed_names
+            .get(index)
+            .and_then(|name| name.clone())
+            .unwrap_or_else(|| result.variables[index].name.clone())
+    };
+    let mut extra_raw = Vec::new();
+    for (slot, struct_name) in &local_hints.arg_structs {
+        if let Some(index) = result
+            .variables
+            .iter()
+            .position(|variable| variable.arg_index == Some(*slot))
+        {
+            extra_raw.push(format!("type {} {} *", printed_name(index), struct_name));
+        }
+    }
+    for (offset, name) in &local_hints.stack_renames {
+        let index = result
+            .variables
+            .iter()
+            .position(|variable| !variable.is_param && variable.stack_offset == Some(*offset))
+            .or_else(|| {
+                result.variables.iter().position(|variable| {
+                    !variable.is_param && variable.stack_offset == Some(-*offset)
+                })
+            });
+        if let Some(index) = index {
+            extra_raw.push(format!("name {} {}", printed_name(index), name));
+        }
+    }
+    if !extra_raw.is_empty() {
+        let mut extra_parsed = Vec::new();
+        for raw in &extra_raw {
+            requested += 1;
+            match kuna_console::assertsyntax::parse_directive(raw) {
+                Ok(directive) => extra_parsed.push(directive),
+                Err(error) => rejected.push(format!("{raw} => {error}")),
+            }
+        }
+        if !extra_parsed.is_empty() {
+            // Program-scoped directives were already applied; re-running them
+            // would reject e.g. a repeated typedef. Keep them in the list so the
+            // decompile loop still seeds prototypes/comments, and append the new
+            // symbol-scoped directives for its automatic second pass.
+            let mut all = program.assertions().to_vec();
+            all.extend(extra_parsed);
+            program.set_assertions(all);
+            if let Some(second) = decompile_targets_with(&mut program, vec![entry], &options).pop()
+            {
+                result = second;
+            }
+        }
+    }
     let mut applied = 0usize;
-    for outcome in program.assertion_outcomes() {
-        if outcome.status == "applied" {
+    for (index, outcome) in program.assertion_outcomes().iter().enumerate() {
+        let applied_first = first_outcomes
+            .get(index)
+            .is_some_and(|outcome| outcome.status == "applied");
+        if outcome.status == "applied" || applied_first {
             applied += 1;
         } else {
             rejected.push(format!(
                 "{} => {}",
                 outcome.directive,
-                outcome.detail.unwrap_or_else(|| outcome.status.to_owned())
+                outcome
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| outcome.status.to_owned())
             ));
         }
     }
@@ -504,10 +767,43 @@ fn decompile_on_thread(
             .as_ref()
             .and_then(|detail| detail.tokens_error.clone()),
         variables: result.variables.len(),
+        variable_details: result
+            .variables
+            .iter()
+            .map(|variable| KunaVariable {
+                name: variable.name.clone(),
+                type_name: variable.type_name.clone(),
+                stack_offset: variable.stack_offset,
+                size: variable.size,
+                is_param: variable.is_param,
+                arg_index: variable.arg_index,
+                line_numbers: variable.line_numbers.clone(),
+                addresses: variable.addresses.clone(),
+            })
+            .collect(),
         injection: KunaInjectionReport {
             requested,
             applied,
             rejected,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::signature_parameter_names;
+
+    #[test]
+    fn parameter_names_come_from_the_printed_signature() {
+        assert_eq!(
+            signature_parameter_names("int4 f(void *a0,char **name)"),
+            ["a0", "name"]
+        );
+        assert!(signature_parameter_names("void f(void)").is_empty());
+        assert!(signature_parameter_names("void f()").is_empty());
+        assert_eq!(
+            signature_parameter_names("int f(int count, ...)"),
+            ["count"]
+        );
+    }
 }

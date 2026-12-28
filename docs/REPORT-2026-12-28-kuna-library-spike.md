@@ -35,6 +35,15 @@
   名字（`data-name`；`MODULE.dll!Api` 形式改发 `import <slot> Api`）。适配层在分析 commit
   之后调用 `apply_program_scoped`，并在结果 `injection.{requested,applied,rejected}` 中报告
   每条指令的去向；被拒绝的指令带原因，不会静默丢失。
+- **局部/参数注入**：`session_local_hints` 读取 ReCraft 的 `apply-type` 绑定和栈变量改名。
+  适配层先解一次，用 Kuna 产出的 `variables` 找到对应参数/栈变量，再追加 symbol-scoped
+  `type`/`name` 指令让 Kuna 自动做第二遍；参数名取自打印签名的标识符（`param_1` 实际打印为
+  `a0`），因为 Kuna 的 `VarInfo.name` 是内部名。`field_probe` 现在输出
+  `uint4 field_probe(Probe *a0) { … return a0[2].count; }`。
+- **driver defaults**：按 `kuna-cli` 的 `driver_default_options_for_arch` 注入
+  `errortoomanyinstructions=off`、`listing=on`（非 x86-64 另加 `funcstart_patterns/aif`）；
+  `errortoomanyinstructions` 走上游 option database，其余走 Kuna 命名选项。分析 commit 后还
+  调用 `kuna_callwide::prepare`。
 
 ## 2. 怎么用
 
@@ -112,7 +121,7 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
 ## 4. 验证
 
 - `cargo test --manifest-path crates/recraft-kuna-decomp/Cargo.toml`：AArch64 fixture 的库级
-  smoke test 与 directive 注入测试通过（2 passed）。
+  smoke test 与 directive 注入测试通过（2 passed；另有 `signature_parameter_names` 单测）。
 - `cargo build -p recraft-cli`（无 feature）：通过；`--backend kuna` 返回预期错误。
 - `cargo build -p recraft-cli --features kuna`：通过。
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`：
@@ -127,19 +136,19 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
 
 ## 5. 已知差距与风险
 
-1. **不是完全等价的驱动**：`kuna-cli` 的驱动默认值里，`errortoomanyinstructions=off` 属于上游
-   option database，当前 spike 没移植；只注入了 `listing=on` 与非 x86-64 的
-   `funcstart_patterns/aif`。Rust 签名、FID/DWARF 等 CLI 开关也尚未桥接，大函数的超限行为
-   可能与 `kuna decompile-all` 不同。
-2. **用户数据与编辑**：函数名/边界、全局与导入名、用户原型、注释、用户结构体 typedef 已注入；
-   但 **用户局部变量改名** 还没有映射（Kuna 与 ReCraft 的局部变量编号/命名体系不同），
-   **`apply-type` 的结构体参数绑定** 也还没转成 Kuna 的 `param` 存储约束。Kuna 的 `declare_function`
-   / assertions 只读取 ReCraft 当时的快照；Kuna 视图里的编辑仍是只读的，用户写回 ReCraft
-   journal 的流程还没接通。
-3. **GUI 仍是最小实验视图**：只有“切换 Kuna 反编译”开关，没有 ReCraft 的缓存/增量、没有做
-   MCP/AI/xref 的 Kuna 适配，也没有按 token 高亮；编辑在 Kuna 模式下是只读的。Kuna 库调用在
-   UI 线程同步执行，大函数/慢机器上会卡顿；后续需要后台任务和结果缓存。`--json` 里的 token
-   已带地址，但 ReCraft 的渲染模型还没有消费它。
+1. **驱动仍有未桥接项**：主要 driver defaults 已按 `kuna-cli` 移植（含
+   `errortoomanyinstructions=off`、`listing`、x86-64 以外的发现选项）；Rust 签名、FID/DWARF
+   等可选 CLI 开关尚未桥接，无用户指令时与 `kuna decompile-all` 的差异需要继续逐项对照。
+2. **用户数据与编辑**：函数名/边界、全局与导入名、用户原型、注释、用户结构体 typedef、
+   `apply-type` 结构体参数绑定已注入（后者经 Kuna 的 symbol-scoped 第二遍，实测
+   `field_probe` → `Probe *a0`）。**非栈局部的用户改名** 还没有稳定映射；栈变量改名按
+   栈偏移（正负偏移都尝试）生成 `name` 指令，但尚未在真实改名样本上验证。Kuna 的
+   `declare_function`/assertions 只读取 ReCraft 当时的快照；Kuna 视图里的编辑仍是只读的，
+   用户写回 ReCraft journal 的流程还没接通。
+3. **GUI 仍是最小实验视图**：有“切换 Kuna 反编译”开关、按地址做了结果缓存（编辑/分析/切换
+   后端时失效），但没有后台任务：首次打开或切到新函数时仍在 UI 线程同步调用 Kuna，大函数/
+   慢机器上会卡顿。也没有做 MCP/AI/xref 的 Kuna 适配或按 token 高亮；编辑在 Kuna 模式下
+   是只读的。`--json` 里的 token 已带地址，但 ReCraft 的渲染模型还没有消费它。
 4. **体积与构建**：`vendor/kuna-decompiler` 约 39.8 MB（1992 个文件，主要是 Kuna 源码）；
    `recraft-cli` debug 二进制在启用 feature 后约 59.4 MB（含 6.5 MB 规格），release 体积和
    编译耗时未单独测量。
@@ -152,9 +161,9 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
 ## 6. 建议的下一步
 
 - 注入后的样本对照已经明显偏向 Kuna（结构更紧凑、类型/API 名更完整、goto 更少）。若决定
-  正式切换：先补 `errortoomanyinstructions` 等 driver defaults、局部变量改名与 `apply-type`
-  参数绑定，再在 notepad/crackme/Go/ELF/AArch64 全语料上跑人工审查 + golden/错误/耗时对比。
-- 把 Kuna 调成后台任务并加结果缓存（UI 线程同步调用是当前原型的主要体验瓶颈），再决定是否
+  正式切换：把 Kuna 调用移出 UI 线程（后台任务 + 现有缓存的失效策略），补非栈局部变量
+  改名验证，再在 notepad/crackme/Go/ELF/AArch64 全语料上跑人工审查 + golden/错误/耗时对比。
+- 决定是否
   把 `--backend kuna` 变成默认；`recraft-decompile` 保留为回退和对照。
 - 重新评估 vendoring 形态（CLI 子进程 vs 库）；本 spike 证明库路径可编译、可调用、可拿到
   token/行溯源，但仍需正式 ADR 修订 ADR-005 / DESIGN §7.5 后才能考虑替换默认后端。

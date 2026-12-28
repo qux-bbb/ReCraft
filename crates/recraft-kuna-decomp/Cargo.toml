@@ -16,6 +16,7 @@ publish = false
 
 [dependencies]
 kuna-console = { path = "../../vendor/kuna-decompiler/crates/kuna-console" }
+kuna-decomp = { path = "../../vendor/kuna-decompiler/crates/kuna-decomp" }
 kuna-base = { path = "../../vendor/kuna/crates/kuna-base" }
 recraft-common = { path = "../recraft-common" }
 recraft-core = { path = "../recraft-core" }

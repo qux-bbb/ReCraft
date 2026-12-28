@@ -3147,6 +3147,7 @@ fn cmd_decompile_kuna(
     let function_end = function_range.as_ref().map(|function| function.end);
     let function_name = session.name_at(function_start).ok().flatten();
     let directives = recraft_kuna_decomp::session_directives(&session, function_start.get());
+    let local_hints = recraft_kuna_decomp::session_local_hints(&session, function_start.get());
 
     // Kuna's loader takes a path and does its own format parsing, while the
     // project stores the original image bytes. Materialise those bytes once.
@@ -3172,12 +3173,13 @@ fn cmd_decompile_kuna(
         .flush()
         .map_err(|error| Error::internal(format!("cannot stage the image: {error}")))?;
 
-    let function = recraft_kuna_decomp::decompile_function_with_bounds_and_directives(
+    let function = recraft_kuna_decomp::decompile_function_with_bounds_and_hints(
         image.path(),
         function_start.get(),
         function_end.map(|end| end.get()),
         function_name.as_deref(),
         &directives,
+        &local_hints,
     )
     .map_err(|error| Error::internal(error))?;
     if !function.injection.rejected.is_empty() {
@@ -3262,6 +3264,16 @@ fn cmd_decompile_kuna(
             "lines": lines_json,
             "line_mappings": mappings_json,
             "tokens": tokens_json,
+            "variable_details": function.variable_details.iter().map(|variable| json!({
+                "name": variable.name,
+                "type": variable.type_name,
+                "stack_offset": variable.stack_offset,
+                "size": variable.size,
+                "is_param": variable.is_param,
+                "arg_index": variable.arg_index,
+                "line_numbers": variable.line_numbers,
+                "addresses": variable.addresses.iter().map(|address| format!("{address:#x}")).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
             "injection": {
                 "requested": function.injection.requested,
                 "applied": function.injection.applied,
