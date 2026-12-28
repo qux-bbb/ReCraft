@@ -344,6 +344,15 @@ struct AnalysisJob {
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// A Kuna decompilation running off the UI thread.
+#[allow(dead_code)]
+struct KunaJob {
+    /// The anchor that requested it; a result for an anchor the user has left
+    /// is simply dropped.
+    target: u64,
+    rx: std::sync::mpsc::Receiver<Result<PseudoBody, String>>,
+}
+
 enum AnalysisOutcome {
     Done {
         functions: usize,
@@ -442,6 +451,7 @@ pub struct Workspace {
     analysis_cache: std::collections::HashMap<u64, AnalysisCacheEntry>,
     /// Kuna pseudo-C results, keyed by the anchor that produced them.
     kuna_cache: std::collections::HashMap<u64, PseudoBody>,
+    kuna_job: Option<KunaJob>,
     /// Experimental Kuna library backend (only compiled with `--features kuna`).
     kuna_backend: bool,
     pub pseudo: Rows,
@@ -725,6 +735,7 @@ impl Workspace {
             segments: Arc::new(Vec::new()),
             analysis_cache: std::collections::HashMap::new(),
             kuna_cache: std::collections::HashMap::new(),
+            kuna_job: None,
             // The menu toggle is the normal path; the env hook makes the
             // experimental backend selectable from scripts/screenshots.
             kuna_backend: cfg!(feature = "kuna")
@@ -2141,6 +2152,65 @@ impl Workspace {
     /// Returns `true` when this call consumed the worker's result. The caller
     /// must then paint one more frame: Shell's status bar sees the new workspace
     /// state in this frame, while the pane entities repaint on the next one.
+    /// Drain a finished background Kuna decompile. Returns `true` when a result
+    /// was applied (the caller should force one more repaint).
+    pub fn poll_kuna(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(feature = "kuna")]
+        {
+            let Some(job) = self.kuna_job.as_ref() else {
+                return false;
+            };
+            let message = match job.rx.try_recv() {
+                Ok(message) => message,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err("Kuna worker exited unexpectedly".to_owned())
+                }
+            };
+            let Some(job) = self.kuna_job.take() else {
+                return false;
+            };
+            if !self.kuna_backend || self.anchor.0 != job.target {
+                return false;
+            }
+            let body = match message {
+                Ok(body) => body,
+                Err(error) => kuna_error_body(
+                    job.target,
+                    self.lang,
+                    format!("// Kuna 反编译失败：{error}"),
+                    format!("// Kuna decompilation failed: {error}"),
+                ),
+            };
+            let comments = self
+                .session
+                .as_ref()
+                .map(|session| pseudo_comments_for(session, Address::new(job.target), &body.0))
+                .unwrap_or_default();
+            self.kuna_cache.insert(job.target, body.clone());
+            self.pseudo = Arc::new(body.0.clone());
+            self.pseudo_title = body.2.clone();
+            sync_pseudo(
+                &self.pseudo_view,
+                self.pseudo.clone(),
+                comments,
+                body.1.clone(),
+                body.2.clone(),
+                cx,
+            );
+            true
+        }
+        #[cfg(not(feature = "kuna"))]
+        {
+            let _ = cx;
+            false
+        }
+    }
+
+    pub fn kuna_running(&self) -> bool {
+        self.kuna_job.is_some()
+    }
+
     pub fn poll_analysis(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(job) = self.analysis_job.as_ref() else {
             return false;
@@ -2562,6 +2632,7 @@ impl Workspace {
     /// Re-read the listing window at the current anchor (after an edit).
     fn reload(&mut self, cx: &mut Context<Self>) {
         let anchor = self.anchor;
+        self.kuna_job = None;
         let kuna_backend = self.kuna_backend;
         let Some(session) = self.session.as_mut() else {
             return;
@@ -2604,6 +2675,7 @@ impl Workspace {
         self.kuna_backend = !self.kuna_backend;
         self.analysis_cache.clear();
         self.kuna_cache.clear();
+        self.kuna_job = None;
         let (zh, en) = if self.kuna_backend {
             (
                 "反编译后端：Kuna（实验，只读）",
@@ -2997,6 +3069,40 @@ impl Workspace {
             self.remember_current_function();
             return;
         }
+        #[cfg(feature = "kuna")]
+        if kuna_backend {
+            let graph = graph_for(session, addr, self.lang);
+            let (pseudo, literals, title, comments) =
+                if let Some(cached) = self.kuna_cache.get(&addr.0).cloned() {
+                    let comments = pseudo_comments_for(session, addr, &cached.0);
+                    self.kuna_job = None;
+                    (cached.0, cached.1, cached.2, comments)
+                } else {
+                    self.kuna_job = Some(start_kuna_job(session, addr, self.lang));
+                    let placeholder = kuna_placeholder_body(addr.0, self.lang);
+                    (
+                        placeholder.0,
+                        placeholder.1,
+                        placeholder.2,
+                        std::collections::BTreeMap::new(),
+                    )
+                };
+            let pseudo = Arc::new(pseudo);
+            self.pseudo = pseudo.clone();
+            self.pseudo_title = title.clone();
+            sync_pseudo(&self.pseudo_view, pseudo, comments, literals, title, cx);
+            self.graph = graph;
+            self.sync_function_cursor();
+            self.remember_current_function();
+            let status = self.status.clone();
+            self.disasm.update(cx, |disasm, cx| {
+                disasm.replace(items, status);
+                cx.notify();
+            });
+            record_history(&mut self.history, &mut self.history_ix, addr);
+            return;
+        }
+        self.kuna_job = None;
         // Decompiling and building the CFG cost 7–17 ms and 0.4–1 ms; visiting the same
         // function again (going back in the list) should not pay for them twice.
         let cached = self.analysis_cache.get(&addr.0).cloned();
@@ -3176,7 +3282,36 @@ fn pseudo_for_backend(
 }
 
 #[cfg(feature = "kuna")]
-fn kuna_pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
+struct KunaWork {
+    function_start: u64,
+    function_end: Option<u64>,
+    function_name: Option<String>,
+    image: Vec<u8>,
+    directives: Vec<String>,
+    local_hints: recraft_kuna_decomp::KunaLocalHints,
+}
+
+#[cfg(feature = "kuna")]
+fn kuna_error_body(function_start: u64, lang: Lang, zh: String, en: String) -> PseudoBody {
+    (
+        vec![(function_start, pick_owned(lang, zh, en))],
+        Vec::new(),
+        format!("sub_{:X} [Kuna]", function_start),
+    )
+}
+
+#[cfg(feature = "kuna")]
+fn kuna_placeholder_body(target: u64, lang: Lang) -> PseudoBody {
+    kuna_error_body(
+        target,
+        lang,
+        "// Kuna 正在反编译…".to_owned(),
+        "// Kuna decompiling…".to_owned(),
+    )
+}
+
+#[cfg(feature = "kuna")]
+fn kuna_prepare(session: &Session, at: Address) -> Result<KunaWork, (u64, String)> {
     let function = session.functions().ok().and_then(|functions| {
         functions
             .into_iter()
@@ -3200,41 +3335,41 @@ fn kuna_pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody
             }
             Ok(_) => break,
             Err(error) => {
-                let message = pick_owned(
-                    lang,
-                    format!("// Kuna 读取镜像失败：{error}"),
-                    format!("// Kuna could not read the image: {error}"),
-                );
-                return (
-                    vec![(function_start.0, message)],
-                    Vec::new(),
-                    format!("sub_{:X} [Kuna]", function_start.0),
-                );
+                return Err((function_start.0, format!("cannot read the image: {error}")));
             }
         }
     }
     let directives = recraft_kuna_decomp::session_directives(session, function_start.get());
     let local_hints = recraft_kuna_decomp::session_local_hints(session, function_start.get());
-    match recraft_kuna_decomp::decompile_image_bytes_with_hints(
-        &image,
-        function_start.get(),
+    Ok(KunaWork {
+        function_start: function_start.get(),
         function_end,
-        function_name.as_deref(),
-        &directives,
-        &local_hints,
+        function_name,
+        image,
+        directives,
+        local_hints,
+    })
+}
+
+#[cfg(feature = "kuna")]
+fn kuna_finish(work: KunaWork, lang: Lang) -> Result<PseudoBody, String> {
+    let function_start = work.function_start;
+    match recraft_kuna_decomp::decompile_image_bytes_with_hints(
+        &work.image,
+        work.function_start,
+        work.function_end,
+        work.function_name.as_deref(),
+        &work.directives,
+        &work.local_hints,
     ) {
         Ok(function) => {
             if let Some(error) = &function.error {
-                let message = pick_owned(
+                return Ok(kuna_error_body(
+                    function_start,
                     lang,
                     format!("// Kuna 反编译失败：{error}"),
                     format!("// Kuna decompilation failed: {error}"),
-                );
-                return (
-                    vec![(function_start.0, message)],
-                    Vec::new(),
-                    format!("sub_{:X} [Kuna]", function_start.0),
-                );
+                ));
             }
             let code = function.code.unwrap_or_default();
             let rows = code
@@ -3247,24 +3382,50 @@ fn kuna_pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody
                         .iter()
                         .find(|mapping| mapping.line == line)
                         .and_then(|mapping| mapping.addresses.first().copied())
-                        .unwrap_or(function_start.get());
+                        .unwrap_or(function_start);
                     (addr, text.to_owned())
                 })
                 .collect();
-            (rows, Vec::new(), format!("{} [Kuna]", function.name))
+            Ok((rows, Vec::new(), format!("{} [Kuna]", function.name)))
         }
-        Err(error) => {
-            let message = pick_owned(
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(feature = "kuna")]
+fn start_kuna_job(session: &Session, at: Address, lang: Lang) -> KunaJob {
+    let (tx, rx) = std::sync::mpsc::channel();
+    match kuna_prepare(session, at) {
+        Ok(work) => {
+            std::thread::spawn(move || {
+                let _ = tx.send(kuna_finish(work, lang));
+            });
+        }
+        Err((_, error)) => {
+            let _ = tx.send(Err(error));
+        }
+    }
+    KunaJob { target: at.0, rx }
+}
+
+#[cfg(feature = "kuna")]
+fn kuna_pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
+    match kuna_prepare(session, at) {
+        Ok(work) => match kuna_finish(work, lang) {
+            Ok(body) => body,
+            Err(error) => kuna_error_body(
+                at.0,
                 lang,
                 format!("// Kuna 反编译失败：{error}"),
                 format!("// Kuna decompilation failed: {error}"),
-            );
-            (
-                vec![(function_start.0, message)],
-                Vec::new(),
-                format!("sub_{:X} [Kuna]", function_start.0),
-            )
-        }
+            ),
+        },
+        Err((function_start, error)) => kuna_error_body(
+            function_start,
+            lang,
+            format!("// Kuna 读取镜像失败：{error}"),
+            format!("// Kuna could not read the image: {error}"),
+        ),
     }
 }
 
@@ -6126,6 +6287,47 @@ mod tests {
         assert!(
             again.iter().any(|line| line.contains("arg1")),
             "toggling back restores the built-in output: {again:?}"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_jump_runs_in_the_background_and_lands(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-async");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, _cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.jump_to(Address::new(0x140001040), cx);
+        });
+        assert!(
+            cx.update(|cx| workspace.read(cx).kuna_running()),
+            "jump_to should start a background Kuna job instead of blocking"
+        );
+        let mut landed = false;
+        for _ in 0..600 {
+            landed = cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.poll_kuna(cx)));
+            if landed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(landed, "the Kuna worker result should arrive");
+        let texts = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .pseudo_view
+                .read_with(cx, |view, _| view.display_texts_for_test())
+        });
+        assert!(
+            texts.iter().any(|line| line.contains("return a0 + a1;")),
+            "background Kuna output should land in the pane: {texts:?}"
         );
         let _ = std::fs::remove_file(&project);
     }

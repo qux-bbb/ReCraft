@@ -44,6 +44,9 @@
   `errortoomanyinstructions=off`、`listing=on`（非 x86-64 另加 `funcstart_patterns/aif`）；
   `errortoomanyinstructions` 走上游 option database，其余走 Kuna 命名选项。分析 commit 后还
   调用 `kuna_callwide::prepare`。
+- **GUI 后台化与缓存**：`jump_to` 把 Kuna 库调用放到后台线程，先显示
+  `Kuna 正在反编译…`；Shell 每帧调用 `poll_kuna` 收结果并刷新。Kuna 结果按 anchor 缓存，
+  编辑/分析/切换后端时失效。首次打开工程、`reload` 以及镜像读取/directive 准备仍在 UI 线程。
 
 ## 2. 怎么用
 
@@ -129,9 +132,8 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
   从主仓库复制这些本机生成文件后全过，不是代码回归）。
 - `cargo clippy --manifest-path crates/recraft-kuna-decomp/Cargo.toml --no-deps -- -D warnings`：
   通过。Kuna 自身依赖在编译时有 5 条上游 warning（未改其 `src/`）。
-- `cargo test -p recraft-ui --features kuna kuna_backend_toggle_renders_the_kuna_pseudo_c`：通过
-  （`Workspace::open` → `jump_to(add_leaf)` → 切 Kuna → 面板出现 `add_leaf` 与
-  `return a0 + a1;` → 再切回内置输出）。
+- `cargo test -p recraft-ui --features kuna kuna`：3 个测试通过（菜单出现开关、切换后端后的
+  面板内容、`jump_to` 后台化后结果异步落盘并刷新）。
 - `cargo deny check licenses`：`licenses ok`（Kuna Apache-2.0 与 `deny.toml` 白名单兼容）。
 
 ## 5. 已知差距与风险
@@ -146,9 +148,11 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
    `declare_function`/assertions 只读取 ReCraft 当时的快照；Kuna 视图里的编辑仍是只读的，
    用户写回 ReCraft journal 的流程还没接通。
 3. **GUI 仍是最小实验视图**：有“切换 Kuna 反编译”开关、按地址做了结果缓存（编辑/分析/切换
-   后端时失效），但没有后台任务：首次打开或切到新函数时仍在 UI 线程同步调用 Kuna，大函数/
-   慢机器上会卡顿。也没有做 MCP/AI/xref 的 Kuna 适配或按 token 高亮；编辑在 Kuna 模式下
-   是只读的。`--json` 里的 token 已带地址，但 ReCraft 的渲染模型还没有消费它。
+   后端时失效）；函数间的 `jump_to` 现在把 Kuna 库调用放到后台线程（先显示 `Kuna 正在反编译…`，
+   由每帧 `poll_kuna` 收结果并刷新），但镜像读取和 directive 准备仍在 UI 线程，首次打开/
+   切后端/编辑后的 `reload` 仍是同步路径；大函数/慢机器上仍可能有短暂卡顿。没有做
+   MCP/AI/xref 的 Kuna 适配或按 token 高亮；编辑在 Kuna 模式下是只读的。`--json` 里的
+   token 已带地址，但 ReCraft 的渲染模型还没有消费它。
 4. **体积与构建**：`vendor/kuna-decompiler` 约 39.8 MB（1992 个文件，主要是 Kuna 源码）；
    `recraft-cli` debug 二进制在启用 feature 后约 59.4 MB（含 6.5 MB 规格），release 体积和
    编译耗时未单独测量。
@@ -161,8 +165,8 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
 ## 6. 建议的下一步
 
 - 注入后的样本对照已经明显偏向 Kuna（结构更紧凑、类型/API 名更完整、goto 更少）。若决定
-  正式切换：把 Kuna 调用移出 UI 线程（后台任务 + 现有缓存的失效策略），补非栈局部变量
-  改名验证，再在 notepad/crackme/Go/ELF/AArch64 全语料上跑人工审查 + golden/错误/耗时对比。
+  正式切换：补首次打开/reload 的后台化、非栈局部变量改名验证，再在
+  notepad/crackme/Go/ELF/AArch64 全语料上跑人工审查 + golden/错误/耗时对比。
 - 决定是否
   把 `--backend kuna` 变成默认；`recraft-decompile` 保留为回退和对照。
 - 重新评估 vendoring 形态（CLI 子进程 vs 库）；本 spike 证明库路径可编译、可调用、可拿到

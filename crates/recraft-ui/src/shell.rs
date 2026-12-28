@@ -1638,6 +1638,14 @@ impl Render for Shell {
         } else if self.workspace.read(cx).analysis_running() {
             window.request_animation_frame();
         }
+        let kuna_finished = self
+            .workspace
+            .update(cx, |workspace, cx| workspace.poll_kuna(cx));
+        if kuna_finished {
+            window.on_next_frame(|window, _cx| window.refresh());
+        } else if self.workspace.read(cx).kuna_running() {
+            window.request_animation_frame();
+        }
         // A hosted MCP server that died must stop claiming to listen.
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_mcp_server(cx));
