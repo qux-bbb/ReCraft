@@ -121,6 +121,11 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
 局部出现 `MSG`、`GUID`、`REGHANDLE` 等）。这些是“行数/结构/类型”的粗略指标，不等于语义
 正确率；复杂样本上的最终判断仍要看人工审查和错误/回退统计。
 
+更广的注入后抽样（每套取函数表前 N 个）：notepad 14 个函数 246→185 行、crackme 14 个
+492→280、Go 6 个 152→70、ELF64 10 个 44→41、ELF32 8 个 39→41、AArch64 32 个 184→152；
+全部 0 goto、0 Kuna 函数错误。ELF 每函数有 1 条 `data-name` 被拒（例如 ReCraft 名字表里的
+`register_tm_clones` 在 ReCraft 函数表里没有、但 Kuna 已把它当函数发现），属于符号归属碰撞，
+不影响反编译结果；在 `injection.rejected` 里可见。
 ## 4. 验证
 
 - `cargo test --manifest-path crates/recraft-kuna-decomp/Cargo.toml`：AArch64 fixture 的库级
