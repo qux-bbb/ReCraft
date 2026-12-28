@@ -14,6 +14,9 @@ publish = false
 name = "recraft-cli"
 path = "src/main.rs"
 
+[features]
+kuna = ["dep:recraft-kuna-decomp"]
+
 [dependencies]
 recraft-common = { workspace = true }
 recraft-core = { workspace = true }
@@ -25,3 +28,4 @@ recraft-analysis.workspace = true
 recraft-mcp = { path = "../recraft-mcp" }
 recraft-ai = { path = "../recraft-ai" }
 tempfile = "3.27.0"
+recraft-kuna-decomp = { path = "../recraft-kuna-decomp", optional = true }

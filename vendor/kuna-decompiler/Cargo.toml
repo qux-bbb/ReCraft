@@ -1,0 +1,39 @@
+# Vendored subset of Noelo-Lab/kuna v1.1025 (commit 5e8f99d69ea16ba9064c5769cb9459dafd8e8de0).
+# Local changes: decompiler-only workspace (no managed/JVM crates), test targets removed;
+# the three SLEIGH decode crates are shared with `vendor/kuna` instead of duplicated.
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+thiserror = "2.0"
+flate2 = "1.1"
+smallvec = { version = "1.15", features = ["union"] }
+slotmap = "1.0"
+object = { version = "0.39", default-features = false, features = ["read_core", "elf", "pe", "macho", "coff", "std"] }
+regex = "1"
+memchr = "2"
+syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "clone-impls", "proc-macro"] }
+cpp_demangle = "0.5"
+rustc-demangle = "0.1"
+msvc-demangler = "0.11"
+undname = "2.1"
+gimli = { version = "0.33", default-features = false, features = ["read", "std"] }
+pdb = "0.8"
+flirt-sig = { version = "=0.2.1", default-features = false }
+kuna-base = { path = "../kuna/crates/kuna-base" }
+kuna-num = { path = "../kuna/crates/kuna-num" }
+kuna-sleigh = { path = "../kuna/crates/kuna-sleigh" }
+kuna-decomp = { path = "crates/kuna-decomp" }
+kuna-analysis = { path = "crates/kuna-analysis" }
+kuna-console = { path = "crates/kuna-console" }
+
+[workspace.lints.clippy]
+disallowed_types = "deny"

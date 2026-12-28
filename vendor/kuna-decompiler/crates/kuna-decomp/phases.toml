@@ -1,0 +1,1357 @@
+# phases.toml -- the kuna phase registry (ADR 0006): the SINGLE SOURCE OF TRUTH
+# for the static tables transcribed from decompiler/cpp/kuna_stages.cc
+# (groupTable, substageTable, surfaceTable). settableTable lives one row per
+# file under phases.d/. build.rs reads both and generates the static tables, the
+# typed OptionValues struct, and the live-value match. The codegen makes any
+# drift a build failure. DO NOT hand-edit the generated Rust.
+
+# ---------------------------------------------------------------------------
+# groupTable: every action/rule GROUP name -> its dominant stage (39 rows).
+# ---------------------------------------------------------------------------
+[[group]]
+group = "base"
+phase = "infra"
+subphase = ""
+note = "setup/teardown (ActionStart/Stop/Constbase) + core passes shared by every variant"
+
+[[group]]
+group = "protorecovery"
+phase = "P4"
+subphase = "prototype-source"
+note = "ActionActiveParam/ActionReturnRecovery/ActionFuncLink trial recovery"
+
+[[group]]
+group = "protorecovery_a"
+phase = "P4"
+subphase = "prototype-source"
+note = "ActionDirectWrite (propagation on)"
+
+[[group]]
+group = "protorecovery_b"
+phase = "P4"
+subphase = "prototype-source"
+note = "ActionDirectWrite (propagation off)"
+
+[[group]]
+group = "noproto"
+phase = "P4"
+subphase = "prototype-source"
+note = "jumptable-variant stand-in (ActionFuncLinkOutOnly)"
+
+[[group]]
+group = "siganalysis"
+phase = "P4"
+subphase = ""
+note = "paramid/signature variant analysis"
+
+[[group]]
+group = "normalanalysis"
+phase = "infra"
+subphase = ""
+note = "normalize-variant setup (ActionNormalizeSetup)"
+
+[[group]]
+group = "deindirect"
+phase = "P4"
+subphase = "prototype-source"
+note = "indirect call -> direct (proto change may restart: edge 5)"
+
+[[group]]
+group = "localrecovery"
+phase = "P6"
+subphase = "stack-frame-layout"
+note = "RestrictLocal/RestructureVarnode/MappedLocalSync/OutputPrototype"
+
+[[group]]
+group = "deadcode"
+phase = "P5"
+subphase = ""
+note = "STRADDLER (s15): consume-bit fact propagation; destroys S2 ops; gated by S3 dead-definition gate (edge 3)"
+
+[[group]]
+group = "typerecovery"
+phase = "P5"
+subphase = "type-propagation"
+note = "ActionInferTypes/ActionConstantPtr/oppool2 Ptr rules"
+
+[[group]]
+group = "stackptrflow"
+phase = "P6"
+subphase = "stack-frame-layout"
+note = "ActionStackPtrFlow"
+
+[[group]]
+group = "blockrecovery"
+phase = "P7"
+subphase = ""
+note = "STRADDLER (s15): BlockStructure/StructureTransform/FinalStructure span S7/S8; ForceGoto consumes the S7 force-goto assertion"
+
+[[group]]
+group = "stackvars"
+phase = "P6"
+subphase = "stack-frame-layout"
+note = "Load/StoreVarnode rules (stack var promotion)"
+
+[[group]]
+group = "deadcontrolflow"
+phase = "P2"
+subphase = "reachability-pruning"
+note = "ActionRedundBranch/ActionDoNothing (CFG edge removal)"
+
+[[group]]
+group = "switchnorm"
+phase = "P2"
+subphase = "switch-model"
+note = "ActionSwitchNorm (jump-table phase-2 normalization)"
+
+[[group]]
+group = "cleanup"
+phase = "infra"
+subphase = ""
+note = "cleanup pool: deferred after fullloop as termination policy (stage-model s14); rules act on S3's artifact"
+
+[[group]]
+group = "splitcopy"
+phase = "P5"
+subphase = "aggregate-union"
+note = "RuleSplitCopy (splitdatatype option)"
+
+[[group]]
+group = "splitpointer"
+phase = "P5"
+subphase = "aggregate-union"
+note = "RuleSplitLoad/Store via pointer (splitdatatype option)"
+
+[[group]]
+group = "merge"
+phase = "P6"
+subphase = "merge-aggressiveness"
+note = "merge phalanx (HighVariable formation) + MarkExplicit/Implied + NameVars"
+
+[[group]]
+group = "dynamic"
+phase = "P6"
+subphase = "alias-facets"
+note = "ActionDynamicMapping/ActionDynamicSymbols (DynamicHash symbols)"
+
+[[group]]
+group = "casts"
+phase = "P9"
+subphase = "cast-policy"
+note = "ActionSetCasts"
+
+[[group]]
+group = "analysis"
+phase = "P3"
+subphase = "simplification-quiescence"
+note = "the main simplification rule pool (oppool1) + MultiCse/ShadowVar/ConditionalConst"
+
+[[group]]
+group = "canonicalcompare"
+phase = "P3"
+subphase = "comparison-canonicalization"
+note = "(kuna) GH-558: RuleIntLessEqual split out of analysis"
+
+[[group]]
+group = "presentcompare"
+phase = "P9"
+subphase = "comparison-canonicalization"
+note = "(kuna) GH-558: ActionPresentCompareForm at the S8->S9 boundary"
+
+[[group]]
+group = "fixateglobals"
+phase = "P1"
+subphase = "code-data-partition"
+note = "ActionMapGlobals: the C++ side's late write-back into the global/data map"
+
+[[group]]
+group = "fixateproto"
+phase = "P4"
+subphase = "prototype-source"
+note = "ActionInputPrototype (commit recovered signature -> P0)"
+
+[[group]]
+group = "constsequence"
+phase = "P5"
+subphase = ""
+note = "RuleStringCopy/RuleStringStore (builtin memcpy/strncpy recognition)"
+
+[[group]]
+group = "bitfields"
+phase = "P5"
+subphase = "aggregate-union"
+note = "RuleBitfield*"
+
+[[group]]
+group = "segment"
+phase = "P2"
+subphase = ""
+note = "RuleSegment/ActionSegmentize (segmented address spaces)"
+
+[[group]]
+group = "returnsplit"
+phase = "P4"
+subphase = ""
+note = "ActionReturnSplit"
+
+[[group]]
+group = "nodejoin"
+phase = "P3"
+subphase = ""
+note = "ActionNodeJoin (phi/def-web node joining)"
+
+[[group]]
+group = "doubleload"
+phase = "P5"
+subphase = ""
+note = "double-precision load pairing"
+
+[[group]]
+group = "doubleprecis"
+phase = "P5"
+subphase = ""
+note = "double-precision arithmetic recovery"
+
+[[group]]
+group = "unreachable"
+phase = "P2"
+subphase = "reachability-pruning"
+note = "ActionDeterminedBranch/ActionUnreachable (edge 6: S5 facts remove CFG edges)"
+
+[[group]]
+group = "subvar"
+phase = "P3"
+subphase = ""
+note = "subvariable-flow transforms"
+
+[[group]]
+group = "floatprecision"
+phase = "P5"
+subphase = ""
+note = "float precision normalization"
+
+[[group]]
+group = "conditionalexe"
+phase = "P3"
+subphase = ""
+note = "ActionConditionalExe/RuleOrPredicate"
+
+[[group]]
+group = "normalizebranches"
+phase = "P8"
+subphase = ""
+note = "ActionNormalizeBranches (branch normalization for structuring)"
+
+# ---------------------------------------------------------------------------
+# substageTable: every named decision point (40 rows).
+# ---------------------------------------------------------------------------
+[[subphase]]
+name = "assertion-admission"
+phase = "P0"
+decision = "is an incoming fact ground truth or a bias; does it clear caches or only reflow"
+assertion = "per-fact lock / cache policy"
+strength = "HARD"
+rewind = "P0"
+latent = true
+exposure = "LATENT: confidence-graded admission (roadmap 16.6); kuna kassert records hard|hint"
+
+[[subphase]]
+name = "pipeline-variant"
+phase = "P0"
+decision = "which named pipeline/preset runs; restart budget"
+assertion = "configuration assertion"
+strength = "HARD"
+rewind = "P1"
+latent = false
+exposure = "option setaction; command pipeline (kuna)"
+
+[[subphase]]
+name = "environment-binding"
+phase = "P1"
+decision = "loader, architecture, platform/ABI, load address"
+assertion = "environment assertion"
+strength = "HARD"
+rewind = "P1"
+latent = false
+exposure = "option setlanguage; .ldefs/.cspec selection at SleighArchitecture build"
+
+[[subphase]]
+name = "code-data-partition"
+phase = "P1"
+decision = "which gaps are code; which data cells are code pointers; segment permissions"
+assertion = "segment/global annotation"
+strength = "HARD"
+rewind = "P1"
+latent = false
+exposure = "command global add/remove/spaces; command readonly; option readonly"
+
+[[subphase]]
+name = "decode-context"
+phase = "P2"
+decision = "which decoder context (THUMB, addr16/32, ...) applies at each address"
+assertion = "context-set at address"
+strength = "HARD"
+rewind = "P2"
+latent = false
+exposure = "command set context; option allowcontextset"
+
+[[subphase]]
+name = "decode-error-policy"
+phase = "P2"
+decision = "unimplemented/bad-data/out-of-bounds/too-many-instructions: truncate vs throw vs ignore"
+assertion = "flow option flags"
+strength = "HARD"
+rewind = "P2"
+latent = false
+exposure = "options ignoreunimplemented/errorunimplemented/errorreinterpreted/errortoomanyinstructions/maxinstruction"
+
+[[subphase]]
+name = "flow-classification"
+phase = "P2"
+decision = "call-vs-branch (PIC, thunk, tail call); noreturn kills fall-through"
+assertion = "flow override"
+strength = "HARD"
+rewind = "P2"
+latent = false
+exposure = "command override flow; option noreturn"
+
+[[subphase]]
+name = "inline-inject"
+phase = "P2"
+decision = "clone callee body vs splice fixup p-code vs keep call"
+assertion = "inline/inject directive"
+strength = "HARD"
+rewind = "P2"
+latent = false
+exposure = "option inline; command fixup call / fixup callother"
+
+[[subphase]]
+name = "switch-model"
+phase = "P2"
+decision = "which model explains a BRANCHIND (Basic/Basic2/Trivial/Assisted/Override); table bounds; case count"
+assertion = "explicit jump table"
+strength = "HARD"
+rewind = "P2"
+latent = false
+exposure = "command override jumptable; Override::insertMultistageJump; options jumptablemax/jumpload"
+
+[[subphase]]
+name = "reachability-pruning"
+phase = "P2"
+decision = "remove or keep unreachable blocks"
+assertion = "unreachable policy"
+strength = "HINT"
+rewind = "P2"
+latent = true
+exposure = "LATENT at user level (removeUnreachableBlocks flag-gated in flow)"
+
+[[subphase]]
+name = "heritage-staging"
+phase = "P3"
+decision = "per-space order and delay of SSA construction (stack delayed to collect varnodes first)"
+assertion = "per-space delay"
+strength = "HARD"
+rewind = "P3"
+latent = true
+exposure = "LATENT at user level (HeritageInfo.delay from arch spec)"
+
+[[subphase]]
+name = "dead-definition-gate"
+phase = "P3"
+decision = "when dead-code removal is allowed per space (pass > deadcodedelay); premature removal -> restart"
+assertion = "deadcode-delay"
+strength = "HARD"
+rewind = "P3"
+latent = false
+exposure = "command deadcode delay (Override::insertDeadcodeDelay; auto-bumped, survives restart - edge 3)"
+
+[[subphase]]
+name = "phi-range-granularity"
+phase = "P3"
+decision = "split a memory range at gaps before placing phis (hardcoded size>4 && max<size)"
+assertion = "(none today)"
+strength = "NONE"
+rewind = "P3"
+latent = true
+exposure = "LATENT everywhere (matters for struct-heavy frames)"
+
+[[subphase]]
+name = "simplification-quiescence"
+phase = "P3"
+decision = "which algebraic/peephole rules fire; when the local fixed point is declared"
+assertion = "per-rule enable/disable"
+strength = "HARD"
+rewind = "P3"
+latent = false
+exposure = "option togglerule; arch extra_pool_rules injection slot"
+
+[[subphase]]
+name = "comparison-canonicalization"
+phase = "P3"
+decision = "canonicalize V <= c into V < c+1 for analysis (3 sites via replaceLessequal)"
+assertion = "compareform canonical|original"
+strength = "HARD"
+rewind = "P3"
+latent = false
+exposure = "(kuna GH-558) option compareform; groups canonicalcompare/presentcompare"
+
+[[subphase]]
+name = "prototype-source"
+phase = "P4"
+decision = "locked/declared signature vs trial recovery"
+assertion = "locked prototype"
+strength = "HARD"
+rewind = "P4"
+latent = false
+exposure = "commands prototype lock / override prototype / parse line; map param/return"
+
+[[subphase]]
+name = "trial-budget"
+phase = "P4"
+decision = "how many passes before param/return trials freeze (numpasses >= maxpass)"
+assertion = "pass budget"
+strength = "HINT"
+rewind = "P4"
+latent = true
+exposure = "LATENT as a user assertion (maxpass per prototype model)"
+
+[[subphase]]
+name = "abi-trust"
+phase = "P4"
+decision = "trust platform ABI for trashed/preserved vs infer from dataflow"
+assertion = "ABI-trust flag"
+strength = "HINT"
+rewind = "P4"
+latent = false
+exposure = "options defaultprototype/protoeval"
+
+[[subphase]]
+name = "extrapop"
+phase = "P4"
+decision = "stack adjustment across calls when underdetermined (StackSolver)"
+assertion = "extrapop override"
+strength = "HARD"
+rewind = "P4"
+latent = false
+exposure = "option extrapop"
+
+[[subphase]]
+name = "interproc-regime"
+phase = "P4"
+decision = "per-function-with-restart vs bottom-up SCC summaries vs on-demand whole-program"
+assertion = "regime selection"
+strength = "NONE"
+rewind = "P4"
+latent = true
+exposure = "LATENT in all three decompilers (each regime hardcoded)"
+
+[[subphase]]
+name = "range-facts"
+phase = "P5"
+decision = "widening strategy and iteration cutoffs; feeds S2 jump-table bounds and determined branches"
+assertion = "range assertion"
+strength = "HARD"
+rewind = "P5"
+latent = true
+exposure = "LATENT everywhere (only indirect: option jumptablemax caps case count)"
+
+[[subphase]]
+name = "const-pointer"
+phase = "P5"
+decision = "is this constant an address? (space attribute > usage inference)"
+assertion = "pointer/equate annotation"
+strength = "HARD"
+rewind = "P5"
+latent = false
+exposure = "option inferconstptr; commands map address / global add"
+
+[[subphase]]
+name = "type-propagation"
+phase = "P5"
+decision = "per-opcode flow direction; lattice solve; type locks are HARD stops"
+assertion = "type lock | type hint"
+strength = "HARD"
+rewind = "P5"
+latent = false
+exposure = "commands retype / type varnode (typelock); Ghidra-actual rewind: whole function"
+
+[[subphase]]
+name = "aggregate-union"
+phase = "P5"
+decision = "when to synthesize struct/array; which union field wins (ScoreUnionFields weights)"
+assertion = "union facet | must-struct"
+strength = "HARD"
+rewind = "P5"
+latent = false
+exposure = "command map unionfacet (DynamicHash); option splitdatatype; scoring weights LATENT"
+
+[[subphase]]
+name = "solver-budget"
+phase = "P5"
+decision = "type-propagation pass cap (7, compile-time)"
+assertion = "solver budget"
+strength = "HINT"
+rewind = "P5"
+latent = true
+exposure = "LATENT (compile-time constant)"
+
+[[subphase]]
+name = "merge-aggressiveness"
+phase = "P6"
+decision = "forced (phi/address-tied) vs speculative (cover/type) vs adjacent merges"
+assertion = "isolate"
+strength = "HARD"
+rewind = "P6"
+latent = false
+exposure = "command isolate (Symbol::setIsolated blocks speculative merge)"
+
+[[subphase]]
+name = "stack-frame-layout"
+phase = "P6"
+decision = "overlapping RangeHint conflict policy: typelock > rangeType > type specificity"
+assertion = "stack symbol + type lock"
+strength = "HARD"
+rewind = "P6"
+latent = false
+exposure = "command map address + retype (locked stack symbols)"
+
+[[subphase]]
+name = "alias-facets"
+phase = "P6"
+decision = "which stack offsets a pointer may alias; binding symbols to temporaries by dataflow hash"
+assertion = "dynamic-hash symbol"
+strength = "HARD"
+rewind = "P6"
+latent = false
+exposure = "command map hash; option aliasblock (boundary policy itself LATENT)"
+
+[[subphase]]
+name = "explicit-implied"
+phase = "P6"
+decision = "does a value get its own named token or inline into its parent expression"
+assertion = "per-variable visibility"
+strength = "HINT"
+rewind = "P9"
+latent = true
+exposure = "LATENT per-variable everywhere (high-value readability knob)"
+
+[[subphase]]
+name = "loop-refinement"
+phase = "P7"
+decision = "how aggressively to absorb nodes into loops; force single-exit via guarded successors"
+assertion = "region-shaping options"
+strength = "HINT"
+rewind = "P7"
+latent = true
+exposure = "LATENT in Ghidra/Reko (angr-only options); kuna `region tree/blocks/walk` (KunaRegionIdentifier) = observable half"
+
+[[subphase]]
+name = "edge-virtualization"
+phase = "P7"
+decision = "which edge to cut (become goto) when a region won't structure"
+assertion = "force-goto (per-edge)"
+strength = "HARD"
+rewind = "P7"
+latent = false
+exposure = "command force goto (Override::insertForceGoto)"
+
+[[subphase]]
+name = "reident-batching"
+phase = "P7"
+decision = "defer graph-topology updates so de-optimization passes can iterate"
+assertion = "pass-set selection"
+strength = "HINT"
+rewind = "P7"
+latent = true
+exposure = "LATENT in Ghidra (angr delay_graph_updates)"
+
+[[subphase]]
+name = "schema-precedence"
+phase = "P8"
+decision = "rule order when structuring patterns overlap (greedy: Goto,Cat,If,IfElse,While,DoWhile,InfLoop,Switch)"
+assertion = "structurer selection"
+strength = "HINT"
+rewind = "P8"
+latent = true
+exposure = "LATENT rule order in Ghidra/Reko (angr structurer_cls)"
+
+[[subphase]]
+name = "goto-quality-acceptance"
+phase = "P8"
+decision = "accept or roll back a graph edit based on measured structure quality (goto count, loop shape)"
+assertion = "quality policy"
+strength = "HINT"
+rewind = "P8"
+latent = true
+exposure = "LATENT - no rollback in Ghidra (kuna command quality = observable half; roadmap 16.4)"
+
+[[subphase]]
+name = "readability-rewrites"
+phase = "P8"
+decision = "switch-vs-if-cascade, for-recognition, condition complexity"
+assertion = "structuring options"
+strength = "HINT"
+rewind = "P8"
+latent = false
+exposure = "options analyzeforloops / jumptablemax"
+
+[[subphase]]
+name = "naming-policy"
+phase = "P9"
+decision = "auto vs symbol-derived vs semantic-pattern names; preservation of user names; angr-style (vN/aN/dat_/sub_/label_) vs Ghidra-style default names"
+assertion = "name lock (cosmetic); namestyle angr|ghidra"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "commands rename / name varnode (namelock); option namespacestrategy; option namestyle"
+
+[[subphase]]
+name = "cast-policy"
+phase = "P9"
+decision = "minimal-necessary vs always vs never (CastStrategyC)"
+assertion = "cast option"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "option nocastprinting (global; per-expression LATENT everywhere)"
+
+[[subphase]]
+name = "literal-format"
+phase = "P9"
+decision = "integer base, NULL-vs-0, per-symbol display format"
+assertion = "format assertion (per-symbol or global)"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "options integerformat/nullprinting; commands force varnode / force datatype / map convert"
+
+[[subphase]]
+name = "pointer-notation"
+phase = "P9"
+decision = "render standalone PTRADD as base + index vs &base[index]"
+assertion = "arraynotation on|off"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "(kuna GH-558) option arraynotation -> PrintC::opPtradd"
+
+[[subphase]]
+name = "condition-form"
+phase = "P9"
+decision = "render a boolean-context zero comparison explicitly (x != 0) vs truthy (x)"
+assertion = "truthycond on|off|ptrchain|valuechain|loadchain"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "(kuna DIV-36) option truthycond -> PrintC::opBinary CONDITION_CONTEXT consumption"
+
+[[subphase]]
+name = "brace-form"
+phase = "P9"
+decision = "single-statement if bodies: always braced vs braceless indented"
+assertion = "braceelide on|off"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "(kuna DIV-37) option braceelide -> PrintC::emitBlockIf if_body_elides"
+
+[[subphase]]
+name = "warning-style"
+phase = "P9"
+decision = "render analysis warnings as full banner lines vs terse end-of-line slugs"
+assertion = "warnstyle inline|banner"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "(kuna DIV-38) option warnstyle -> PrintC::emitCommentGroup warning_slug + flush_eol_warnings"
+
+[[subphase]]
+name = "array-cover-width"
+phase = "P9"
+decision = "an access spanning more than one array element: element-zero subscript vs the width-carrying sized field"
+assertion = "arraycoverwidth on|off"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "(kuna) option arraycoverwidth -> PrintC::pushPartialSymbol whole-symbol break"
+
+[[subphase]]
+name = "empty-string-constant"
+phase = "P9"
+decision = "a constant pointer whose readonly target holds a zero-character string: the empty literal vs the address, decided on whether the bytes past the terminator contradict string data"
+assertion = "emptystrconst on|off"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "(kuna) option emptystrconst -> PrintC::pushPtrCharConstant literal gate"
+
+[[subphase]]
+name = "string-literal-section-constant"
+phase = "P9"
+decision = "a pointer-wide constant inside a string-literal section that nothing types char *: the literal vs the integer or address"
+assertion = "cstringconst on|off"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "(kuna) option cstringconst -> PrintC::push_vn_explicit_ir pointer and call-argument arms + kuna_cstringconst::literal_char"
+
+[[subphase]]
+name = "type-definition-preamble"
+phase = "P9"
+decision = "print the definitions of the composite/enum/typedef types a function's C names above it vs the bare function document"
+assertion = "structdefs on|off"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "(kuna) option structdefs -> PrintC::emit_type_definition_preamble + kuna_structdefs::referenced_types"
+
+[[subphase]]
+name = "constant-address-global"
+phase = "P9"
+decision = "a pointer-typed constant that addresses program data with no symbol: the casted integer vs the address of the global it names, declared at the type the function uses it at; and whether an address read at several types is named once and viewed through casts"
+assertion = "globalref off|on|views"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "(kuna) option globalref -> PrintC::push_vn_explicit_ir pointer-constant arm + kuna_globalref::Plan"
+
+[[subphase]]
+name = "external-refinement"
+phase = "P9"
+decision = "proposed renames/retypes/summaries: an assertion writer into P0 for the next run"
+assertion = "any P0 assertion"
+strength = "HINT"
+rewind = "P0"
+latent = false
+exposure = "the console itself; kassert (kuna) is the uniform writer"
+
+# ---------------------------------------------------------------------------
+# surfaceTable: existing console/option surface -> sub-stage it operates (90).
+# ---------------------------------------------------------------------------
+[[surface]]
+surface = "option extrapop"
+phase = "P4"
+subphase = "extrapop"
+note = ""
+
+[[surface]]
+surface = "option readonly"
+phase = "P1"
+subphase = "code-data-partition"
+note = "treat read-only memory as constant"
+
+[[surface]]
+surface = "option defaultprototype"
+phase = "P4"
+subphase = "abi-trust"
+note = ""
+
+[[surface]]
+surface = "option protoeval"
+phase = "P4"
+subphase = "abi-trust"
+note = "evaluation model for called functions"
+
+[[surface]]
+surface = "option inferconstptr"
+phase = "P5"
+subphase = "const-pointer"
+note = ""
+
+[[surface]]
+surface = "option analyzeforloops"
+phase = "P8"
+subphase = "readability-rewrites"
+note = ""
+
+[[surface]]
+surface = "option inline"
+phase = "P2"
+subphase = "inline-inject"
+note = ""
+
+[[surface]]
+surface = "option noreturn"
+phase = "P2"
+subphase = "flow-classification"
+note = ""
+
+[[surface]]
+surface = "option warning"
+phase = "P0"
+subphase = ""
+note = "diagnostic routing (cross-cutting)"
+
+[[surface]]
+surface = "option nullprinting"
+phase = "P9"
+subphase = "literal-format"
+note = ""
+
+[[surface]]
+surface = "option inplaceops"
+phase = "P9"
+subphase = "literal-format"
+note = "+=/-= rendering"
+
+[[surface]]
+surface = "option conventionprinting"
+phase = "P9"
+subphase = "naming-policy"
+note = ""
+
+[[surface]]
+surface = "option nocastprinting"
+phase = "P9"
+subphase = "cast-policy"
+note = ""
+
+[[surface]]
+surface = "option integerformat"
+phase = "P9"
+subphase = "literal-format"
+note = ""
+
+[[surface]]
+surface = "option maxlinewidth"
+phase = "P9"
+subphase = ""
+note = "pure formatting"
+
+[[surface]]
+surface = "option indentincrement"
+phase = "P9"
+subphase = ""
+note = "pure formatting"
+
+[[surface]]
+surface = "option commentstyle"
+phase = "P9"
+subphase = ""
+note = "pure formatting"
+
+[[surface]]
+surface = "option braceformat"
+phase = "P9"
+subphase = ""
+note = "pure formatting"
+
+[[surface]]
+surface = "option setaction"
+phase = "P0"
+subphase = "pipeline-variant"
+note = ""
+
+[[surface]]
+surface = "option currentaction"
+phase = "P0"
+subphase = "pipeline-variant"
+note = ""
+
+[[surface]]
+surface = "option allowcontextset"
+phase = "P2"
+subphase = "decode-context"
+note = ""
+
+[[surface]]
+surface = "option setlanguage"
+phase = "P1"
+subphase = "environment-binding"
+note = ""
+
+[[surface]]
+surface = "option jumptablemax"
+phase = "P2"
+subphase = "switch-model"
+note = "also S8 readability straddler"
+
+[[surface]]
+surface = "option jumpload"
+phase = "P2"
+subphase = "switch-model"
+note = ""
+
+[[surface]]
+surface = "option togglerule"
+phase = "P3"
+subphase = "simplification-quiescence"
+note = ""
+
+[[surface]]
+surface = "option aliasblock"
+phase = "P6"
+subphase = "alias-facets"
+note = ""
+
+[[surface]]
+surface = "option maxinstruction"
+phase = "P2"
+subphase = "decode-error-policy"
+note = ""
+
+[[surface]]
+surface = "option ignoreunimplemented"
+phase = "P2"
+subphase = "decode-error-policy"
+note = ""
+
+[[surface]]
+surface = "option errorunimplemented"
+phase = "P2"
+subphase = "decode-error-policy"
+note = ""
+
+[[surface]]
+surface = "option errorreinterpreted"
+phase = "P2"
+subphase = "decode-error-policy"
+note = ""
+
+[[surface]]
+surface = "option errortoomanyinstructions"
+phase = "P2"
+subphase = "decode-error-policy"
+note = ""
+
+[[surface]]
+surface = "option namespacestrategy"
+phase = "P9"
+subphase = "naming-policy"
+note = ""
+
+[[surface]]
+surface = "option splitdatatype"
+phase = "P5"
+subphase = "aggregate-union"
+note = ""
+
+[[surface]]
+surface = "option nanignore"
+phase = "P5"
+subphase = ""
+note = "float NaN-test simplification policy"
+
+[[surface]]
+surface = "option compareform"
+phase = "P3"
+subphase = "comparison-canonicalization"
+note = "(kuna GH-558)"
+
+[[surface]]
+surface = "option arraynotation"
+phase = "P9"
+subphase = "pointer-notation"
+note = "(kuna GH-558)"
+
+[[surface]]
+surface = "option truthycond"
+phase = "P9"
+subphase = "condition-form"
+note = "(kuna DIV-36)"
+
+[[surface]]
+surface = "option braceelide"
+phase = "P9"
+subphase = "brace-form"
+note = "(kuna DIV-37)"
+
+[[surface]]
+surface = "option warnstyle"
+phase = "P9"
+subphase = "warning-style"
+note = "(kuna DIV-38)"
+
+[[surface]]
+surface = "option structdefs"
+phase = "P9"
+subphase = "type-definition-preamble"
+note = "(kuna) print the referenced composite definitions above the function"
+
+[[surface]]
+surface = "option returnpair"
+phase = "P4"
+subphase = "trial-budget"
+note = "(kuna GH-6990) keep multi-register returns single"
+
+[[surface]]
+surface = "option memsetrecover"
+phase = "P5"
+subphase = "constsequence"
+note = "(kuna GH-9230) collapse constant-fill runs into builtin_memset"
+
+[[surface]]
+surface = "option rodatastring"
+phase = "P5"
+subphase = "constsequence"
+note = "(kuna) collapse a read-only string block copy into builtin_strncpy"
+
+[[surface]]
+surface = "option heaprodatastring"
+phase = "P5"
+subphase = "constsequence"
+note = "(kuna) collapse heap-destination wide/overlapping rodata STORE copies into builtin_strncpy"
+
+[[surface]]
+surface = "option v850indirectbranch"
+phase = "P2"
+subphase = "flow-classification"
+note = "(kuna GH-8817) reclassify V850 jmp [reg] CALLIND -> BRANCHIND for switch recovery"
+
+[[surface]]
+surface = "option tailcalljump"
+phase = "P2"
+subphase = "flow-classification"
+note = "(kuna tee-O2 tail-jumps) recover a direct jmp or a bounded conditional jump to another function's entry (e.g. jmp setlocale@plt), and under `on` a veneer's computed jump to a callee outside the declared extent or whose stated prototype loses nothing, as a tail call (CALL + RETURN) instead of inlining the callee"
+
+[[surface]]
+surface = "option tailcallframe"
+phase = "P2"
+subphase = "flow-classification"
+note = "(kuna) recover a direct jmp whose target no discovery oracle found as a tail call, from the frame teardown that precedes it, instead of decoding the callee into the caller"
+
+[[surface]]
+surface = "option funcboundflow"
+phase = "P2"
+subphase = "flow-classification"
+note = "(kuna) bound fall-through at a known function entry so a function ending in an unnamed static no-return call does not decode the next function's body into itself"
+
+[[surface]]
+surface = "option overlapbranch"
+phase = "P2"
+subphase = "flow-classification"
+note = "(kuna) a conditional branch whose target lies strictly inside its own fall-through instruction: end the fall-through in a halt instead of letting the overlapping decode swallow the target (anti-disassembly junk lead byte)"
+
+[[surface]]
+surface = "option sparcstructret"
+phase = "P2"
+subphase = "flow-classification"
+note = "(kuna GH-6882) SPARC struct-return post-call unimp falls through instead of becoming a non-returning CALLIND"
+
+[[surface]]
+surface = "option arraystride"
+phase = "P3"
+subphase = "simplification-quiescence"
+note = "(kuna GH-8724) re-express a strided-induction offset accumulator as counter*stride to recover the array index"
+
+[[surface]]
+surface = "option stackguard"
+phase = "P7"
+subphase = "edge-virtualization"
+note = "(kuna angr-port) strip the -fstack-protector canary epilogue so the shared-return goto is eliminated"
+
+[[surface]]
+surface = "option msvcstackguard"
+phase = "P7"
+subphase = "edge-virtualization"
+note = "(kuna GH-468) strip the MSVC /GS frame-cookie check + its entry-side scramble, which the glibc stackguard matcher cannot see"
+
+[[surface]]
+surface = "option securitycheck"
+phase = "P7"
+subphase = "edge-virtualization"
+note = "(kuna oxidizer-port) strip rustc's bounds/slice/divide-by-zero panic branches so a checked access reads as a plain statement"
+
+[[surface]]
+surface = "option branchflip"
+phase = "P8"
+subphase = "readability-rewrites"
+note = "(kuna angr-port) flip negated-guard if/else branches for linearity (if (x==0) -> if (x!=0), arms swapped)"
+
+[[surface]]
+surface = "force goto"
+phase = "P7"
+subphase = "edge-virtualization"
+note = "Override::insertForceGoto"
+
+[[surface]]
+surface = "override jumptable"
+phase = "P2"
+subphase = "switch-model"
+note = "JumpBasicOverride"
+
+[[surface]]
+surface = "override flow"
+phase = "P2"
+subphase = "flow-classification"
+note = "Override::insertFlowOverride"
+
+[[surface]]
+surface = "override prototype"
+phase = "P4"
+subphase = "prototype-source"
+note = "Override::insertProtoOverride"
+
+[[surface]]
+surface = "deadcode delay"
+phase = "P3"
+subphase = "dead-definition-gate"
+note = "Override::insertDeadcodeDelay"
+
+[[surface]]
+surface = "prototype lock"
+phase = "P4"
+subphase = "prototype-source"
+note = "FuncProto input/output lock"
+
+[[surface]]
+surface = "prototype unlock"
+phase = "P4"
+subphase = "prototype-source"
+note = ""
+
+[[surface]]
+surface = "parse line"
+phase = "P4"
+subphase = "prototype-source"
+note = "declared signature (also seeds S5 types)"
+
+[[surface]]
+surface = "retype"
+phase = "P5"
+subphase = "type-propagation"
+note = "symbol typelock - HARD stop in propagateTypeEdge"
+
+[[surface]]
+surface = "type varnode"
+phase = "P5"
+subphase = "type-propagation"
+note = ""
+
+[[surface]]
+surface = "map unionfacet"
+phase = "P5"
+subphase = "aggregate-union"
+note = "DynamicHash-keyed UnionFacetSymbol"
+
+[[surface]]
+surface = "map hash"
+phase = "P6"
+subphase = "alias-facets"
+note = "DynamicHash symbol attachment"
+
+[[surface]]
+surface = "map address"
+phase = "P6"
+subphase = "stack-frame-layout"
+note = "also S1 globals when address is global"
+
+[[surface]]
+surface = "map convert"
+phase = "P9"
+subphase = "literal-format"
+note = ""
+
+[[surface]]
+surface = "force varnode"
+phase = "P9"
+subphase = "literal-format"
+note = ""
+
+[[surface]]
+surface = "force datatype"
+phase = "P9"
+subphase = "literal-format"
+note = ""
+
+[[surface]]
+surface = "rename"
+phase = "P9"
+subphase = "naming-policy"
+note = "namelock"
+
+[[surface]]
+surface = "name varnode"
+phase = "P9"
+subphase = "naming-policy"
+note = ""
+
+[[surface]]
+surface = "isolate"
+phase = "P6"
+subphase = "merge-aggressiveness"
+note = "Symbol::setIsolated"
+
+[[surface]]
+surface = "set context"
+phase = "P2"
+subphase = "decode-context"
+note = "ContextDatabase"
+
+[[surface]]
+surface = "global add"
+phase = "P1"
+subphase = "code-data-partition"
+note = ""
+
+[[surface]]
+surface = "global remove"
+phase = "P1"
+subphase = "code-data-partition"
+note = ""
+
+[[surface]]
+surface = "volatile"
+phase = "P1"
+subphase = "code-data-partition"
+note = "userop semantics straddle S3/S5 (s15)"
+
+[[surface]]
+surface = "readonly"
+phase = "P1"
+subphase = "code-data-partition"
+note = ""
+
+[[surface]]
+surface = "fixup call"
+phase = "P2"
+subphase = "inline-inject"
+note = "p-code injection"
+
+[[surface]]
+surface = "fixup callother"
+phase = "P2"
+subphase = "inline-inject"
+note = ""
+
+[[surface]]
+surface = "structure blocks"
+phase = "P7"
+subphase = ""
+note = "direct structurer sub-query on an arbitrary graph"
+
+[[surface]]
+surface = "region tree"
+phase = "P7"
+subphase = "loop-refinement"
+note = "(kuna angr-port) analysis-only nested region tree over bblocks (KunaRegionIdentifier; angr GraphRegion.dbg_print)"
+
+[[surface]]
+surface = "region blocks"
+phase = "P7"
+subphase = "loop-refinement"
+note = "(kuna angr-port) flat regions_by_block_addrs dump per identified region"
+
+[[surface]]
+surface = "region walk"
+phase = "P7"
+subphase = "loop-refinement"
+note = "(kuna angr-port) recursive region-order walk over every leaf basic block"
+
+[[surface]]
+surface = "kassert"
+phase = "P0"
+subphase = "assertion-admission"
+note = "(kuna) uniform typed assertion writer"
+
+[[surface]]
+surface = "pipeline"
+phase = "P0"
+subphase = "pipeline-variant"
+note = "(kuna) reduced-pipeline sub-query (mechanism c-prime)"
+
+[[surface]]
+surface = "quality"
+phase = "P8"
+subphase = "goto-quality-acceptance"
+note = "(kuna) goto-count metric, observable half"
+
+[[surface]]
+surface = "restarts"
+phase = "P0"
+subphase = ""
+note = "(kuna) feedback-edge observability (mechanism c)"
+
+[[surface]]
+surface = "option switchmodbound"
+phase = "P2"
+subphase = "switch-model"
+note = "(kuna GH-9191) bound a LOAD-table jumptable by a modulo/and-mask on its index"
+
+[[surface]]
+surface = "option constselectjump"
+phase = "P2"
+subphase = "switch-model"
+note = "(kuna) recover a BRANCHIND whose destination is a select over constant addresses"
+
+[[surface]]
+surface = "option switchguardbound"
+phase = "P2"
+subphase = "switch-model"
+note = "(kuna, angr) bound a LOAD-table jumptable by an out-of-band CBRANCH range guard the guard analysis missed"
+
+[[surface]]
+surface = "option switchsharedcase"
+phase = "P2"
+subphase = "switch-model"
+note = "(kuna, angr) recover a GCC PIC relative-offset jump table whose base register is loop-carried (getopt switch); rebuild the meld to the guarded load index"
+
+[[surface]]
+surface = "option switchmultipred"
+phase = "P2"
+subphase = "switch-model"
+note = "(kuna, angr) recover an image-base-relative jump table whose bound guard is unrolled across MULTIPLE dispatch predecessors (abnormal switch case); union the per-path guard prefixes across the dispatch MULTIEQUAL"
+
+[[surface]]
+surface = "option unrolledguard"
+phase = "P2"
+subphase = "switch-model"
+note = "(kuna, angr) recover the interleaved jump tables of an MSVC optimized memcpy/memmove (Duff's device): skip a recovered sibling table's undecoded case-target edge in the partial-flow collect_edges instead of throwing"
+
+[[surface]]
+surface = "option stackalias"
+phase = "P6"
+subphase = "alias-facets"
+note = "(kuna GH-8500) hold a store-through-a-stack-pointer-alias across the deadcode race"
+
+[[surface]]
+surface = "option retinputhalf"
+phase = "P4"
+subphase = "output-prototype"
+note = "(kuna) keep a returned register half that carries a formal input parameter, instead of discarding it as uncomputed leftover (the dropped-half/dropped-argument defect)"
+
+[[surface]]
+surface = "option retpushedhalf"
+phase = "P4"
+subphase = "output-prototype"
+note = "(kuna) a register the function only ever PUSHED is stack maintenance, not a value it placed in a return register (the alignment push/pop invented-argument defect)"
+
+[[surface]]
+surface = "option rustabi"
+phase = "P4"
+subphase = "output-prototype"
+note = "(kuna rustc) keep the two-register ScalarPair a Rust Result/Option is returned in, and give the call site the paired output the model asked for"
+
+[[surface]]
+surface = "option loweredswitch"
+phase = "P2"
+subphase = "switch-model"
+note = "(kuna angr-port) reconstruct a compiler-lowered comparison cascade into a switch jump-table"
+
+[[surface]]
+surface = "option loopbreak_recovery"
+phase = "P8"
+subphase = "goto-quality-acceptance"
+note = "(kuna angr-port) lower loop-exit `goto <successor>` edges to structured `break;` (port of Ghidra BlockGraph::scopeBreak)"
+
+[[surface]]
+surface = "option namestyle"
+phase = "P9"
+subphase = "naming-policy"
+note = "(kuna angr-naming) master default-name scheme: angr vN/aN/dat_/sub_/label_ + location comments vs upstream Ghidra naming"
+
+
+[[subphase]]
+name = "infinite-loop-style"
+phase = "P9"
+decision = "spell unconditional C loops with a top or bottom constant-true condition"
+assertion = "infloopstyle while|do"
+strength = "HARD"
+rewind = "P9"
+latent = false
+exposure = "option infloopstyle -> PrintC::emit_block_inf_loop_c"
+
+# ---------------------------------------------------------------------------
+# settableTable: one file per option under phases.d/, read in file-name order
+# (that order is the catalog order). See phases.d/README.md.
+# ---------------------------------------------------------------------------

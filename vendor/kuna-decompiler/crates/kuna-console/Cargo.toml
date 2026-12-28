@@ -1,0 +1,28 @@
+[package]
+autotests = false
+name = "kuna-console"
+description = "kuna Rust port: console front-end (decomp_dbg)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kuna-decomp.workspace = true
+kuna-base.workspace = true
+kuna-num.workspace = true
+kuna-sleigh.workspace = true
+kuna-analysis.workspace = true
+# The shared decompile-project core (`src/project.rs`) re-parses the binary via
+# `object` for the README metadata (entry point + named sections — the engine's
+# LoadImage sections carry no names); the Listing/xref tier integration test
+# (`tests/verify_listing_core.rs`) also parses the fixture ELF into an
+# `object::File` to drive `Listing::build`.  Already in the workspace graph via
+# kuna-analysis, so this adds no new crate.
+object.workspace = true
+unicode-ident = "1"
+
+[lints]
+workspace = true
+

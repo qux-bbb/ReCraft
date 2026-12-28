@@ -156,6 +156,10 @@ enum Commands {
         /// Write the pseudo-C to this file instead of stdout.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Decompiler backend: `recraft` (default, built-in) or `kuna` (experimental,
+        /// requires a build with `--features kuna`).
+        #[arg(long, value_enum, default_value_t = DecompileBackend::Recraft)]
+        backend: DecompileBackend,
     },
     /// Show the DWARF line table (`file:line` per address).
     Lines {
@@ -755,20 +759,36 @@ fn run(cli: Cli) -> Result<()> {
             structured,
             l2,
             out,
+            backend,
         } => {
             let materialized = materialize_project(&project)?;
-            cmd_decompile(
-                &materialized.path,
-                DecompileOptions {
-                    addr: addr.as_deref(),
-                    max_insns,
-                    as_json: json,
-                    with_addresses: addresses,
-                    structured,
-                    l2,
-                    out_file: out,
-                },
-            )
+            if backend == DecompileBackend::Kuna {
+                if structured || l2 {
+                    return Err(Error::invalid_argument(
+                        "--structured/--l2 are ReCraft-backend options; the Kuna backend outputs its own structured C",
+                    ));
+                }
+                cmd_decompile_kuna(
+                    &materialized.path,
+                    addr.as_deref(),
+                    json,
+                    addresses,
+                    out.as_ref(),
+                )
+            } else {
+                cmd_decompile(
+                    &materialized.path,
+                    DecompileOptions {
+                        addr: addr.as_deref(),
+                        max_insns,
+                        as_json: json,
+                        with_addresses: addresses,
+                        structured,
+                        l2,
+                        out_file: out,
+                    },
+                )
+            }
         }
         Commands::Lines {
             project,
@@ -2978,6 +2998,14 @@ fn cmd_funcs(project: &Path, as_json: bool) -> Result<()> {
 
 // ---------------------------------------------------------------- decompile ----
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum DecompileBackend {
+    /// ReCraft's built-in `recraft-ir` + `recraft-decompile` pipeline.
+    Recraft,
+    /// Kuna's in-process library backend (experimental; compiled with `--features kuna`).
+    Kuna,
+}
+
 /// Rendering options for `decompile`, grouped so the function keeps a readable signature.
 struct DecompileOptions<'a> {
     addr: Option<&'a str>,
@@ -3076,6 +3104,177 @@ fn cmd_decompile(project: &Path, options: DecompileOptions<'_>) -> Result<()> {
         } else {
             println!("{}", line.text);
         }
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "kuna"))]
+fn cmd_decompile_kuna(
+    _project: &Path,
+    _addr: Option<&str>,
+    _as_json: bool,
+    _with_addresses: bool,
+    _out_file: Option<&PathBuf>,
+) -> Result<()> {
+    Err(Error::invalid_argument(
+        "this recraft-cli was built without the `kuna` feature; rebuild with `cargo build -p recraft-cli --features kuna`",
+    ))
+}
+
+#[cfg(feature = "kuna")]
+fn cmd_decompile_kuna(
+    project: &Path,
+    addr: Option<&str>,
+    as_json: bool,
+    with_addresses: bool,
+    out_file: Option<&PathBuf>,
+) -> Result<()> {
+    use std::io::Write as _;
+
+    let session = Session::open(project)?;
+    let start = match addr {
+        Some(raw) => resolve_address(&session, raw)?,
+        None => session.entry_point(),
+    };
+    let function_range = session
+        .functions()?
+        .into_iter()
+        .find(|function| start >= function.start && start < function.end);
+    let function_start = function_range
+        .as_ref()
+        .map(|function| function.start)
+        .unwrap_or(start);
+    let function_end = function_range.as_ref().map(|function| function.end);
+    let function_name = session.name_at(function_start).ok().flatten();
+
+    // Kuna's loader takes a path and does its own format parsing, while the
+    // project stores the original image bytes. Materialise those bytes once.
+    let mut image = tempfile::Builder::new()
+        .prefix("recraft-kuna-")
+        .suffix(".bin")
+        .tempfile()
+        .map_err(|error| Error::internal(format!("cannot create a temporary image: {error}")))?;
+    let image_len = session.image_len();
+    let mut offset = 0u64;
+    while offset < image_len {
+        let chunk_len = (image_len - offset).min(1 << 20) as usize;
+        let bytes = session.project().read_image(offset, chunk_len)?;
+        if bytes.is_empty() {
+            break;
+        }
+        image
+            .write_all(&bytes)
+            .map_err(|error| Error::internal(format!("cannot stage the image: {error}")))?;
+        offset += bytes.len() as u64;
+    }
+    image
+        .flush()
+        .map_err(|error| Error::internal(format!("cannot stage the image: {error}")))?;
+
+    let function = recraft_kuna_decomp::decompile_function_with_bounds(
+        image.path(),
+        function_start.get(),
+        function_end.map(|end| end.get()),
+        function_name.as_deref(),
+    )
+    .map_err(|error| Error::internal(error))?;
+    let code = function.code.as_deref().unwrap_or("");
+    let lines: Vec<&str> = code.lines().collect();
+    let addresses_for = |line: usize| -> Vec<u64> {
+        function
+            .line_mappings
+            .iter()
+            .find(|mapping| mapping.line == line)
+            .map(|mapping| mapping.addresses.clone())
+            .unwrap_or_default()
+    };
+    let first_address = |line: usize| addresses_for(line).first().copied();
+
+    if as_json {
+        let lines_json: Vec<Value> = lines
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let line = index + 1;
+                let addresses: Vec<String> = addresses_for(line)
+                    .into_iter()
+                    .map(|address| format!("{address:#x}"))
+                    .collect();
+                json!({
+                    "line": line,
+                    "addr": first_address(line).map(|address| format!("{address:#x}")),
+                    "addresses": addresses,
+                    "text": text,
+                })
+            })
+            .collect();
+        let mappings_json: Vec<Value> = function
+            .line_mappings
+            .iter()
+            .map(|mapping| {
+                let addresses: Vec<String> = mapping
+                    .addresses
+                    .iter()
+                    .map(|address| format!("{address:#x}"))
+                    .collect();
+                json!({ "line": mapping.line, "addresses": addresses })
+            })
+            .collect();
+        let tokens_json: Vec<Value> = function
+            .tokens
+            .iter()
+            .map(|token| {
+                json!({
+                    "text": token.text,
+                    "kind": token.kind,
+                    "line": token.line,
+                    "col": token.column,
+                    "len": token.length,
+                    "addr": token.address.map(|address| format!("{address:#x}")),
+                    "callee": token.callee.map(|address| format!("{address:#x}")),
+                    "variable": token.variable,
+                    "decl": token.decl,
+                    "type": token.type_text,
+                })
+            })
+            .collect();
+        let gotos = function.unstructured_gotos;
+        return json_result(&json!({
+            "engine": "kuna",
+            "start": format!("{:#x}", function_start.get()),
+            "name": function.name,
+            "gotos": gotos,
+            "structured": gotos == 0 && function.error.is_none(),
+            "error": function.error,
+            "warnings": function.warnings,
+            "tokens_error": function.tokens_error,
+            "variables": function.variables,
+            "code": function.code,
+            "lines": lines_json,
+            "line_mappings": mappings_json,
+            "tokens": tokens_json,
+        }));
+    }
+
+    let mut text = String::new();
+    for (index, line) in lines.iter().enumerate() {
+        if with_addresses {
+            match first_address(index + 1) {
+                Some(address) => text.push_str(&format!("{address:#012x}  {line}\n")),
+                None => text.push_str(&format!("              {line}\n")),
+            }
+        } else {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    if let Some(path) = out_file {
+        std::fs::write(path, &text).map_err(|error| {
+            Error::invalid_argument(format!("cannot write {}: {error}", path.display()))
+        })?;
+        eprintln!("wrote {} lines to {}", lines.len(), path.display());
+    } else {
+        print!("{text}");
     }
     Ok(())
 }
