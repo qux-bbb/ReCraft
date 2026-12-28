@@ -440,6 +440,8 @@ pub struct Workspace {
     /// Pseudo-C and CFG per address: jumping back to a function is common, and the
     /// decompiler is the expensive part of a jump (7–17 ms in debug).
     analysis_cache: std::collections::HashMap<u64, AnalysisCacheEntry>,
+    /// Experimental Kuna library backend (only compiled with `--features kuna`).
+    kuna_backend: bool,
     pub pseudo: Rows,
     pub pseudo_title: String,
     /// Pseudo-C pane (cursor + `/` trailing comment).
@@ -720,6 +722,10 @@ impl Workspace {
             string_edit_focus: cx.focus_handle(),
             segments: Arc::new(Vec::new()),
             analysis_cache: std::collections::HashMap::new(),
+            // The menu toggle is the normal path; the env hook makes the
+            // experimental backend selectable from scripts/screenshots.
+            kuna_backend: cfg!(feature = "kuna")
+                && std::env::var_os("RECRAFT_KUNA_BACKEND").is_some(),
             pseudo: Arc::new(Vec::new()),
             pseudo_title: String::new(),
             pseudo_view: {
@@ -918,7 +924,7 @@ impl Workspace {
         workspace.anchor = start;
         workspace.hex = Arc::new(hex_rows(&session, start));
         let (pseudo, pseudo_literals, pseudo_title) =
-            pseudo_for(&mut session, start, workspace.lang);
+            pseudo_for_backend(&mut session, start, workspace.lang, workspace.kuna_backend);
         let pseudo_comments = pseudo_comments_for(&session, start, &pseudo);
         workspace.pseudo = Arc::new(pseudo);
         workspace.pseudo_title = pseudo_title;
@@ -1463,7 +1469,22 @@ impl Workspace {
     /// Drain the listing view's commands and execute them against the session.
     pub fn handle_commands(&mut self, cx: &mut Context<Self>) {
         let pseudo_commands = self.pseudo_view.update(cx, |view, _| view.take_commands());
+        let kuna_read_only = self.kuna_backend;
         for command in pseudo_commands {
+            if kuna_read_only
+                && matches!(
+                    &command,
+                    crate::pseudo::Command::VarName(..)
+                        | crate::pseudo::Command::RenameVariable { .. }
+                        | crate::pseudo::Command::Trailing(..)
+                )
+            {
+                self.push_log(
+                    "Kuna 视图为只读：切回内置后端后再编辑",
+                    "The Kuna view is read-only: switch back to the built-in backend to edit",
+                );
+                continue;
+            }
             match command {
                 crate::pseudo::Command::VarName(addr, offset, name) => {
                     let func = self.session.as_ref().and_then(|session| {
@@ -2530,12 +2551,14 @@ impl Workspace {
     /// Re-read the listing window at the current anchor (after an edit).
     fn reload(&mut self, cx: &mut Context<Self>) {
         let anchor = self.anchor;
+        let kuna_backend = self.kuna_backend;
         let Some(session) = self.session.as_mut() else {
             return;
         };
         let (items, next) = load_page(&self.strings_hint, session, anchor);
         self.next_start = next;
-        let (pseudo, pseudo_literals, pseudo_title) = pseudo_for(session, anchor, self.lang);
+        let (pseudo, pseudo_literals, pseudo_title) =
+            pseudo_for_backend(session, anchor, self.lang, kuna_backend);
         let pseudo_comments = pseudo_comments_for(session, anchor, &pseudo);
         self.pseudo = Arc::new(pseudo);
         self.pseudo_title = pseudo_title;
@@ -2557,6 +2580,25 @@ impl Workspace {
         // anchor; the row that owns it may have moved in the refreshed list.
         self.sync_function_cursor();
         self.remember_current_function();
+    }
+
+    /// Options → 切换 Kuna 反编译（实验）. Only present in the `--features kuna` build.
+    #[cfg(feature = "kuna")]
+    pub fn toggle_kuna_backend(&mut self, cx: &mut Context<Self>) {
+        self.kuna_backend = !self.kuna_backend;
+        self.analysis_cache.clear();
+        let (zh, en) = if self.kuna_backend {
+            (
+                "反编译后端：Kuna（实验，只读）",
+                "Decompiler backend: Kuna (experimental, read-only)",
+            )
+        } else {
+            ("反编译后端：内置", "Decompiler backend: built-in")
+        };
+        self.push_log(zh, en);
+        self.status = pick_owned(self.lang, zh, en);
+        self.reload(cx);
+        cx.notify();
     }
 
     /// Refresh the side-pane snapshots (names and functions change with renames).
@@ -2925,6 +2967,7 @@ impl Workspace {
 
     /// Show `addr` as the first row (side-pane click, `G`, xref follow).
     pub fn jump_to(&mut self, addr: Address, cx: &mut Context<Self>) {
+        let kuna_backend = self.kuna_backend;
         let Some(session) = self.session.as_mut() else {
             return;
         };
@@ -2943,7 +2986,8 @@ impl Workspace {
         let (pseudo, pseudo_literals, pseudo_title, graph) = match cached {
             Some(entry) => entry,
             None => {
-                let (pseudo, pseudo_literals, pseudo_title) = pseudo_for(session, addr, self.lang);
+                let (pseudo, pseudo_literals, pseudo_title) =
+                    pseudo_for_backend(session, addr, self.lang, kuna_backend);
                 let graph = graph_for(session, addr, self.lang);
                 let entry = (Arc::new(pseudo), pseudo_literals, pseudo_title, graph);
                 if self.analysis_cache.len() >= 32 {
@@ -3087,6 +3131,104 @@ fn parse_var_slot_token(token: &str) -> Option<i64> {
         return None;
     }
     i64::from_str_radix(hex, 16).ok()
+}
+
+fn pseudo_for_backend(session: &mut Session, at: Address, lang: Lang, kuna: bool) -> PseudoBody {
+    #[cfg(feature = "kuna")]
+    if kuna {
+        return kuna_pseudo_for(session, at, lang);
+    }
+    let _ = kuna;
+    pseudo_for(session, at, lang)
+}
+
+#[cfg(feature = "kuna")]
+fn kuna_pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
+    let function = session.functions().ok().and_then(|functions| {
+        functions
+            .into_iter()
+            .find(|function| at.0 >= function.start.0 && at.0 < function.end.0)
+    });
+    let function_start = function
+        .as_ref()
+        .map(|function| function.start)
+        .unwrap_or(at);
+    let function_end = function.as_ref().map(|function| function.end.get());
+    let function_name = session.name_at(function_start).ok().flatten();
+    let image_len = session.image_len();
+    let mut image = Vec::new();
+    let mut offset = 0u64;
+    while offset < image_len {
+        let chunk_len = (image_len - offset).min(1 << 20) as usize;
+        match session.project().read_image(offset, chunk_len) {
+            Ok(bytes) if !bytes.is_empty() => {
+                offset += bytes.len() as u64;
+                image.extend_from_slice(&bytes);
+            }
+            Ok(_) => break,
+            Err(error) => {
+                let message = pick_owned(
+                    lang,
+                    format!("// Kuna 读取镜像失败：{error}"),
+                    format!("// Kuna could not read the image: {error}"),
+                );
+                return (
+                    vec![(function_start.0, message)],
+                    Vec::new(),
+                    format!("sub_{:X} [Kuna]", function_start.0),
+                );
+            }
+        }
+    }
+    match recraft_kuna_decomp::decompile_image_bytes(
+        &image,
+        function_start.get(),
+        function_end,
+        function_name.as_deref(),
+    ) {
+        Ok(function) => {
+            if let Some(error) = &function.error {
+                let message = pick_owned(
+                    lang,
+                    format!("// Kuna 反编译失败：{error}"),
+                    format!("// Kuna decompilation failed: {error}"),
+                );
+                return (
+                    vec![(function_start.0, message)],
+                    Vec::new(),
+                    format!("sub_{:X} [Kuna]", function_start.0),
+                );
+            }
+            let code = function.code.unwrap_or_default();
+            let rows = code
+                .lines()
+                .enumerate()
+                .map(|(index, text)| {
+                    let line = index + 1;
+                    let addr = function
+                        .line_mappings
+                        .iter()
+                        .find(|mapping| mapping.line == line)
+                        .and_then(|mapping| mapping.addresses.first().copied())
+                        .unwrap_or(function_start.get());
+                    (addr, text.to_owned())
+                })
+                .collect();
+            (rows, Vec::new(), format!("{} [Kuna]", function.name))
+        }
+        Err(error) => {
+            let message = pick_owned(
+                lang,
+                format!("// Kuna 反编译失败：{error}"),
+                format!("// Kuna decompilation failed: {error}"),
+            );
+            (
+                vec![(function_start.0, message)],
+                Vec::new(),
+                format!("sub_{:X} [Kuna]", function_start.0),
+            )
+        }
+    }
 }
 
 fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
@@ -5908,5 +6050,46 @@ mod tests {
             "the text column shows the instruction, not its bytes: {line:?}"
         );
         assert!(title.contains("14002A7C0"), "title: {title:?}");
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_backend_toggle_renders_the_kuna_pseudo_c(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-gui");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.jump_to(Address::new(0x140001040), cx);
+        });
+        let texts = |cx: &mut TestAppContext| -> Vec<String> {
+            cx.update(|cx| {
+                workspace
+                    .read(cx)
+                    .pseudo_view
+                    .read_with(cx, |view, _| view.display_texts_for_test())
+            })
+        };
+        let builtin = texts(cx);
+        assert!(
+            builtin.iter().any(|line| line.contains("arg1")),
+            "built-in backend should render the ReCraft signature: {builtin:?}"
+        );
+        workspace.update(cx, |workspace, cx| workspace.toggle_kuna_backend(cx));
+        let kuna = texts(cx);
+        assert!(
+            kuna.iter().any(|line| line.contains("add_leaf")),
+            "Kuna backend should render the function: {kuna:?}"
+        );
+        assert!(
+            kuna.iter().any(|line| line.contains("return a0 + a1;")),
+            "Kuna output expected in the pane: {kuna:?}"
+        );
+        workspace.update(cx, |workspace, cx| workspace.toggle_kuna_backend(cx));
+        let again = texts(cx);
+        assert!(
+            again.iter().any(|line| line.contains("arg1")),
+            "toggling back restores the built-in output: {again:?}"
+        );
+        let _ = std::fs::remove_file(&project);
     }
 }

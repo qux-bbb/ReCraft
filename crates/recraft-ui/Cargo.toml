@@ -16,6 +16,9 @@ publish = false
 name = "recraft"
 path = "src/main.rs"
 
+[features]
+kuna = ["dep:recraft-kuna-decomp"]
+
 [dependencies]
 gpui-kit = { version = "=0.11.0", features = ["test-support", "assets"] }
 recraft-common = { workspace = true }
@@ -24,6 +27,7 @@ recraft-decompile = { workspace = true }
 recraft-analysis = { workspace = true }
 recraft-mcp = { workspace = true }
 recraft-ai = { workspace = true }
+recraft-kuna-decomp = { path = "../recraft-kuna-decomp", optional = true }
 serde = { version = "1", features = ["derive"] }
 rfd = "0.17.2"
 sha2 = "0.11.0"

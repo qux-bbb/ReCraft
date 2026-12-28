@@ -563,6 +563,11 @@ impl Shell {
             MenuAction::McpStop => self
                 .workspace
                 .update(cx, |workspace, cx| workspace.mcp_stop(cx)),
+            #[cfg(feature = "kuna")]
+            MenuAction::KunaBackend => {
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.toggle_kuna_backend(cx));
+            }
             MenuAction::Theme => self.toggle_theme(cx),
             MenuAction::Analyze => {
                 self.workspace
@@ -2693,6 +2698,9 @@ pub enum MenuAction {
     AiSettings,
     /// Options → 快捷键…: the keyboard-shortcut settings window.
     Shortcuts,
+    /// Options → 切换 Kuna 反编译（实验）.
+    #[cfg(feature = "kuna")]
+    KunaBackend,
     McpStart,
     McpStop,
     /// 选项 → 重新分析 / 取消分析 (the menu shows one of the two).
@@ -2905,36 +2913,53 @@ pub fn menu_items_with(
             ));
             items
         }
-        5 => vec![
-            (
-                keyed(
-                    "浅色 / 深色",
-                    "Light / dark",
-                    crate::shortcuts::ShortcutAction::ToggleTheme,
+        5 => {
+            let items = vec![
+                (
+                    keyed(
+                        "浅色 / 深色",
+                        "Light / dark",
+                        crate::shortcuts::ShortcutAction::ToggleTheme,
+                    ),
+                    MenuAction::Theme,
                 ),
-                MenuAction::Theme,
-            ),
-            (
-                pick(lang, "AI 设置…", "AI settings…").to_owned(),
-                MenuAction::AiSettings,
-            ),
-            (
-                keyed(
-                    "快捷键…",
-                    "Keyboard shortcuts…",
-                    crate::shortcuts::ShortcutAction::OpenShortcuts,
+                (
+                    pick(lang, "AI 设置…", "AI settings…").to_owned(),
+                    MenuAction::AiSettings,
                 ),
-                MenuAction::Shortcuts,
-            ),
-            (
-                pick(lang, "语言", "Language").to_owned(),
-                MenuAction::LanguageSubmenu,
-            ),
-            (
-                pick(lang, "显示 / 隐藏字节列", "Show / hide bytes").to_owned(),
-                MenuAction::Bytes,
-            ),
-        ],
+                (
+                    keyed(
+                        "快捷键…",
+                        "Keyboard shortcuts…",
+                        crate::shortcuts::ShortcutAction::OpenShortcuts,
+                    ),
+                    MenuAction::Shortcuts,
+                ),
+                (
+                    pick(lang, "语言", "Language").to_owned(),
+                    MenuAction::LanguageSubmenu,
+                ),
+                (
+                    pick(lang, "显示 / 隐藏字节列", "Show / hide bytes").to_owned(),
+                    MenuAction::Bytes,
+                ),
+            ];
+            #[cfg(feature = "kuna")]
+            let items = {
+                let mut items = items;
+                items.push((
+                    pick(
+                        lang,
+                        "切换 Kuna 反编译（实验）",
+                        "Toggle Kuna decompiler (experimental)",
+                    )
+                    .to_owned(),
+                    MenuAction::KunaBackend,
+                ));
+                items
+            };
+            items
+        }
         6 => vec![
             (
                 pick(lang, "重置布局", "Reset layout").to_owned(),
@@ -5458,5 +5483,17 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[cfg(feature = "kuna")]
+    #[test]
+    fn options_menu_offers_the_kuna_backend_toggle() {
+        let items = menu_items(5, crate::i18n::Lang::Zh);
+        assert!(
+            items
+                .iter()
+                .any(|(_, action)| matches!(action, MenuAction::KunaBackend)),
+            "the Kuna build should offer the experimental backend in Options: {items:?}"
+        );
     }
 }

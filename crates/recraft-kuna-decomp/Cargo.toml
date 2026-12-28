@@ -17,3 +17,4 @@ publish = false
 [dependencies]
 kuna-console = { path = "../../vendor/kuna-decompiler/crates/kuna-console" }
 kuna-base = { path = "../../vendor/kuna/crates/kuna-base" }
+tempfile = "3.27.0"

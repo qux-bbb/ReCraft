@@ -140,6 +140,28 @@ pub fn decompile_function_with_bounds(
         .map_err(|_| "Kuna decompiler panicked".to_owned())?
 }
 
+/// Stage raw executable-image bytes in a temporary file and decompile through
+/// Kuna's library. ReCraft projects store the original image bytes, not a path.
+pub fn decompile_image_bytes(
+    image: &[u8],
+    address: u64,
+    end: Option<u64>,
+    name: Option<&str>,
+) -> Result<KunaDecompiledFunction, String> {
+    use std::io::Write as _;
+
+    let mut file = tempfile::Builder::new()
+        .prefix("recraft-kuna-image-")
+        .suffix(".bin")
+        .tempfile()
+        .map_err(|error| format!("cannot create a temporary image: {error}"))?;
+    file.write_all(image)
+        .map_err(|error| format!("cannot stage the image: {error}"))?;
+    file.flush()
+        .map_err(|error| format!("cannot stage the image: {error}"))?;
+    decompile_function_with_bounds(file.path(), address, end, name)
+}
+
 fn decompile_on_thread(
     binary: &str,
     address: u64,

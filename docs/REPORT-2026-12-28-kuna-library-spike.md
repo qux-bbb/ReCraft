@@ -46,6 +46,24 @@ target\debug\recraft-cli.exe decompile notepad.rcraft --addr 0x140001300 --backe
 
 `--backend recraft`（默认）行为与 0.5.0 完全一致。
 
+### 图形界面（实验）
+
+```powershell
+cargo build -p recraft-ui --features kuna
+target\debug\recraft.exe
+```
+
+打开工程后，菜单 **选项 → 切换 Kuna 反编译（实验）** 会把反编译视图切到 Kuna 输出（标题带
+`[Kuna]`），再点一次恢复内置后端。该菜单项只在带 `kuna` feature 的 GUI 构建里出现；默认
+`cargo build -p recraft-ui` 没有它。Kuna 视图复用现有 `PseudoView` 的行号、语法着色、折叠、
+滚动和地址光标，行地址取自 Kuna 的 `line_mappings`（未映射行回退到函数起点）；当前是
+**只读实验视图**：在 Kuna 模式下的变量改名/行尾注释命令会被忽略并提示切回内置后端。
+每次切换/跳转在当前 UI 线程同步调用 Kuna 库（本机约 0.1–0.3 秒），会短暂阻塞界面。
+也可以启动时设置环境变量 `RECRAFT_KUNA_BACKEND=1` 直接以 Kuna 后端打开（同样只在带
+`kuna` feature 的构建里生效，供脚本/截图用）。
+
+![Kuna 后端在反编译视图中的实验视图](images/kuna-gui-spike.png)
+
 ## 3. 实测
 
 环境：Windows，worktree 的 debug 构建；测试样本是主仓库已有的语料/系统 DLL 和仓库内
@@ -74,6 +92,9 @@ target\debug\recraft-cli.exe decompile notepad.rcraft --addr 0x140001300 --backe
   从主仓库复制这些本机生成文件后全过，不是代码回归）。
 - `cargo clippy --manifest-path crates/recraft-kuna-decomp/Cargo.toml --no-deps -- -D warnings`：
   通过。Kuna 自身依赖在编译时有 5 条上游 warning（未改其 `src/`）。
+- `cargo test -p recraft-ui --features kuna kuna_backend_toggle_renders_the_kuna_pseudo_c`：通过
+  （`Workspace::open` → `jump_to(add_leaf)` → 切 Kuna → 面板出现 `add_leaf` 与
+  `return a0 + a1;` → 再切回内置输出）。
 - `cargo deny check licenses`：`licenses ok`（Kuna Apache-2.0 与 `deny.toml` 白名单兼容）。
 
 ## 5. 已知差距与风险
@@ -85,8 +106,10 @@ target\debug\recraft-cli.exe decompile notepad.rcraft --addr 0x140001300 --backe
 2. **用户数据与编辑**：Kuna 不读取 ReCraft 的改名/注释/类型/原型/自定义函数边界；当前只兜底
    传函数边界与函数名，其余编辑需要后续用 assertions/`declare_function` 注入，并处理 Kuna
    拒绝指令的回退。
-3. **只接了 CLI 单函数**：没有 GUI、没有 ReCraft 的缓存/增量、没有 MCP/AI/xref 接入，也没有
-   token 高亮渲染。token 字符串组装目前留给 CLI 输出的 `tokens` 字段；ReCraft 渲染模型没有消费。
+3. **GUI 仍是最小实验视图**：只有“切换 Kuna 反编译”开关，没有 ReCraft 的缓存/增量、没有做
+   MCP/AI/xref 的 Kuna 适配，也没有按 token 高亮；编辑在 Kuna 模式下是只读的。Kuna 库调用在
+   UI 线程同步执行，大函数/慢机器上会卡顿；后续需要后台任务和结果缓存。`--json` 里的 token
+   已带地址，但 ReCraft 的渲染模型还没有消费它。
 4. **体积与构建**：`vendor/kuna-decompiler` 约 39.8 MB（1992 个文件，主要是 Kuna 源码）；
    `recraft-cli` debug 二进制在启用 feature 后约 59.4 MB（含 6.5 MB 规格），release 体积和
    编译耗时未单独测量。
