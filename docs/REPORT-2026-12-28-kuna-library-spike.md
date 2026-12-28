@@ -29,6 +29,12 @@
   （等价于上游 `--define-function`）兜底。
 - 规格：`recraft-kuna-decomp` 的 build.rs 把 `vendor/kuna/specs` 的 x86 与 AArch64 规格
   （6.5 MB）嵌入二进制，首次调用时落到临时目录；不需要用户设置 `KUNA_SPECS`。
+- **ReCraft 数据注入**：`recraft-kuna-decomp::session_directives` 从 Session 生成 Kuna
+  assertion：所有函数的边界与名字（`function`）、用户原型（`prototype`）、用户结构体
+  （`typedef`，按字节偏移补 `pad_*` 字段保留布局）、用户注释（`comment`），以及全局/字符串/IAT
+  名字（`data-name`；`MODULE.dll!Api` 形式改发 `import <slot> Api`）。适配层在分析 commit
+  之后调用 `apply_program_scoped`，并在结果 `injection.{requested,applied,rejected}` 中报告
+  每条指令的去向；被拒绝的指令带原因，不会静默丢失。
 
 ## 2. 怎么用
 
@@ -81,10 +87,32 @@ target\debug\recraft.exe
 `corpus.exe` 143 ms（ReCraft 100 ms）、`tiny.elf` 109 ms（ReCraft 85 ms）。这是**每次调用都
 重新加载并分析整个镜像**的结果，尚未做缓存。
 
+### 注入 ReCraft 数据后的同函数对照
+
+注入后所有对照函数的 directive 均被 Kuna 接受（`rejected=0`）：crackme 596/596、notepad
+853/853、where 201/201、tiny.elf 32/32、corpus 31/31。`crackme main` 的 `puts`、`printf`、
+`fflush`、`fgets`、`strpbrk`、`strcmp`、`strlen`、`__acrt_iob_func` 现在都能显示为可读名字，
+而注入前是 `sub_140004cc4` 等。
+
+| 函数 | ReCraft L2 | Kuna（注入后） |
+|---|---:|---:|
+| crackme `main` | 60 行 / 0 goto | 37 行 / 0 goto |
+| crackme `sub_140004cc4`（puts 包装器） | 141 行 / 0 goto | 75 行 / 0 goto |
+| notepad `WinMain` | 180 行 / 4 goto | 89 行 / 0 goto |
+| where `sub_140001010` | 46 行 / 0 goto | 35 行 / 0 goto |
+| corpus `branchy` | 9 行 / 0 goto | 8 行 / 0 goto |
+| tiny.elf `fixture_00` | 4 行 / 0 goto | 4 行 / 0 goto |
+
+`corpus.exe` 的 31 个函数全量对照：ReCraft 合计 488 行、Kuna 393 行；两边都是 0 goto、0 错误。
+Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
+`int4 WinMain(HINSTANCE hInstance,HINSTANCE hPrevInstance,LPWSTR lpCmdLine,int4 nShowCmd)`，
+局部出现 `MSG`、`GUID`、`REGHANDLE` 等）。这些是“行数/结构/类型”的粗略指标，不等于语义
+正确率；复杂样本上的最终判断仍要看人工审查和错误/回退统计。
+
 ## 4. 验证
 
 - `cargo test --manifest-path crates/recraft-kuna-decomp/Cargo.toml`：AArch64 fixture 的库级
-  smoke test 通过（1 passed）。
+  smoke test 与 directive 注入测试通过（2 passed）。
 - `cargo build -p recraft-cli`（无 feature）：通过；`--backend kuna` 返回预期错误。
 - `cargo build -p recraft-cli --features kuna`：通过。
 - `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`：
@@ -103,9 +131,11 @@ target\debug\recraft.exe
    option database，当前 spike 没移植；只注入了 `listing=on` 与非 x86-64 的
    `funcstart_patterns/aif`。Rust 签名、FID/DWARF 等 CLI 开关也尚未桥接，大函数的超限行为
    可能与 `kuna decompile-all` 不同。
-2. **用户数据与编辑**：Kuna 不读取 ReCraft 的改名/注释/类型/原型/自定义函数边界；当前只兜底
-   传函数边界与函数名，其余编辑需要后续用 assertions/`declare_function` 注入，并处理 Kuna
-   拒绝指令的回退。
+2. **用户数据与编辑**：函数名/边界、全局与导入名、用户原型、注释、用户结构体 typedef 已注入；
+   但 **用户局部变量改名** 还没有映射（Kuna 与 ReCraft 的局部变量编号/命名体系不同），
+   **`apply-type` 的结构体参数绑定** 也还没转成 Kuna 的 `param` 存储约束。Kuna 的 `declare_function`
+   / assertions 只读取 ReCraft 当时的快照；Kuna 视图里的编辑仍是只读的，用户写回 ReCraft
+   journal 的流程还没接通。
 3. **GUI 仍是最小实验视图**：只有“切换 Kuna 反编译”开关，没有 ReCraft 的缓存/增量、没有做
    MCP/AI/xref 的 Kuna 适配，也没有按 token 高亮；编辑在 Kuna 模式下是只读的。Kuna 库调用在
    UI 线程同步执行，大函数/慢机器上会卡顿；后续需要后台任务和结果缓存。`--json` 里的 token
@@ -121,9 +151,10 @@ target\debug\recraft.exe
 
 ## 6. 建议的下一步
 
-- 若决定继续：先把 `kuna-cli` 的 driver defaults 完整移植（含上游 option database 的
-  `errortoomanyinstructions`），再用 ReCraft 语料做结构化率/覆盖率/耗时/错误率的并排对照。
-- 设计 ReCraft journal → Kuna assertions 的稳定映射（改名、类型、注释、边界），以及 Kuna
-  输出 → ReCraft 行/token/addr 模型的渲染；在验证前保持 `--backend kuna` 为 opt-in。
+- 注入后的样本对照已经明显偏向 Kuna（结构更紧凑、类型/API 名更完整、goto 更少）。若决定
+  正式切换：先补 `errortoomanyinstructions` 等 driver defaults、局部变量改名与 `apply-type`
+  参数绑定，再在 notepad/crackme/Go/ELF/AArch64 全语料上跑人工审查 + golden/错误/耗时对比。
+- 把 Kuna 调成后台任务并加结果缓存（UI 线程同步调用是当前原型的主要体验瓶颈），再决定是否
+  把 `--backend kuna` 变成默认；`recraft-decompile` 保留为回退和对照。
 - 重新评估 vendoring 形态（CLI 子进程 vs 库）；本 spike 证明库路径可编译、可调用、可拿到
   token/行溯源，但仍需正式 ADR 修订 ADR-005 / DESIGN §7.5 后才能考虑替换默认后端。

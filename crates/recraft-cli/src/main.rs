@@ -3146,6 +3146,7 @@ fn cmd_decompile_kuna(
         .unwrap_or(start);
     let function_end = function_range.as_ref().map(|function| function.end);
     let function_name = session.name_at(function_start).ok().flatten();
+    let directives = recraft_kuna_decomp::session_directives(&session, function_start.get());
 
     // Kuna's loader takes a path and does its own format parsing, while the
     // project stores the original image bytes. Materialise those bytes once.
@@ -3171,13 +3172,21 @@ fn cmd_decompile_kuna(
         .flush()
         .map_err(|error| Error::internal(format!("cannot stage the image: {error}")))?;
 
-    let function = recraft_kuna_decomp::decompile_function_with_bounds(
+    let function = recraft_kuna_decomp::decompile_function_with_bounds_and_directives(
         image.path(),
         function_start.get(),
         function_end.map(|end| end.get()),
         function_name.as_deref(),
+        &directives,
     )
     .map_err(|error| Error::internal(error))?;
+    if !function.injection.rejected.is_empty() {
+        eprintln!(
+            "warning: Kuna rejected {} of {} ReCraft injection directives (details in --json)",
+            function.injection.rejected.len(),
+            function.injection.requested
+        );
+    }
     let code = function.code.as_deref().unwrap_or("");
     let lines: Vec<&str> = code.lines().collect();
     let addresses_for = |line: usize| -> Vec<u64> {
@@ -3253,6 +3262,11 @@ fn cmd_decompile_kuna(
             "lines": lines_json,
             "line_mappings": mappings_json,
             "tokens": tokens_json,
+            "injection": {
+                "requested": function.injection.requested,
+                "applied": function.injection.applied,
+                "rejected": function.injection.rejected,
+            },
         }));
     }
 

@@ -11,6 +11,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use recraft_common::AddressRange;
+use recraft_core::{CommentKind, Session, StructDef};
+
 include!(concat!(env!("OUT_DIR"), "/embedded_specs.rs"));
 
 const KUNA_SPECS_DIR_NAME: &str = "recraft-kuna-specs-v1.1025";
@@ -43,6 +46,14 @@ pub struct KunaToken {
     pub type_text: Option<String>,
 }
 
+/// How ReCraft's project hints were accepted by Kuna's assertion plane.
+#[derive(Debug, Clone, Default)]
+pub struct KunaInjectionReport {
+    pub requested: usize,
+    pub applied: usize,
+    pub rejected: Vec<String>,
+}
+
 /// Result of decompiling one function through the Kuna library.
 #[derive(Debug, Clone)]
 pub struct KunaDecompiledFunction {
@@ -58,6 +69,140 @@ pub struct KunaDecompiledFunction {
     pub tokens: Vec<KunaToken>,
     pub tokens_error: Option<String>,
     pub variables: usize,
+    pub injection: KunaInjectionReport,
+}
+
+/// Turn the current ReCraft project's names, function boundaries, user
+/// prototypes, user structs and comments for `function` into Kuna assertion
+/// directives. The adapter applies them program-scoped before selecting the
+/// target; comments are qualified to the function being decompiled.
+pub fn session_directives(session: &Session, function: u64) -> Vec<String> {
+    fn c_identifier(name: &str) -> bool {
+        let mut chars = name.chars();
+        matches!(chars.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
+            && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+    }
+
+    let mut directives = Vec::new();
+    let functions = session.functions_named().unwrap_or_default();
+    for (range, name) in &functions {
+        let start = range.start.get();
+        let end = range.end.get();
+        match name.as_deref().filter(|name| !name.is_empty()) {
+            Some(name) => {
+                directives.push(format!("function {start:#x}-{end:#x}={name}"));
+            }
+            None => directives.push(format!("function {start:#x}-{end:#x}")),
+        }
+        if let Ok(Some(prototype)) = session.prototype_at(range.start) {
+            let prototype = prototype.replace(['\r', '\n'], " ");
+            if !prototype.trim().is_empty() {
+                directives.push(format!("prototype {start:#x} {prototype}"));
+            }
+        }
+        if start == function {
+            let span = AddressRange::new(range.start, range.end);
+            for kind in [
+                CommentKind::Regular,
+                CommentKind::Repeatable,
+                CommentKind::Anterior,
+                CommentKind::Pseudo,
+            ] {
+                for (addr, text) in session.comments_in(span, kind).unwrap_or_default() {
+                    let text = text.replace(['\r', '\n'], " ");
+                    if !text.trim().is_empty() {
+                        // The adapter decompiles exactly one function, so an
+                        // unqualified directive binds to it (Kuna's documented
+                        // single-target rule).
+                        directives.push(format!("comment {:#x} {text}", addr.get()));
+                    }
+                }
+            }
+        }
+    }
+
+    // Names that are not function entries (globals, strings, IAT slots) are
+    // data symbols to Kuna. Names inside a function body are labels/locals and
+    // are left to Kuna's own naming; the current adapter does not map them.
+    for (addr, name) in session.names().unwrap_or_default() {
+        let is_function_entry = functions.iter().any(|(range, _)| range.start == addr);
+        let inside_function = functions
+            .iter()
+            .any(|(range, _)| addr >= range.start && addr < range.end);
+        let name = name.replace(['\r', '\n'], " ");
+        if is_function_entry || inside_function || name.is_empty() {
+            continue;
+        }
+        // ReCraft spells IAT slots as `KERNEL32.dll!CreateFileW`; Kuna wants a C
+        // identifier and has a dedicated `import` directive for the slot itself.
+        if let Some((_, api)) = name.rsplit_once('!') {
+            if c_identifier(api) {
+                directives.push(format!("import {:#x} {api}", addr.get()));
+            }
+        } else if c_identifier(&name) {
+            directives.push(format!("data-name {:#x} {name}", addr.get()));
+        }
+    }
+
+    for definition in session.structs().unwrap_or_default() {
+        directives.push(struct_typedef(&definition));
+    }
+    directives
+}
+
+fn struct_typedef(definition: &StructDef) -> String {
+    fn field_type(kind: &str) -> &'static str {
+        match kind {
+            "u8" => "unsigned char",
+            "i8" => "signed char",
+            "u16" => "unsigned short",
+            "i16" => "short",
+            "u32" => "unsigned int",
+            "i32" => "int",
+            "u64" => "unsigned long long",
+            "i64" => "long long",
+            "f32" => "float",
+            "f64" => "double",
+            "ptr" => "void *",
+            "char" => "char",
+            "wchar" => "unsigned short",
+            _ => "unsigned char",
+        }
+    }
+    fn field_size(kind: &str) -> u64 {
+        match kind {
+            "u8" | "i8" | "char" => 1,
+            "u16" | "i16" | "wchar" => 2,
+            "u32" | "i32" | "f32" => 4,
+            "u64" | "i64" | "f64" | "ptr" => 8,
+            _ => 1,
+        }
+    }
+
+    let mut fields = Vec::new();
+    let mut cursor = 0u64;
+    for field in &definition.fields {
+        if field.offset > cursor {
+            fields.push(format!(
+                "unsigned char pad_{cursor:x}[{}];",
+                field.offset - cursor
+            ));
+        }
+        fields.push(format!("{} {};", field_type(&field.kind), field.name));
+        cursor = field.offset.saturating_add(field_size(&field.kind));
+    }
+    if cursor < definition.size {
+        fields.push(format!(
+            "unsigned char pad_{cursor:x}[{}];",
+            definition.size - cursor
+        ));
+    }
+    format!(
+        "typedef struct {} {{ {} }} {};",
+        definition.name,
+        fields.join(" "),
+        definition.name
+    )
 }
 
 /// The spec root used by the Kuna library.
@@ -122,7 +267,20 @@ pub fn decompile_function_with_bounds(
     end: Option<u64>,
     name: Option<&str>,
 ) -> Result<KunaDecompiledFunction, String> {
+    decompile_function_with_bounds_and_directives(binary, address, end, name, &[])
+}
+
+/// Like [`decompile_function_with_bounds`], and additionally applies Kuna
+/// assertion directives (see [`session_directives`]) to the loaded program.
+pub fn decompile_function_with_bounds_and_directives(
+    binary: &Path,
+    address: u64,
+    end: Option<u64>,
+    name: Option<&str>,
+    directives: &[String],
+) -> Result<KunaDecompiledFunction, String> {
     let name = name.map(str::to_owned);
+    let directives = directives.to_vec();
     let binary = binary
         .canonicalize()
         .map_err(|error| format!("cannot resolve {}: {error}", binary.display()))?;
@@ -133,7 +291,9 @@ pub fn decompile_function_with_bounds(
     let handle = std::thread::Builder::new()
         .name("recraft-kuna-decompiler".into())
         .stack_size(KUNA_STACK_BYTES)
-        .spawn(move || decompile_on_thread(&binary, address, end, name.as_deref(), &specs))
+        .spawn(move || {
+            decompile_on_thread(&binary, address, end, name.as_deref(), &specs, &directives)
+        })
         .map_err(|error| format!("cannot start Kuna decompiler thread: {error}"))?;
     handle
         .join()
@@ -148,6 +308,18 @@ pub fn decompile_image_bytes(
     end: Option<u64>,
     name: Option<&str>,
 ) -> Result<KunaDecompiledFunction, String> {
+    decompile_image_bytes_with_directives(image, address, end, name, &[])
+}
+
+/// Like [`decompile_image_bytes`], and additionally applies Kuna assertion
+/// directives (see [`session_directives`]).
+pub fn decompile_image_bytes_with_directives(
+    image: &[u8],
+    address: u64,
+    end: Option<u64>,
+    name: Option<&str>,
+    directives: &[String],
+) -> Result<KunaDecompiledFunction, String> {
     use std::io::Write as _;
 
     let mut file = tempfile::Builder::new()
@@ -159,7 +331,7 @@ pub fn decompile_image_bytes(
         .map_err(|error| format!("cannot stage the image: {error}"))?;
     file.flush()
         .map_err(|error| format!("cannot stage the image: {error}"))?;
-    decompile_function_with_bounds(file.path(), address, end, name)
+    decompile_function_with_bounds_and_directives(file.path(), address, end, name, directives)
 }
 
 fn decompile_on_thread(
@@ -168,6 +340,7 @@ fn decompile_on_thread(
     end: Option<u64>,
     name: Option<&str>,
     specs: &str,
+    directives: &[String],
 ) -> Result<KunaDecompiledFunction, String> {
     use kuna_console::engine::{EntrySelector, bootstrap_from_object};
     use kuna_console::project::{DecompileOptions, decompile_targets_with};
@@ -193,6 +366,20 @@ fn decompile_on_thread(
     program
         .commit_pending_analysis()
         .map_err(|error| format!("Kuna analysis failed: {error}"))?;
+
+    let requested = directives.len();
+    let mut rejected = Vec::new();
+    let mut parsed = Vec::new();
+    for raw in directives {
+        match kuna_console::assertsyntax::parse_directive(raw) {
+            Ok(directive) => parsed.push(directive),
+            Err(error) => rejected.push(format!("{raw} => {error}")),
+        }
+    }
+    if !parsed.is_empty() {
+        program.set_assertions(parsed);
+        kuna_console::assertions::apply_program_scoped(&mut program);
+    }
 
     let entry = match program.resolve_body_entry(&EntrySelector::Numeric(address)) {
         Ok(entry) => entry,
@@ -257,6 +444,18 @@ fn decompile_on_thread(
     let result = results
         .pop()
         .ok_or_else(|| "Kuna returned no result".to_owned())?;
+    let mut applied = 0usize;
+    for outcome in program.assertion_outcomes() {
+        if outcome.status == "applied" {
+            applied += 1;
+        } else {
+            rejected.push(format!(
+                "{} => {}",
+                outcome.directive,
+                outcome.detail.unwrap_or_else(|| outcome.status.to_owned())
+            ));
+        }
+    }
 
     Ok(KunaDecompiledFunction {
         name: result.name.clone(),
@@ -305,5 +504,10 @@ fn decompile_on_thread(
             .as_ref()
             .and_then(|detail| detail.tokens_error.clone()),
         variables: result.variables.len(),
+        injection: KunaInjectionReport {
+            requested,
+            applied,
+            rejected,
+        },
     })
 }

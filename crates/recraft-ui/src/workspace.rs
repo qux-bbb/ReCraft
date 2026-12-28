@@ -3180,11 +3180,13 @@ fn kuna_pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody
             }
         }
     }
-    match recraft_kuna_decomp::decompile_image_bytes(
+    let directives = recraft_kuna_decomp::session_directives(session, function_start.get());
+    match recraft_kuna_decomp::decompile_image_bytes_with_directives(
         &image,
         function_start.get(),
         function_end,
         function_name.as_deref(),
+        &directives,
     ) {
         Ok(function) => {
             if let Some(error) = &function.error {
