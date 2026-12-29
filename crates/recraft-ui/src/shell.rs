@@ -2706,7 +2706,7 @@ pub enum MenuAction {
     AiSettings,
     /// Options → 快捷键…: the keyboard-shortcut settings window.
     Shortcuts,
-    /// Options → 切换 Kuna 反编译（实验）.
+    /// Options → 切换反编译后端（Kuna / 内置）.
     #[cfg(feature = "kuna")]
     KunaBackend,
     McpStart,
@@ -2958,8 +2958,8 @@ pub fn menu_items_with(
                 items.push((
                     pick(
                         lang,
-                        "切换 Kuna 反编译（实验）",
-                        "Toggle Kuna decompiler (experimental)",
+                        "切换反编译后端（Kuna / 内置）",
+                        "Switch decompiler backend (Kuna / built-in)",
                     )
                     .to_owned(),
                     MenuAction::KunaBackend,

@@ -75,6 +75,21 @@ pub struct KunaLocalHints {
     pub arg_structs: Vec<(usize, String)>,
     /// `(ReCraft stack offset, user name)` from ReCraft stack-variable renames.
     pub stack_renames: Vec<(i64, String)>,
+    /// ReCraft-generated local name → user alias, plus the addresses at which
+    /// the alias appears in ReCraft's L2 output (used to find the matching Kuna
+    /// variable by address overlap).
+    pub local_aliases: Vec<KunaLocalAlias>,
+}
+
+/// One renamed non-stack local (or argument) from ReCraft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KunaLocalAlias {
+    /// ReCraft's generated identifier (`v1`, `arg1`, …).
+    pub original: String,
+    /// The user-facing alias.
+    pub name: String,
+    /// Addresses of ReCraft L2 lines that mention the alias.
+    pub addresses: Vec<u64>,
 }
 
 /// Result of decompiling one function through the Kuna library.
@@ -111,7 +126,38 @@ pub fn session_local_hints(session: &Session, function: u64) -> KunaLocalHints {
     if let Ok(names) = session.var_names(function) {
         hints.stack_renames = names.into_iter().collect();
     }
+    if let Ok(aliases) = session.local_var_names(function) {
+        if !aliases.is_empty() {
+            if let Ok(code) = recraft_decompile::pseudocode_l2(session, function) {
+                for (original, name) in aliases {
+                    let addresses = code
+                        .lines
+                        .iter()
+                        .filter(|line| contains_identifier(&line.text, &name))
+                        .map(|line| line.addr.get())
+                        .collect();
+                    hints.local_aliases.push(KunaLocalAlias {
+                        original,
+                        name,
+                        addresses,
+                    });
+                }
+            }
+        }
+    }
     hints
+}
+
+fn contains_identifier(text: &str, identifier: &str) -> bool {
+    if identifier.is_empty() {
+        return false;
+    }
+    text.match_indices(identifier).any(|(offset, _)| {
+        let before = text[..offset].chars().next_back();
+        let after = text[offset + identifier.len()..].chars().next();
+        let boundary = |ch: char| ch == '_' || ch.is_alphanumeric();
+        !before.is_some_and(boundary) && !after.is_some_and(boundary)
+    })
 }
 
 /// Turn the current ReCraft project's names, function boundaries, user
@@ -562,6 +608,28 @@ fn decompile_on_thread(
     }
     kuna_console::kuna_callwide::prepare(&mut program);
 
+    // The target function is always taken from ReCraft's name/boundary, even
+    // when Kuna already discovered a function there under `sub_*` — e.g. a
+    // rename made before ReCraft's analysis pass has no `func` row yet.
+    if name.is_some() || end.is_some() {
+        if let (Some(space), Ok(start)) = (
+            program.arch().manage().get_default_code_space().cloned(),
+            program.input_code_offset(address),
+        ) {
+            let size = end
+                .and_then(|end| program.input_code_offset(end).ok())
+                .and_then(|end| end.checked_sub(start))
+                .and_then(|size| i32::try_from(size).ok())
+                .unwrap_or(0);
+            let _ = program.declare_function(
+                kuna_base::address::Address::new(std::rc::Rc::clone(&space), start),
+                name,
+                size,
+                kuna_console::engine::NameSource::Declared,
+            );
+        }
+    }
+
     let entry = match program.resolve_body_entry(&EntrySelector::Numeric(address)) {
         Ok(entry) => entry,
         Err(resolve_error) => {
@@ -655,6 +723,8 @@ fn decompile_on_thread(
             .unwrap_or_else(|| result.variables[index].name.clone())
     };
     let mut extra_raw = Vec::new();
+    let mut rename_targets: std::collections::BTreeMap<usize, String> =
+        std::collections::BTreeMap::new();
     for (slot, struct_name) in &local_hints.arg_structs {
         if let Some(index) = result
             .variables
@@ -675,8 +745,52 @@ fn decompile_on_thread(
                 })
             });
         if let Some(index) = index {
-            extra_raw.push(format!("name {} {}", printed_name(index), name));
+            rename_targets.insert(index, name.clone());
         }
+    }
+    for alias in &local_hints.local_aliases {
+        let arg_slot = alias
+            .original
+            .strip_prefix("arg")
+            .and_then(|rest| rest.parse::<usize>().ok())
+            .and_then(|number| number.checked_sub(1));
+        let index = if let Some(slot) = arg_slot {
+            result
+                .variables
+                .iter()
+                .position(|variable| variable.arg_index == Some(slot))
+        } else {
+            let mut scores: Vec<(usize, usize)> = result
+                .variables
+                .iter()
+                .enumerate()
+                .map(|(index, variable)| {
+                    let score = alias
+                        .addresses
+                        .iter()
+                        .filter(|address| variable.addresses.contains(address))
+                        .count();
+                    (index, score)
+                })
+                .filter(|(_, score)| *score > 0)
+                .collect();
+            scores.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+            match scores.as_slice() {
+                [(index, _)] => Some(*index),
+                [(first, best), (_, second), ..] if best > second => Some(*first),
+                _ => None,
+            }
+        };
+        if let Some(index) = index {
+            if alias.name != result.variables[index].name && alias.name != printed_name(index) {
+                rename_targets
+                    .entry(index)
+                    .or_insert_with(|| alias.name.clone());
+            }
+        }
+    }
+    for (index, name) in rename_targets {
+        extra_raw.push(format!("name {} {}", printed_name(index), name));
     }
     if !extra_raw.is_empty() {
         let mut extra_parsed = Vec::new();

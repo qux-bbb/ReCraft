@@ -25,7 +25,7 @@ ReCraft 最初的想法来自项目所有者使用 IDA Pro 时的几个痛点（
 | 4 | v1 目标文件 | PE（x64 + Win32 x86）与 ELF（i386 + x86-64）；ARM64/固件后置 |
 | 5 | 架构 | headless core + 命令总线 + MCP + UI 客户端 |
 | 6 | UI | gpui-kit 原生（无 webview），现代观感，形态像 IDA |
-| 7 | 反编译 | **自研 L1**（提升/结构恢复/伪 C 生成），不集成 Ghidra / RetDec 的反编译器；解码用 Kuna SLEIGH + Ghidra 规格（2026-12-27 起） |
+| 7 | 反编译 | **默认 Kuna 反编译库**（vendored，Apache-2.0）；自研 `recraft-ir`/`recraft-decompile` 保留为 `--backend recraft` 回退（ADR-020） |
 | 8 | 脚本 | v1 仅 CLI + MCP；插件/脚本宿主后置 |
 | 9 | 动态分析 | v1 不做 |
 | 10 | AI | 原生 MCP；LLM 命名、解释、自然语言查询 |
@@ -323,6 +323,9 @@ pub trait Loader {
 
 ## 7. IR 与反编译器（项目主线）
 
+> 2026-12-29 起默认反编译后端切换为 Kuna（见 [ADR-020](adr/ADR-020-kuna-default-decompiler.md)）；
+> 本节记录的自研 IR / 结构器保留为 `--backend recraft` 与 `--no-default-features` 回退。
+
 ### 7.1 三层 IR
 
 | 层 | 形态 | 用途 |
@@ -381,7 +384,8 @@ decode → LIR → 基本块/CFG → SSA(phi) → 优化 → 结构恢复 → �
 - `tests/corpus/c/`：每个特性一个小函数（分支/循环/switch/结构体/函数指针/浮点/内联 asm），用 MSVC + MinGW 在 O0/O1/O2 × x64/x86 编译，PDB 作为函数边界 ground truth。
 - 结构化成功率/表达式率在 CI 上跑，作为**质量回归门禁**。
 - 真实开源程序（带 PDB）做抽样；恶意样本**不入库**，本地跑。
-- 不引入外部反编译器作依赖；如需对照，仅本地手工比对。
+- 默认反编译后端已切换为 Kuna（ADR-020）；自研后端保留用于回退与对照，外部反编译器只通过
+  vendored 的 Kuna 库接入。
 
 ---
 
@@ -567,7 +571,7 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 | ADR-002 | egui 原生 UI（spike 通过：20 万行网格 p95 0.62 ms、500 节点图 p95 2.43 ms） | 已被 ADR-016 选型取代，ADR-019 退役 |
 | ADR-003 | 单文件 SQLite 容器 + 分块镜像 + 分页 flags；xref 表方案留退路 | 已定 |
 | ADR-004 | 用户数据（journal）与派生数据（可重建）分离 | 已定 |
-| ADR-005 | 自研 L1 反编译器（LIR→MIR→HIR），不集成外部实现 | 已定 |
+| ADR-005 | 自研 L1 反编译器（LIR→MIR→HIR），不集成外部实现 | 默认后端已由 ADR-020 取代；自研管线保留为回退 |
 | ADR-006 | 不兼容 IDAPython；自有 API（CLI/MCP 先行） | 已定 |
 | ADR-007 | AGPL-3.0-only + 商业双许可 + CLA | 已被 ADR-013 取代 |
 | ADR-008 | MCP 原生；写操作 propose/apply，人工确认 | 已定 |
@@ -582,3 +586,4 @@ CLI 与 UI 直接使用 `recraft-core` 的 `Session`，MCP 与内置 agent 共�
 | ADR-017 | gpui 与 egui 的功能对齐清单（22 项） | 已完成 |
 | ADR-018 | gpui 表现层对齐（导航条、四列、状态栏、标签） | 已完成 |
 | ADR-019 | 退役 egui：gpui 成为唯一 UI（`crates/recraft-ui`、`recraft.exe`、进 workspace） | 已定 |
+| ADR-020 | Kuna 反编译库成为默认后端；内置管线保留为 `--backend recraft` 回退 | 已定（2026-12-29） |

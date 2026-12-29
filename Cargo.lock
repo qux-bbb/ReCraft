@@ -6232,6 +6232,7 @@ dependencies = [
  "kuna-decomp",
  "recraft-common",
  "recraft-core",
+ "recraft-decompile",
  "tempfile",
 ]
 

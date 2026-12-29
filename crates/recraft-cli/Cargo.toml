@@ -15,6 +15,7 @@ name = "recraft-cli"
 path = "src/main.rs"
 
 [features]
+default = ["kuna"]
 kuna = ["dep:recraft-kuna-decomp"]
 
 [dependencies]

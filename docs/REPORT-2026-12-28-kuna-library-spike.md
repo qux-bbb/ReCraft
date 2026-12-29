@@ -1,8 +1,8 @@
 # Kuna 反编译库接入 spike（2026-12-28）
 
-分支：`kuna-decompiler-spike`；结论：**库接入可行，已完成可用的旁路原型**。默认反编译后端
-（`recraft-ir` + `recraft-decompile`）未改动，Kuna 只在 `recraft-cli --features kuna` +
-`decompile --backend kuna` 时启用。前置调研见
+分支：`kuna-decompiler-spike`；结论：**Kuna 反编译库已接入并成为默认反编译后端（ADR-020）**。
+内置 `recraft-ir` + `recraft-decompile` 保留为 `--backend recraft` 与
+`--no-default-features` 回退。前置调研见
 [REPORT-2026-12-27-kuna-decompiler.md](REPORT-2026-12-27-kuna-decompiler.md)。
 
 ## 1. 做了什么
@@ -51,34 +51,37 @@
 ## 2. 怎么用
 
 ```powershell
-# 默认构建（不含 Kuna）
+# 默认构建：包含 Kuna，且默认使用它
 cargo build -p recraft-cli
 
-# 启用 Kuna 实验后端
-cargo build -p recraft-cli --features kuna
+# 仅内置后端（不含 Kuna）
+cargo build -p recraft-cli --no-default-features
 
-target\debug\recraft-cli.exe decompile notepad.rcraft --addr main --backend kuna
-target\debug\recraft-cli.exe decompile notepad.rcraft --addr 0x140001300 --backend kuna --addresses
-target\debug\recraft-cli.exe decompile notepad.rcraft --addr 0x140001300 --backend kuna --json
+# 默认即 Kuna；--backend recraft 显式回退
+target\debug\recraft-cli.exe decompile notepad.rcraft --addr main
+target\debug\recraft-cli.exe decompile notepad.rcraft --addr main --json
+target\debug\recraft-cli.exe decompile notepad.rcraft --addr main --backend recraft --l2
 ```
 
-`--backend recraft`（默认）行为与 0.5.0 完全一致。
+`--backend recraft` 行为与 0.5.0 的内置后端一致。
+`--structured` / `--l2` 是内置后端的层级渲染器：不写 `--backend` 时自动选内置后端，以保持
+旧脚本和 demo 的兼容；显式 `--backend kuna` 与它们同用仍会报错。
 
 ### 图形界面（实验）
 
 ```powershell
-cargo build -p recraft-ui --features kuna
+cargo build -p recraft-ui
 target\debug\recraft.exe
 ```
 
-打开工程后，菜单 **选项 → 切换 Kuna 反编译（实验）** 会把反编译视图切到 Kuna 输出（标题带
-`[Kuna]`），再点一次恢复内置后端。该菜单项只在带 `kuna` feature 的 GUI 构建里出现；默认
-`cargo build -p recraft-ui` 没有它。Kuna 视图复用现有 `PseudoView` 的行号、语法着色、折叠、
+默认构建启用 `kuna` feature，打开工程即走 Kuna 后端（标题带 `[Kuna]`）；菜单
+**选项 → 切换反编译后端（Kuna / 内置）** 可在两者间切换。`cargo build -p recraft-ui
+--no-default-features` 不包含 Kuna。Kuna 视图复用现有 `PseudoView` 的行号、语法着色、折叠、
 滚动和地址光标，行地址取自 Kuna 的 `line_mappings`（未映射行回退到函数起点）；当前是
 **只读实验视图**：在 Kuna 模式下的变量改名/行尾注释命令会被忽略并提示切回内置后端。
-每次切换/跳转在当前 UI 线程同步调用 Kuna 库（本机约 0.1–0.3 秒），会短暂阻塞界面。
-也可以启动时设置环境变量 `RECRAFT_KUNA_BACKEND=1` 直接以 Kuna 后端打开（同样只在带
-`kuna` feature 的构建里生效，供脚本/截图用）。
+`jump_to`、打开工程和 reload 的 Kuna 调用已放到后台线程并显示占位，结果按 anchor 缓存；
+镜像读取/directive 准备仍在 UI 线程。可用 `RECRAFT_BACKEND=recraft`（或
+`RECRAFT_KUNA_BACKEND=0`）在带 Kuna 的构建里启动内置后端。
 
 ![Kuna 后端在反编译视图中的实验视图](images/kuna-gui-spike.png)
 
@@ -121,11 +124,25 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
 局部出现 `MSG`、`GUID`、`REGHANDLE` 等）。这些是“行数/结构/类型”的粗略指标，不等于语义
 正确率；复杂样本上的最终判断仍要看人工审查和错误/回退统计。
 
-更广的注入后抽样（每套取函数表前 N 个）：notepad 14 个函数 246→185 行、crackme 14 个
-492→280、Go 6 个 152→70、ELF64 10 个 44→41、ELF32 8 个 39→41、AArch64 32 个 184→152；
-全部 0 goto、0 Kuna 函数错误。ELF 每函数有 1 条 `data-name` 被拒（例如 ReCraft 名字表里的
-`register_tm_clones` 在 ReCraft 函数表里没有、但 Kuna 已把它当函数发现），属于符号归属碰撞，
-不影响反编译结果；在 `injection.rejected` 里可见。
+完整/大样本对照（注入后；notepad 与 crackme 为全部函数，其余按项目全量；Go 取前 30 个）：
+
+| 项目 | 函数 | ReCraft 行 / goto | Kuna 行 / goto | Kuna 错误 |
+|---|---:|---:|---:|---:|
+| notepad | 518 | 36,751 / 258 | 21,182 / 0 | 0 |
+| crackme | 518 | 26,231 / 295 | 17,250 / 0 | 0 |
+| where | 104 | 7,277 / 46 | 4,534 / 0 | 0 |
+| ELF64 | 53 | 386 / 2 | 315 / 0 | 0 |
+| ELF32 | 57 | 526 / 2 | 360 / 0 | 0 |
+| ELF-C++ | 24 | 124 / 0 | 108 / 0 | 0 |
+| corpus x64 | 31 | 488 / 0 | 393 / 0 | 0 |
+| corpus x86 | 32 | 577 / 0 | 406 / 0 | 0 |
+| AArch64 | 32 | 184 / 0 | 152 / 0 | 0 |
+| Go（前 30） | 30 | 322 / 0 | 230 / 0 | 0 |
+
+全部 Kuna 函数错误为 0；ReCraft 在这些样本上还有 603 处 goto 回退，Kuna 为 0。ELF 家族每个
+函数有 1 条 `data-name` 被拒（共 53/24/57 条；例如 ReCraft 名字表里的 `register_tm_clones`
+在 ReCraft 函数表里没有、但 Kuna 已把它当函数发现），属于符号归属碰撞，不影响反编译结果，
+在 `injection.rejected` 里可见。
 ## 4. 验证
 
 - `cargo test --manifest-path crates/recraft-kuna-decomp/Cargo.toml`：AArch64 fixture 的库级
@@ -148,16 +165,17 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
    等可选 CLI 开关尚未桥接，无用户指令时与 `kuna decompile-all` 的差异需要继续逐项对照。
 2. **用户数据与编辑**：函数名/边界、全局与导入名、用户原型、注释、用户结构体 typedef、
    `apply-type` 结构体参数绑定已注入（后者经 Kuna 的 symbol-scoped 第二遍，实测
-   `field_probe` → `Probe *a0`）。**非栈局部的用户改名** 还没有稳定映射；栈变量改名按
-   栈偏移（正负偏移都尝试）生成 `name` 指令，但尚未在真实改名样本上验证。Kuna 的
-   `declare_function`/assertions 只读取 ReCraft 当时的快照；Kuna 视图里的编辑仍是只读的，
-   用户写回 ReCraft journal 的流程还没接通。
-3. **GUI 仍是最小实验视图**：有“切换 Kuna 反编译”开关、按地址做了结果缓存（编辑/分析/切换
-   后端时失效）；函数间的 `jump_to` 现在把 Kuna 库调用放到后台线程（先显示 `Kuna 正在反编译…`，
-   由每帧 `poll_kuna` 收结果并刷新），但镜像读取和 directive 准备仍在 UI 线程，首次打开/
-   切后端/编辑后的 `reload` 仍是同步路径；大函数/慢机器上仍可能有短暂卡顿。没有做
-   MCP/AI/xref 的 Kuna 适配或按 token 高亮；编辑在 Kuna 模式下是只读的。`--json` 里的
-   token 已带地址，但 ReCraft 的渲染模型还没有消费它。
+   `field_probe` → `Probe *a0`）。非栈局部改名按“ReCraft L2 中出现地址 ∩ Kuna 变量引用地址”
+   做保守映射（唯一最高分才采用；手工将 crackme `main::v1` 改为 `counter` 后 Kuna 输出
+   同步使用 `counter`）；`argN` 形式按参数序号映射。栈变量改名按栈偏移（正负偏移都尝试）
+   生成 `name` 指令，但尚未在真实改名样本上验证。Kuna 的 `declare_function`/assertions 只读取
+   ReCraft 当时的快照；Kuna 视图里的编辑仍是只读的，用户写回 ReCraft journal 的流程还没接通。
+3. **GUI 仍是最小视图**：有切换 Kuna / 内置后端的开关、按 anchor 的结果缓存（编辑/分析/切换
+   后端时失效）；`jump_to`、打开工程和 `reload` 都已把 Kuna 库调用放到后台线程（先显示
+   `Kuna 正在反编译…`，由每帧 `poll_kuna` 收结果并刷新），但镜像读取和 directive 准备仍在
+   UI 线程；大样本首次打开时仍可能有短暂卡顿。没有做 MCP/AI/xref 的 Kuna 适配或按 token
+   高亮；编辑在 Kuna 模式下是只读的。`--json` 里的 token 已带地址，但 ReCraft 的渲染模型还
+   没有消费它。
 4. **体积与构建**：`vendor/kuna-decompiler` 约 39.8 MB（1992 个文件，主要是 Kuna 源码）；
    `recraft-cli` debug 二进制在启用 feature 后约 59.4 MB（含 6.5 MB 规格），release 体积和
    编译耗时未单独测量。
@@ -169,10 +187,7 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
 
 ## 6. 建议的下一步
 
-- 注入后的样本对照已经明显偏向 Kuna（结构更紧凑、类型/API 名更完整、goto 更少）。若决定
-  正式切换：补首次打开/reload 的后台化、非栈局部变量改名验证，再在
-  notepad/crackme/Go/ELF/AArch64 全语料上跑人工审查 + golden/错误/耗时对比。
-- 决定是否
-  把 `--backend kuna` 变成默认；`recraft-decompile` 保留为回退和对照。
-- 重新评估 vendoring 形态（CLI 子进程 vs 库）；本 spike 证明库路径可编译、可调用、可拿到
-  token/行溯源，但仍需正式 ADR 修订 ADR-005 / DESIGN §7.5 后才能考虑替换默认后端。
+- 默认后端已切到 Kuna（ADR-020）；继续在 notepad/crackme/Go/ELF/AArch64 全语料上做人工审查、
+  golden/lint 与错误/耗时统计；`--backend recraft` / `--no-default-features` 保留回退。
+- 后续再评估 vendoring 形态（固定提交升级流程、是否向上游回馈 API 修正）与是否把
+  ReCraft 的 `recraft-ir` 进一步退役；在此之前内置后端继续作为对照与保险。

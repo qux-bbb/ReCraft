@@ -736,10 +736,7 @@ impl Workspace {
             analysis_cache: std::collections::HashMap::new(),
             kuna_cache: std::collections::HashMap::new(),
             kuna_job: None,
-            // The menu toggle is the normal path; the env hook makes the
-            // experimental backend selectable from scripts/screenshots.
-            kuna_backend: cfg!(feature = "kuna")
-                && std::env::var_os("RECRAFT_KUNA_BACKEND").is_some(),
+            kuna_backend: default_kuna_backend(),
             pseudo: Arc::new(Vec::new()),
             pseudo_title: String::new(),
             pseudo_view: {
@@ -937,14 +934,39 @@ impl Workspace {
         workspace.next_start = next;
         workspace.anchor = start;
         workspace.hex = Arc::new(hex_rows(&session, start));
-        let (pseudo, pseudo_literals, pseudo_title) = pseudo_for_backend(
-            &mut session,
-            start,
-            workspace.lang,
-            workspace.kuna_backend,
-            &mut workspace.kuna_cache,
-        );
-        let pseudo_comments = pseudo_comments_for(&session, start, &pseudo);
+        let (pseudo, pseudo_literals, pseudo_title, pseudo_comments) = {
+            #[cfg(feature = "kuna")]
+            {
+                if workspace.kuna_backend {
+                    workspace.kuna_job = Some(start_kuna_job(&session, start, workspace.lang));
+                    let placeholder = kuna_placeholder_body(start.0, workspace.lang);
+                    let comments = std::collections::BTreeMap::new();
+                    (placeholder.0, placeholder.1, placeholder.2, comments)
+                } else {
+                    let (pseudo, literals, title) = pseudo_for_backend(
+                        &mut session,
+                        start,
+                        workspace.lang,
+                        workspace.kuna_backend,
+                        &mut workspace.kuna_cache,
+                    );
+                    let comments = pseudo_comments_for(&session, start, &pseudo);
+                    (pseudo, literals, title, comments)
+                }
+            }
+            #[cfg(not(feature = "kuna"))]
+            {
+                let (pseudo, literals, title) = pseudo_for_backend(
+                    &mut session,
+                    start,
+                    workspace.lang,
+                    workspace.kuna_backend,
+                    &mut workspace.kuna_cache,
+                );
+                let comments = pseudo_comments_for(&session, start, &pseudo);
+                (pseudo, literals, title, comments)
+            }
+        };
         workspace.pseudo = Arc::new(pseudo);
         workspace.pseudo_title = pseudo_title;
         workspace.graph = graph_for(&mut session, start, workspace.lang);
@@ -2182,11 +2204,7 @@ impl Workspace {
                     format!("// Kuna decompilation failed: {error}"),
                 ),
             };
-            let comments = self
-                .session
-                .as_ref()
-                .map(|session| pseudo_comments_for(session, Address::new(job.target), &body.0))
-                .unwrap_or_default();
+            let comments = std::collections::BTreeMap::new();
             self.kuna_cache.insert(job.target, body.clone());
             self.pseudo = Arc::new(body.0.clone());
             self.pseudo_title = body.2.clone();
@@ -2639,14 +2657,39 @@ impl Workspace {
         };
         let (items, next) = load_page(&self.strings_hint, session, anchor);
         self.next_start = next;
-        let (pseudo, pseudo_literals, pseudo_title) = pseudo_for_backend(
-            session,
-            anchor,
-            self.lang,
-            kuna_backend,
-            &mut self.kuna_cache,
-        );
-        let pseudo_comments = pseudo_comments_for(session, anchor, &pseudo);
+        let (pseudo, pseudo_literals, pseudo_title, pseudo_comments) = {
+            #[cfg(feature = "kuna")]
+            {
+                if kuna_backend {
+                    self.kuna_job = Some(start_kuna_job(session, anchor, self.lang));
+                    let placeholder = kuna_placeholder_body(anchor.0, self.lang);
+                    let comments = std::collections::BTreeMap::new();
+                    (placeholder.0, placeholder.1, placeholder.2, comments)
+                } else {
+                    let (pseudo, literals, title) = pseudo_for_backend(
+                        session,
+                        anchor,
+                        self.lang,
+                        kuna_backend,
+                        &mut self.kuna_cache,
+                    );
+                    let comments = pseudo_comments_for(session, anchor, &pseudo);
+                    (pseudo, literals, title, comments)
+                }
+            }
+            #[cfg(not(feature = "kuna"))]
+            {
+                let (pseudo, literals, title) = pseudo_for_backend(
+                    session,
+                    anchor,
+                    self.lang,
+                    kuna_backend,
+                    &mut self.kuna_cache,
+                );
+                let comments = pseudo_comments_for(session, anchor, &pseudo);
+                (pseudo, literals, title, comments)
+            }
+        };
         self.pseudo = Arc::new(pseudo);
         self.pseudo_title = pseudo_title;
         sync_pseudo(
@@ -3074,7 +3117,7 @@ impl Workspace {
             let graph = graph_for(session, addr, self.lang);
             let (pseudo, literals, title, comments) =
                 if let Some(cached) = self.kuna_cache.get(&addr.0).cloned() {
-                    let comments = pseudo_comments_for(session, addr, &cached.0);
+                    let comments = std::collections::BTreeMap::new();
                     self.kuna_job = None;
                     (cached.0, cached.1, cached.2, comments)
                 } else {
@@ -3261,6 +3304,31 @@ fn parse_var_slot_token(token: &str) -> Option<i64> {
     i64::from_str_radix(hex, 16).ok()
 }
 
+/// Product default: the Kuna backend when built with the default `kuna`
+/// feature. Unit tests keep the built-in backend unless they opt in, so the
+/// existing ReCraft-specific assertions remain meaningful. `RECRAFT_BACKEND=recraft`
+/// (or `RECRAFT_KUNA_BACKEND=0`) forces the built-in backend at runtime.
+fn default_kuna_backend() -> bool {
+    #[cfg(feature = "kuna")]
+    {
+        if cfg!(test) {
+            return false;
+        }
+        if std::env::var("RECRAFT_BACKEND").is_ok_and(|value| {
+            value.eq_ignore_ascii_case("recraft") || value.eq_ignore_ascii_case("builtin")
+        }) {
+            return false;
+        }
+        if std::env::var("RECRAFT_KUNA_BACKEND").is_ok_and(|value| value == "0") {
+            return false;
+        }
+        true
+    }
+    #[cfg(not(feature = "kuna"))]
+    {
+        false
+    }
+}
 fn pseudo_for_backend(
     session: &mut Session,
     at: Address,
@@ -6273,6 +6341,15 @@ mod tests {
             "built-in backend should render the ReCraft signature: {builtin:?}"
         );
         workspace.update(cx, |workspace, cx| workspace.toggle_kuna_backend(cx));
+        let mut landed = false;
+        for _ in 0..600 {
+            landed = cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.poll_kuna(cx)));
+            if landed {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(landed, "Kuna toggle should finish in the background");
         let kuna = texts(cx);
         assert!(
             kuna.iter().any(|line| line.contains("add_leaf")),

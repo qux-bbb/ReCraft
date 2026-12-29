@@ -156,10 +156,12 @@ enum Commands {
         /// Write the pseudo-C to this file instead of stdout.
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Decompiler backend: `recraft` (default, built-in) or `kuna` (experimental,
-        /// requires a build with `--features kuna`).
-        #[arg(long, value_enum, default_value_t = DecompileBackend::Recraft)]
-        backend: DecompileBackend,
+        /// Decompiler backend: defaults to `kuna` when built with the `kuna` feature
+        /// (the product default), else `recraft`. `--structured`/`--l2` imply
+        /// `recraft` when `--backend` is omitted, because they are ReCraft-level
+        /// renderers.
+        #[arg(long, value_enum)]
+        backend: Option<DecompileBackend>,
     },
     /// Show the DWARF line table (`file:line` per address).
     Lines {
@@ -762,6 +764,13 @@ fn run(cli: Cli) -> Result<()> {
             backend,
         } => {
             let materialized = materialize_project(&project)?;
+            let backend = backend.unwrap_or_else(|| {
+                if structured || l2 {
+                    DecompileBackend::Recraft
+                } else {
+                    DecompileBackend::default()
+                }
+            });
             if backend == DecompileBackend::Kuna {
                 if structured || l2 {
                     return Err(Error::invalid_argument(
@@ -3006,6 +3015,20 @@ enum DecompileBackend {
     Kuna,
 }
 
+#[allow(clippy::derivable_impls)]
+impl Default for DecompileBackend {
+    fn default() -> Self {
+        #[cfg(all(feature = "kuna", not(test)))]
+        {
+            Self::Kuna
+        }
+        #[cfg(not(all(feature = "kuna", not(test))))]
+        {
+            Self::Recraft
+        }
+    }
+}
+
 /// Rendering options for `decompile`, grouped so the function keeps a readable signature.
 struct DecompileOptions<'a> {
     addr: Option<&'a str>,
@@ -3181,7 +3204,7 @@ fn cmd_decompile_kuna(
         &directives,
         &local_hints,
     )
-    .map_err(|error| Error::internal(error))?;
+    .map_err(Error::internal)?;
     if !function.injection.rejected.is_empty() {
         eprintln!(
             "warning: Kuna rejected {} of {} ReCraft injection directives (details in --json)",
