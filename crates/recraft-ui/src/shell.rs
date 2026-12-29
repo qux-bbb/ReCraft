@@ -1933,6 +1933,10 @@ impl Render for Shell {
                     .w(px(240.0))
                     .flex()
                     .flex_col()
+                    // The dropdown owns the pointer across its whole surface. Without
+                    // this a click on a disabled row (or the padding around the rows)
+                    // falls through to whatever widget happens to sit behind the menu.
+                    .occlude()
                     .bg(rgb(surface_1()))
                     .border_1()
                     .border_color(rgb(border()))
@@ -2092,7 +2096,8 @@ impl Render for Shell {
                         .border_color(rgb(border()))
                         .rounded_sm()
                         .text_size(px(11.5))
-                        .text_color(rgb(text()));
+                        .text_color(rgb(text()))
+                        .occlude();
                     if self.recent.is_empty() {
                         submenu = submenu.child(div().p_2().text_color(rgb(muted())).child(
                             crate::i18n::pick(lang, "还没有打开过工程", "No recent projects"),
@@ -2145,7 +2150,8 @@ impl Render for Shell {
                         .border_color(rgb(border()))
                         .rounded_sm()
                         .text_size(px(11.5))
-                        .text_color(rgb(text()));
+                        .text_color(rgb(text()))
+                        .occlude();
                     for (language_index, (label, action)) in
                         language_menu_items().into_iter().enumerate()
                     {
@@ -5276,10 +5282,23 @@ mod tests {
             window.render_frame(cx);
             window.click(("menu", 5usize), cx);
             window.render_frame(cx);
+        })
+        .unwrap();
+        let queued_before = cx.dispatcher.scheduler().pending_task_counts();
+        cx.update_window(handle.into(), |_, window, cx| {
             window.click(("menu-item", slot), cx);
             window.render_frame(cx);
         })
         .unwrap();
+        let queued_after = cx.dispatcher.scheduler().pending_task_counts();
+        // Before the dropdown occluded the pointer, this click fell through to the
+        // welcome page's "Import file…" button, which spawned a native file picker
+        // (and blocked the test teardown for seconds until the dialog gave up).
+        assert_eq!(
+            queued_after.1, queued_before.1,
+            "clicking a disabled menu row must not start background work behind the menu: \
+             {queued_before:?} -> {queued_after:?}"
+        );
         let (open, running, log) = cx.update(|cx| {
             let shell = shell.read(cx);
             let workspace = shell.workspace.read(cx);
