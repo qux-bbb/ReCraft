@@ -26,6 +26,7 @@
 | [ICON.md](ICON.md) | 图标概念与规范 |
 | REPORT-2026-*.md | 各阶段收尾报告（历史记录） |
 | [REPORT-2026-12-27-kuna-decompiler.md](REPORT-2026-12-27-kuna-decompiler.md) | Kuna 反编译器接入可行性调研（上游现状、CLI/库对比、许可与推荐路线） |
-| [adr/](adr/) | 架构决策记录 ADR-001…ADR-019（headless core、UI 框架、存储、许可等） |
+| [REPORT-2026-12-28-kuna-library-spike.md](REPORT-2026-12-28-kuna-library-spike.md) | Kuna 反编译库接入与默认后端切换：实测、差距与回退路径 |
+| [adr/](adr/) | 架构决策记录 ADR-001…ADR-020（headless core、UI 框架、存储、许可、Kuna 默认后端等） |
 
 仓库根目录另有：README、CHANGELOG、CONTRIBUTING、SECURITY、TRADEMARK、LICENSE、NOTICE。

@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright (c) 2026 ReCraft contributors
+
+[package]
+name = "recraft-kuna-decomp"
+version = "0.5.0"
+edition = "2024"
+rust-version = "1.90"
+license = "AGPL-3.0-only"
+repository = "https://github.com/qux-bbb/ReCraft"
+publish = false
+
+# This spike crate is deliberately outside the product workspace; enable it from
+# `recraft-cli` with `--features kuna`.
+[workspace]
+
+[dependencies]
+kuna-console = { path = "../../vendor/kuna-decompiler/crates/kuna-console" }
+kuna-decomp = { path = "../../vendor/kuna-decompiler/crates/kuna-decomp" }
+kuna-base = { path = "../../vendor/kuna/crates/kuna-base" }
+recraft-common = { path = "../recraft-common" }
+recraft-core = { path = "../recraft-core" }
+recraft-decompile = { path = "../recraft-decompile" }
+tempfile = "3.27.0"

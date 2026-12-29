@@ -563,6 +563,11 @@ impl Shell {
             MenuAction::McpStop => self
                 .workspace
                 .update(cx, |workspace, cx| workspace.mcp_stop(cx)),
+            #[cfg(feature = "kuna")]
+            MenuAction::KunaBackend => {
+                self.workspace
+                    .update(cx, |workspace, cx| workspace.toggle_kuna_backend(cx));
+            }
             MenuAction::Theme => self.toggle_theme(cx),
             MenuAction::Analyze => {
                 self.workspace
@@ -1633,6 +1638,14 @@ impl Render for Shell {
         } else if self.workspace.read(cx).analysis_running() {
             window.request_animation_frame();
         }
+        let kuna_finished = self
+            .workspace
+            .update(cx, |workspace, cx| workspace.poll_kuna(cx));
+        if kuna_finished {
+            window.on_next_frame(|window, _cx| window.refresh());
+        } else if self.workspace.read(cx).kuna_running() {
+            window.request_animation_frame();
+        }
         // A hosted MCP server that died must stop claiming to listen.
         self.workspace
             .update(cx, |workspace, cx| workspace.poll_mcp_server(cx));
@@ -1920,6 +1933,10 @@ impl Render for Shell {
                     .w(px(240.0))
                     .flex()
                     .flex_col()
+                    // The dropdown owns the pointer across its whole surface. Without
+                    // this a click on a disabled row (or the padding around the rows)
+                    // falls through to whatever widget happens to sit behind the menu.
+                    .occlude()
                     .bg(rgb(surface_1()))
                     .border_1()
                     .border_color(rgb(border()))
@@ -2079,7 +2096,8 @@ impl Render for Shell {
                         .border_color(rgb(border()))
                         .rounded_sm()
                         .text_size(px(11.5))
-                        .text_color(rgb(text()));
+                        .text_color(rgb(text()))
+                        .occlude();
                     if self.recent.is_empty() {
                         submenu = submenu.child(div().p_2().text_color(rgb(muted())).child(
                             crate::i18n::pick(lang, "还没有打开过工程", "No recent projects"),
@@ -2132,7 +2150,8 @@ impl Render for Shell {
                         .border_color(rgb(border()))
                         .rounded_sm()
                         .text_size(px(11.5))
-                        .text_color(rgb(text()));
+                        .text_color(rgb(text()))
+                        .occlude();
                     for (language_index, (label, action)) in
                         language_menu_items().into_iter().enumerate()
                     {
@@ -2693,6 +2712,9 @@ pub enum MenuAction {
     AiSettings,
     /// Options → 快捷键…: the keyboard-shortcut settings window.
     Shortcuts,
+    /// Options → 切换反编译后端（Kuna / 内置）.
+    #[cfg(feature = "kuna")]
+    KunaBackend,
     McpStart,
     McpStop,
     /// 选项 → 重新分析 / 取消分析 (the menu shows one of the two).
@@ -2905,36 +2927,53 @@ pub fn menu_items_with(
             ));
             items
         }
-        5 => vec![
-            (
-                keyed(
-                    "浅色 / 深色",
-                    "Light / dark",
-                    crate::shortcuts::ShortcutAction::ToggleTheme,
+        5 => {
+            let items = vec![
+                (
+                    keyed(
+                        "浅色 / 深色",
+                        "Light / dark",
+                        crate::shortcuts::ShortcutAction::ToggleTheme,
+                    ),
+                    MenuAction::Theme,
                 ),
-                MenuAction::Theme,
-            ),
-            (
-                pick(lang, "AI 设置…", "AI settings…").to_owned(),
-                MenuAction::AiSettings,
-            ),
-            (
-                keyed(
-                    "快捷键…",
-                    "Keyboard shortcuts…",
-                    crate::shortcuts::ShortcutAction::OpenShortcuts,
+                (
+                    pick(lang, "AI 设置…", "AI settings…").to_owned(),
+                    MenuAction::AiSettings,
                 ),
-                MenuAction::Shortcuts,
-            ),
-            (
-                pick(lang, "语言", "Language").to_owned(),
-                MenuAction::LanguageSubmenu,
-            ),
-            (
-                pick(lang, "显示 / 隐藏字节列", "Show / hide bytes").to_owned(),
-                MenuAction::Bytes,
-            ),
-        ],
+                (
+                    keyed(
+                        "快捷键…",
+                        "Keyboard shortcuts…",
+                        crate::shortcuts::ShortcutAction::OpenShortcuts,
+                    ),
+                    MenuAction::Shortcuts,
+                ),
+                (
+                    pick(lang, "语言", "Language").to_owned(),
+                    MenuAction::LanguageSubmenu,
+                ),
+                (
+                    pick(lang, "显示 / 隐藏字节列", "Show / hide bytes").to_owned(),
+                    MenuAction::Bytes,
+                ),
+            ];
+            #[cfg(feature = "kuna")]
+            let items = {
+                let mut items = items;
+                items.push((
+                    pick(
+                        lang,
+                        "切换反编译后端（Kuna / 内置）",
+                        "Switch decompiler backend (Kuna / built-in)",
+                    )
+                    .to_owned(),
+                    MenuAction::KunaBackend,
+                ));
+                items
+            };
+            items
+        }
         6 => vec![
             (
                 pick(lang, "重置布局", "Reset layout").to_owned(),
@@ -5243,10 +5282,23 @@ mod tests {
             window.render_frame(cx);
             window.click(("menu", 5usize), cx);
             window.render_frame(cx);
+        })
+        .unwrap();
+        let queued_before = cx.dispatcher.scheduler().pending_task_counts();
+        cx.update_window(handle.into(), |_, window, cx| {
             window.click(("menu-item", slot), cx);
             window.render_frame(cx);
         })
         .unwrap();
+        let queued_after = cx.dispatcher.scheduler().pending_task_counts();
+        // Before the dropdown occluded the pointer, this click fell through to the
+        // welcome page's "Import file…" button, which spawned a native file picker
+        // (and blocked the test teardown for seconds until the dialog gave up).
+        assert_eq!(
+            queued_after.1, queued_before.1,
+            "clicking a disabled menu row must not start background work behind the menu: \
+             {queued_before:?} -> {queued_after:?}"
+        );
         let (open, running, log) = cx.update(|cx| {
             let shell = shell.read(cx);
             let workspace = shell.workspace.read(cx);
@@ -5458,5 +5510,17 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[cfg(feature = "kuna")]
+    #[test]
+    fn options_menu_offers_the_kuna_backend_toggle() {
+        let items = menu_items(5, crate::i18n::Lang::Zh);
+        assert!(
+            items
+                .iter()
+                .any(|(_, action)| matches!(action, MenuAction::KunaBackend)),
+            "the Kuna build should offer the experimental backend in Options: {items:?}"
+        );
     }
 }

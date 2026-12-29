@@ -92,9 +92,11 @@ try {
     Assert-Contains $disasm 'my_main' 'renamed entry'
     Assert-Contains $disasm $cjkComment 'CJK comment'
 
-    Write-Host '[5/11] decompile L0'
+    Write-Host '[5/11] decompile (Kuna default + built-in fallback)'
     $pseudo = Invoke-Recraft @('decompile', $project, '--addr', 'entry', '--max-insns', '64')
-    Assert-Contains $pseudo 'return' 'pseudo-C control flow'
+    Assert-Contains $pseudo 'my_main' 'default Kuna pseudo-C uses the renamed function'
+    $builtin = Invoke-Recraft @('decompile', $project, '--addr', 'entry', '--backend', 'recraft')
+    Assert-Contains $builtin 'return' 'built-in pseudo-C control flow'
 
     Write-Host '[6/11] undo removes the comment'
     Invoke-Recraft @('undo', $project) | Out-Null

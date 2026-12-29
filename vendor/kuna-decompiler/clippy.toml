@@ -1,0 +1,6 @@
+# Workspace policy: unordered iteration must not influence decompiler output.
+
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order must be deterministic; use BTreeMap with the appropriate Ord comparator" },
+    { path = "std::collections::HashSet", reason = "iteration order must be deterministic; use BTreeSet with the appropriate Ord comparator" },
+]
