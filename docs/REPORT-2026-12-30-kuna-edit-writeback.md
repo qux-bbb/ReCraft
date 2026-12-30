@@ -286,6 +286,11 @@ S0 与 S1 已落地，产品代码改动在 `crates/recraft-kuna-decomp/src/lib.
    `Session::open` 后完成读镜像、`session_directives`、`session_local_hints` 和 Kuna
    反编译；UI 线程不再运行约 80–140 ms 的 `pseudocode_l2`/准备逻辑。编辑后的 `reload`
    在 Kuna 模式保留当前伪 C 画面直到新结果落地，不再先清空成“Kuna 正在反编译…”。
+   第二轮反馈后进一步加入**乐观本地改名**：`PseudoBody` 保留 Kuna 的变量 token 字节区间，
+   改名时直接用 token 精确替换当前声明与所有使用处、更新符号表和 token 偏移并刷新视图，
+   同时把别名写入 journal；正常改名不启动 Kuna job（连续改名也可立即进行）。只有新名字
+   已在当前代码里出现、token 无法证明替换、清空别名或没有 token 时才回退后台重编译。
+   持久化后的别名仍会在之后任何一次真正的 Kuna 反编译中由 assertions 注入复现。
 2. **“变量 v3 暂无可写回 ReCraft 的绑定”**：`KunaSymbol.native_key` 为无 ReCraft 绑定
    的变量提供稳定键（栈变量 `kuna:stack:<Kuna 偏移>`，寄存器局部
    `kuna:reg:<排序后的引用地址列表>`）；UI 将改名写入 ReCraft `local_var` 表的 `kuna:`
@@ -302,5 +307,12 @@ S0 与 S1 已落地，产品代码改动在 `crates/recraft-kuna-decomp/src/lib.
    `session_cache_fingerprint`（全部函数边界/名字、数据/导入名、目标函数注释、
    `data_version`），避免旧缓存只带 `sub_*` 名字；`recraft-query --features kuna`
    新增 corpus 测试断言 Kuna 输出包含 `call_str`、`str_probe`、`add_leaf` 等 ReCraft
-   名称。若外部 MCP 客户端仍在调用旧进程或显式传 `level: "l1"`，需要重启 MCP 服务/
-   使用默认 L2（L0/L1 仍是内置渲染器，不输出同样的 Kuna 函数名）。
+   名称。
+   **第二轮定位到的根因**：外部 MCP 服务用 `open_program` 新导入二进制时，
+   `recraft-mcp::instances::analyze_session` 只做了 `analyze/persist/extract_strings`，
+   没有像 CLI `analyze` 和 GUI 导入流程那样调用
+   `recraft_decompile::signature::apply_builtin`，所以新工程里没有 `main`、`puts` 等
+   内置签名名（`get_pseudocode addr=main` 会直接报 unknown symbol）。现在已在
+   `analyze_session` 补上该调用，并增加 `fresh_import_recovers_builtin_function_names`
+   测试（默认与 Kuna feature 均通过）。已有 MCP 导入的旧工程需要对它执行一次
+   `open_program(..., analyze: true)` 或重新导入；升级后也要重启旧的 MCP 进程。

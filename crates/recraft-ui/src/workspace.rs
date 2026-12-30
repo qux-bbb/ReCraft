@@ -424,10 +424,28 @@ enum PseudoBinding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PseudoSymbol {
     display_name: String,
+    /// Index into Kuna's variable list.
+    variable: usize,
     binding: Option<PseudoBinding>,
     /// Stable Kuna-native key used when `binding` is `None`.
     native_key: Option<String>,
 }
+
+/// One Kuna variable token in byte coordinates inside a raw Kuna row.
+#[cfg_attr(not(feature = "kuna"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PseudoToken {
+    /// 1-based code line = 1-based raw row.
+    line: usize,
+    byte_start: usize,
+    byte_end: usize,
+    text: String,
+    /// Index into [`PseudoBody::symbols`].
+    symbol: usize,
+}
+
+#[cfg_attr(not(feature = "kuna"), allow(dead_code))]
+type KunaRowRename = (Vec<(u64, String)>, Vec<PseudoToken>);
 
 #[cfg_attr(not(feature = "kuna"), allow(dead_code))]
 #[derive(Clone)]
@@ -437,6 +455,8 @@ struct PseudoBody {
     title: String,
     /// Non-empty for the Kuna backend; the built-in renderer has no bindings.
     symbols: Vec<PseudoSymbol>,
+    /// Kuna variable tokens used for instant local renames (empty for built-in).
+    tokens: Vec<PseudoToken>,
     /// User-data directives Kuna did not accept (shown as a warning when the
     /// body lands; empty for built-in/placeholder/error bodies).
     rejected: Vec<String>,
@@ -2300,12 +2320,12 @@ impl Workspace {
         if to == from {
             return;
         }
-        let Some(func) = self.session.as_ref().and_then(|session| {
+        let Some((func, func_end)) = self.session.as_ref().and_then(|session| {
             session.functions().ok().and_then(|functions| {
                 functions
                     .into_iter()
                     .find(|function| addr.0 >= function.start.0 && addr.0 < function.end.0)
-                    .map(|function| function.start)
+                    .map(|function| (function.start, function.end))
             })
         }) else {
             return;
@@ -2317,48 +2337,34 @@ impl Workspace {
             );
             return;
         }
-        let lookup: Result<(Option<PseudoBinding>, Option<String>, bool), u8> =
-            match self.kuna_cache.get(&self.anchor.0) {
-                None => Err(0),
-                Some(body) => {
-                    let mut matching = body
-                        .symbols
-                        .iter()
-                        .filter(|symbol| symbol.display_name == from);
-                    match matching.next() {
-                        None => Err(1),
-                        Some(symbol) => Ok((
-                            symbol.binding.clone(),
-                            symbol.native_key.clone(),
-                            matching.next().is_none(),
-                        )),
-                    }
-                }
-            };
-        let (binding, native_key, unique) = match lookup {
-            Ok(found) => found,
-            Err(0) => {
-                self.push_log(
-                    "Kuna 结果尚未就绪，请稍后再改名",
-                    "The Kuna result is not ready yet; rename once it lands",
-                );
-                return;
-            }
-            Err(_) => {
-                self.push_log(
-                    format!("变量 {from} 没有可写回 ReCraft 的绑定"),
-                    format!("Variable {from} has no ReCraft binding"),
-                );
-                return;
-            }
+        let Some(body) = self.kuna_cache.get(&self.anchor.0).cloned() else {
+            self.push_log(
+                "Kuna 结果尚未就绪，请稍后再改名",
+                "The Kuna result is not ready yet; rename once it lands",
+            );
+            return;
         };
-        if !unique {
+        let mut matching = body
+            .symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| symbol.display_name == from);
+        let Some((symbol_index, symbol)) = matching.next() else {
+            self.push_log(
+                format!("变量 {from} 没有可写回 ReCraft 的绑定"),
+                format!("Variable {from} has no ReCraft binding"),
+            );
+            return;
+        };
+        if matching.next().is_some() {
             self.push_log(
                 format!("变量 {from} 的绑定不唯一，未执行改名"),
                 format!("Variable {from} has an ambiguous binding; rename skipped"),
             );
             return;
         }
+        let binding = symbol.binding.clone();
+        let native_key = symbol.native_key.clone();
         let name = (!to.is_empty()).then(|| to.to_owned());
         let command = match (binding, native_key) {
             (Some(PseudoBinding::Stack { offset }), _) => {
@@ -2386,6 +2392,64 @@ impl Workspace {
                 return;
             }
         };
+        // Instant path: the Kuna C is rewritten from its own variable token map
+        // and the alias is persisted; no background Kuna run is needed now. A
+        // later Kuna decompile injects the same alias through assertions, and a
+        // rename that cannot be proven from the token map falls back to that job.
+        if !to.is_empty()
+            && !rows_mention_identifier(&body.rows, to)
+            && let Some((rows, tokens)) =
+                rename_kuna_tokens(&body.rows, &body.tokens, symbol_index, from, to)
+        {
+            {
+                let Some(session) = self.session.as_mut() else {
+                    return;
+                };
+                if let Err(error) = session.execute(command) {
+                    let status = pick_owned(
+                        self.lang,
+                        format!("命令失败：{error}"),
+                        format!("Command failed: {error}"),
+                    );
+                    self.disasm.update(cx, |disasm, cx| {
+                        disasm.replace(Vec::new(), status);
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            let mut body = body;
+            body.rows = rows;
+            body.tokens = tokens;
+            body.symbols[symbol_index].display_name = to.to_owned();
+            self.kuna_cache
+                .retain(|address, _| !(*address >= func.0 && *address < func_end.0));
+            self.kuna_cache.insert(self.anchor.0, body.clone());
+            self.pseudo = Arc::new(body.rows.clone());
+            self.pseudo_title = body.title.clone();
+            let comments = self
+                .session
+                .as_ref()
+                .map(|session| pseudo_comments_for(session, self.anchor, &body.rows))
+                .unwrap_or_default();
+            self.push_log(
+                format!("变量 {from} 改名为 {to}"),
+                format!("Renamed variable {from} to {to}"),
+            );
+            sync_pseudo(
+                &self.pseudo_view,
+                self.pseudo.clone(),
+                comments.clone(),
+                body.literals.clone(),
+                body.title.clone(),
+                PseudoExtras {
+                    kuna_symbols: Some(&body.symbols),
+                    comment_lookup: Some(comments),
+                },
+                cx,
+            );
+            return;
+        }
         self.push_log(
             format!("变量 {from} 改名为 {to}"),
             format!("Renamed variable {from} to {to}"),
@@ -3621,6 +3685,7 @@ fn kuna_error_body(function_start: u64, lang: Lang, zh: String, en: String) -> P
         literals: Vec::new(),
         title: format!("sub_{:X} [Kuna]", function_start),
         symbols: Vec::new(),
+        tokens: Vec::new(),
         rejected: Vec::new(),
     }
 }
@@ -3725,11 +3790,12 @@ fn kuna_finish(work: KunaWork, lang: Lang) -> Result<PseudoBody, String> {
                     (addr, text.to_owned())
                 })
                 .collect();
-            let symbols = function
+            let symbols: Vec<PseudoSymbol> = function
                 .symbols
                 .iter()
                 .map(|symbol| PseudoSymbol {
                     display_name: symbol.display_name.clone(),
+                    variable: symbol.variable,
                     binding: symbol.recraft.as_ref().map(|binding| match binding {
                         recraft_kuna_decomp::ReCraftVarRef::Stack { offset } => {
                             PseudoBinding::Stack { offset: *offset }
@@ -3743,16 +3809,209 @@ fn kuna_finish(work: KunaWork, lang: Lang) -> Result<PseudoBody, String> {
                     native_key: symbol.native_key.clone(),
                 })
                 .collect();
+            let tokens = kuna_pseudo_tokens(&code, &function.tokens, &symbols);
             Ok(PseudoBody {
                 rows,
                 literals: Vec::new(),
                 title: format!("{} [Kuna]", function.name),
                 symbols,
+                tokens,
                 rejected: function.injection.rejected.clone(),
             })
         }
         Err(error) => Err(error),
     }
+}
+
+#[cfg(feature = "kuna")]
+fn kuna_token_span(line: &str, column: usize, length: usize, text: &str) -> Option<(usize, usize)> {
+    if !text.is_empty()
+        && let Some(end) = column.checked_add(length)
+        && end <= line.len()
+        && line.is_char_boundary(column)
+        && line.is_char_boundary(end)
+        && &line[column..end] == text
+    {
+        return Some((column, end));
+    }
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let start = chars
+        .get(column)
+        .map(|(index, _)| *index)
+        .or_else(|| (column == chars.len()).then_some(line.len()))?;
+    let end_index = column.checked_add(length)?;
+    let end = chars
+        .get(end_index)
+        .map(|(index, _)| *index)
+        .or_else(|| (end_index == chars.len()).then_some(line.len()))?;
+    (start <= end && &line[start..end] == text).then_some((start, end))
+}
+
+/// Convert Kuna's variable tokens into byte spans in the raw rows. Parameters
+/// in some functions carry no variable index, so a token whose text uniquely
+/// names one symbol is accepted as that symbol's occurrence.
+#[cfg(feature = "kuna")]
+fn kuna_pseudo_tokens(
+    code: &str,
+    tokens: &[recraft_kuna_decomp::KunaToken],
+    symbols: &[PseudoSymbol],
+) -> Vec<PseudoToken> {
+    let lines: Vec<&str> = code.lines().collect();
+    let mut out = Vec::new();
+    for token in tokens {
+        if token.kind != "Variable" {
+            continue;
+        }
+        let symbol = match token.variable {
+            Some(variable) => symbols.iter().position(|symbol| {
+                symbol.variable == variable && symbol.display_name == token.text
+            }),
+            None => {
+                let mut matching = symbols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, symbol)| symbol.display_name == token.text);
+                match (matching.next(), matching.next()) {
+                    (Some((index, _)), None) => Some(index),
+                    _ => None,
+                }
+            }
+        };
+        let Some(symbol) = symbol else {
+            continue;
+        };
+        let Some(line) = token.line.checked_sub(1).and_then(|index| lines.get(index)) else {
+            continue;
+        };
+        let Some((byte_start, byte_end)) =
+            kuna_token_span(line, token.column, token.length, &token.text)
+        else {
+            continue;
+        };
+        out.push(PseudoToken {
+            line: token.line,
+            byte_start,
+            byte_end,
+            text: token.text.clone(),
+            symbol,
+        });
+    }
+    out
+}
+
+/// Apply a variable rename to the raw Kuna rows using the token spans. This is
+/// the instant path: it changes declarations and every use of this exact
+/// variable without touching a string or another same-named symbol. Positions
+/// of later tokens on the same line are shifted when the new name changes the
+/// byte length, so a second rename can use the updated token table too.
+#[cfg(feature = "kuna")]
+fn rename_kuna_tokens(
+    rows: &[(u64, String)],
+    tokens: &[PseudoToken],
+    symbol: usize,
+    from: &str,
+    to: &str,
+) -> Option<KunaRowRename> {
+    let mut texts: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
+    let mut updated = tokens.to_vec();
+    let targets: Vec<usize> = updated
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| token.symbol == symbol)
+        .map(|(index, _)| index)
+        .collect();
+    if targets.is_empty() || targets.iter().any(|&index| updated[index].text != from) {
+        return None;
+    }
+    let mut per_line: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
+    for &index in &targets {
+        per_line.entry(updated[index].line).or_default().push(index);
+    }
+    for (line_no, indices) in per_line {
+        let line_index = line_no.checked_sub(1)?;
+        let original = texts.get(line_index)?.clone();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &index in &indices {
+            let token = &updated[index];
+            if token.byte_start > token.byte_end
+                || token.byte_end > original.len()
+                || !original.is_char_boundary(token.byte_start)
+                || !original.is_char_boundary(token.byte_end)
+                || &original[token.byte_start..token.byte_end] != from
+            {
+                return None;
+            }
+            ranges.push((token.byte_start, token.byte_end));
+        }
+        ranges.sort_unstable();
+        for pair in ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return None;
+            }
+        }
+        let new_len = to.len();
+        let mut new_text = original.clone();
+        for &(start, end) in ranges.iter().rev() {
+            new_text.replace_range(start..end, to);
+        }
+        let deltas: Vec<(usize, isize)> = ranges
+            .iter()
+            .map(|&(start, end)| (end, new_len as isize - (end - start) as isize))
+            .collect();
+        for token in updated.iter_mut().filter(|token| token.line == line_no) {
+            let old_start = token.byte_start;
+            let old_len = token.byte_end.saturating_sub(old_start);
+            let shift: isize = deltas
+                .iter()
+                .filter(|(end, _)| *end <= old_start)
+                .map(|(_, delta)| *delta)
+                .sum();
+            let new_start = old_start as isize + shift;
+            if new_start < 0 {
+                return None;
+            }
+            token.byte_start = new_start as usize;
+            if token.symbol == symbol {
+                token.byte_end = token.byte_start + new_len;
+                token.text = to.to_owned();
+            } else {
+                token.byte_end = token.byte_start + old_len;
+            }
+        }
+        texts[line_index] = new_text;
+    }
+    let rows = rows
+        .iter()
+        .zip(texts)
+        .map(|((addr, _), text)| (*addr, text))
+        .collect();
+    Some((rows, updated))
+}
+
+#[cfg(feature = "kuna")]
+fn rows_mention_identifier(rows: &[(u64, String)], ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    rows.iter().any(|(_, text)| {
+        let code = text.split("//").next().unwrap_or(text);
+        let boundary = |ch: char| ch == '_' || ch.is_alphanumeric();
+        let mut from = 0usize;
+        while let Some(offset) = code[from..].find(ident) {
+            let start = from + offset;
+            let end = start + ident.len();
+            let before = code[..start].chars().next_back();
+            let after = code[end..].chars().next();
+            if !before.is_some_and(boundary) && !after.is_some_and(boundary) {
+                return true;
+            }
+            from = end;
+            if from >= code.len() {
+                break;
+            }
+        }
+        false
+    })
 }
 
 #[cfg(feature = "kuna")]
@@ -3819,6 +4078,7 @@ fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
             literals: code.literals,
             title: format!("sub_{:X}", function_start.0),
             symbols: Vec::new(),
+            tokens: Vec::new(),
             rejected: Vec::new(),
         },
         Err(error) => PseudoBody {
@@ -3830,6 +4090,7 @@ fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
                 format!("Decompilation failed: {error}"),
             ),
             symbols: Vec::new(),
+            tokens: Vec::new(),
             rejected: Vec::new(),
         },
     }
@@ -6831,23 +7092,40 @@ mod tests {
             "a Kuna parameter rename must write the arg1 local alias: {stored:?}"
         );
         assert!(
-            !cx.update(|cx| workspace.read(cx).kuna_cache.contains_key(&func.0)),
-            "an edit must drop cached Kuna bodies so no stale rename can be served"
+            !cx.update(|cx| workspace.read(cx).kuna_running()),
+            "an instant rename must not start a Kuna job"
         );
         assert!(
-            wait_for_kuna_result(cx, &workspace),
-            "the rename should start a fresh Kuna job"
+            cx.update(|cx| workspace.read(cx).kuna_cache.contains_key(&func.0)),
+            "the optimistic body replaces the cached Kuna body"
         );
         let renamed = pseudo_texts(cx, &workspace);
         assert!(
             renamed
                 .iter()
                 .any(|line| line.contains("return left + a1;")),
-            "Kuna should print the new parameter: {renamed:?}"
+            "the parameter name should change immediately, without waiting for Kuna: {renamed:?}"
         );
         assert!(
             !renamed.iter().any(|line| line.contains("a0")),
             "the old Kuna parameter spelling must be gone: {renamed:?}"
+        );
+
+        // The persisted alias must survive a real Kuna regeneration as well.
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_cache.clear();
+            workspace.reload(cx);
+        });
+        assert!(
+            wait_for_kuna_result(cx, &workspace),
+            "the persisted alias should regenerate through Kuna"
+        );
+        let regenerated = pseudo_texts(cx, &workspace);
+        assert!(
+            regenerated
+                .iter()
+                .any(|line| line.contains("return left + a1;")),
+            "Kuna injection should reproduce the same rename: {regenerated:?}"
         );
 
         workspace.update(cx, |workspace, cx| workspace.undo(cx));
@@ -6872,6 +7150,85 @@ mod tests {
         assert!(
             !stored.contains_key("arg1"),
             "undo must remove the alias: {stored:?}"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_consecutive_renames_are_instant(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-rename-twice");
+        let func = Address::new(0x140001040);
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+            workspace.jump_to(func, cx);
+        });
+        assert!(wait_for_kuna_result(cx, &workspace));
+        for (from, to) in [("a0", "left"), ("left", "right")] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.pseudo_view.update(cx, |view, _| {
+                    view.push_for_test(crate::pseudo::Command::RenameVariable {
+                        addr: func,
+                        from: from.to_owned(),
+                        to: to.to_owned(),
+                    });
+                });
+                workspace.handle_commands(cx);
+            });
+            assert!(
+                !cx.update(|cx| workspace.read(cx).kuna_running()),
+                "consecutive rename {from}->{to} must stay instant"
+            );
+            let texts = pseudo_texts(cx, &workspace);
+            assert!(
+                texts
+                    .iter()
+                    .any(|line| line.contains(&format!("return {to} + a1;"))),
+                "the second rename should update the token map too: {texts:?}"
+            );
+        }
+        let stored = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .local_var_names(func)
+                .unwrap()
+        });
+        assert_eq!(stored.get("arg1").map(String::as_str), Some("right"));
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_cache.clear();
+            workspace.reload(cx);
+        });
+        assert!(wait_for_kuna_result(cx, &workspace));
+        assert!(
+            pseudo_texts(cx, &workspace)
+                .iter()
+                .any(|line| line.contains("return right + a1;")),
+            "the final alias must survive real Kuna injection"
+        );
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        assert!(wait_for_kuna_result(cx, &workspace));
+        assert!(
+            pseudo_texts(cx, &workspace)
+                .iter()
+                .any(|line| line.contains("return left + a1;")),
+            "one undo returns to the first alias"
+        );
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        assert!(wait_for_kuna_result(cx, &workspace));
+        assert!(
+            pseudo_texts(cx, &workspace)
+                .iter()
+                .any(|line| line.contains("return a0 + a1;")),
+            "the second undo restores the original name"
         );
         let _ = std::fs::remove_file(&project);
     }
@@ -6920,10 +7277,13 @@ mod tests {
             Some("step_count"),
             "Kuna v1 must map through the binding to ReCraft's v4: {stored:?}"
         );
-        assert!(wait_for_kuna_result(cx, &workspace));
+        assert!(
+            !cx.update(|cx| workspace.read(cx).kuna_running()),
+            "the instant local rename must not start a Kuna job"
+        );
         assert!(
             has_token(&pseudo_texts(cx, &workspace), "step_count"),
-            "the Kuna output should use the ReCraft alias"
+            "the Kuna output should switch to the ReCraft alias immediately"
         );
 
         // The alias is written with ReCraft's identity, so the built-in backend
@@ -7007,17 +7367,32 @@ mod tests {
             "the native key stores the Kuna-only rename in ReCraft's alias table: {stored:?}"
         );
         assert!(
-            wait_for_kuna_result(cx, &workspace),
-            "the native rename should regenerate Kuna"
+            !cx.update(|cx| workspace.read(cx).kuna_running()),
+            "the instant native rename must not start a Kuna job"
         );
         let renamed = pseudo_texts(cx, &workspace);
         assert!(
             has_token(&renamed, "step_count"),
-            "Kuna should print the native alias: {renamed:?}"
+            "Kuna should print the native alias immediately: {renamed:?}"
         );
         assert!(
             !has_token(&renamed, "v1"),
             "the old Kuna name should be gone: {renamed:?}"
+        );
+
+        // A real regeneration must still apply the native alias through the adapter.
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_cache.clear();
+            workspace.reload(cx);
+        });
+        assert!(
+            wait_for_kuna_result(cx, &workspace),
+            "the native alias should regenerate through Kuna"
+        );
+        let regenerated = pseudo_texts(cx, &workspace);
+        assert!(
+            has_token(&regenerated, "step_count") && !has_token(&regenerated, "v1"),
+            "Kuna injection should reproduce the native alias: {regenerated:?}"
         );
 
         workspace.update(cx, |workspace, cx| workspace.undo(cx));
@@ -7060,6 +7435,7 @@ mod tests {
                 .symbols
                 .push(PseudoSymbol {
                     display_name: "ghost".to_owned(),
+                    variable: 0,
                     binding: None,
                     native_key: None,
                 });
@@ -7208,6 +7584,7 @@ mod tests {
                 .expect("the current Kuna body is cached");
             body.symbols.push(PseudoSymbol {
                 display_name: "buf".to_owned(),
+                variable: 0,
                 binding: Some(PseudoBinding::Stack { offset: 0x20 }),
                 native_key: None,
             });

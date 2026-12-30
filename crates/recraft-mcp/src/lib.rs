@@ -2109,6 +2109,34 @@ mod tests {
     }
 
     #[test]
+    fn fresh_import_recovers_builtin_function_names() {
+        let fixture = std::path::Path::new("../../corpus/build/real/crackme/crackme.exe");
+        if !fixture.is_file() {
+            return;
+        }
+        let Some((mut server, _seed)) = notepad_writable() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("fresh-crackme.rcraft");
+        let opened = tool_json(
+            &mut server,
+            "open_program",
+            json!({
+                "path": fixture.display().to_string(),
+                "project": project.display().to_string(),
+            }),
+        );
+        assert_eq!(opened["imported"], true, "{opened}");
+        let pseudo = tool_json(&mut server, "get_pseudocode", json!({"addr": "main"}));
+        let text = pseudo["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("main") && text.contains("puts"),
+            "a fresh MCP import must apply the builtin signatures: {text}"
+        );
+    }
+
+    #[test]
     fn open_program_adds_instances_and_routes_calls_between_them() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.rcraft");

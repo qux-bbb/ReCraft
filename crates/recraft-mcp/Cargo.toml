@@ -17,6 +17,7 @@ kuna = ["recraft-query/kuna"]
 recraft-analysis = { workspace = true }
 recraft-common = { workspace = true }
 recraft-core = { workspace = true }
+recraft-decompile = { workspace = true }
 recraft-query = { workspace = true }
 getrandom = "0.4.3"
 serde_json = "1.0.154"
