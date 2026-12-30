@@ -2350,9 +2350,44 @@ impl Workspace {
             .enumerate()
             .filter(|(_, symbol)| symbol.display_name == from);
         let Some((symbol_index, symbol)) = matching.next() else {
+            // Not a local: try a ReCraft name (functions, imports, user-named data)
+            // or a Kuna default address label such as `dat_1400183a0`.
+            let address = if !from.is_empty() && rows_mention_identifier(&body.rows, from) {
+                self.session.as_ref().and_then(|session| {
+                    let names = session.names().unwrap_or_default();
+                    let mut named = names
+                        .iter()
+                        .filter(|(_, name)| name == from)
+                        .map(|(address, _)| *address);
+                    match (named.next(), named.next()) {
+                        (Some(address), None) if session.segment_containing(address).is_some() => {
+                            Some(address)
+                        }
+                        (None, _) => kuna_default_symbol_address(from)
+                            .filter(|address| session.segment_containing(*address).is_some()),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
+            if let Some(address) = address {
+                self.push_log(
+                    format!("符号 {from} 改名为 {to}"),
+                    format!("Renamed symbol {from} to {to}"),
+                );
+                self.edit(
+                    cx,
+                    recraft_core::Command::Rename {
+                        addr: address,
+                        name: (!to.is_empty()).then(|| to.to_owned()),
+                    },
+                );
+                return;
+            }
             self.push_log(
-                format!("变量 {from} 没有可写回 ReCraft 的绑定"),
-                format!("Variable {from} has no ReCraft binding"),
+                format!("符号 {from} 没有可写回 ReCraft 的绑定或地址"),
+                format!("Symbol {from} has no ReCraft binding or address"),
             );
             return;
         };
@@ -4012,6 +4047,26 @@ fn rows_mention_identifier(rows: &[(u64, String)], ident: &str) -> bool {
         }
         false
     })
+}
+
+/// Kuna's default data/function labels carry their virtual address in the name
+/// (`dat_1400183a0`, `byte_140018380`, `sub_140001000`, ...).
+#[cfg(feature = "kuna")]
+fn kuna_default_symbol_address(name: &str) -> Option<Address> {
+    let lower = name.to_ascii_lowercase();
+    for prefix in [
+        "dat_", "data_", "byte_", "word_", "dword_", "qword_", "asc_", "off_", "unk_", "sub_",
+        "loc_", "s_", "u_", "code_",
+    ] {
+        if let Some(hex) = lower.strip_prefix(prefix)
+            && !hex.is_empty()
+            && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+            && let Ok(address) = u64::from_str_radix(hex, 16)
+        {
+            return Some(Address::new(address));
+        }
+    }
+    None
 }
 
 #[cfg(feature = "kuna")]
@@ -7616,6 +7671,67 @@ mod tests {
         assert!(
             wait_for_kuna_result(cx, &workspace),
             "the reload after a stack rename should land"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_data_label_rename_writes_through_rename(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-data-label");
+        let func = Address::new(0x1400011e0); // corpus_counter_bump uses dat_140003028
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+            workspace.jump_to(func, cx);
+        });
+        assert!(wait_for_kuna_result(cx, &workspace));
+        assert!(
+            pseudo_texts(cx, &workspace)
+                .iter()
+                .any(|line| line.contains("dat_140003028")),
+            "the Kuna body should show the default data label"
+        );
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::RenameVariable {
+                    addr: func,
+                    from: "dat_140003028".to_owned(),
+                    to: "g_counter".to_owned(),
+                });
+            });
+            workspace.handle_commands(cx);
+        });
+        let named = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .name_at(Address::new(0x140003028))
+                .unwrap()
+        });
+        assert_eq!(
+            named.as_deref(),
+            Some("g_counter"),
+            "a Kuna data label rename must write Rename at the parsed address"
+        );
+        assert!(
+            wait_for_kuna_result(cx, &workspace),
+            "a non-local rename should reload Kuna"
+        );
+        let renamed = pseudo_texts(cx, &workspace);
+        assert!(
+            renamed.iter().any(|line| line.contains("g_counter")),
+            "Kuna should print the renamed data label: {renamed:?}"
+        );
+        assert!(
+            !renamed.iter().any(|line| line.contains("dat_140003028")),
+            "the default data label should be gone: {renamed:?}"
         );
         let _ = std::fs::remove_file(&project);
     }
