@@ -78,7 +78,9 @@ target\debug\recraft.exe
 **选项 → 切换反编译后端（Kuna / 内置）** 可在两者间切换。`cargo build -p recraft-ui
 --no-default-features` 不包含 Kuna。Kuna 视图复用现有 `PseudoView` 的行号、语法着色、折叠、
 滚动和地址光标，行地址取自 Kuna 的 `line_mappings`（未映射行回退到函数起点）；当前是
-**只读实验视图**：在 Kuna 模式下的变量改名/行尾注释命令会被忽略并提示切回内置后端。
+**可编辑视图**（2026-12-30 起，见 [编辑写回报告](REPORT-2026-12-30-kuna-edit-writeback.md)）：
+在 Kuna 模式下，有唯一 ReCraft 绑定的变量可改名、行尾注释可编辑；未绑定或不唯一的变量会
+给出提示而不是写库。类型/签名编辑仍未做。
 `jump_to`、打开工程和 reload 的 Kuna 调用已放到后台线程并显示占位，结果按 anchor 缓存；
 镜像读取/directive 准备仍在 UI 线程。可用 `RECRAFT_BACKEND=recraft`（或
 `RECRAFT_KUNA_BACKEND=0`）在带 Kuna 的构建里启动内置后端。
@@ -167,15 +169,17 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
    `apply-type` 结构体参数绑定已注入（后者经 Kuna 的 symbol-scoped 第二遍，实测
    `field_probe` → `Probe *a0`）。非栈局部改名按“ReCraft L2 中出现地址 ∩ Kuna 变量引用地址”
    做保守映射（唯一最高分才采用；手工将 crackme `main::v1` 改为 `counter` 后 Kuna 输出
-   同步使用 `counter`）；`argN` 形式按参数序号映射。栈变量改名按栈偏移（正负偏移都尝试）
-   生成 `name` 指令，但尚未在真实改名样本上验证。Kuna 的 `declare_function`/assertions 只读取
-   ReCraft 当时的快照；Kuna 视图里的编辑仍是只读的，用户写回 ReCraft journal 的流程还没接通。
+   同步使用 `counter`）；`argN` 形式按参数序号映射。栈变量改名在 2026-12-30 的 S0 中改为
+   按内置 L2 行地址与 Kuna 引用地址求重叠（真实 `crackme` 项目已验证 `var_20` → `buffer`）；
+   Kuna 视图的变量改名/行尾注释已接通写回 ReCraft journal，做法与剩余限制见
+   [编辑写回报告](REPORT-2026-12-30-kuna-edit-writeback.md)。无唯一绑定的 Kuna 变量仍不能
+   写回；Kuna 的 `declare_function`/assertions 仍只读取 ReCraft 当时的快照。
 3. **GUI 仍是最小视图**：有切换 Kuna / 内置后端的开关、按 anchor 的结果缓存（编辑/分析/切换
    后端时失效）；`jump_to`、打开工程和 `reload` 都已把 Kuna 库调用放到后台线程（先显示
    `Kuna 正在反编译…`，由每帧 `poll_kuna` 收结果并刷新），但镜像读取和 directive 准备仍在
    UI 线程；大样本首次打开时仍可能有短暂卡顿。没有做 MCP/AI/xref 的 Kuna 适配或按 token
-   高亮；编辑在 Kuna 模式下是只读的。`--json` 里的 token 已带地址，但 ReCraft 的渲染模型还
-   没有消费它。
+   高亮。编辑写回已支持有绑定的变量与行尾注释（S1，2026-12-30）；类型/签名编辑未做。
+   `--json` 里的 token 已带地址，但 ReCraft 的渲染模型还没有消费它。
 4. **体积与构建**：`vendor/kuna-decompiler` 约 39.8 MB（1992 个文件，主要是 Kuna 源码）；
    `recraft-cli` debug 二进制在启用 feature 后约 59.4 MB（含 6.5 MB 规格），release 体积和
    编译耗时未单独测量。

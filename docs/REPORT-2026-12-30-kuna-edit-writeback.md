@@ -3,7 +3,7 @@
 # Kuna 视图编辑写回研究
 
 - 日期：2026-12-30
-- 状态：调研完成；方案待评审（尚未改产品代码）
+- 状态：S0 与 S1 已实现（2026-12-30，待合并）；S2 未做
 - 范围：让 Kuna 伪 C 视图具备与内置后端同级的编辑能力（变量改名、行尾注释），并把
   编辑写回 ReCraft journal；类型/签名编辑只讨论边界，不在第一阶段。
 - 相关：[ADR-020](adr/ADR-020-kuna-default-decompiler.md)、
@@ -224,5 +224,54 @@ pub enum ReCraftVarRef {
 ## 7. 建议
 
 先做 S0，并用它修掉已确认的栈变量改名缺口；再在 S0 的绑定表上做 S1 的 MVP。不要先
-删掉 `workspace.rs:1513` 的只读开关——那会把 `N` 改名写到错误的内置变量或直接无效，
+删掉研究开始时 `workspace.rs` 的只读开关——那会把 `N` 改名写到错误的内置变量或直接无效，
 反而比只读更难排查。
+
+## 8. 实施结果（S0 + S1，2026-12-30）
+
+S0 与 S1 已落地，产品代码改动在 `crates/recraft-kuna-decomp/src/lib.rs`、
+`crates/recraft-ui/src/workspace.rs`、`crates/recraft-ui/src/pseudo.rs`、
+`crates/recraft-cli/src/main.rs`。
+
+**适配层（S0）**
+
+- 新增 `ReCraftVarRef`、`KunaSymbol`、`KunaReCraftVar`；`KunaDecompiledFunction.symbols`
+  返回可见 Kuna 变量及其保守绑定。`session_local_hints` 从内置 L2 声明/用户别名构造
+  `recraft_vars`（身份、显示名、`rename_to`、行地址）。
+- 栈变量改名不再只比 `stack_offset == ±offset`：优先用 ReCraft L2 行地址与 Kuna 引用地址
+  求重叠（唯一最高分），地址为空时才回退旧的偏移比较。临时探针在真实 `crackme`
+  项目上验证：`RenameVar { offset: 0x20 }` 现在会让 Kuna 输出
+  `uint1 buffer [256]`，绑定为 `Stack { offset: 32 }`。
+- 参数按 `arg_index` 绑定到 `argN`；寄存器局部按地址重叠绑定；多个 ReCraft 身份争同一
+  Kuna 变量时取重叠得分严格最高者，同分放弃。
+- `recraft-cli decompile --json` 的 Kuna 结果增加 `symbols` 字段。
+
+**UI（S1）**
+
+- `PseudoBody` 由元组改为结构体，携带 `symbols` 与 `rejected`；`kuna_finish` 保留符号表，
+  通过 `kuna_cache`/`poll_kuna` 交给 `PseudoView`；不接受的 `name`/`type`/`comment`
+  指令会在 Output 记录一条警告（`data-name` 等结构性碰撞不刷日志）。
+- Kuna 视图不再整体只读：`RenameVariable` 通过当前结果的绑定表解析为 `RenameVar` 或
+  `RenameLocalVar`；未绑定、绑定不唯一、结果未就绪时只写日志，不写 journal。
+  `Trailing` 允许写回 `SetComment(Pseudo)`；`VarName` 仍不支持（Kuna 代码没有 `var_XX`）。
+- 注释预填走单独的 lookup 表（不合并进 Kuna 行文本，避免重复显示）；`PseudoView`
+  新增 `set_explicit_locals`（Kuna 的 `locals` 以后端符号表为准）与 Kuna K&R 风格
+  签名/声明解析（声明折叠）。
+- `edit`、`refresh_after_edit`（撤销/重做）清 `kuna_cache`，避免其它函数吐出旧名字/旧注释。
+
+**已补测试**
+
+- 适配层：3 个单元测试（声明/别名索引、唯一绑定与平局）＋原有 2 个 AArch64 集成测试。
+- UI：5 个 Kuna 编辑测试（参数改名+撤销、局部改名+内置后端一致性+撤销、未绑定拒绝、
+  注释写回+撤销、Stack 绑定路由）以及 2 个伪 C 面板测试（Kuna 声明解析、显式 locals）。
+- Kuna 过滤 UI 测试 10 passed；完整 GUI 全套 316 passed；workspace 非 UI 测试通过；
+  `cargo clippy --workspace --all-targets -- -D warnings` 在默认与
+  `--no-default-features` 下均通过。
+
+**仍未覆盖（S2）**
+
+- 无唯一 ReCraft 绑定的 Kuna 变量（如 `crackme` `main` 的 `v3`、部分寄存器局部）仍不能
+  在 Kuna 视图改名；需要更精细的匹配或 Kuna 原生改名存储。
+- 类型/签名编辑、按 Kuna token 高亮/跳转不在本次范围。
+- 参数改名写的是 ReCraft `local_var` 的 `argN` 别名，不修改用户原型文本；已有自定义
+  原型参数名时两套显示可能不一致，留待后续统一。

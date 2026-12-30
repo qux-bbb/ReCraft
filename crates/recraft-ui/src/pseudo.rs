@@ -1233,17 +1233,79 @@ fn is_declaration(text: &str) -> bool {
 /// The decompiler writes the block contiguously after the signature (`) {`),
 /// which is also how `recraft_decompile` finds it to insert the declarations.
 fn local_declarations(rows: &[(u64, String)]) -> Option<(u64, Range<usize>)> {
-    let signature = rows.iter().position(|(_, text)| {
+    if let Some(signature) = rows.iter().position(|(_, text)| {
         let trimmed = text.trim_start();
         !trimmed.starts_with("//") && text.trim_end().ends_with(") {")
+    }) {
+        let start = signature + 1;
+        let end = start
+            + rows[start..]
+                .iter()
+                .take_while(|(_, text)| is_declaration(text))
+                .count();
+        return (end > start).then(|| (rows[signature].0, start..end));
+    }
+    // Kuna prints the signature on its own line and the opening brace on the
+    // next: `int4 main(...)`, `{`, then a declaration block. Locate that brace
+    // first so an `if (cond)` followed by `{` in the body is never mistaken for
+    // the function signature.
+    let body_brace = rows.iter().position(|(_, text)| text.contains('{'))?;
+    let signature = rows[..body_brace].iter().rposition(|(_, text)| {
+        let code = text.split("//").next().unwrap_or(text).trim();
+        !code.is_empty() && code.ends_with(')')
     })?;
-    let start = signature + 1;
+    let start = body_brace + 1;
     let end = start
         + rows[start..]
             .iter()
-            .take_while(|(_, text)| is_declaration(text))
+            .take_while(|(_, text)| is_kuna_declaration(text))
             .count();
     (end > start).then(|| (rows[signature].0, start..end))
+}
+
+/// Kuna's declaration rows (`char *p; // rax`, `uint1 s [256]; // stack - 0x108`)
+/// are more varied than the built-in printer's `type name;` rows. Recognise them
+/// from the terminating semicolon and reject statements, calls and initialisers.
+fn is_kuna_declaration(text: &str) -> bool {
+    let line = text.trim();
+    if line.is_empty() || line.starts_with("//") || line.starts_with("/*") {
+        return false;
+    }
+    let code = line.split("//").next().unwrap_or(line).trim();
+    let Some(inner) = code.strip_suffix(';') else {
+        return false;
+    };
+    if inner.contains('=') || inner.contains('(') {
+        return false;
+    }
+    let mut parts = inner.split_whitespace();
+    let Some(ty) = parts.next() else {
+        return false;
+    };
+    let keyword = matches!(
+        ty,
+        "return"
+            | "goto"
+            | "case"
+            | "default"
+            | "if"
+            | "else"
+            | "while"
+            | "for"
+            | "do"
+            | "switch"
+            | "break"
+            | "continue"
+            | "sizeof"
+    );
+    if keyword || !is_identifier(ty.trim_end_matches('*')) {
+        return false;
+    }
+    parts.next().is_some_and(|rest| {
+        rest.chars()
+            .next()
+            .is_some_and(|ch| ch == '*' || ch == '_' || ch.is_alphabetic())
+    })
 }
 
 pub struct PseudoView {
@@ -1492,6 +1554,25 @@ impl PseudoView {
         self.cursor = self.cursor.min(self.display.len().saturating_sub(1));
         self.scroll_to_cursor();
         cx.notify();
+    }
+
+    /// Use the variable names supplied by the decompiler backend instead of
+    /// parsing the rendered C. Kuna's declaration syntax is not the built-in
+    /// printer's, so its `N`/`X` local set comes from the Kuna symbol table.
+    pub fn set_explicit_locals(
+        &mut self,
+        locals: std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.locals = locals;
+        cx.notify();
+    }
+
+    /// Stored pseudo comments for pre-filling the comment prompt. Kuna's body
+    /// already embeds its comments in the rendered text, so this map is for the
+    /// editor only and is not merged into the rows.
+    pub fn set_comment_lookup(&mut self, comments: BTreeMap<u64, String>) {
+        self.comments = comments;
     }
 
     /// Whether the current function's declarations are folded away.
@@ -5369,6 +5450,83 @@ mod tests {
         ] {
             assert!(is_declaration(text), "{text:?} is a declaration");
         }
+    }
+
+    #[test]
+    fn kuna_signature_and_declarations_are_recognized() {
+        let rows = vec![
+            (0x1000, "int4 add_leaf(int4 a0,int4 a1)".to_owned()),
+            (0x1000, "{".to_owned()),
+            (0x1000, "  int4 total; // ebx".to_owned()),
+            (0x1000, "  char *p; // rax".to_owned()),
+            (0x1000, "  uint1 s [256]; // stack - 0x108".to_owned()),
+            (0x1000, String::new()),
+            (0x1010, "  total = a0 + a1;".to_owned()),
+            (0x1011, "  return total;".to_owned()),
+            (0x1012, "}".to_owned()),
+        ];
+        assert_eq!(
+            local_declarations(&rows),
+            Some((0x1000, 2..5)),
+            "Kuna's declaration block sits between the opening brace and the blank line"
+        );
+        assert!(is_kuna_declaration("  char *p; // rax"));
+        assert!(is_kuna_declaration("  uint1 s [256]; // stack - 0x108"));
+        assert!(!is_kuna_declaration("  total = a0 + a1;"));
+        assert!(!is_kuna_declaration("  return total;"));
+        assert!(!is_kuna_declaration("  if (p)"));
+
+        // A function without declarations has no fold block; statements that
+        // happen to be followed by `{` must not be mistaken for a signature.
+        let body_only = vec![
+            (0x1000, "int4 f(int4 a0)".to_owned()),
+            (0x1000, "{".to_owned()),
+            (0x1010, "  if (a0)".to_owned()),
+            (0x1010, "  {".to_owned()),
+            (0x1010, "    a0 = 1;".to_owned()),
+            (0x1012, "  }".to_owned()),
+            (0x1013, "}".to_owned()),
+        ];
+        assert!(local_declarations(&body_only).is_none());
+    }
+
+    #[gpui_kit::test]
+    fn explicit_locals_make_kuna_parameters_rename_targets(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (_handle, view) = open(cx);
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.replace(
+                    std::sync::Arc::new(vec![
+                        (0x1000, "int4 add_leaf(int4 a0,int4 a1)".to_owned()),
+                        (0x1000, "{".to_owned()),
+                        (0x1000, "  int4 total; // ebx".to_owned()),
+                        (0x1000, String::new()),
+                        (0x1000, "  total = a0 + a1;".to_owned()),
+                        (0x1000, "  return total;".to_owned()),
+                        (0x1000, "}".to_owned()),
+                    ]),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    "add_leaf [Kuna]".to_owned(),
+                    cx,
+                );
+                assert!(
+                    view.locals.contains("total"),
+                    "Kuna declarations are recognised from the rendered block"
+                );
+                view.set_explicit_locals(
+                    ["a0".to_owned(), "a1".to_owned()].into_iter().collect(),
+                    cx,
+                );
+                assert!(
+                    view.locals.contains("a0")
+                        && view.locals.contains("a1")
+                        && !view.locals.contains("total"),
+                    "the backend's symbol table replaces the text-parsed locals"
+                );
+            });
+        });
     }
 
     #[test]
