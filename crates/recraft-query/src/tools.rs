@@ -503,6 +503,26 @@ pub fn pseudocode(
         .and_then(Value::as_str)
         .unwrap_or("l2")
         .to_ascii_lowercase();
+    let requested_engine = arguments
+        .get("engine")
+        .and_then(Value::as_str)
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+    if !matches!(
+        requested_engine.as_str(),
+        "auto" | "kuna" | "recraft" | "builtin"
+    ) {
+        return Err(format!(
+            "unknown engine {requested_engine:?}; use auto, kuna or recraft"
+        ));
+    }
+    #[cfg(not(feature = "kuna"))]
+    if requested_engine == "kuna" {
+        return Err(
+            "this build does not include the Kuna decompiler backend (build with the `kuna` feature)"
+                .to_owned(),
+        );
+    }
     let functions = session.functions().map_err(|e| e.to_string())?;
     let function = functions
         .iter()
@@ -537,40 +557,123 @@ pub fn pseudocode(
 
     // The cache keeps the text only, so a caller that wants per-line addresses is served
     // straight from the decompiler (that is a debugging view, not the hot path).
-    let engine = format!("recraft-decompile {}", recraft_decompile::VERSION);
-    let fingerprint = session
-        .pseudocode_fingerprint(function, &level, &engine)
-        .map_err(|e| e.to_string())?;
+    let builtin_engine = format!("recraft-decompile {}", recraft_decompile::VERSION);
+    #[cfg_attr(not(feature = "kuna"), allow(unused_mut))]
+    let mut engine = builtin_engine.clone();
     let mut cached_hit = false;
+    #[cfg_attr(not(feature = "kuna"), allow(unused_mut))]
+    let mut resolved = false;
     let mut lines: Vec<(Option<recraft_common::Address>, String)> = Vec::new();
-    if !include_lines
-        && let Some(text) = session
-            .cached_pseudocode(function, &fingerprint)
-            .map_err(|e| e.to_string())?
+
+    // With the `kuna` feature, the default structured rendering comes from Kuna.
+    // L0/L1 are ReCraft's own staged renderers and stay built-in. `auto` falls back
+    // to the built-in L2 when Kuna fails; an explicit `engine: "kuna"` reports the
+    // failure instead of silently switching engines.
+    #[cfg(feature = "kuna")]
+    if matches!(requested_engine.as_str(), "auto" | "kuna")
+        && (requested_engine == "kuna" || level == "l2")
     {
-        cached_hit = true;
-        lines.extend(text.lines().map(|line| (None, line.to_owned())));
-    }
-    if !cached_hit {
-        let code = match level.as_str() {
-            "l0" => recraft_decompile::pseudocode_l0(session, function, 2000),
-            "l1" => recraft_decompile::pseudocode_l1(session, function),
-            _ => recraft_decompile::pseudocode_l2(session, function),
+        if level != "l2" {
+            return Err(format!(
+                "the Kuna backend only produces structured C (level l2), not level {level:?}"
+            ));
         }
-        .map_err(|e| e.to_string())?;
-        lines.extend(
-            code.lines
-                .iter()
-                .map(|line| (Some(line.addr), line.text.clone())),
+        let kuna_engine = format!(
+            "kuna {} (recraft-kuna-decomp {})",
+            recraft_kuna_decomp::KUNA_VERSION,
+            recraft_kuna_decomp::VERSION
         );
-        if !include_lines {
-            let document: String = code
-                .lines
-                .iter()
-                .map(|line| format!("{}\n", line.text))
-                .collect();
-            // Best effort: a cache write must never fail the tool call.
-            let _ = session.store_pseudocode(function, &fingerprint, &document);
+        let fingerprint = session
+            .pseudocode_fingerprint(function, &level, &kuna_engine)
+            .map_err(|e| e.to_string())?;
+        if !include_lines
+            && let Some(text) = session
+                .cached_pseudocode(function, &fingerprint)
+                .map_err(|e| e.to_string())?
+        {
+            cached_hit = true;
+            resolved = true;
+            engine = kuna_engine;
+            lines.extend(text.lines().map(|line| (None, line.to_owned())));
+        } else {
+            let failure =
+                match recraft_kuna_decomp::decompile_session_function(session, function.get()) {
+                    Ok(code) if code.error.is_none() => {
+                        match code.code.as_deref().filter(|text| !text.trim().is_empty()) {
+                            Some(text) => {
+                                for (index, line) in text.lines().enumerate() {
+                                    let line_number = index + 1;
+                                    let address = code
+                                        .line_mappings
+                                        .iter()
+                                        .find(|mapping| mapping.line == line_number)
+                                        .and_then(|mapping| mapping.addresses.first().copied())
+                                        .map(recraft_common::Address::new)
+                                        .unwrap_or(function);
+                                    lines.push((Some(address), line.to_owned()));
+                                }
+                                if !include_lines {
+                                    let mut document = String::new();
+                                    for line in text.lines() {
+                                        document.push_str(line);
+                                        document.push('\n');
+                                    }
+                                    let _ =
+                                        session.store_pseudocode(function, &fingerprint, &document);
+                                }
+                                resolved = true;
+                                engine = kuna_engine;
+                                None
+                            }
+                            None => Some("Kuna returned an empty function".to_owned()),
+                        }
+                    }
+                    Ok(code) => Some(
+                        code.error
+                            .unwrap_or_else(|| "Kuna returned no code".to_owned()),
+                    ),
+                    Err(error) => Some(error),
+                };
+            if let Some(reason) = failure
+                && requested_engine == "kuna"
+            {
+                return Err(format!("Kuna decompilation failed: {reason}"));
+            }
+        }
+    }
+
+    if !resolved {
+        let fingerprint = session
+            .pseudocode_fingerprint(function, &level, &builtin_engine)
+            .map_err(|e| e.to_string())?;
+        if !include_lines
+            && let Some(text) = session
+                .cached_pseudocode(function, &fingerprint)
+                .map_err(|e| e.to_string())?
+        {
+            cached_hit = true;
+            lines.extend(text.lines().map(|line| (None, line.to_owned())));
+        } else {
+            let code = match level.as_str() {
+                "l0" => recraft_decompile::pseudocode_l0(session, function, 2000),
+                "l1" => recraft_decompile::pseudocode_l1(session, function),
+                _ => recraft_decompile::pseudocode_l2(session, function),
+            }
+            .map_err(|e| e.to_string())?;
+            lines.extend(
+                code.lines
+                    .iter()
+                    .map(|line| (Some(line.addr), line.text.clone())),
+            );
+            if !include_lines {
+                let document: String = code
+                    .lines
+                    .iter()
+                    .map(|line| format!("{}\n", line.text))
+                    .collect();
+                // Best effort: a cache write must never fail the tool call.
+                let _ = session.store_pseudocode(function, &fingerprint, &document);
+            }
         }
     }
     let name = session.name_at(function).map_err(|e| e.to_string())?;
@@ -599,6 +702,7 @@ pub fn pseudocode(
         "function": hex(function),
         "name": name,
         "level": level,
+        "engine": engine,
         "text": text,
         "start_line": first + 1,
         "end_line": end_line,

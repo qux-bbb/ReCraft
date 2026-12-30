@@ -146,12 +146,13 @@ pub fn specs(budget: &Budget) -> Vec<Value> {
         }),
         json!({
             "name": "get_pseudocode",
-            "description": "Pseudo-C for the function containing an address (L0/L1/L2, L2 by default). Long functions are capped per page; read the rest with `startLine` from `next_start_line`.",
+            "description": "Pseudo-C for the function containing an address (L2 by default; L0/L1 remain available from the built-in renderer). Kuna builds use Kuna for the default/structured rendering when it succeeds; `engine` in the result names the renderer that produced the text. Long functions are capped per page; read the rest with `startLine` from `next_start_line`.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "addr": {"type": ["integer", "string"]},
-                    "level": {"type": "string", "enum": ["l0", "l1", "l2"], "description": "Default l2 (structured C with reconstructed locals)."},
+                    "level": {"type": "string", "enum": ["l0", "l1", "l2"], "description": "Default l2 (structured C with reconstructed locals). l0/l1 always use the built-in renderer."},
+                    "engine": {"type": "string", "enum": ["auto", "kuna", "recraft"], "description": "auto (default) uses Kuna for l2 when this build includes it and falls back to the built-in renderer; kuna requires structured C and reports Kuna failures; recraft forces the built-in renderer."},
                     "maxLines": {"type": "integer", "minimum": 1, "maximum": pseudo_lines},
                     "maxBytes": {"type": "integer", "minimum": 1024, "maximum": pseudo_bytes},
                     "startLine": {"type": "integer", "minimum": 1, "description": "1-based first line to return."},
@@ -404,6 +405,7 @@ fn output_schema(name: &str) -> Value {
                 "function": out_string(),
                 "name": out_nullable_string(),
                 "level": out_string(),
+                "engine": out_string(),
                 "text": out_string(),
                 "start_line": out_integer(),
                 "end_line": out_integer(),
@@ -422,6 +424,7 @@ fn output_schema(name: &str) -> Value {
                 "function",
                 "name",
                 "level",
+                "engine",
                 "text",
                 "start_line",
                 "end_line",
@@ -963,6 +966,124 @@ mod tests {
         .expect("paged pseudocode");
         assert_eq!(paged["returned_lines"], 1);
         assert_eq!(paged["next_start_line"], 2);
+    }
+
+    #[test]
+    fn pseudocode_reports_its_engine_and_honors_explicit_recraft() {
+        let Some(mut session) = project() else {
+            return;
+        };
+        let addr = format!("{:#x}", session.entry_point().get());
+        let explicit = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": addr, "engine": "recraft"}),
+            &Budget::mcp(),
+        )
+        .expect("explicit recraft pseudocode");
+        assert_eq!(explicit["level"], "l2");
+        assert!(
+            explicit["engine"]
+                .as_str()
+                .is_some_and(|engine| engine.starts_with("recraft-decompile")),
+            "engine: {}",
+            explicit["engine"]
+        );
+        let error = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": addr, "engine": "bogus"}),
+            &Budget::mcp(),
+        )
+        .expect_err("an unknown engine must fail");
+        assert!(error.contains("unknown engine"), "{error}");
+    }
+
+    #[cfg(feature = "kuna")]
+    #[test]
+    fn pseudocode_uses_kuna_for_the_default_structured_level() {
+        let Some(mut session) = project() else {
+            return;
+        };
+        let addr = format!("{:#x}", session.entry_point().get());
+        let first = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": addr}),
+            &Budget::mcp(),
+        )
+        .expect("default Kuna pseudocode");
+        assert!(
+            first["engine"]
+                .as_str()
+                .is_some_and(|engine| engine.starts_with("kuna ")),
+            "the default structured rendering should come from Kuna: {}",
+            first["engine"]
+        );
+        assert_eq!(first["cached"], false);
+        let second = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": addr}),
+            &Budget::mcp(),
+        )
+        .expect("cached Kuna pseudocode");
+        assert_eq!(second["cached"], true);
+        assert_eq!(first["text"], second["text"]);
+
+        let recraft = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": addr, "engine": "recraft"}),
+            &Budget::mcp(),
+        )
+        .expect("explicit built-in pseudocode");
+        assert!(
+            recraft["engine"]
+                .as_str()
+                .is_some_and(|engine| engine.starts_with("recraft-decompile")),
+            "engine: {}",
+            recraft["engine"]
+        );
+        let l1 = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": addr, "level": "l1"}),
+            &Budget::mcp(),
+        )
+        .expect("L1 stays on the built-in renderer");
+        assert!(
+            l1["engine"]
+                .as_str()
+                .is_some_and(|engine| engine.starts_with("recraft-decompile")),
+            "engine: {}",
+            l1["engine"]
+        );
+        let error = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": addr, "engine": "kuna", "level": "l0"}),
+            &Budget::mcp(),
+        )
+        .expect_err("Kuna does not render L0");
+        assert!(error.contains("only produces structured C"), "{error}");
+    }
+
+    #[cfg(not(feature = "kuna"))]
+    #[test]
+    fn kuna_engine_requires_the_feature() {
+        let Some(mut session) = project() else {
+            return;
+        };
+        let addr = format!("{:#x}", session.entry_point().get());
+        let error = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": addr, "engine": "kuna"}),
+            &Budget::mcp(),
+        )
+        .expect_err("a build without Kuna must reject engine=kuna");
+        assert!(error.contains("does not include the Kuna"), "{error}");
     }
 
     #[test]

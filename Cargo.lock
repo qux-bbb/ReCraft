@@ -6257,6 +6257,7 @@ dependencies = [
  "recraft-common",
  "recraft-core",
  "recraft-decompile",
+ "recraft-kuna-decomp",
  "serde_json",
  "tempfile",
 ]

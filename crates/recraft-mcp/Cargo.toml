@@ -10,6 +10,9 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+kuna = ["recraft-query/kuna"]
+
 [dependencies]
 recraft-analysis = { workspace = true }
 recraft-common = { workspace = true }

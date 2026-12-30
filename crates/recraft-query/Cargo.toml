@@ -10,10 +10,14 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+kuna = ["dep:recraft-kuna-decomp"]
+
 [dependencies]
 recraft-common = { workspace = true }
 recraft-core = { workspace = true }
 recraft-decompile = { workspace = true }
+recraft-kuna-decomp = { path = "../recraft-kuna-decomp", optional = true }
 serde_json = "1.0.154"
 
 [dev-dependencies]

@@ -17,6 +17,10 @@ use recraft_core::{CommentKind, Session, StructDef};
 include!(concat!(env!("OUT_DIR"), "/embedded_specs.rs"));
 
 const KUNA_SPECS_DIR_NAME: &str = "recraft-kuna-specs-v1.1025";
+/// Version of this adapter crate (used in pseudocode cache fingerprints).
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The vendored Kuna tag this adapter is written against.
+pub const KUNA_VERSION: &str = "v1.1025";
 /// Kuna's recursive decompiler passes overflow the default Windows main-thread
 /// stack (1 MiB); its CLI runs on worker threads with a larger stack.
 const KUNA_STACK_BYTES: usize = 64 * 1024 * 1024;
@@ -558,6 +562,57 @@ pub fn session_directives(session: &Session, function: u64) -> Vec<String> {
         directives.push(struct_typedef(&definition));
     }
     directives
+}
+
+/// Decompile the function containing `at` straight from a ReCraft project,
+/// applying the same user-data directives and local hints as the GUI/CLI.
+///
+/// Callers that need asynchronous UI behavior still use the two-step
+/// `session_directives`/`session_local_hints` + `decompile_image_bytes_with_hints`
+/// path; this helper is for worker-thread consumers such as the MCP/AI query
+/// layer.
+pub fn decompile_session_function(
+    session: &Session,
+    at: u64,
+) -> Result<KunaDecompiledFunction, String> {
+    let at = Address::new(at);
+    let function = session
+        .functions()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|function| at.0 >= function.start.0 && at.0 < function.end.0);
+    let start = function
+        .as_ref()
+        .map(|function| function.start.get())
+        .unwrap_or(at.0);
+    let end = function.as_ref().map(|function| function.end.get());
+    let name = session
+        .name_at(Address::new(start))
+        .map_err(|error| error.to_string())?;
+    let image_len = session.image_len();
+    let mut image = Vec::new();
+    let mut offset = 0u64;
+    while offset < image_len {
+        let chunk_len = (image_len - offset).min(1 << 20) as usize;
+        match session.project().read_image(offset, chunk_len) {
+            Ok(bytes) if !bytes.is_empty() => {
+                offset += bytes.len() as u64;
+                image.extend_from_slice(&bytes);
+            }
+            Ok(_) => break,
+            Err(error) => return Err(format!("cannot read the image: {error}")),
+        }
+    }
+    let directives = session_directives(session, start);
+    let local_hints = session_local_hints(session, start);
+    decompile_image_bytes_with_hints(
+        &image,
+        start,
+        end,
+        name.as_deref(),
+        &directives,
+        &local_hints,
+    )
 }
 
 fn struct_typedef(definition: &StructDef) -> String {

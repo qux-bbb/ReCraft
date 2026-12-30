@@ -177,8 +177,10 @@ Kuna 的签名/局部类型也更具体（例如 notepad `WinMain` 恢复成
 3. **GUI 仍是最小视图**：有切换 Kuna / 内置后端的开关、按 anchor 的结果缓存（编辑/分析/切换
    后端时失效）；`jump_to`、打开工程和 `reload` 都已把 Kuna 库调用放到后台线程（先显示
    `Kuna 正在反编译…`，由每帧 `poll_kuna` 收结果并刷新），但镜像读取和 directive 准备仍在
-   UI 线程；大样本首次打开时仍可能有短暂卡顿。没有做 MCP/AI/xref 的 Kuna 适配或按 token
-   高亮。编辑写回已支持有绑定的变量与行尾注释（S1，2026-12-30）；类型/签名编辑未做。
+   UI 线程；大样本首次打开时仍可能有短暂卡顿。MCP/AI 的 `get_pseudocode` 工具在带 `kuna`
+   feature 的构建中默认 L2 走 Kuna（`engine: auto`，失败回退内置；`engine: recraft`
+   可强制内置；L0/L1 仍走内置），xref 等其它工具仍读 ReCraft 数据；按 token 高亮未做。
+   编辑写回已支持有绑定的变量与行尾注释（S1，2026-12-30）；类型/签名编辑未做。
    `--json` 里的 token 已带地址，但 ReCraft 的渲染模型还没有消费它。
 4. **体积与构建**：`vendor/kuna-decompiler` 约 39.8 MB（1992 个文件，主要是 Kuna 源码）；
    `recraft-cli` debug 二进制在启用 feature 后约 59.4 MB（含 6.5 MB 规格），release 体积和
