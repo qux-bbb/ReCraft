@@ -18,7 +18,7 @@ path = "src/main.rs"
 
 [features]
 default = ["kuna"]
-kuna = ["dep:recraft-kuna-decomp"]
+kuna = ["dep:recraft-kuna-decomp", "recraft-ai/kuna", "recraft-mcp/kuna"]
 
 [dependencies]
 gpui-kit = { version = "=0.11.0", features = ["test-support", "assets"] }
