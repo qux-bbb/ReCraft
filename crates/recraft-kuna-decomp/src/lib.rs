@@ -93,6 +93,8 @@ pub struct KunaSymbol {
     pub stack_offset: Option<i64>,
     pub addresses: Vec<u64>,
     pub recraft: Option<ReCraftVarRef>,
+    /// Stable Kuna-native key used when there is no ReCraft identity to write to.
+    pub native_key: Option<String>,
 }
 
 /// One variable ReCraft's built-in L2 renderer declares or renames, with the
@@ -123,6 +125,8 @@ pub struct KunaLocalHints {
     /// Used to bind Kuna variables back to ReCraft and to apply stack renames
     /// without guessing from Kuna's frame-relative offset.
     pub recraft_vars: Vec<KunaReCraftVar>,
+    /// User renames for Kuna variables that have no ReCraft identity.
+    pub native_renames: Vec<KunaNativeRename>,
 }
 
 /// One renamed non-stack local (or argument) from ReCraft.
@@ -134,6 +138,15 @@ pub struct KunaLocalAlias {
     pub name: String,
     /// Addresses of ReCraft L2 lines that mention the alias.
     pub addresses: Vec<u64>,
+}
+
+/// A rename authored in the Kuna view for a variable without a ReCraft binding.
+/// `key` is a stable Kuna-native fingerprint stored in ReCraft's local alias table
+/// under a `kuna:` prefix; the adapter resolves it back to a Kuna variable each run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KunaNativeRename {
+    pub key: String,
+    pub name: String,
 }
 
 /// Result of decompiling one function through the Kuna library.
@@ -175,7 +188,18 @@ pub fn session_local_hints(session: &Session, function: u64) -> KunaLocalHints {
         .iter()
         .map(|(offset, name)| (*offset, name.clone()))
         .collect();
-    let local_names = session.local_var_names(function).unwrap_or_default();
+    let all_local_names = session.local_var_names(function).unwrap_or_default();
+    let mut local_names = std::collections::BTreeMap::new();
+    for (original, name) in all_local_names {
+        if original.starts_with("kuna:") {
+            hints.native_renames.push(KunaNativeRename {
+                key: original,
+                name,
+            });
+        } else {
+            local_names.insert(original, name);
+        }
+    }
     match recraft_decompile::pseudocode_l2(session, function) {
         Ok(code) => {
             hints.recraft_vars = recraft_variable_index(&code.lines, &stack_names, &local_names);
@@ -486,11 +510,124 @@ fn bind_kuna_variables(
     bindings
 }
 
+/// The persistent key for a Kuna variable that has no ReCraft binding. Stack
+/// variables key by Kuna's frame offset; register locals by their sorted
+/// reference addresses (stable across runs and independent of the printed name).
+fn native_key_for(meta: &KunaVarMeta) -> Option<String> {
+    if meta.is_param {
+        return None;
+    }
+    if let Some(offset) = meta.stack_offset {
+        return Some(format!("kuna:stack:{offset}"));
+    }
+    let mut addresses = meta.addresses.clone();
+    addresses.sort_unstable();
+    addresses.dedup();
+    if addresses.is_empty() {
+        return None;
+    }
+    let list = addresses
+        .iter()
+        .map(|address| format!("{address:x}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!("kuna:reg:{list}"))
+}
+
+fn match_native_rename(key: &str, variables: &[KunaVarMeta]) -> Option<usize> {
+    if let Some(offset) = key.strip_prefix("kuna:stack:") {
+        let offset: i64 = offset.parse().ok()?;
+        return variables
+            .iter()
+            .position(|variable| !variable.is_param && variable.stack_offset == Some(offset));
+    }
+    let list = key.strip_prefix("kuna:reg:")?;
+    let mut wanted: Vec<u64> = list
+        .split(',')
+        .map(|part| u64::from_str_radix(part, 16).ok())
+        .collect::<Option<Vec<_>>>()?;
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.is_empty() {
+        return None;
+    }
+    variables.iter().position(|variable| {
+        if variable.is_param || variable.stack_offset.is_some() {
+            return false;
+        }
+        let mut addresses = variable.addresses.clone();
+        addresses.sort_unstable();
+        addresses.dedup();
+        addresses == wanted
+    })
+}
+
+/// A digest of the inputs ReCraft injects into Kuna besides the target
+/// function's own name/prototype: every function boundary/name, every
+/// data/import name, the target's comments, and the project's external-change
+/// counter. Query caches fold it into the Kuna engine string.
+pub fn session_cache_fingerprint(session: &Session, function: u64) -> String {
+    fn feed(hash: &mut u64, text: &str) {
+        for byte in text.bytes() {
+            *hash ^= u64::from(byte);
+            *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *hash ^= 0xff;
+        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    feed(
+        &mut hash,
+        &format!("dv{}", session.data_version().unwrap_or(0)),
+    );
+    for (range, name) in session.functions_named().unwrap_or_default() {
+        feed(
+            &mut hash,
+            &format!(
+                "f{:#x}-{:#x}={}",
+                range.start.get(),
+                range.end.get(),
+                name.as_deref().unwrap_or("")
+            ),
+        );
+    }
+    for (addr, name) in session.names().unwrap_or_default() {
+        feed(&mut hash, &format!("n{:#x}={name}", addr.get()));
+    }
+    if let Ok(Some(end)) = session.func_at(Address::new(function)) {
+        let span = AddressRange::new(Address::new(function), end);
+        for kind in [
+            CommentKind::Regular,
+            CommentKind::Repeatable,
+            CommentKind::Anterior,
+            CommentKind::Pseudo,
+        ] {
+            for (addr, text) in session.comments_in(span, kind).unwrap_or_default() {
+                feed(&mut hash, &format!("c{}={text}", addr.get()));
+            }
+        }
+    }
+    format!("{hash:016x}")
+}
+
 /// Turn the current ReCraft project's names, function boundaries, user
 /// prototypes, user structs and comments for `function` into Kuna assertion
 /// directives. The adapter applies them program-scoped before selecting the
 /// target; comments are qualified to the function being decompiled.
 pub fn session_directives(session: &Session, function: u64) -> Vec<String> {
+    session_directives_inner(session, function, true)
+}
+
+/// Directives for a front end that renders ReCraft's `Pseudo` comments itself
+/// (the GUI's trailing-comment overlay). Those comments are left out so editing
+/// them does not need a new Kuna decompilation and they are not duplicated as
+/// block comments above the row.
+pub fn session_directives_for_view(session: &Session, function: u64) -> Vec<String> {
+    session_directives_inner(session, function, false)
+}
+
+fn session_directives_inner(session: &Session, function: u64, include_pseudo: bool) -> Vec<String> {
     fn c_identifier(name: &str) -> bool {
         let mut chars = name.chars();
         matches!(chars.next(), Some(first) if first == '_' || first.is_ascii_alphabetic())
@@ -516,13 +653,22 @@ pub fn session_directives(session: &Session, function: u64) -> Vec<String> {
         }
         if start == function {
             let span = AddressRange::new(range.start, range.end);
-            for kind in [
-                CommentKind::Regular,
-                CommentKind::Repeatable,
-                CommentKind::Anterior,
-                CommentKind::Pseudo,
-            ] {
-                for (addr, text) in session.comments_in(span, kind).unwrap_or_default() {
+            let kinds: &[CommentKind] = if include_pseudo {
+                &[
+                    CommentKind::Regular,
+                    CommentKind::Repeatable,
+                    CommentKind::Anterior,
+                    CommentKind::Pseudo,
+                ]
+            } else {
+                &[
+                    CommentKind::Regular,
+                    CommentKind::Repeatable,
+                    CommentKind::Anterior,
+                ]
+            };
+            for kind in kinds {
+                for (addr, text) in session.comments_in(span, *kind).unwrap_or_default() {
                     let text = text.replace(['\r', '\n'], " ");
                     if !text.trim().is_empty() {
                         // The adapter decompiles exactly one function, so an
@@ -1188,6 +1334,25 @@ fn decompile_on_thread(
                 .or_insert_with(|| alias.name.clone());
         }
     }
+    if !local_hints.native_renames.is_empty() {
+        let first_meta: Vec<KunaVarMeta> = result
+            .variables
+            .iter()
+            .map(|variable| KunaVarMeta {
+                is_param: variable.is_param,
+                arg_index: variable.arg_index,
+                stack_offset: variable.stack_offset,
+                addresses: variable.addresses.clone(),
+            })
+            .collect();
+        for native in &local_hints.native_renames {
+            if let Some(index) = match_native_rename(&native.key, &first_meta) {
+                rename_targets
+                    .entry(index)
+                    .or_insert_with(|| native.name.clone());
+            }
+        }
+    }
     for (index, name) in rename_targets {
         extra_raw.push(format!("name {} {}", printed_name(index), name));
     }
@@ -1282,6 +1447,7 @@ fn decompile_on_thread(
                 stack_offset: meta.stack_offset,
                 addresses: meta.addresses.clone(),
                 recraft: bindings.get(&index).cloned(),
+                native_key: native_key_for(meta),
             })
         })
         .collect();
@@ -1359,8 +1525,8 @@ fn decompile_on_thread(
 #[cfg(test)]
 mod tests {
     use super::{
-        KunaReCraftVar, KunaVarMeta, ReCraftVarRef, bind_kuna_variables, recraft_variable_index,
-        signature_parameter_names,
+        KunaReCraftVar, KunaVarMeta, ReCraftVarRef, bind_kuna_variables, match_native_rename,
+        native_key_for, recraft_variable_index, signature_parameter_names,
     };
     use recraft_common::Address;
     use std::collections::BTreeMap;
@@ -1515,5 +1681,46 @@ mod tests {
             })
         );
         assert_eq!(bindings.get(&4), None, "no overlap means no binding");
+    }
+
+    #[test]
+    fn native_keys_round_trip_stack_and_register_variables() {
+        let register = KunaVarMeta {
+            addresses: vec![0x2000, 0x1000, 0x2000],
+            ..Default::default()
+        };
+        let key = native_key_for(&register).expect("register variables get a key");
+        assert_eq!(key, "kuna:reg:1000,2000");
+
+        let stack = KunaVarMeta {
+            stack_offset: Some(-0x108),
+            addresses: vec![0x3000],
+            ..Default::default()
+        };
+        let stack_key = native_key_for(&stack).expect("stack variables get a key");
+        assert_eq!(stack_key, "kuna:stack:-264");
+
+        assert!(native_key_for(&KunaVarMeta::default()).is_none());
+        assert!(
+            native_key_for(&KunaVarMeta {
+                is_param: true,
+                arg_index: Some(0),
+                ..Default::default()
+            })
+            .is_none()
+        );
+
+        let variables = vec![
+            KunaVarMeta {
+                stack_offset: Some(-0x108),
+                addresses: vec![0x3000],
+                ..Default::default()
+            },
+            register.clone(),
+        ];
+        assert_eq!(match_native_rename(&stack_key, &variables), Some(0));
+        assert_eq!(match_native_rename(&key, &variables), Some(1));
+        assert_eq!(match_native_rename("kuna:reg:dead", &variables), None);
+        assert_eq!(match_native_rename("kuna:stack:12", &variables), None);
     }
 }

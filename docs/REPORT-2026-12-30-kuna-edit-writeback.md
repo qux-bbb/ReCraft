@@ -252,26 +252,55 @@ S0 与 S1 已落地，产品代码改动在 `crates/recraft-kuna-decomp/src/lib.
   通过 `kuna_cache`/`poll_kuna` 交给 `PseudoView`；不接受的 `name`/`type`/`comment`
   指令会在 Output 记录一条警告（`data-name` 等结构性碰撞不刷日志）。
 - Kuna 视图不再整体只读：`RenameVariable` 通过当前结果的绑定表解析为 `RenameVar` 或
-  `RenameLocalVar`；未绑定、绑定不唯一、结果未就绪时只写日志，不写 journal。
+  `RenameLocalVar`；无 ReCraft 映射但带 native key 的变量走 Kuna 原生改名回退
+  （见第 9 节）；绑定不唯一、结果未就绪或没有 key 时只写日志，不写 journal。
   `Trailing` 允许写回 `SetComment(Pseudo)`；`VarName` 仍不支持（Kuna 代码没有 `var_XX`）。
-- 注释预填走单独的 lookup 表（不合并进 Kuna 行文本，避免重复显示）；`PseudoView`
-  新增 `set_explicit_locals`（Kuna 的 `locals` 以后端符号表为准）与 Kuna K&R 风格
-  签名/声明解析（声明折叠）。
+- Pseudo 注释不注入 Kuna 代码，由 `PseudoView` 的行尾覆盖层显示（见第 9 节）；
+  `PseudoView` 新增 `set_explicit_locals`（Kuna 的 `locals` 以后端符号表为准）与
+  Kuna K&R 风格签名/声明解析（声明折叠）。
 - `edit`、`refresh_after_edit`（撤销/重做）清 `kuna_cache`，避免其它函数吐出旧名字/旧注释。
 
 **已补测试**
 
 - 适配层：3 个单元测试（声明/别名索引、唯一绑定与平局）＋原有 2 个 AArch64 集成测试。
-- UI：5 个 Kuna 编辑测试（参数改名+撤销、局部改名+内置后端一致性+撤销、未绑定拒绝、
-  注释写回+撤销、Stack 绑定路由）以及 2 个伪 C 面板测试（Kuna 声明解析、显式 locals）。
-- Kuna 过滤 UI 测试 10 passed；完整 GUI 全套 316 passed；workspace 非 UI 测试通过；
+- UI：Kuna 编辑测试覆盖参数改名+撤销、局部改名+内置后端一致性+撤销、native key 改名与
+  撤销、无可写回键的拒绝、注释写回（行尾覆盖层、不触发 Kuna 重编译）+撤销、Stack
+  绑定路由，以及 2 个伪 C 面板测试（Kuna 声明解析、显式 locals）。
+- Kuna 过滤 UI 测试 11 passed；完整 GUI 全套 317 passed；workspace 非 UI 测试通过；
   `cargo clippy --workspace --all-targets -- -D warnings` 在默认与
   `--no-default-features` 下均通过。
 
 **仍未覆盖（S2）**
 
-- 无唯一 ReCraft 绑定的 Kuna 变量（如 `crackme` `main` 的 `v3`、部分寄存器局部）仍不能
-  在 Kuna 视图改名；需要更精细的匹配或 Kuna 原生改名存储。
+- 没有 ReCraft 绑定也没有 native key（参数、栈/寄存器地址都为空）的极少数 Kuna 变量仍
+  不能在视图改名；原生改名键基于地址指纹，Kuna 升级改变变量引用地址时需重新改名。
 - 类型/签名编辑、按 Kuna token 高亮/跳转不在本次范围。
 - 参数改名写的是 ReCraft `local_var` 的 `argN` 别名，不修改用户原型文本；已有自定义
   原型参数名时两套显示可能不一致，留待后续统一。
+
+## 9. 安装版用户反馈修复（2026-12-30 晚）
+
+安装 `recraft-v0.5.0-kuna-ai-mcp-windows-x64-setup.exe` 后反馈的四点已处理：
+
+1. **改名后的 UI 卡顿**：`start_kuna_job` 现在只把工程路径交给后台线程，由工作线程
+   `Session::open` 后完成读镜像、`session_directives`、`session_local_hints` 和 Kuna
+   反编译；UI 线程不再运行约 80–140 ms 的 `pseudocode_l2`/准备逻辑。编辑后的 `reload`
+   在 Kuna 模式保留当前伪 C 画面直到新结果落地，不再先清空成“Kuna 正在反编译…”。
+2. **“变量 v3 暂无可写回 ReCraft 的绑定”**：`KunaSymbol.native_key` 为无 ReCraft 绑定
+   的变量提供稳定键（栈变量 `kuna:stack:<Kuna 偏移>`，寄存器局部
+   `kuna:reg:<排序后的引用地址列表>`）；UI 将改名写入 ReCraft `local_var` 表的 `kuna:`
+   命名空间，适配层在每次注入时按该键匹配并生成 `name` 指令。`bytes_op` 的 `v1`
+   以及 `crackme` `main` 的 `v3` 都可通过该回退改名并撤销；只有既无 ReCraft 绑定
+   又无可用 native key 的极少数变量仍会提示。
+3. **行尾注释变成上方块注释且触发重编译**：UI 调用新的
+   `session_directives_for_view`，不再把 `Pseudo` 注释注入 Kuna；改由 `PseudoView`
+   与内置后端相同的行尾覆盖层显示。编辑/删除注释走 `edit_kuna_comment`，只执行
+   `SetComment(Pseudo)` 并局部刷新覆盖层，不启动 Kuna job、不丢 `kuna_cache`。
+   当一行的首个映射地址与函数起点重合时，UI 行改用该行自己的另一个映射地址，避免
+   覆盖层把注释挂到签名行。
+4. **MCP `get_pseudocode` 缺函数名**：`recraft-query` 的 Kuna 缓存键现在包含
+   `session_cache_fingerprint`（全部函数边界/名字、数据/导入名、目标函数注释、
+   `data_version`），避免旧缓存只带 `sub_*` 名字；`recraft-query --features kuna`
+   新增 corpus 测试断言 Kuna 输出包含 `call_str`、`str_probe`、`add_leaf` 等 ReCraft
+   名称。若外部 MCP 客户端仍在调用旧进程或显式传 `level: "l1"`，需要重启 MCP 服务/
+   使用默认 L2（L0/L1 仍是内置渲染器，不输出同样的 Kuna 函数名）。
