@@ -318,3 +318,12 @@ S0 与 S1 已落地，产品代码改动在 `crates/recraft-kuna-decomp/src/lib.
    补跑一次 `apply_builtin`（保留用户名称/原型，不需要调用者传 `analyze: true`），并增加
    `existing_project_recovers_builtin_names_on_open` 测试覆盖旧 MCP 导入的工程。
    升级后重启旧的 MCP 进程即可；旧工程再 `open_program` 一次就会补齐名称。
+
+5. **数据/全局符号（`dat_...`）改名报“没有可写回 ReCraft 的绑定”**：这类名字不是局部
+   变量，不在 `KunaSymbol` 表里。Kuna 视图现在在局部表未命中时，会先按 ReCraft 名称表
+   精确匹配地址，再解析 Kuna 默认地址标签（`dat_<addr>`、`byte_<addr>`、`sub_<addr>` 等，
+   要求地址落在已映射段内），然后通过 `Command::Rename { addr, name }` 写回 journal 并
+   重新注入 Kuna；`dat_1400183a0` → 任意新名字即可生效。新增
+   `kuna_data_label_rename_writes_through_rename` 测试（corpus 的
+   `dat_140003028` → `g_counter`）。仍无法解析成有效地址的标识符（例如无对应地址的结构体
+   字段名）会继续给出明确提示。数据标签改名走后台 Kuna 刷新，不像局部变量那样即时。
