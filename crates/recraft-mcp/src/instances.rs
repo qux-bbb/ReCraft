@@ -327,6 +327,10 @@ fn outside_allowed_dirs(path: &Path) -> String {
 fn analyze_session(session: &mut Session) -> Result<()> {
     let result = recraft_analysis::analyze(session)?;
     recraft_analysis::persist(session, &result)?;
+    // Names learned elsewhere (the built-in CRT signatures: main, puts, ...) reach
+    // a fresh import without an extra command, matching the CLI's `analyze` and
+    // the GUI import path. Without this an MCP fresh import has only sub_* names.
+    recraft_decompile::signature::apply_builtin(session, false)?;
     let strings = recraft_analysis::extract_strings(session, 4, 200_000)?;
     recraft_analysis::persist_strings(session, &strings)?;
     Ok(())
