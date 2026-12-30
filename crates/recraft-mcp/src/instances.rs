@@ -119,6 +119,13 @@ impl McpServer {
         // re-running discovery on a project the user curated is not free.
         if created || analyze == Some(true) {
             analyze_session(&mut session).map_err(|error| error.to_string())?;
+        } else {
+            // An existing project may have been imported before the builtin
+            // signature pass (or with an older ReCraft). Recover `main`, `puts`
+            // and friends on open without forcing a full re-analysis; user
+            // names and prototypes are preserved by apply_builtin.
+            recraft_decompile::signature::apply_builtin(&mut session, false)
+                .map_err(|error| error.to_string())?;
         }
         session.set_origin("mcp");
         // A binary is addressed by its own name (`notepad`), a project by the file it is.

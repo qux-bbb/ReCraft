@@ -314,5 +314,7 @@ S0 与 S1 已落地，产品代码改动在 `crates/recraft-kuna-decomp/src/lib.
    `recraft_decompile::signature::apply_builtin`，所以新工程里没有 `main`、`puts` 等
    内置签名名（`get_pseudocode addr=main` 会直接报 unknown symbol）。现在已在
    `analyze_session` 补上该调用，并增加 `fresh_import_recovers_builtin_function_names`
-   测试（默认与 Kuna feature 均通过）。已有 MCP 导入的旧工程需要对它执行一次
-   `open_program(..., analyze: true)` 或重新导入；升级后也要重启旧的 MCP 进程。
+   测试（默认与 Kuna feature 均通过）。进一步地，`open_program` 打开**已有**工程时也会
+   补跑一次 `apply_builtin`（保留用户名称/原型，不需要调用者传 `analyze: true`），并增加
+   `existing_project_recovers_builtin_names_on_open` 测试覆盖旧 MCP 导入的工程。
+   升级后重启旧的 MCP 进程即可；旧工程再 `open_program` 一次就会补齐名称。
