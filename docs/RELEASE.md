@@ -48,7 +48,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-install.ps1 -
   免提权的按用户使用场景仍由便携 zip 承担。
 - **选择安装路径**：始终显示目标目录页（`DisableDirPage` 保持默认的 `no`），默认
   `{autopf}\ReCraft`；静默安装用 `/DIR="D:\Tools\ReCraft"`。
-- **附加任务页**：三个复选框，默认全勾，均可不选（`checkedonce`，升级时沿用上次选择）：
+- **附加任务页**：三个复选框默认全勾，均可不选；首次安装和覆盖安装都按默认全勾
+  （`UsePreviousTasks=no`，不沿用上次选择，也不使用 `checkedonce`）：
   - `addtopath`：把安装目录追加到**系统** PATH。实现是 `[Code]` 在文件落地后追加
     （`NeedsAddPath` 去重，空 PATH 也能处理），卸载时凭 `HKLM\Software\ReCraft\PathEntry`
     标记只删自己那一段，并把 PATH 按 `REG_EXPAND_SZ` 写回。
@@ -291,7 +292,7 @@ gh run watch <run-id> --exit-status
    “version 6.3 or newer is required”。
 2. **静默安装的选项是 `/TASKS`，不是 MSI 属性**：`ADDTOPATH=0` / `DESKTOPSHORTCUT=0` /
    `CONTEXTMENU=0` 已不存在；用 `/TASKS=""` 全不选或 `/MERGETASKS="!addtopath"` 逐项关。
-   `/TASKS` 只对本次安装生效，升级时 `checkedonce` 沿用上次选择。
+   `/TASKS` 只对本次安装生效；升级时安装器仍按默认全勾，不沿用上次选择。
 3. **本机只有 PS 5.1**：一律 `powershell -NoProfile -ExecutionPolicy Bypass -File`；
    脚本里写文件用 `[System.IO.File]::WriteAllText` + `UTF8Encoding($false)`，
    不要用 `>` / `Set-Content`（GBK 会把中文写成 mojibake）。
