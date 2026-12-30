@@ -411,7 +411,41 @@ impl McpState {
 
 /// Pseudo-C body of one function: `(address, line)` rows, the quoted literal each
 /// string row names, and the pane title.
-type PseudoBody = (Vec<(u64, String)>, Vec<(String, Address)>, String);
+/// The ReCraft identity a Kuna variable can be renamed through.
+#[cfg_attr(not(feature = "kuna"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PseudoBinding {
+    Stack { offset: i64 },
+    Local { original: String },
+}
+
+/// One variable Kuna printed, with its optional ReCraft identity.
+#[cfg_attr(not(feature = "kuna"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PseudoSymbol {
+    display_name: String,
+    binding: Option<PseudoBinding>,
+}
+
+#[cfg_attr(not(feature = "kuna"), allow(dead_code))]
+#[derive(Clone)]
+struct PseudoBody {
+    rows: Vec<(u64, String)>,
+    literals: Vec<(String, Address)>,
+    title: String,
+    /// Non-empty for the Kuna backend; the built-in renderer has no bindings.
+    symbols: Vec<PseudoSymbol>,
+    /// User-data directives Kuna did not accept (shown as a warning when the
+    /// body lands; empty for built-in/placeholder/error bodies).
+    rejected: Vec<String>,
+}
+
+/// Kuna-only data passed alongside the rendered body to [`sync_pseudo`].
+#[derive(Default)]
+struct PseudoExtras<'a> {
+    kuna_symbols: Option<&'a [PseudoSymbol]>,
+    comment_lookup: Option<std::collections::BTreeMap<u64, String>>,
+}
 
 /// Cached per-anchor analysis: the pseudo body (rows, literal table, title) and the CFG.
 type AnalysisCacheEntry = (
@@ -934,41 +968,43 @@ impl Workspace {
         workspace.next_start = next;
         workspace.anchor = start;
         workspace.hex = Arc::new(hex_rows(&session, start));
-        let (pseudo, pseudo_literals, pseudo_title, pseudo_comments) = {
+        let (body, pseudo_comments, comment_lookup) = {
             #[cfg(feature = "kuna")]
             {
                 if workspace.kuna_backend {
                     workspace.kuna_job = Some(start_kuna_job(&session, start, workspace.lang));
                     let placeholder = kuna_placeholder_body(start.0, workspace.lang);
                     let comments = std::collections::BTreeMap::new();
-                    (placeholder.0, placeholder.1, placeholder.2, comments)
+                    let lookup = pseudo_comments_for(&session, start, &placeholder.rows);
+                    (placeholder, comments, Some(lookup))
                 } else {
-                    let (pseudo, literals, title) = pseudo_for_backend(
+                    let body = pseudo_for_backend(
                         &mut session,
                         start,
                         workspace.lang,
                         workspace.kuna_backend,
                         &mut workspace.kuna_cache,
                     );
-                    let comments = pseudo_comments_for(&session, start, &pseudo);
-                    (pseudo, literals, title, comments)
+                    let comments = pseudo_comments_for(&session, start, &body.rows);
+                    (body, comments, None)
                 }
             }
             #[cfg(not(feature = "kuna"))]
             {
-                let (pseudo, literals, title) = pseudo_for_backend(
+                let body = pseudo_for_backend(
                     &mut session,
                     start,
                     workspace.lang,
                     workspace.kuna_backend,
                     &mut workspace.kuna_cache,
                 );
-                let comments = pseudo_comments_for(&session, start, &pseudo);
-                (pseudo, literals, title, comments)
+                let comments = pseudo_comments_for(&session, start, &body.rows);
+                (body, comments, None)
             }
         };
-        workspace.pseudo = Arc::new(pseudo);
-        workspace.pseudo_title = pseudo_title;
+        workspace.pseudo = Arc::new(body.rows.clone());
+        workspace.pseudo_title = body.title.clone();
+        let kuna_symbols = workspace.kuna_backend.then(|| body.symbols.clone());
         workspace.graph = graph_for(&mut session, start, workspace.lang);
         workspace.structs = Arc::new(session.structs().unwrap_or_default());
         workspace.session = Some(session);
@@ -988,8 +1024,12 @@ impl Workspace {
             &workspace.pseudo_view,
             workspace.pseudo.clone(),
             pseudo_comments,
-            pseudo_literals,
+            body.literals.clone(),
             workspace.pseudo_title.clone(),
+            PseudoExtras {
+                kuna_symbols: kuna_symbols.as_deref(),
+                comment_lookup,
+            },
             cx,
         );
         // Screenshot hook: open on the decompile tab with the local declarations
@@ -1510,24 +1550,17 @@ impl Workspace {
     /// Drain the listing view's commands and execute them against the session.
     pub fn handle_commands(&mut self, cx: &mut Context<Self>) {
         let pseudo_commands = self.pseudo_view.update(cx, |view, _| view.take_commands());
-        let kuna_read_only = self.kuna_backend;
+        let kuna_backend = self.kuna_backend;
         for command in pseudo_commands {
-            if kuna_read_only
-                && matches!(
-                    &command,
-                    crate::pseudo::Command::VarName(..)
-                        | crate::pseudo::Command::RenameVariable { .. }
-                        | crate::pseudo::Command::Trailing(..)
-                )
-            {
-                self.push_log(
-                    "Kuna 视图为只读：切回内置后端后再编辑",
-                    "The Kuna view is read-only: switch back to the built-in backend to edit",
-                );
-                continue;
-            }
             match command {
                 crate::pseudo::Command::VarName(addr, offset, name) => {
+                    if kuna_backend {
+                        self.push_log(
+                            "Kuna 视图不支持 var_XX 槽位改名；请用 N 改名或切回内置后端",
+                            "The Kuna view does not use var_XX slots; use N or switch back to the built-in backend",
+                        );
+                        continue;
+                    }
                     let func = self.session.as_ref().and_then(|session| {
                         session.functions().ok().and_then(|functions| {
                             functions
@@ -1554,6 +1587,11 @@ impl Workspace {
                     }
                 }
                 crate::pseudo::Command::RenameVariable { addr, from, to } => {
+                    #[cfg(feature = "kuna")]
+                    if kuna_backend {
+                        self.rename_kuna_variable(addr, &from, &to, cx);
+                        continue;
+                    }
                     let Some(session) = self.session.as_ref() else {
                         continue;
                     };
@@ -1869,6 +1907,9 @@ impl Workspace {
                     .collect(),
             );
             self.structs = Arc::new(session.structs().unwrap_or_default());
+            // A rename/comment/prototype change alters re-injected Kuna
+            // directives for other functions too; never hand out a stale body.
+            self.kuna_cache.clear();
         }
         self.reload(cx);
     }
@@ -2205,15 +2246,27 @@ impl Workspace {
                 ),
             };
             let comments = std::collections::BTreeMap::new();
+            let comment_lookup = self
+                .session
+                .as_ref()
+                .map(|session| pseudo_comments_for(session, Address::new(job.target), &body.rows))
+                .unwrap_or_default();
             self.kuna_cache.insert(job.target, body.clone());
-            self.pseudo = Arc::new(body.0.clone());
-            self.pseudo_title = body.2.clone();
+            self.pseudo = Arc::new(body.rows.clone());
+            self.pseudo_title = body.title.clone();
+            if let Some((zh, en)) = rejected_user_directives(&body.rejected) {
+                self.push_log(zh, en);
+            }
             sync_pseudo(
                 &self.pseudo_view,
                 self.pseudo.clone(),
                 comments,
-                body.1.clone(),
-                body.2.clone(),
+                body.literals.clone(),
+                body.title.clone(),
+                PseudoExtras {
+                    kuna_symbols: Some(&body.symbols),
+                    comment_lookup: Some(comment_lookup),
+                },
                 cx,
             );
             true
@@ -2227,6 +2280,100 @@ impl Workspace {
 
     pub fn kuna_running(&self) -> bool {
         self.kuna_job.is_some()
+    }
+
+    /// Apply a rename raised from the Kuna pseudo-C pane. Kuna's printed names
+    /// differ from the built-in decompiler's identifiers, so the target comes
+    /// from the binding table captured with the current Kuna result.
+    #[cfg(feature = "kuna")]
+    fn rename_kuna_variable(
+        &mut self,
+        addr: Address,
+        from: &str,
+        to: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if to == from {
+            return;
+        }
+        let Some(func) = self.session.as_ref().and_then(|session| {
+            session.functions().ok().and_then(|functions| {
+                functions
+                    .into_iter()
+                    .find(|function| addr.0 >= function.start.0 && addr.0 < function.end.0)
+                    .map(|function| function.start)
+            })
+        }) else {
+            return;
+        };
+        if self.kuna_job.is_some() {
+            self.push_log(
+                "Kuna 反编译尚未完成，请稍后再改名",
+                "Kuna decompilation is still running; rename once it lands",
+            );
+            return;
+        }
+        let lookup: Result<(Option<PseudoBinding>, bool), u8> =
+            match self.kuna_cache.get(&self.anchor.0) {
+                None => Err(0),
+                Some(body) => {
+                    let mut matching = body
+                        .symbols
+                        .iter()
+                        .filter(|symbol| symbol.display_name == from);
+                    match matching.next() {
+                        None => Err(1),
+                        Some(symbol) => Ok((symbol.binding.clone(), matching.next().is_none())),
+                    }
+                }
+            };
+        let (binding, unique) = match lookup {
+            Ok(found) => found,
+            Err(0) => {
+                self.push_log(
+                    "Kuna 结果尚未就绪，请稍后再改名",
+                    "The Kuna result is not ready yet; rename once it lands",
+                );
+                return;
+            }
+            Err(_) => {
+                self.push_log(
+                    format!("变量 {from} 没有可写回 ReCraft 的绑定"),
+                    format!("Variable {from} has no ReCraft binding"),
+                );
+                return;
+            }
+        };
+        if !unique {
+            self.push_log(
+                format!("变量 {from} 的绑定不唯一，未执行改名"),
+                format!("Variable {from} has an ambiguous binding; rename skipped"),
+            );
+            return;
+        }
+        let Some(binding) = binding else {
+            self.push_log(
+                format!("变量 {from} 暂无可写回 ReCraft 的绑定"),
+                format!("Variable {from} has no ReCraft binding yet"),
+            );
+            return;
+        };
+        let name = (!to.is_empty()).then(|| to.to_owned());
+        let command = match binding {
+            PseudoBinding::Stack { offset } => {
+                recraft_core::Command::RenameVar { func, offset, name }
+            }
+            PseudoBinding::Local { original } => recraft_core::Command::RenameLocalVar {
+                func,
+                original,
+                name,
+            },
+        };
+        self.push_log(
+            format!("变量 {from} 改名为 {to}"),
+            format!("Renamed variable {from} to {to}"),
+        );
+        self.edit(cx, command);
     }
 
     pub fn poll_analysis(&mut self, cx: &mut Context<Self>) -> bool {
@@ -2594,6 +2741,7 @@ impl Workspace {
 
     /// Re-read the name tables, then the anchor window (after an edit).
     fn refresh_after_edit(&mut self, cx: &mut Context<Self>) {
+        self.kuna_cache.clear();
         // String overrides are user data too: an undo of `SetString` must repaint the
         // Strings pane, not just the listing.
         let rows = match self.session.as_ref() {
@@ -2657,47 +2805,53 @@ impl Workspace {
         };
         let (items, next) = load_page(&self.strings_hint, session, anchor);
         self.next_start = next;
-        let (pseudo, pseudo_literals, pseudo_title, pseudo_comments) = {
+        let (body, pseudo_comments, comment_lookup) = {
             #[cfg(feature = "kuna")]
             {
                 if kuna_backend {
                     self.kuna_job = Some(start_kuna_job(session, anchor, self.lang));
                     let placeholder = kuna_placeholder_body(anchor.0, self.lang);
                     let comments = std::collections::BTreeMap::new();
-                    (placeholder.0, placeholder.1, placeholder.2, comments)
+                    let lookup = pseudo_comments_for(session, anchor, &placeholder.rows);
+                    (placeholder, comments, Some(lookup))
                 } else {
-                    let (pseudo, literals, title) = pseudo_for_backend(
+                    let body = pseudo_for_backend(
                         session,
                         anchor,
                         self.lang,
                         kuna_backend,
                         &mut self.kuna_cache,
                     );
-                    let comments = pseudo_comments_for(session, anchor, &pseudo);
-                    (pseudo, literals, title, comments)
+                    let comments = pseudo_comments_for(session, anchor, &body.rows);
+                    (body, comments, None)
                 }
             }
             #[cfg(not(feature = "kuna"))]
             {
-                let (pseudo, literals, title) = pseudo_for_backend(
+                let body = pseudo_for_backend(
                     session,
                     anchor,
                     self.lang,
                     kuna_backend,
                     &mut self.kuna_cache,
                 );
-                let comments = pseudo_comments_for(session, anchor, &pseudo);
-                (pseudo, literals, title, comments)
+                let comments = pseudo_comments_for(session, anchor, &body.rows);
+                (body, comments, None)
             }
         };
-        self.pseudo = Arc::new(pseudo);
-        self.pseudo_title = pseudo_title;
+        self.pseudo = Arc::new(body.rows.clone());
+        self.pseudo_title = body.title.clone();
+        let kuna_symbols = kuna_backend.then(|| body.symbols.clone());
         sync_pseudo(
             &self.pseudo_view,
             self.pseudo.clone(),
             pseudo_comments,
-            pseudo_literals,
+            body.literals.clone(),
             self.pseudo_title.clone(),
+            PseudoExtras {
+                kuna_symbols: kuna_symbols.as_deref(),
+                comment_lookup,
+            },
             cx,
         );
         self.hex = Arc::new(hex_rows(session, anchor));
@@ -3115,25 +3269,30 @@ impl Workspace {
         #[cfg(feature = "kuna")]
         if kuna_backend {
             let graph = graph_for(session, addr, self.lang);
-            let (pseudo, literals, title, comments) =
-                if let Some(cached) = self.kuna_cache.get(&addr.0).cloned() {
-                    let comments = std::collections::BTreeMap::new();
-                    self.kuna_job = None;
-                    (cached.0, cached.1, cached.2, comments)
-                } else {
-                    self.kuna_job = Some(start_kuna_job(session, addr, self.lang));
-                    let placeholder = kuna_placeholder_body(addr.0, self.lang);
-                    (
-                        placeholder.0,
-                        placeholder.1,
-                        placeholder.2,
-                        std::collections::BTreeMap::new(),
-                    )
-                };
-            let pseudo = Arc::new(pseudo);
+            let body = if let Some(cached) = self.kuna_cache.get(&addr.0).cloned() {
+                self.kuna_job = None;
+                cached
+            } else {
+                self.kuna_job = Some(start_kuna_job(session, addr, self.lang));
+                kuna_placeholder_body(addr.0, self.lang)
+            };
+            let comments = std::collections::BTreeMap::new();
+            let comment_lookup = pseudo_comments_for(session, addr, &body.rows);
+            let pseudo = Arc::new(body.rows.clone());
             self.pseudo = pseudo.clone();
-            self.pseudo_title = title.clone();
-            sync_pseudo(&self.pseudo_view, pseudo, comments, literals, title, cx);
+            self.pseudo_title = body.title.clone();
+            sync_pseudo(
+                &self.pseudo_view,
+                pseudo,
+                comments,
+                body.literals.clone(),
+                body.title.clone(),
+                PseudoExtras {
+                    kuna_symbols: Some(&body.symbols),
+                    comment_lookup: Some(comment_lookup),
+                },
+                cx,
+            );
             self.graph = graph;
             self.sync_function_cursor();
             self.remember_current_function();
@@ -3152,7 +3311,7 @@ impl Workspace {
         let (pseudo, pseudo_literals, pseudo_title, graph) = match cached {
             Some(entry) => entry,
             None => {
-                let (pseudo, pseudo_literals, pseudo_title) = pseudo_for_backend(
+                let body = pseudo_for_backend(
                     session,
                     addr,
                     self.lang,
@@ -3160,7 +3319,7 @@ impl Workspace {
                     &mut self.kuna_cache,
                 );
                 let graph = graph_for(session, addr, self.lang);
-                let entry = (Arc::new(pseudo), pseudo_literals, pseudo_title, graph);
+                let entry = (Arc::new(body.rows), body.literals, body.title, graph);
                 if self.analysis_cache.len() >= 32 {
                     self.analysis_cache.clear();
                 }
@@ -3177,6 +3336,7 @@ impl Workspace {
             pseudo_comments,
             pseudo_literals,
             self.pseudo_title.clone(),
+            PseudoExtras::default(),
             cx,
         );
         self.graph = graph;
@@ -3361,11 +3521,13 @@ struct KunaWork {
 
 #[cfg(feature = "kuna")]
 fn kuna_error_body(function_start: u64, lang: Lang, zh: String, en: String) -> PseudoBody {
-    (
-        vec![(function_start, pick_owned(lang, zh, en))],
-        Vec::new(),
-        format!("sub_{:X} [Kuna]", function_start),
-    )
+    PseudoBody {
+        rows: vec![(function_start, pick_owned(lang, zh, en))],
+        literals: Vec::new(),
+        title: format!("sub_{:X} [Kuna]", function_start),
+        symbols: Vec::new(),
+        rejected: Vec::new(),
+    }
 }
 
 #[cfg(feature = "kuna")]
@@ -3454,7 +3616,30 @@ fn kuna_finish(work: KunaWork, lang: Lang) -> Result<PseudoBody, String> {
                     (addr, text.to_owned())
                 })
                 .collect();
-            Ok((rows, Vec::new(), format!("{} [Kuna]", function.name)))
+            let symbols = function
+                .symbols
+                .iter()
+                .map(|symbol| PseudoSymbol {
+                    display_name: symbol.display_name.clone(),
+                    binding: symbol.recraft.as_ref().map(|binding| match binding {
+                        recraft_kuna_decomp::ReCraftVarRef::Stack { offset } => {
+                            PseudoBinding::Stack { offset: *offset }
+                        }
+                        recraft_kuna_decomp::ReCraftVarRef::Local { original } => {
+                            PseudoBinding::Local {
+                                original: original.clone(),
+                            }
+                        }
+                    }),
+                })
+                .collect();
+            Ok(PseudoBody {
+                rows,
+                literals: Vec::new(),
+                title: format!("{} [Kuna]", function.name),
+                symbols,
+                rejected: function.injection.rejected.clone(),
+            })
         }
         Err(error) => Err(error),
     }
@@ -3509,23 +3694,28 @@ fn pseudo_for(session: &mut Session, at: Address, lang: Lang) -> PseudoBody {
         .map(|function| function.start)
         .unwrap_or(at);
     match recraft_decompile::pseudocode_l2(session, function_start) {
-        Ok(code) => (
-            code.lines
+        Ok(code) => PseudoBody {
+            rows: code
+                .lines
                 .iter()
                 .map(|line| (line.addr.0, line.text.clone()))
                 .collect(),
-            code.literals,
-            format!("sub_{:X}", function_start.0),
-        ),
-        Err(error) => (
-            Vec::new(),
-            Vec::new(),
-            pick_owned(
+            literals: code.literals,
+            title: format!("sub_{:X}", function_start.0),
+            symbols: Vec::new(),
+            rejected: Vec::new(),
+        },
+        Err(error) => PseudoBody {
+            rows: Vec::new(),
+            literals: Vec::new(),
+            title: pick_owned(
                 lang,
                 format!("反编译失败：{error}"),
                 format!("Decompilation failed: {error}"),
             ),
-        ),
+            symbols: Vec::new(),
+            rejected: Vec::new(),
+        },
     }
 }
 
@@ -3679,11 +3869,46 @@ fn sync_pseudo(
     comments: std::collections::BTreeMap<u64, String>,
     literals: Vec<(String, Address)>,
     title: String,
+    extras: PseudoExtras<'_>,
     cx: &mut Context<Workspace>,
 ) {
     view.update(cx, |view, cx| {
-        view.replace(rows, comments, literals, title, cx)
+        view.replace(rows, comments, literals, title, cx);
+        if let Some(lookup) = extras.comment_lookup {
+            view.set_comment_lookup(lookup);
+        }
+        if let Some(symbols) = extras.kuna_symbols {
+            view.set_explicit_locals(
+                symbols
+                    .iter()
+                    .map(|symbol| symbol.display_name.clone())
+                    .collect(),
+                cx,
+            );
+        }
     });
+}
+
+/// A concise warning for user-data directives (`name`/`type`/`comment`) that
+/// Kuna did not accept. Structural collisions such as ELF `data-name` entries
+/// are deliberately left out: they are harmless and would only add noise.
+#[cfg_attr(not(feature = "kuna"), allow(dead_code))]
+fn rejected_user_directives(rejected: &[String]) -> Option<(String, String)> {
+    let user: Vec<&str> = rejected
+        .iter()
+        .map(|line| line.trim_start())
+        .filter(|line| {
+            line.starts_with("name ") || line.starts_with("type ") || line.starts_with("comment ")
+        })
+        .collect();
+    let first = user.first()?;
+    Some((
+        format!("Kuna 未接受 {} 条用户数据指令（如：{first}）", user.len()),
+        format!(
+            "Kuna rejected {} user-data directive(s) (e.g. {first})",
+            user.len()
+        ),
+    ))
 }
 
 /// Fold the still-streaming thinking block (always the last message) so the answer or the
@@ -4350,6 +4575,37 @@ mod tests {
         recraft_analysis::persist(&mut session, &result).expect("persist analysis");
         drop(session);
         project
+    }
+
+    #[cfg(feature = "kuna")]
+    fn wait_for_kuna_result(cx: &mut TestAppContext, workspace: &Entity<Workspace>) -> bool {
+        for _ in 0..1200 {
+            let landed =
+                cx.update(|cx| workspace.update(cx, |workspace, cx| workspace.poll_kuna(cx)));
+            if landed {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[cfg(feature = "kuna")]
+    fn pseudo_texts(cx: &mut TestAppContext, workspace: &Entity<Workspace>) -> Vec<String> {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .pseudo_view
+                .read_with(cx, |view, _| view.display_texts_for_test())
+        })
+    }
+
+    #[cfg(feature = "kuna")]
+    fn has_token(texts: &[String], token: &str) -> bool {
+        texts.iter().any(|text| {
+            text.split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+                .any(|part| part == token)
+        })
     }
 
     /// The reported bug: part of the window kept its Chinese after switching to
@@ -5224,7 +5480,7 @@ mod tests {
             let mut session = Session::open(&project).expect("open corpus project");
             let functions = session.functions().expect("functions");
             let found = functions.into_iter().find_map(|function| {
-                let (rows, _, _) = pseudo_for(&mut session, function.start, Lang::Zh);
+                let rows = pseudo_for(&mut session, function.start, Lang::Zh).rows;
                 declared_generated_local(&rows).map(|name| (function.start, name))
             });
             let Some(found) = found else {
@@ -5407,7 +5663,8 @@ mod tests {
         }
         let mut session = Session::open(path).expect("open project");
         let start = Address::new(0x140002800);
-        let (rows, literals, _title) = pseudo_for(&mut session, start, Lang::Zh);
+        let body = pseudo_for(&mut session, start, Lang::Zh);
+        let (rows, literals) = (body.rows, body.literals);
         let (row_addr, row_text) = rows
             .iter()
             .find(|(_, text)| text.contains("Unknown exception"))
@@ -6405,6 +6662,372 @@ mod tests {
         assert!(
             texts.iter().any(|line| line.contains("return a0 + a1;")),
             "background Kuna output should land in the pane: {texts:?}"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_parameter_rename_writes_back_and_undoes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-rename-arg");
+        let func = Address::new(0x140001040);
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+            workspace.jump_to(func, cx);
+        });
+        assert!(
+            wait_for_kuna_result(cx, &workspace),
+            "initial Kuna result should land"
+        );
+        assert!(
+            pseudo_texts(cx, &workspace)
+                .iter()
+                .any(|line| line.contains("return a0 + a1;"))
+        );
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::RenameVariable {
+                    addr: func,
+                    from: "a0".to_owned(),
+                    to: "left".to_owned(),
+                });
+            });
+            workspace.handle_commands(cx);
+        });
+        let stored = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .local_var_names(func)
+                .unwrap()
+        });
+        assert_eq!(
+            stored.get("arg1").map(String::as_str),
+            Some("left"),
+            "a Kuna parameter rename must write the arg1 local alias: {stored:?}"
+        );
+        assert!(
+            !cx.update(|cx| workspace.read(cx).kuna_cache.contains_key(&func.0)),
+            "an edit must drop cached Kuna bodies so no stale rename can be served"
+        );
+        assert!(
+            wait_for_kuna_result(cx, &workspace),
+            "the rename should start a fresh Kuna job"
+        );
+        let renamed = pseudo_texts(cx, &workspace);
+        assert!(
+            renamed
+                .iter()
+                .any(|line| line.contains("return left + a1;")),
+            "Kuna should print the new parameter: {renamed:?}"
+        );
+        assert!(
+            !renamed.iter().any(|line| line.contains("a0")),
+            "the old Kuna parameter spelling must be gone: {renamed:?}"
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        assert!(
+            wait_for_kuna_result(cx, &workspace),
+            "undo should start a fresh Kuna job"
+        );
+        let restored = pseudo_texts(cx, &workspace);
+        assert!(
+            restored.iter().any(|line| line.contains("return a0 + a1;")),
+            "undo should restore the Kuna parameter: {restored:?}"
+        );
+        let stored = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .local_var_names(func)
+                .unwrap()
+        });
+        assert!(
+            !stored.contains_key("arg1"),
+            "undo must remove the alias: {stored:?}"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_local_rename_maps_to_the_builtin_identity(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-rename-local");
+        let func = Address::new(0x1400012a0); // loopy
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+            workspace.jump_to(func, cx);
+        });
+        assert!(wait_for_kuna_result(cx, &workspace));
+        assert!(
+            has_token(&pseudo_texts(cx, &workspace), "v1"),
+            "Kuna's v1 should be visible before the rename"
+        );
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::RenameVariable {
+                    addr: func,
+                    from: "v1".to_owned(),
+                    to: "step_count".to_owned(),
+                });
+            });
+            workspace.handle_commands(cx);
+        });
+        let stored = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .local_var_names(func)
+                .unwrap()
+        });
+        assert_eq!(
+            stored.get("v4").map(String::as_str),
+            Some("step_count"),
+            "Kuna v1 must map through the binding to ReCraft's v4: {stored:?}"
+        );
+        assert!(wait_for_kuna_result(cx, &workspace));
+        assert!(
+            has_token(&pseudo_texts(cx, &workspace), "step_count"),
+            "the Kuna output should use the ReCraft alias"
+        );
+
+        // The alias is written with ReCraft's identity, so the built-in backend
+        // must show it too (and tolerate a round trip back through Kuna).
+        workspace.update(cx, |workspace, cx| workspace.toggle_kuna_backend(cx));
+        assert!(
+            has_token(&pseudo_texts(cx, &workspace), "step_count"),
+            "the built-in backend should show the same alias"
+        );
+        workspace.update(cx, |workspace, cx| workspace.toggle_kuna_backend(cx));
+        assert!(wait_for_kuna_result(cx, &workspace));
+        assert!(
+            has_token(&pseudo_texts(cx, &workspace), "step_count"),
+            "returning to Kuna should keep the alias"
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        assert!(wait_for_kuna_result(cx, &workspace));
+        let restored = pseudo_texts(cx, &workspace);
+        assert!(
+            has_token(&restored, "v1"),
+            "undo restores Kuna's original spelling: {restored:?}"
+        );
+        assert!(
+            !has_token(&restored, "step_count"),
+            "undo removes the alias: {restored:?}"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_unbound_rename_reports_without_writing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-unbound");
+        let func = Address::new(0x1400010b0); // bytes_op: Kuna v1 is not uniquely bound
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+            workspace.jump_to(func, cx);
+        });
+        assert!(wait_for_kuna_result(cx, &workspace));
+        let unbound = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .kuna_cache
+                .get(&func.0)
+                .is_some_and(|body| {
+                    body.symbols
+                        .iter()
+                        .any(|symbol| symbol.display_name == "v1" && symbol.binding.is_none())
+                })
+        });
+        assert!(unbound, "bytes_op's Kuna v1 should have no ReCraft binding");
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::RenameVariable {
+                    addr: func,
+                    from: "v1".to_owned(),
+                    to: "step_count".to_owned(),
+                });
+            });
+            workspace.handle_commands(cx);
+        });
+        let stored = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .local_var_names(func)
+                .unwrap()
+        });
+        assert!(
+            !stored.values().any(|name| name == "step_count"),
+            "an unbound Kuna variable must not write anything: {stored:?}"
+        );
+        assert!(
+            !cx.update(|cx| workspace.read(cx).kuna_running()),
+            "a refused rename must not start another Kuna job"
+        );
+        let log = cx.update(|cx| workspace.read(cx).log_rows(Lang::Zh));
+        assert!(
+            log.iter()
+                .any(|(_, line)| line.contains("可写回 ReCraft 的绑定")),
+            "the refusal should explain itself in the Output log: {log:?}"
+        );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_comment_writes_back_and_undoes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-comment");
+        let func = Address::new(0x140001040);
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+            workspace.jump_to(func, cx);
+        });
+        assert!(wait_for_kuna_result(cx, &workspace));
+        let row_addr = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .pseudo
+                .iter()
+                .find(|(_, text)| text.contains("return a0 + a1;"))
+                .map(|(addr, _)| Address::new(*addr))
+                .expect("the Kuna return row has an address")
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::Trailing(
+                    row_addr,
+                    "reviewed".to_owned(),
+                ));
+            });
+            workspace.handle_commands(cx);
+        });
+        let stored = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .comment_at(row_addr, recraft_core::CommentKind::Pseudo)
+                .unwrap()
+        });
+        assert_eq!(stored.as_deref(), Some("reviewed"));
+        assert!(wait_for_kuna_result(cx, &workspace));
+        assert!(
+            pseudo_texts(cx, &workspace)
+                .iter()
+                .any(|line| line.contains("reviewed")),
+            "Kuna should render the injected comment"
+        );
+
+        workspace.update(cx, |workspace, cx| workspace.undo(cx));
+        assert!(wait_for_kuna_result(cx, &workspace));
+        let texts = pseudo_texts(cx, &workspace);
+        assert!(
+            !texts.iter().any(|line| line.contains("reviewed")),
+            "undo should remove the Kuna comment: {texts:?}"
+        );
+        let stored = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .comment_at(row_addr, recraft_core::CommentKind::Pseudo)
+                .unwrap()
+        });
+        assert!(stored.is_none() || stored.as_deref() == Some(""));
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_stack_binding_routes_to_rename_var(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-stack-binding");
+        let func = Address::new(0x140001040);
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+            workspace.jump_to(func, cx);
+        });
+        assert!(wait_for_kuna_result(cx, &workspace));
+        // Routing test with a synthetic stack binding: corpus.exe has no stack
+        // variable that the conservative address mapping binds, so borrow the
+        // add_leaf body and give it one. Adapter tests cover the real mapping.
+        workspace.update(cx, |workspace, _| {
+            let body = workspace
+                .kuna_cache
+                .get_mut(&func.0)
+                .expect("the current Kuna body is cached");
+            body.symbols.push(PseudoSymbol {
+                display_name: "buf".to_owned(),
+                binding: Some(PseudoBinding::Stack { offset: 0x20 }),
+            });
+        });
+        workspace.update(cx, |workspace, cx| {
+            workspace.pseudo_view.update(cx, |view, _| {
+                view.push_for_test(crate::pseudo::Command::RenameVariable {
+                    addr: func,
+                    from: "buf".to_owned(),
+                    to: "buffer".to_owned(),
+                });
+            });
+            workspace.handle_commands(cx);
+        });
+        let stack = cx.update(|cx| {
+            workspace
+                .read(cx)
+                .session
+                .as_ref()
+                .unwrap()
+                .var_names(func)
+                .unwrap()
+        });
+        assert_eq!(
+            stack.get(&0x20i64).map(String::as_str),
+            Some("buffer"),
+            "a Stack binding must route to RenameVar with ReCraft's offset: {stack:?}"
+        );
+        assert!(
+            wait_for_kuna_result(cx, &workspace),
+            "the reload after a stack rename should land"
         );
         let _ = std::fs::remove_file(&project);
     }
