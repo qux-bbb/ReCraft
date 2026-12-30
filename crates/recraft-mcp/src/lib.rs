@@ -2137,6 +2137,42 @@ mod tests {
     }
 
     #[test]
+    fn existing_project_recovers_builtin_names_on_open() {
+        let fixture = std::path::Path::new("../../corpus/build/real/crackme/crackme.exe");
+        let Ok(bytes) = std::fs::read(fixture) else {
+            return;
+        };
+        let Some((mut server, _seed)) = notepad_writable() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("legacy-mcp.rcraft");
+        {
+            let mut session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false).unwrap();
+            let result = recraft_analysis::analyze(&mut session).unwrap();
+            recraft_analysis::persist(&mut session, &result).unwrap();
+            let strings = recraft_analysis::extract_strings(&mut session, 4, 200_000).unwrap();
+            recraft_analysis::persist_strings(&mut session, &strings).unwrap();
+            // No apply_builtin: this is a project imported by the old MCP path.
+        }
+        let opened = tool_json(
+            &mut server,
+            "open_program",
+            json!({"path": project.display().to_string()}),
+        );
+        assert!(
+            opened.get("imported").is_some(),
+            "opening an existing project: {opened}"
+        );
+        let pseudo = tool_json(&mut server, "get_pseudocode", json!({"addr": "main"}));
+        let text = pseudo["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("main") && text.contains("puts"),
+            "opening an old MCP-imported project should recover builtin names: {text}"
+        );
+    }
+
+    #[test]
     fn open_program_adds_instances_and_routes_calls_between_them() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("first.rcraft");
