@@ -3297,6 +3297,21 @@ fn cmd_decompile_kuna(
                 "line_numbers": variable.line_numbers,
                 "addresses": variable.addresses.iter().map(|address| format!("{address:#x}")).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
+            "symbols": function.symbols.iter().map(|symbol| json!({
+                "variable": symbol.variable,
+                "display_name": symbol.display_name,
+                "is_param": symbol.is_param,
+                "arg_index": symbol.arg_index,
+                "stack_offset": symbol.stack_offset,
+                "addresses": symbol.addresses.iter().map(|address| format!("{address:#x}")).collect::<Vec<_>>(),
+                "recraft": match &symbol.recraft {
+                    Some(recraft_kuna_decomp::ReCraftVarRef::Stack { offset }) =>
+                        json!({"kind": "stack", "offset": offset}),
+                    Some(recraft_kuna_decomp::ReCraftVarRef::Local { original }) =>
+                        json!({"kind": "local", "original": original}),
+                    None => json!(null),
+                },
+            })).collect::<Vec<_>>(),
             "injection": {
                 "requested": function.injection.requested,
                 "applied": function.injection.applied,

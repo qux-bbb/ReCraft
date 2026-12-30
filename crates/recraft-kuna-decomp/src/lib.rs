@@ -67,6 +67,42 @@ pub struct KunaVariable {
     pub addresses: Vec<u64>,
 }
 
+/// A ReCraft-side variable identity that a Kuna variable can be written back to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReCraftVarRef {
+    /// `Command::RenameVar { func, offset, name }`.
+    Stack { offset: i64 },
+    /// `Command::RenameLocalVar { func, original, name }` (`v1`, `arg1`, …).
+    Local { original: String },
+}
+
+/// One visible Kuna variable and, when it can be established conservatively, the
+/// ReCraft variable it corresponds to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KunaSymbol {
+    /// Index into [`KunaDecompiledFunction::variable_details`].
+    pub variable: usize,
+    /// The identifier the final Kuna code actually prints.
+    pub display_name: String,
+    pub is_param: bool,
+    pub arg_index: Option<usize>,
+    pub stack_offset: Option<i64>,
+    pub addresses: Vec<u64>,
+    pub recraft: Option<ReCraftVarRef>,
+}
+
+/// One variable ReCraft's built-in L2 renderer declares or renames, with the
+/// addresses of the L2 lines that mention it. `session_local_hints` computes
+/// these from the current project; Kuna uses them to bind its own variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KunaReCraftVar {
+    pub identity: ReCraftVarRef,
+    pub display_name: String,
+    /// `Some(user alias)` when ReCraft has a user name for this variable.
+    pub rename_to: Option<String>,
+    pub addresses: Vec<u64>,
+}
+
 /// ReCraft locals/parameters that need the symbol-scoped second pass because
 /// Kuna only knows their names after the first decompile.
 #[derive(Debug, Clone, Default)]
@@ -79,6 +115,10 @@ pub struct KunaLocalHints {
     /// the alias appears in ReCraft's L2 output (used to find the matching Kuna
     /// variable by address overlap).
     pub local_aliases: Vec<KunaLocalAlias>,
+    /// All variables ReCraft's L2 output exposes, with their line addresses.
+    /// Used to bind Kuna variables back to ReCraft and to apply stack renames
+    /// without guessing from Kuna's frame-relative offset.
+    pub recraft_vars: Vec<KunaReCraftVar>,
 }
 
 /// One renamed non-stack local (or argument) from ReCraft.
@@ -108,6 +148,9 @@ pub struct KunaDecompiledFunction {
     pub tokens_error: Option<String>,
     pub variables: usize,
     pub variable_details: Vec<KunaVariable>,
+    /// Visible Kuna variables with an optional ReCraft identity (S0 write-back
+    /// binding table). Empty for a failed/empty decompile.
+    pub symbols: Vec<KunaSymbol>,
     pub injection: KunaInjectionReport,
 }
 
@@ -123,29 +166,47 @@ pub fn session_local_hints(session: &Session, function: u64) -> KunaLocalHints {
             Ok(None) | Err(_) => break,
         }
     }
-    if let Ok(names) = session.var_names(function) {
-        hints.stack_renames = names.into_iter().collect();
-    }
-    if let Ok(aliases) = session.local_var_names(function) {
-        if !aliases.is_empty() {
-            if let Ok(code) = recraft_decompile::pseudocode_l2(session, function) {
-                for (original, name) in aliases {
-                    let addresses = code
-                        .lines
-                        .iter()
-                        .filter(|line| contains_identifier(&line.text, &name))
-                        .map(|line| line.addr.get())
-                        .collect();
-                    hints.local_aliases.push(KunaLocalAlias {
-                        original,
-                        name,
-                        addresses,
-                    });
-                }
+    let stack_names = session.var_names(function).unwrap_or_default();
+    hints.stack_renames = stack_names
+        .iter()
+        .map(|(offset, name)| (*offset, name.clone()))
+        .collect();
+    let local_names = session.local_var_names(function).unwrap_or_default();
+    match recraft_decompile::pseudocode_l2(session, function) {
+        Ok(code) => {
+            hints.recraft_vars = recraft_variable_index(&code.lines, &stack_names, &local_names);
+            for (original, name) in &local_names {
+                let addresses = code
+                    .lines
+                    .iter()
+                    .filter(|line| identifier_in_code(&line.text, name))
+                    .map(|line| line.addr.get())
+                    .collect();
+                hints.local_aliases.push(KunaLocalAlias {
+                    original: original.clone(),
+                    name: name.clone(),
+                    addresses,
+                });
+            }
+        }
+        Err(_) => {
+            // Keep the argN/local aliases usable even when ReCraft's L2
+            // renderer cannot produce a listing for this function.
+            for (original, name) in &local_names {
+                hints.local_aliases.push(KunaLocalAlias {
+                    original: original.clone(),
+                    name: name.clone(),
+                    addresses: Vec::new(),
+                });
             }
         }
     }
     hints
+}
+
+fn identifier_in_code(text: &str, identifier: &str) -> bool {
+    let code = text.split("//").next().unwrap_or(text);
+    contains_identifier(code, identifier)
 }
 
 fn contains_identifier(text: &str, identifier: &str) -> bool {
@@ -158,6 +219,267 @@ fn contains_identifier(text: &str, identifier: &str) -> bool {
         let boundary = |ch: char| ch == '_' || ch.is_alphanumeric();
         !before.is_some_and(boundary) && !after.is_some_and(boundary)
     })
+}
+
+/// ReCraft's stack-slot spellings: `var_20` (positive offset 0x20) and
+/// `var_n20` (negative offset -0x20).
+fn parse_stack_slot_name(name: &str) -> Option<i64> {
+    if let Some(hex) = name.strip_prefix("var_n") {
+        if !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return i64::from_str_radix(hex, 16).ok().map(|offset| -offset);
+        }
+        return None;
+    }
+    let hex = name.strip_prefix("var_")?;
+    if hex.is_empty() || !hex.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    i64::from_str_radix(hex, 16).ok()
+}
+
+fn is_generated_local_name(name: &str) -> bool {
+    ["v", "arg"].iter().any(|prefix| {
+        name.strip_prefix(prefix).is_some_and(|digits| {
+            !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
+        })
+    })
+}
+
+fn push_recraft_var(
+    vars: &mut Vec<KunaReCraftVar>,
+    lines: &[recraft_decompile::PseudoLine],
+    identity: ReCraftVarRef,
+    display_name: &str,
+    rename_to: Option<String>,
+) {
+    if vars.iter().any(|var| var.identity == identity) {
+        return;
+    }
+    let addresses = lines
+        .iter()
+        .filter(|line| identifier_in_code(&line.text, display_name))
+        .map(|line| line.addr.get())
+        .collect();
+    vars.push(KunaReCraftVar {
+        identity,
+        display_name: display_name.to_owned(),
+        rename_to,
+        addresses,
+    });
+}
+
+/// ReCraft's visible variables from its L2 rendering, keyed by the identity a
+/// `RenameVar`/`RenameLocalVar` command writes. Aliased variables carry the
+/// user-facing name (the L2 text already shows it) and the addresses of the
+/// lines that mention it.
+fn recraft_variable_index(
+    lines: &[recraft_decompile::PseudoLine],
+    stack_names: &std::collections::BTreeMap<i64, String>,
+    local_names: &std::collections::BTreeMap<String, String>,
+) -> Vec<KunaReCraftVar> {
+    let mut vars = Vec::new();
+    for name in recraft_decompile::declared_locals(lines) {
+        if let Some((offset, _)) = stack_names.iter().find(|(_, alias)| **alias == name) {
+            push_recraft_var(
+                &mut vars,
+                lines,
+                ReCraftVarRef::Stack { offset: *offset },
+                &name,
+                Some(name.clone()),
+            );
+        } else if let Some(offset) = parse_stack_slot_name(&name) {
+            match stack_names.get(&offset) {
+                Some(alias) => push_recraft_var(
+                    &mut vars,
+                    lines,
+                    ReCraftVarRef::Stack { offset },
+                    alias,
+                    Some(alias.clone()),
+                ),
+                None => push_recraft_var(
+                    &mut vars,
+                    lines,
+                    ReCraftVarRef::Stack { offset },
+                    &name,
+                    None,
+                ),
+            }
+        } else if let Some((original, _)) = local_names.iter().find(|(_, alias)| **alias == name) {
+            push_recraft_var(
+                &mut vars,
+                lines,
+                ReCraftVarRef::Local {
+                    original: original.clone(),
+                },
+                &name,
+                Some(name.clone()),
+            );
+        } else if is_generated_local_name(&name) {
+            push_recraft_var(
+                &mut vars,
+                lines,
+                ReCraftVarRef::Local {
+                    original: name.clone(),
+                },
+                &name,
+                None,
+            );
+        }
+        // Prototype parameter names that are neither generated identifiers nor
+        // user aliases have no ReCraft variable identity to write back to.
+    }
+    // Aliases stay available even when the built-in declaration block does not
+    // mention them (e.g. a Kuna-discovered argument the built-in renderer left
+    // out); such entries simply have no addresses to bind by.
+    for (offset, alias) in stack_names {
+        push_recraft_var(
+            &mut vars,
+            lines,
+            ReCraftVarRef::Stack { offset: *offset },
+            alias,
+            Some(alias.clone()),
+        );
+    }
+    for (original, alias) in local_names {
+        push_recraft_var(
+            &mut vars,
+            lines,
+            ReCraftVarRef::Local {
+                original: original.clone(),
+            },
+            alias,
+            Some(alias.clone()),
+        );
+    }
+    vars
+}
+
+/// The fields of a Kuna variable that binding needs, copied out of Kuna's
+/// `VarInfo` so the matching rules can be tested without a decompilation.
+#[derive(Debug, Clone, Default)]
+struct KunaVarMeta {
+    is_param: bool,
+    arg_index: Option<usize>,
+    stack_offset: Option<i64>,
+    addresses: Vec<u64>,
+}
+
+fn is_argument_original(original: &str) -> bool {
+    original
+        .strip_prefix("arg")
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+/// Unique highest address-overlap candidate; a tie or no overlap returns
+/// `None` instead of guessing which ReCraft variable a Kuna variable is.
+fn unique_best_overlap<'a, I>(candidates: I, wanted: &[u64]) -> Option<usize>
+where
+    I: IntoIterator<Item = (usize, &'a [u64])>,
+{
+    let wanted: std::collections::BTreeSet<u64> = wanted.iter().copied().collect();
+    let mut scores: Vec<(usize, usize)> = candidates
+        .into_iter()
+        .map(|(index, addresses)| {
+            (
+                index,
+                addresses
+                    .iter()
+                    .filter(|address| wanted.contains(address))
+                    .count(),
+            )
+        })
+        .filter(|(_, score)| *score > 0)
+        .collect();
+    scores.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+    match scores.as_slice() {
+        [(index, _)] => Some(*index),
+        [(index, best), (_, second), ..] if best > second => Some(*index),
+        _ => None,
+    }
+}
+
+/// Bind Kuna variables to ReCraft identities. Parameters bind by ABI slot;
+/// stack and register locals bind only on a unique address-overlap winner.
+fn bind_kuna_variables(
+    variables: &[KunaVarMeta],
+    recraft_vars: &[KunaReCraftVar],
+) -> std::collections::BTreeMap<usize, ReCraftVarRef> {
+    let mut bindings: std::collections::BTreeMap<usize, ReCraftVarRef> =
+        std::collections::BTreeMap::new();
+    for (index, variable) in variables.iter().enumerate() {
+        if variable.is_param
+            && let Some(slot) = variable.arg_index
+        {
+            bindings.insert(
+                index,
+                ReCraftVarRef::Local {
+                    original: format!("arg{}", slot + 1),
+                },
+            );
+        }
+    }
+    let mut proposals: std::collections::BTreeMap<usize, Vec<(ReCraftVarRef, usize)>> =
+        std::collections::BTreeMap::new();
+    for recraft in recraft_vars {
+        if recraft.addresses.is_empty() || bindings.values().any(|bound| bound == &recraft.identity)
+        {
+            continue;
+        }
+        let index = match &recraft.identity {
+            ReCraftVarRef::Stack { .. } => unique_best_overlap(
+                variables
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, variable)| !variable.is_param && variable.stack_offset.is_some())
+                    .map(|(index, variable)| (index, variable.addresses.as_slice())),
+                &recraft.addresses,
+            ),
+            ReCraftVarRef::Local { original } => {
+                if is_argument_original(original) {
+                    continue;
+                }
+                unique_best_overlap(
+                    variables
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, variable)| {
+                            !variable.is_param
+                                && variable.arg_index.is_none()
+                                && variable.stack_offset.is_none()
+                        })
+                        .map(|(index, variable)| (index, variable.addresses.as_slice())),
+                    &recraft.addresses,
+                )
+            }
+        };
+        if let Some(index) = index {
+            let score = recraft
+                .addresses
+                .iter()
+                .filter(|address| variables[index].addresses.contains(address))
+                .count();
+            proposals
+                .entry(index)
+                .or_default()
+                .push((recraft.identity.clone(), score));
+        }
+    }
+    for (index, mut claims) in proposals {
+        // Several ReCraft identities can nominate the same Kuna variable (e.g.
+        // a line mentions both v5 and v6). The identity with the strictly
+        // higher overlap wins; an equal-score tie stays unbound.
+        claims.sort_by_key(|claim| std::cmp::Reverse(claim.1));
+        let clear_winner = claims
+            .first()
+            .is_some_and(|(_, best)| claims.get(1).is_none_or(|(_, second)| best > second));
+        if clear_winner
+            && !bindings.contains_key(&index)
+            && let Some((identity, _)) = claims.first()
+        {
+            bindings.insert(index, identity.clone());
+        }
+    }
+    bindings
 }
 
 /// Turn the current ReCraft project's names, function boundaries, user
@@ -611,23 +933,23 @@ fn decompile_on_thread(
     // The target function is always taken from ReCraft's name/boundary, even
     // when Kuna already discovered a function there under `sub_*` — e.g. a
     // rename made before ReCraft's analysis pass has no `func` row yet.
-    if name.is_some() || end.is_some() {
-        if let (Some(space), Ok(start)) = (
+    if (name.is_some() || end.is_some())
+        && let (Some(space), Ok(start)) = (
             program.arch().manage().get_default_code_space().cloned(),
             program.input_code_offset(address),
-        ) {
-            let size = end
-                .and_then(|end| program.input_code_offset(end).ok())
-                .and_then(|end| end.checked_sub(start))
-                .and_then(|size| i32::try_from(size).ok())
-                .unwrap_or(0);
-            let _ = program.declare_function(
-                kuna_base::address::Address::new(std::rc::Rc::clone(&space), start),
-                name,
-                size,
-                kuna_console::engine::NameSource::Declared,
-            );
-        }
+        )
+    {
+        let size = end
+            .and_then(|end| program.input_code_offset(end).ok())
+            .and_then(|end| end.checked_sub(start))
+            .and_then(|size| i32::try_from(size).ok())
+            .unwrap_or(0);
+        let _ = program.declare_function(
+            kuna_base::address::Address::new(std::rc::Rc::clone(&space), start),
+            name,
+            size,
+            kuna_console::engine::NameSource::Declared,
+        );
     }
 
     let entry = match program.resolve_body_entry(&EntrySelector::Numeric(address)) {
@@ -735,15 +1057,36 @@ fn decompile_on_thread(
         }
     }
     for (offset, name) in &local_hints.stack_renames {
-        let index = result
-            .variables
+        // ReCraft's stack offsets and Kuna's frame-relative `stack_offset` use
+        // different bases (e.g. `var_20` vs Kuna `-0x108`), so match by the
+        // addresses of the ReCraft L2 lines that mention the variable. The old
+        // direct offset comparison stays as a fallback for hints without line
+        // addresses (hand-built hints, or an L2 renderer failure).
+        let addresses = local_hints
+            .recraft_vars
             .iter()
-            .position(|variable| !variable.is_param && variable.stack_offset == Some(*offset))
-            .or_else(|| {
-                result.variables.iter().position(|variable| {
-                    !variable.is_param && variable.stack_offset == Some(-*offset)
-                })
-            });
+            .find(|variable| variable.identity == ReCraftVarRef::Stack { offset: *offset })
+            .map(|variable| variable.addresses.clone());
+        let index = match addresses {
+            Some(addresses) if !addresses.is_empty() => unique_best_overlap(
+                result
+                    .variables
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, variable)| !variable.is_param && variable.stack_offset.is_some())
+                    .map(|(index, variable)| (index, variable.addresses.as_slice())),
+                &addresses,
+            ),
+            _ => result
+                .variables
+                .iter()
+                .position(|variable| !variable.is_param && variable.stack_offset == Some(*offset))
+                .or_else(|| {
+                    result.variables.iter().position(|variable| {
+                        !variable.is_param && variable.stack_offset == Some(-*offset)
+                    })
+                }),
+        };
         if let Some(index) = index {
             rename_targets.insert(index, name.clone());
         }
@@ -781,12 +1124,13 @@ fn decompile_on_thread(
                 _ => None,
             }
         };
-        if let Some(index) = index {
-            if alias.name != result.variables[index].name && alias.name != printed_name(index) {
-                rename_targets
-                    .entry(index)
-                    .or_insert_with(|| alias.name.clone());
-            }
+        if let Some(index) = index
+            && alias.name != result.variables[index].name
+            && alias.name != printed_name(index)
+        {
+            rename_targets
+                .entry(index)
+                .or_insert_with(|| alias.name.clone());
         }
     }
     for (index, name) in rename_targets {
@@ -833,6 +1177,59 @@ fn decompile_on_thread(
             ));
         }
     }
+
+    // Only variables that actually reach the rendered code are offered to the
+    // UI as symbols; the frame may carry additional unused slots.
+    let mut display_names: Vec<Option<String>> = vec![None; result.variables.len()];
+    if let Some(detail) = result.detail.as_ref() {
+        for token in &detail.tokens {
+            if let Some(index) = token.var
+                && index < display_names.len()
+                && display_names[index].is_none()
+                && !token.text.is_empty()
+            {
+                display_names[index] = Some(token.text.clone());
+            }
+        }
+    }
+    let signature_params = signature_parameter_names(result.code.as_deref().unwrap_or(""));
+    for (index, variable) in result.variables.iter().enumerate() {
+        if display_names[index].is_none() && variable.is_param {
+            display_names[index] = variable
+                .arg_index
+                .and_then(|slot| signature_params.get(slot).cloned());
+        }
+        if display_names[index].is_none() && !variable.line_numbers.is_empty() {
+            display_names[index] = Some(variable.name.clone());
+        }
+    }
+    let var_meta: Vec<KunaVarMeta> = result
+        .variables
+        .iter()
+        .map(|variable| KunaVarMeta {
+            is_param: variable.is_param,
+            arg_index: variable.arg_index,
+            stack_offset: variable.stack_offset,
+            addresses: variable.addresses.clone(),
+        })
+        .collect();
+    let bindings = bind_kuna_variables(&var_meta, &local_hints.recraft_vars);
+    let symbols: Vec<KunaSymbol> = var_meta
+        .iter()
+        .enumerate()
+        .filter_map(|(index, meta)| {
+            let display_name = display_names.get(index)?.clone()?;
+            Some(KunaSymbol {
+                variable: index,
+                display_name,
+                is_param: meta.is_param,
+                arg_index: meta.arg_index,
+                stack_offset: meta.stack_offset,
+                addresses: meta.addresses.clone(),
+                recraft: bindings.get(&index).cloned(),
+            })
+        })
+        .collect();
 
     Ok(KunaDecompiledFunction {
         name: result.name.clone(),
@@ -895,6 +1292,7 @@ fn decompile_on_thread(
                 addresses: variable.addresses.clone(),
             })
             .collect(),
+        symbols,
         injection: KunaInjectionReport {
             requested,
             applied,
@@ -905,7 +1303,19 @@ fn decompile_on_thread(
 
 #[cfg(test)]
 mod tests {
-    use super::signature_parameter_names;
+    use super::{
+        KunaReCraftVar, KunaVarMeta, ReCraftVarRef, bind_kuna_variables, recraft_variable_index,
+        signature_parameter_names,
+    };
+    use recraft_common::Address;
+    use std::collections::BTreeMap;
+
+    fn l2(addr: u64, text: &str) -> recraft_decompile::PseudoLine {
+        recraft_decompile::PseudoLine {
+            addr: Address::new(addr),
+            text: text.to_owned(),
+        }
+    }
 
     #[test]
     fn parameter_names_come_from_the_printed_signature() {
@@ -919,5 +1329,136 @@ mod tests {
             signature_parameter_names("int f(int count, ...)"),
             ["count"]
         );
+    }
+
+    #[test]
+    fn recraft_index_keeps_identity_and_alias_addresses() {
+        let lines = vec![
+            l2(0x1000, "int32 f(int32 arg1) {"),
+            l2(0x1000, "    uint32 total; // eax"),
+            l2(0x1000, "    uint8 buffer[0x10]; // [rsp+20h]"),
+            l2(0x1010, "    total = arg1;"),
+            l2(0x1020, "    buffer[0] = total;"),
+        ];
+        let stack_names = BTreeMap::from([(0x20i64, "buffer".to_owned())]);
+        let local_names = BTreeMap::from([("v1".to_owned(), "total".to_owned())]);
+        let vars = recraft_variable_index(&lines, &stack_names, &local_names);
+
+        let stack = vars
+            .iter()
+            .find(|var| var.identity == ReCraftVarRef::Stack { offset: 0x20 })
+            .expect("the aliased stack variable is indexed");
+        assert_eq!(stack.display_name, "buffer");
+        assert_eq!(stack.rename_to.as_deref(), Some("buffer"));
+        assert_eq!(stack.addresses, [0x1000, 0x1020]);
+
+        let local = vars
+            .iter()
+            .find(|var| {
+                var.identity
+                    == ReCraftVarRef::Local {
+                        original: "v1".to_owned(),
+                    }
+            })
+            .expect("the aliased recovered local is indexed");
+        assert_eq!(local.display_name, "total");
+        assert_eq!(local.rename_to.as_deref(), Some("total"));
+        assert_eq!(local.addresses, [0x1000, 0x1010, 0x1020]);
+
+        let argument = vars
+            .iter()
+            .find(|var| {
+                var.identity
+                    == ReCraftVarRef::Local {
+                        original: "arg1".to_owned(),
+                    }
+            })
+            .expect("the generated parameter identity is indexed");
+        assert_eq!(argument.display_name, "arg1");
+        assert_eq!(argument.rename_to, None);
+        assert_eq!(argument.addresses, [0x1000, 0x1010]);
+    }
+
+    #[test]
+    fn binding_prefers_unique_address_overlap_and_skips_ties() {
+        let recraft_vars = vec![
+            KunaReCraftVar {
+                identity: ReCraftVarRef::Stack { offset: 0x20 },
+                display_name: "buffer".to_owned(),
+                rename_to: Some("buffer".to_owned()),
+                addresses: vec![0x1010, 0x1020],
+            },
+            KunaReCraftVar {
+                identity: ReCraftVarRef::Local {
+                    original: "v1".to_owned(),
+                },
+                display_name: "total".to_owned(),
+                rename_to: Some("total".to_owned()),
+                addresses: vec![0x1020],
+            },
+            KunaReCraftVar {
+                identity: ReCraftVarRef::Local {
+                    original: "v2".to_owned(),
+                },
+                display_name: "v2".to_owned(),
+                rename_to: None,
+                addresses: vec![0x1030],
+            },
+            KunaReCraftVar {
+                identity: ReCraftVarRef::Local {
+                    original: "v3".to_owned(),
+                },
+                display_name: "other".to_owned(),
+                rename_to: Some("other".to_owned()),
+                addresses: vec![0x1020],
+            },
+        ];
+        let variables = vec![
+            KunaVarMeta {
+                is_param: true,
+                arg_index: Some(0),
+                ..Default::default()
+            },
+            KunaVarMeta {
+                stack_offset: Some(-8),
+                addresses: vec![0x1010, 0x1020],
+                ..Default::default()
+            },
+            // v1 and v3 both have a single winning overlap here: ambiguous.
+            KunaVarMeta {
+                addresses: vec![0x1020],
+                ..Default::default()
+            },
+            KunaVarMeta {
+                addresses: vec![0x1030],
+                ..Default::default()
+            },
+            KunaVarMeta {
+                addresses: vec![0x1040],
+                ..Default::default()
+            },
+        ];
+        let bindings = bind_kuna_variables(&variables, &recraft_vars);
+
+        assert_eq!(
+            bindings.get(&0),
+            Some(&ReCraftVarRef::Local {
+                original: "arg1".to_owned(),
+            }),
+            "a parameter binds by ABI slot"
+        );
+        assert_eq!(
+            bindings.get(&1),
+            Some(&ReCraftVarRef::Stack { offset: 0x20 }),
+            "the stack variable binds by L2 line addresses, not by Kuna's frame offset"
+        );
+        assert_eq!(bindings.get(&2), None, "a tied overlap must stay unbound");
+        assert_eq!(
+            bindings.get(&3),
+            Some(&ReCraftVarRef::Local {
+                original: "v2".to_owned(),
+            })
+        );
+        assert_eq!(bindings.get(&4), None, "no overlap means no binding");
     }
 }
