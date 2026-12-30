@@ -214,6 +214,7 @@ $sourceChecks = @(
     @('ShowLanguageDialog=yes', 'Select Language dialog'),
     @('PrivilegesRequired=admin', 'per-machine install'),
     @('DefaultDirName={autopf}\ReCraft', 'default install folder'),
+    @('UsePreviousTasks=no', 'fresh task defaults on upgrade'),
     @('Name: "addtopath"', 'PATH task'),
     @('Name: "desktopicon"', 'desktop-shortcut task'),
     @('Name: "contextmenu"', 'context-menu task'),
@@ -230,6 +231,13 @@ $sourceChecks = @(
 )
 foreach ($check in $sourceChecks) {
     Assert-Condition ($issText.Contains($check[0])) "packaging\inno\recraft.iss is missing $($check[1])"
+}
+Assert-Condition (([regex]::Matches($issText, '(?m)^\s*UsePreviousTasks=')).Count -eq 1) 'the installer must set UsePreviousTasks exactly once'
+Assert-Condition ($issText -match '(?m)^\s*UsePreviousTasks=no\s*$') 'the installer must not reuse previous task selections'
+$taskLines = $issText -split "`r?`n" | Where-Object { $_ -match '^Name:\s*"(?:addtopath|desktopicon|contextmenu)"' }
+Assert-Condition (@($taskLines).Count -eq 3) 'the installer must declare the three optional tasks once each'
+foreach ($taskLine in $taskLines) {
+    Assert-Condition ($taskLine -notmatch 'Flags:[^;]*\b(?:checkedonce|unchecked)\b') "an optional task is not checked by default: $taskLine"
 }
 Write-Host "[setup] structure OK ($($sourceChecks.Count) installer checks, two languages, per-machine)"
 

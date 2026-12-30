@@ -14,7 +14,8 @@
 ; The install is per-machine (PrivilegesRequired=admin), landing in
 ; %ProgramFiles%\ReCraft with one UAC prompt. The wizard always asks for the
 ; destination directory (DisableDirPage=no is the default) and offers three
-; optional tasks, all checked by default:
+; optional tasks, all checked by default for fresh installs and upgrades alike
+; (UsePreviousTasks=no, and no checkedonce flag):
 ;
 ;   addtopath    append the install directory to the system PATH
 ;   desktopicon  create a desktop shortcut
@@ -109,9 +110,12 @@ ChangesEnvironment=yes
 ChangesAssociations=yes
 ; Always offer the language choice; the detected UI language is preselected.
 ShowLanguageDialog=yes
-; Keep the install directory on an upgrade, and remember the user's task choices.
+; Keep the install directory on an upgrade, but always start the optional tasks
+; from this script's defaults (all checked): do not reuse the previous choices,
+; otherwise a user who once declined a task would never get it offered by
+; default again.
 UsePreviousAppDir=yes
-UsePreviousTasks=yes
+UsePreviousTasks=no
 ; The app is unsigned by decision (docs/SIGNING.md): SmartScreen will warn.
 #ifdef WizardImage
 WizardImageFile={#WizardImage}
@@ -155,11 +159,12 @@ chinesesimplified.ShellContextMenuVerb=用 ReCraft 打开
 chinesesimplified.VCRuntimeMissing=ReCraft 需要 Microsoft Visual C++ 2015-2022 可再发行组件（x64）。请先从 https://aka.ms/vs/17/release/vc_redist.x64.exe 安装，然后重新运行安装程序。
 
 [Tasks]
-; All three are optional and checked by default. "checkedonce" only unchecks
-; them when a previous version is already installed (UsePreviousTasks).
-Name: "addtopath"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:AdditionalTasks}"; Flags: checkedonce
-Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm:AdditionalTasks}"; Flags: checkedonce
-Name: "contextmenu"; Description: "{cm:ShellContextMenu}"; GroupDescription: "{cm:AdditionalTasks}"; Flags: checkedonce
+; All three are optional and checked by default. UsePreviousTasks=no keeps these
+; defaults on upgrades too: the previous installation's selections are ignored
+; and the user may still clear any task on this wizard page.
+Name: "addtopath"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:AdditionalTasks}"
+Name: "desktopicon"; Description: "{cm:DesktopShortcut}"; GroupDescription: "{cm:AdditionalTasks}"
+Name: "contextmenu"; Description: "{cm:ShellContextMenu}"; GroupDescription: "{cm:AdditionalTasks}"
 
 [Files]
 Source: "{#BinDir}\recraft.exe"; DestDir: "{app}"; Flags: ignoreversion
