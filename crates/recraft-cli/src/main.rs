@@ -3304,6 +3304,7 @@ fn cmd_decompile_kuna(
                 "arg_index": symbol.arg_index,
                 "stack_offset": symbol.stack_offset,
                 "addresses": symbol.addresses.iter().map(|address| format!("{address:#x}")).collect::<Vec<_>>(),
+                "native_key": symbol.native_key,
                 "recraft": match &symbol.recraft {
                     Some(recraft_kuna_decomp::ReCraftVarRef::Stack { offset }) =>
                         json!({"kind": "stack", "offset": offset}),

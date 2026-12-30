@@ -845,6 +845,20 @@ mod tests {
         Some(session)
     }
 
+    /// The checked-in corpus fixture: unlike the OS notepad, its symbol names
+    /// and string-probe callee are stable across Windows versions.
+    #[cfg(feature = "kuna")]
+    fn corpus_project() -> Option<Session> {
+        let bytes = std::fs::read("../../corpus/build/x64/corpus.exe").ok()?;
+        let dir = TempDir::new().ok()?;
+        let path = dir.path().join("corpus.rcraft");
+        let mut session = Session::create(&path, &bytes, &mut |_, _| {}, &|| false).ok()?;
+        let analysis = recraft_analysis::analyze(&mut session).ok()?;
+        recraft_analysis::persist(&mut session, &analysis).ok()?;
+        std::mem::forget(dir);
+        Some(session)
+    }
+
     #[test]
     fn specs_cover_every_read_tool_exactly_once() {
         let listed = specs(&Budget::mcp());
@@ -1067,6 +1081,50 @@ mod tests {
         )
         .expect_err("Kuna does not render L0");
         assert!(error.contains("only produces structured C"), "{error}");
+    }
+
+    #[cfg(feature = "kuna")]
+    #[test]
+    fn kuna_pseudocode_carries_recraft_function_names() {
+        let Some(mut session) = corpus_project() else {
+            return;
+        };
+        let called = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": "0x1400011a0"}),
+            &Budget::mcp(),
+        )
+        .expect("corpus call_str");
+        assert!(
+            called["engine"]
+                .as_str()
+                .is_some_and(|engine| engine.starts_with("kuna ")),
+            "engine: {}",
+            called["engine"]
+        );
+        let code = called["text"].as_str().unwrap_or_default();
+        assert!(
+            code.contains("call_str"),
+            "the caller's ReCraft name is missing from the Kuna output: {code}"
+        );
+        assert!(
+            code.contains("str_probe"),
+            "another function's ReCraft name is missing from the Kuna output: {code}"
+        );
+
+        let leaf = call(
+            &mut session,
+            "get_pseudocode",
+            &json!({"addr": "0x140001040"}),
+            &Budget::mcp(),
+        )
+        .expect("corpus add_leaf");
+        let code = leaf["text"].as_str().unwrap_or_default();
+        assert!(
+            code.contains("add_leaf") && code.contains("return a0 + a1;"),
+            "the Kuna output should carry the ReCraft function/parameter names: {code}"
+        );
     }
 
     #[cfg(not(feature = "kuna"))]

@@ -579,9 +579,10 @@ pub fn pseudocode(
             ));
         }
         let kuna_engine = format!(
-            "kuna {} (recraft-kuna-decomp {})",
+            "kuna {} (recraft-kuna-decomp {}) {}",
             recraft_kuna_decomp::KUNA_VERSION,
-            recraft_kuna_decomp::VERSION
+            recraft_kuna_decomp::VERSION,
+            recraft_kuna_decomp::session_cache_fingerprint(session, function.get())
         );
         let fingerprint = session
             .pseudocode_fingerprint(function, &level, &kuna_engine)
