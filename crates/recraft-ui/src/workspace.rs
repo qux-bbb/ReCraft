@@ -440,8 +440,16 @@ struct PseudoToken {
     byte_start: usize,
     byte_end: usize,
     text: String,
-    /// Index into [`PseudoBody::symbols`].
-    symbol: usize,
+    /// Index into [`PseudoBody::symbols`]; `None` is a data/global label with no
+    /// local-variable entry (for example Kuna's `dat_1400183a0`).
+    symbol: Option<usize>,
+}
+
+#[cfg_attr(not(feature = "kuna"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KunaRenameTarget {
+    Local(usize),
+    Global,
 }
 
 #[cfg_attr(not(feature = "kuna"), allow(dead_code))]
@@ -2306,6 +2314,105 @@ impl Workspace {
         self.kuna_job.is_some()
     }
 
+    /// Apply an instant token-level rename to the cached Kuna body and persist
+    /// it. Returns false when the token map cannot prove the whole replacement;
+    /// the caller then falls back to an edit + background Kuna rebuild.
+    #[cfg(feature = "kuna")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_kuna_token_rename(
+        &mut self,
+        cx: &mut Context<Self>,
+        mut body: PseudoBody,
+        target: KunaRenameTarget,
+        func: Address,
+        func_end: Address,
+        from: &str,
+        to: &str,
+        command: &recraft_core::Command,
+        log: (String, String),
+    ) -> bool {
+        if to.is_empty() || rows_mention_identifier(&body.rows, to) {
+            return false;
+        }
+        let Some((rows, tokens)) = rename_kuna_tokens(&body.rows, &body.tokens, target, from, to)
+        else {
+            return false;
+        };
+        if target == KunaRenameTarget::Global && rows_mention_identifier(&rows, from) {
+            // Some occurrence had no usable token: do not leave a mixed old/new
+            // label on screen; fall back to a full Kuna rebuild instead.
+            return false;
+        }
+        {
+            let Some(session) = self.session.as_mut() else {
+                return false;
+            };
+            if let Err(error) = session.execute(command.clone()) {
+                let status = pick_owned(
+                    self.lang,
+                    format!("命令失败：{error}"),
+                    format!("Command failed: {error}"),
+                );
+                self.disasm.update(cx, |disasm, cx| {
+                    disasm.replace(Vec::new(), status);
+                    cx.notify();
+                });
+                return true;
+            }
+            if target == KunaRenameTarget::Global {
+                self.functions = Arc::new(function_rows(session));
+                self.names = Arc::new(
+                    session
+                        .names()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(addr, name)| (addr.0, name))
+                        .collect(),
+                );
+                self.structs = Arc::new(session.structs().unwrap_or_default());
+            }
+        }
+        body.rows = rows;
+        body.tokens = tokens;
+        match target {
+            KunaRenameTarget::Local(symbol) => {
+                body.symbols[symbol].display_name = to.to_owned();
+                self.kuna_cache
+                    .retain(|address, _| !(*address >= func.0 && *address < func_end.0));
+            }
+            KunaRenameTarget::Global => {
+                // A global label can be referenced from any cached function.
+                self.kuna_cache.clear();
+                self.analysis_cache.clear();
+            }
+        }
+        self.kuna_cache.insert(self.anchor.0, body.clone());
+        self.pseudo = Arc::new(body.rows.clone());
+        self.pseudo_title = body.title.clone();
+        let comments = self
+            .session
+            .as_ref()
+            .map(|session| pseudo_comments_for(session, self.anchor, &body.rows))
+            .unwrap_or_default();
+        self.push_log(log.0, log.1);
+        sync_pseudo(
+            &self.pseudo_view,
+            self.pseudo.clone(),
+            comments.clone(),
+            body.literals.clone(),
+            body.title.clone(),
+            PseudoExtras {
+                kuna_symbols: Some(&body.symbols),
+                comment_lookup: Some(comments),
+            },
+            cx,
+        );
+        if target == KunaRenameTarget::Global {
+            self.refresh_listing_without_kuna(cx);
+        }
+        true
+    }
+
     /// Apply a rename raised from the Kuna pseudo-C pane. Kuna's printed names
     /// differ from the built-in decompiler's identifiers, so the target comes
     /// from the binding table captured with the current Kuna result.
@@ -2372,17 +2479,31 @@ impl Workspace {
                 None
             };
             if let Some(address) = address {
+                let command = recraft_core::Command::Rename {
+                    addr: address,
+                    name: (!to.is_empty()).then(|| to.to_owned()),
+                };
+                if self.try_kuna_token_rename(
+                    cx,
+                    body,
+                    KunaRenameTarget::Global,
+                    func,
+                    func_end,
+                    from,
+                    to,
+                    &command,
+                    (
+                        format!("符号 {from} 改名为 {to}"),
+                        format!("Renamed symbol {from} to {to}"),
+                    ),
+                ) {
+                    return;
+                }
                 self.push_log(
                     format!("符号 {from} 改名为 {to}"),
                     format!("Renamed symbol {from} to {to}"),
                 );
-                self.edit(
-                    cx,
-                    recraft_core::Command::Rename {
-                        addr: address,
-                        name: (!to.is_empty()).then(|| to.to_owned()),
-                    },
-                );
+                self.edit(cx, command);
                 return;
             }
             self.push_log(
@@ -2431,58 +2552,20 @@ impl Workspace {
         // and the alias is persisted; no background Kuna run is needed now. A
         // later Kuna decompile injects the same alias through assertions, and a
         // rename that cannot be proven from the token map falls back to that job.
-        if !to.is_empty()
-            && !rows_mention_identifier(&body.rows, to)
-            && let Some((rows, tokens)) =
-                rename_kuna_tokens(&body.rows, &body.tokens, symbol_index, from, to)
-        {
-            {
-                let Some(session) = self.session.as_mut() else {
-                    return;
-                };
-                if let Err(error) = session.execute(command) {
-                    let status = pick_owned(
-                        self.lang,
-                        format!("命令失败：{error}"),
-                        format!("Command failed: {error}"),
-                    );
-                    self.disasm.update(cx, |disasm, cx| {
-                        disasm.replace(Vec::new(), status);
-                        cx.notify();
-                    });
-                    return;
-                }
-            }
-            let mut body = body;
-            body.rows = rows;
-            body.tokens = tokens;
-            body.symbols[symbol_index].display_name = to.to_owned();
-            self.kuna_cache
-                .retain(|address, _| !(*address >= func.0 && *address < func_end.0));
-            self.kuna_cache.insert(self.anchor.0, body.clone());
-            self.pseudo = Arc::new(body.rows.clone());
-            self.pseudo_title = body.title.clone();
-            let comments = self
-                .session
-                .as_ref()
-                .map(|session| pseudo_comments_for(session, self.anchor, &body.rows))
-                .unwrap_or_default();
-            self.push_log(
+        if self.try_kuna_token_rename(
+            cx,
+            body,
+            KunaRenameTarget::Local(symbol_index),
+            func,
+            func_end,
+            from,
+            to,
+            &command,
+            (
                 format!("变量 {from} 改名为 {to}"),
                 format!("Renamed variable {from} to {to}"),
-            );
-            sync_pseudo(
-                &self.pseudo_view,
-                self.pseudo.clone(),
-                comments.clone(),
-                body.literals.clone(),
-                body.title.clone(),
-                PseudoExtras {
-                    kuna_symbols: Some(&body.symbols),
-                    comment_lookup: Some(comments),
-                },
-                cx,
-            );
+            ),
+        ) {
             return;
         }
         self.push_log(
@@ -3052,6 +3135,27 @@ impl Workspace {
         });
         // Edits, renames and analysis can rebuild `functions` without changing the
         // anchor; the row that owns it may have moved in the refreshed list.
+        self.sync_function_cursor();
+        self.remember_current_function();
+    }
+
+    /// A global label can appear in the disassembly pane as well as the pseudo-C.
+    /// Refresh the listing and hex dump after an instant token rename without
+    /// scheduling the Kuna worker that `reload` would start.
+    #[cfg(feature = "kuna")]
+    fn refresh_listing_without_kuna(&mut self, cx: &mut Context<Self>) {
+        let anchor = self.anchor;
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        let (items, next) = load_page(&self.strings_hint, session, anchor);
+        self.next_start = next;
+        self.hex = Arc::new(hex_rows(session, anchor));
+        let status = self.status.clone();
+        self.disasm.update(cx, |disasm, cx| {
+            disasm.replace(items, status);
+            cx.notify();
+        });
         self.sync_function_cursor();
         self.remember_current_function();
     }
@@ -3898,9 +4002,13 @@ fn kuna_pseudo_tokens(
             continue;
         }
         let symbol = match token.variable {
-            Some(variable) => symbols.iter().position(|symbol| {
-                symbol.variable == variable && symbol.display_name == token.text
-            }),
+            Some(variable) => match symbols
+                .iter()
+                .position(|symbol| symbol.variable == variable && symbol.display_name == token.text)
+            {
+                Some(index) => Some(index),
+                None => continue,
+            },
             None => {
                 let mut matching = symbols
                     .iter()
@@ -3911,9 +4019,6 @@ fn kuna_pseudo_tokens(
                     _ => None,
                 }
             }
-        };
-        let Some(symbol) = symbol else {
-            continue;
         };
         let Some(line) = token.line.checked_sub(1).and_then(|index| lines.get(index)) else {
             continue;
@@ -3943,19 +4048,33 @@ fn kuna_pseudo_tokens(
 fn rename_kuna_tokens(
     rows: &[(u64, String)],
     tokens: &[PseudoToken],
-    symbol: usize,
+    target: KunaRenameTarget,
     from: &str,
     to: &str,
 ) -> Option<KunaRowRename> {
     let mut texts: Vec<String> = rows.iter().map(|(_, text)| text.clone()).collect();
     let mut updated = tokens.to_vec();
-    let targets: Vec<usize> = updated
-        .iter()
-        .enumerate()
-        .filter(|(_, token)| token.symbol == symbol)
-        .map(|(index, _)| index)
-        .collect();
-    if targets.is_empty() || targets.iter().any(|&index| updated[index].text != from) {
+    let targets: Vec<usize> = match target {
+        KunaRenameTarget::Local(symbol) => {
+            let indices: Vec<usize> = updated
+                .iter()
+                .enumerate()
+                .filter(|(_, token)| token.symbol == Some(symbol))
+                .map(|(index, _)| index)
+                .collect();
+            if indices.is_empty() || indices.iter().any(|&index| updated[index].text != from) {
+                return None;
+            }
+            indices
+        }
+        KunaRenameTarget::Global => updated
+            .iter()
+            .enumerate()
+            .filter(|(_, token)| token.symbol.is_none() && token.text == from)
+            .map(|(index, _)| index)
+            .collect(),
+    };
+    if targets.is_empty() {
         return None;
     }
     let mut per_line: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();
@@ -3993,7 +4112,11 @@ fn rename_kuna_tokens(
             .iter()
             .map(|&(start, end)| (end, new_len as isize - (end - start) as isize))
             .collect();
-        for token in updated.iter_mut().filter(|token| token.line == line_no) {
+        for (token_index, token) in updated
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, token)| token.line == line_no)
+        {
             let old_start = token.byte_start;
             let old_len = token.byte_end.saturating_sub(old_start);
             let shift: isize = deltas
@@ -4006,7 +4129,7 @@ fn rename_kuna_tokens(
                 return None;
             }
             token.byte_start = new_start as usize;
-            if token.symbol == symbol {
+            if targets.contains(&token_index) {
                 token.byte_end = token.byte_start + new_len;
                 token.text = to.to_owned();
             } else {
@@ -4996,12 +5119,16 @@ mod tests {
             .join("../../corpus/build/x64/corpus.exe");
         let bytes =
             std::fs::read(&fixture).expect("corpus.exe fixture (run corpus/build.ps1 first)");
+        analyzed_binary_project(tag, &bytes)
+    }
+
+    fn analyzed_binary_project(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
         let project = std::env::temp_dir().join(format!(
             "recraft-last-function-{tag}-{}.rcraft",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&project);
-        let mut session = Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+        let mut session = Session::create(&project, bytes, &mut |_, _| {}, &|| false)
             .expect("create corpus project");
         let result = recraft_analysis::analyze(&mut session).expect("analyze corpus fixture");
         recraft_analysis::persist(&mut session, &result).expect("persist analysis");
@@ -7696,16 +7823,31 @@ mod tests {
                 .any(|line| line.contains("dat_140003028")),
             "the Kuna body should show the default data label"
         );
-        workspace.update(cx, |workspace, cx| {
-            workspace.pseudo_view.update(cx, |view, _| {
-                view.push_for_test(crate::pseudo::Command::RenameVariable {
-                    addr: func,
-                    from: "dat_140003028".to_owned(),
-                    to: "g_counter".to_owned(),
+        for (from, to) in [("dat_140003028", "g_counter"), ("g_counter", "g_total")] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.pseudo_view.update(cx, |view, _| {
+                    view.push_for_test(crate::pseudo::Command::RenameVariable {
+                        addr: func,
+                        from: from.to_owned(),
+                        to: to.to_owned(),
+                    });
                 });
+                workspace.handle_commands(cx);
             });
-            workspace.handle_commands(cx);
-        });
+            assert!(
+                !cx.update(|cx| workspace.read(cx).kuna_running()),
+                "data label rename {from}->{to} must stay instant"
+            );
+            let texts = pseudo_texts(cx, &workspace);
+            assert!(
+                texts.iter().any(|line| line.contains(to)),
+                "Kuna should immediately print {to}: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|line| line.contains(from)),
+                "the old data label {from} should be gone immediately: {texts:?}"
+            );
+        }
         let named = cx.update(|cx| {
             workspace
                 .read(cx)
@@ -7717,22 +7859,147 @@ mod tests {
         });
         assert_eq!(
             named.as_deref(),
-            Some("g_counter"),
+            Some("g_total"),
             "a Kuna data label rename must write Rename at the parsed address"
         );
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_cache.clear();
+            workspace.reload(cx);
+        });
         assert!(
             wait_for_kuna_result(cx, &workspace),
-            "a non-local rename should reload Kuna"
+            "the renamed data label should survive a real Kuna run"
         );
         let renamed = pseudo_texts(cx, &workspace);
         assert!(
-            renamed.iter().any(|line| line.contains("g_counter")),
-            "Kuna should print the renamed data label: {renamed:?}"
+            renamed.iter().any(|line| line.contains("g_total")),
+            "Kuna should inject the persisted data label name: {renamed:?}"
         );
         assert!(
             !renamed.iter().any(|line| line.contains("dat_140003028")),
             "the default data label should be gone: {renamed:?}"
         );
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_same_line_data_label_rename_preserves_other_tokens(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let project = analyzed_corpus_project("kuna-data-label-same-line");
+        let func = Address::new(0x140001270); // float_math uses two data labels on one line
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+            workspace.jump_to(func, cx);
+        });
+        assert!(wait_for_kuna_result(cx, &workspace));
+        let initial = pseudo_texts(cx, &workspace);
+        assert!(
+            initial
+                .iter()
+                .any(|line| { line.contains("dat_140002044") && line.contains("dat_140002040") }),
+            "the Kuna body should show both same-line data labels: {initial:?}"
+        );
+        for (from, to, untouched) in [
+            ("dat_140002044", "g_scale", "dat_140002040"),
+            ("dat_140002040", "g_bias", "g_scale"),
+        ] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.pseudo_view.update(cx, |view, _| {
+                    view.push_for_test(crate::pseudo::Command::RenameVariable {
+                        addr: func,
+                        from: from.to_owned(),
+                        to: to.to_owned(),
+                    });
+                });
+                workspace.handle_commands(cx);
+            });
+            assert!(
+                !cx.update(|cx| workspace.read(cx).kuna_running()),
+                "same-line data label rename {from}->{to} must stay instant"
+            );
+            let texts = pseudo_texts(cx, &workspace);
+            let line = texts
+                .iter()
+                .find(|line| line.contains(to))
+                .unwrap_or_else(|| panic!("{to} should be printed: {texts:?}"));
+            assert!(
+                line.contains(untouched),
+                "renaming {from} must not disturb the other label {untouched}: {line}"
+            );
+            assert!(
+                !line.contains(from),
+                "the old label {from} should be gone immediately: {line}"
+            );
+        }
+        let _ = std::fs::remove_file(&project);
+    }
+
+    #[cfg(feature = "kuna")]
+    #[gpui_kit::test]
+    fn kuna_crackme_main_data_labels_rename_instantly(cx: &mut TestAppContext) {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/real/crackme/crackme.exe");
+        let Ok(bytes) = std::fs::read(&fixture) else {
+            // The real crackme binary is a local corpus fixture, like the other
+            // real-binary gates.
+            return;
+        };
+        cx.update(gpui_kit::init);
+        let project = analyzed_binary_project("kuna-crackme-main-data", &bytes);
+        let func = Address::new(0x140001010); // main
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.kuna_backend = true;
+            workspace.analysis_cache.clear();
+            workspace.kuna_cache.clear();
+            workspace.kuna_job = None;
+            workspace.jump_to(func, cx);
+        });
+        assert!(wait_for_kuna_result(cx, &workspace));
+        let initial = pseudo_texts(cx, &workspace);
+        assert!(
+            initial
+                .iter()
+                .any(|line| line.contains("dat_140018380") && line.contains("dat_1400183a0")),
+            "main should show both data labels on the same line: {initial:?}"
+        );
+        for (from, to, untouched) in [
+            ("dat_1400183a0", "g_target", "dat_140018380"),
+            ("dat_140018380", "g_key", "g_target"),
+        ] {
+            workspace.update(cx, |workspace, cx| {
+                workspace.pseudo_view.update(cx, |view, _| {
+                    view.push_for_test(crate::pseudo::Command::RenameVariable {
+                        addr: func,
+                        from: from.to_owned(),
+                        to: to.to_owned(),
+                    });
+                });
+                workspace.handle_commands(cx);
+            });
+            assert!(
+                !cx.update(|cx| workspace.read(cx).kuna_running()),
+                "crackme main rename {from}->{to} must stay instant"
+            );
+            let texts = pseudo_texts(cx, &workspace);
+            let line = texts
+                .iter()
+                .find(|line| line.contains(to))
+                .unwrap_or_else(|| panic!("{to} should be printed: {texts:?}"));
+            assert!(
+                line.contains(untouched),
+                "renaming {from} must not disturb {untouched}: {line}"
+            );
+            assert!(
+                !line.contains(from),
+                "the old label {from} should be gone immediately: {line}"
+            );
+        }
         let _ = std::fs::remove_file(&project);
     }
 }

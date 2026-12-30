@@ -326,4 +326,18 @@ S0 与 S1 已落地，产品代码改动在 `crates/recraft-kuna-decomp/src/lib.
    重新注入 Kuna；`dat_1400183a0` → 任意新名字即可生效。新增
    `kuna_data_label_rename_writes_through_rename` 测试（corpus 的
    `dat_140003028` → `g_counter`）。仍无法解析成有效地址的标识符（例如无对应地址的结构体
-   字段名）会继续给出明确提示。数据标签改名走后台 Kuna 刷新，不像局部变量那样即时。
+   字段名）会继续给出明确提示。当时数据标签改名仍走后台 Kuna 刷新，不像局部变量那样即时。
+
+6. **数据标签改名反应仍然慢**：数据/全局标签的 token 之前没有进入即时改名的 token 表，
+   所以每次改名都执行 `edit` 并启动一次后台 Kuna 反编译（约半秒）。现在
+   `PseudoToken` 也收录 Kuna 中 `variable=None` 的 `Variable` token（无局部符号绑定的
+   全局标签），`rename_kuna_tokens` 支持按目标地址名称替换这些 token，并同步移动同一行
+   后续 token 的字节偏移。解析到 ReCraft 地址后先尝试 token 即时替换与 `Rename` 写回；
+   只有新名字冲突、要清空别名，或替换后仍残留同名标识符时，才回退到后台 Kuna 刷新。
+   全局标签可能被多个函数引用，即时改名成功后会清空全部 Kuna/内置伪 C 缓存，只保留
+   当前函数的更新结果。`kuna_data_label_rename_writes_through_rename` 现在连续执行
+   `dat_140003028` → `g_counter` → `g_total` 并断言不启动 Kuna 任务，再清缓存重跑 Kuna
+   验证新名字仍被注入。另新增 `kuna_same_line_data_label_rename_preserves_other_tokens`
+   和 `kuna_crackme_main_data_labels_rename_instantly`：前者验证同一行两个数据标签互不
+   干扰；后者使用与 `crackme_win_x64.exe` 相同的真实 crackme 夹具，在 `main` 的同一行
+   依次改名 `dat_1400183a0`、`dat_140018380`，断言立即生效且不启动 Kuna 任务。
