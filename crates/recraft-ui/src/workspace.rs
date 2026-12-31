@@ -236,6 +236,16 @@ impl LogLine {
     }
 }
 
+/// One row of the IDA-style Imports table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportRow {
+    pub address: u64,
+    pub ordinal: Option<u16>,
+    pub name: Option<String>,
+    /// Module name as written by the image (for example `KERNEL32.dll`).
+    pub library: String,
+}
+
 /// What the AI sidebar's status line says. Kept as a value (not a rendered string)
 /// so a language switch re-renders it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -529,6 +539,10 @@ pub struct Workspace {
     /// Graph viewport (pan / zoom), kept here so panes stay stateless.
     pub graph_view: crate::graph::GraphViewState,
     pub imports: Rows,
+    /// IDA-style Imports table rows: address, ordinal, name and library.
+    pub import_rows: Arc<Vec<ImportRow>>,
+    /// Selected IAT slot in the Imports window.
+    pub imports_selected: Option<u64>,
     pub exports: Rows,
     /// Rolling action log (the Output pane), bilingual so a switch re-renders it.
     pub log: Arc<Vec<(u64, LogLine)>>,
@@ -812,6 +826,8 @@ impl Workspace {
             graph: Arc::new(crate::graph::GraphData::default()),
             graph_view: crate::graph::GraphViewState::default(),
             imports: Arc::new(Vec::new()),
+            import_rows: Arc::new(Vec::new()),
+            imports_selected: None,
             exports: Arc::new(Vec::new()),
             log: Arc::new(Vec::new()),
             status: String::new(),
@@ -926,17 +942,35 @@ impl Workspace {
         {
             let image = session.image();
             let mut imports = Vec::new();
+            let mut import_rows = Vec::new();
             for module in &image.imports {
                 for function in &module.functions {
-                    let api = match (&function.name, function.ordinal) {
-                        (Some(name), _) if !name.is_empty() => name.clone(),
-                        (_, Some(ordinal)) => format!("#{ordinal}"),
-                        _ => continue,
+                    let name = function
+                        .name
+                        .as_deref()
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned);
+                    let Some(api) = name
+                        .clone()
+                        .or_else(|| function.ordinal.map(|ordinal| format!("#{ordinal}")))
+                    else {
+                        continue;
                     };
                     imports.push((function.iat_va.0, format!("{}!{}", module.name, api)));
+                    import_rows.push(ImportRow {
+                        address: function.iat_va.0,
+                        ordinal: function.ordinal,
+                        name,
+                        library: module.name.clone(),
+                    });
                 }
             }
+            // IDA lists imports by IAT address, regardless of descriptor order.
+            imports.sort_by_key(|(address, _)| *address);
+            import_rows.sort_by_key(|row| row.address);
             workspace.imports = Arc::new(imports);
+            workspace.imports_selected = import_rows.first().map(|row| row.address);
+            workspace.import_rows = Arc::new(import_rows);
             workspace.exports = Arc::new(
                 image
                     .exports

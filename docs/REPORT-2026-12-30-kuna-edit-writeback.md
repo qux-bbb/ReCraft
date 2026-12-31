@@ -360,3 +360,17 @@ S0 与 S1 已落地，产品代码改动在 `crates/recraft-kuna-decomp/src/lib.
    `imports_row_click_jumps_to_iat_and_raises_listing` 回归测试：点击真实 crackme
    的第一条导入，断言当前地址变成其 IAT 地址且 `focus_request` 为
    `Some(Pane::View)`；修复前该测试能稳定复现 `focus_request == None`。
+
+9. **导入窗口对齐 IDA 8.3**：参考本机 IDA Pro 8.3 打开 `crackme_win_x64.exe` 时
+   的 Imports 标签，表格列为 `Address / Ordinal / Name / Library`：地址是 16 位
+   十六进制；具名导入的 Ordinal 留空（PE hint ordinal 不算序号导入）；只按序号导入的
+   条目把序号放在 Ordinal 列；Library 去掉 `.dll` 后缀（`KERNEL32.dll` 显示
+   `KERNEL32`）；行按 IAT 地址排序。IDA 中单击只选中行并在底部显示 `Line N of M`，
+   双击才跳到 IAT 对应的 `.idata` 槽位并激活反汇编视图。ReCraft 现在同样实现：新增
+   `ImportRow`、`import_rows` 与 `imports_selected`；导入表保留 ReCraft 的 Ctrl+F
+   过滤条，中文表头为“地址/序号/名称/库”，英文对应 IDA 的四个列名；行首增加绿色
+   导入箭头标记。测试：
+   `import_rows_show_idas_columns` 验证列语义与 `.dll` 去除；
+   `imports_pane_matches_ida_table_and_follows_on_double_click` 验证真实 crackme
+   的表头、首行内容、单击选中并显示“行 2 / 78”、双击后跳到 IAT 且
+   `focus_request == Some(Pane::View)`。此轮只构建可运行的 exe，不生成安装包。

@@ -291,6 +291,8 @@ impl Shell {
         let decompile_tab = std::env::var("RECRAFT_GPUI_DECOMPILE").is_ok();
         // Screenshot hook: open on the strings tab (IDA's columns).
         let strings_tab = std::env::var("RECRAFT_GPUI_STRINGS_TAB").is_ok();
+        // Screenshot hook: open on the IDA-style Imports table.
+        let imports_tab = std::env::var("RECRAFT_GPUI_IMPORTS_TAB").is_ok();
         let open_menu = std::env::var("RECRAFT_GPUI_MENUBAR")
             .ok()
             .and_then(|value| value.parse::<usize>().ok());
@@ -339,6 +341,8 @@ impl Shell {
             main_tabs = main_tabs.active_index(1);
         } else if strings_tab {
             main_tabs = main_tabs.active_index(4);
+        } else if imports_tab {
+            main_tabs = main_tabs.active_index(6);
         }
         let center = DockLayout::v_split()
             .child(main_tabs, None)

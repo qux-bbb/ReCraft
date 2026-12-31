@@ -30,7 +30,7 @@ use gpui_kit::{
 use crate::caret::CaretBlink;
 use crate::metrics::px;
 use crate::text_input::TextInput;
-use crate::workspace::{StringEditDraft, StringRow, Workspace};
+use crate::workspace::{ImportRow, StringEditDraft, StringRow, Workspace};
 
 /// A kind of view the dock can host — not an open window instance.
 ///
@@ -211,6 +211,13 @@ enum PaneEdit {
 const STRING_ADDR_W: f32 = 180.0;
 const STRING_LEN_W: f32 = 64.0;
 const STRING_TYPE_W: f32 = 34.0;
+
+/// Imports window geometry, matching IDA 8.3's default Imports table at 100%
+/// zoom: Address 186, Ordinal 78, Name 247; Library takes the remaining width.
+const IMPORT_ADDR_W: f32 = 186.0;
+const IMPORT_ORDINAL_W: f32 = 78.0;
+const IMPORT_NAME_W: f32 = 247.0;
+const IMPORT_ROW_H: f32 = 20.0;
 
 #[allow(dead_code)]
 impl PaneView {
@@ -1241,6 +1248,260 @@ impl PaneView {
             .into_any_element()
     }
 
+    /// IDA's Imports table: Address, Ordinal, Name and Library columns above a
+    /// selected row and a `Line N of M` footer. A single click selects (as in
+    /// IDA); a double click opens the IAT slot in the listing and raises it.
+    fn imports_pane(
+        &self,
+        rows: Arc<Vec<ImportRow>>,
+        selected: Option<u64>,
+        filter: String,
+        search_active: bool,
+        view: Entity<PaneView>,
+    ) -> AnyElement {
+        let lang = lang_of(&self.lang_cell);
+        let mut visible: Vec<usize> = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if import_row_matches(row, &filter) {
+                visible.push(index);
+            }
+        }
+        let visible = Arc::new(visible);
+        let bar = self.filter_bar(
+            "pane_imports",
+            "list-imports",
+            visible.len(),
+            rows.len(),
+            &filter,
+            search_active,
+            view,
+        );
+        let selected_position = selected
+            .and_then(|address| {
+                visible
+                    .iter()
+                    .position(|&index| rows[index].address == address)
+            })
+            .or_else(|| (!visible.is_empty()).then_some(0));
+        let selected_address = selected_position.map(|position| rows[visible[position]].address);
+        let line_number = selected_position.map_or(0, |position| position + 1);
+        let footer_text = crate::i18n::pick_owned(
+            lang,
+            format!("行 {line_number} / {}", visible.len()),
+            format!("Line {line_number} of {}", visible.len()),
+        );
+        let header = div()
+            .id("imports-header")
+            .test_support()
+            .h(px(IMPORT_ROW_H))
+            .px_2()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .bg(rgb(crate::theme::surface_1()))
+            .border_b_1()
+            .border_color(rgb(crate::theme::border()))
+            .text_size(px(11.0))
+            .text_color(rgb(crate::theme::muted()))
+            .child(
+                div()
+                    .id("imports-header-address")
+                    .test_support()
+                    .aria_label(crate::i18n::pick(lang, "地址", "Address"))
+                    .w(px(IMPORT_ADDR_W))
+                    .flex_none()
+                    .child(crate::i18n::pick(lang, "地址", "Address")),
+            )
+            .child(
+                div()
+                    .id("imports-header-ordinal")
+                    .test_support()
+                    .aria_label(crate::i18n::pick(lang, "序号", "Ordinal"))
+                    .w(px(IMPORT_ORDINAL_W))
+                    .flex_none()
+                    .child(crate::i18n::pick(lang, "序号", "Ordinal")),
+            )
+            .child(
+                div()
+                    .id("imports-header-name")
+                    .test_support()
+                    .aria_label(crate::i18n::pick(lang, "名称", "Name"))
+                    .w(px(IMPORT_NAME_W))
+                    .flex_none()
+                    .child(crate::i18n::pick(lang, "名称", "Name")),
+            )
+            .child(
+                div()
+                    .id("imports-header-library")
+                    .test_support()
+                    .aria_label(crate::i18n::pick(lang, "库", "Library"))
+                    .flex_1()
+                    .min_w_0()
+                    .child(crate::i18n::pick(lang, "库", "Library")),
+            );
+        let body = if visible.is_empty() {
+            let message = if rows.is_empty() {
+                crate::i18n::pick_owned(
+                    lang,
+                    "导入：空（未打开工程或没有条目）",
+                    "Imports: empty (no project open, or no entries)",
+                )
+            } else {
+                crate::i18n::pick_owned(lang, "（过滤后没有匹配项）", "(no match for this filter)")
+            };
+            div()
+                .size_full()
+                .p_4()
+                .text_size(px(12.5))
+                .text_color(rgb(crate::theme::muted()))
+                .child(message)
+                .into_any_element()
+        } else {
+            let list_rows = rows.clone();
+            let list_visible = visible.clone();
+            let workspace = self.workspace.clone();
+            let palette = crate::theme::palette();
+            uniform_list(
+                "list-imports-rows",
+                visible.len(),
+                move |range, _window, _cx| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for slot in range {
+                        let row = &list_rows[list_visible[slot]];
+                        let address = row.address;
+                        let (address_text, ordinal_text, name_text, library_text) =
+                            import_cells(row);
+                        let is_selected = Some(address) == selected_address;
+                        let ws = workspace.clone();
+                        out.push(
+                            div()
+                                .id(("import-row", slot))
+                                .test_support()
+                                .h(px(IMPORT_ROW_H))
+                                .w(px(0.0))
+                                .min_w_full()
+                                .px_2()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .text_size(px(12.0))
+                                .font_family("Consolas")
+                                .line_height(px(18.0))
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .when(is_selected, |row| row.bg(rgb(palette.selection)))
+                                .hover(move |style| {
+                                    style.bg(rgb(selected_row_hover_background(
+                                        palette,
+                                        is_selected,
+                                    )))
+                                })
+                                .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                                    let open = event.click_count >= 2;
+                                    ws.update(cx, |workspace, cx| {
+                                        workspace.imports_selected = Some(address);
+                                        if open {
+                                            workspace.focus_request = Some(Pane::View);
+                                            workspace.jump_to(recraft_common::Address(address), cx);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .w(px(IMPORT_ADDR_W))
+                                        .flex_none()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .w(px(12.0))
+                                                .flex_none()
+                                                .text_color(rgb(palette.success))
+                                                .child("↘"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("import-address", slot))
+                                                .test_support()
+                                                .aria_label(address_text.clone())
+                                                .text_color(rgb(palette.muted))
+                                                .child(address_text),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(("import-ordinal", slot))
+                                        .test_support()
+                                        .aria_label(ordinal_text.clone())
+                                        .w(px(IMPORT_ORDINAL_W))
+                                        .flex_none()
+                                        .text_color(rgb(palette.muted))
+                                        .child(ordinal_text),
+                                )
+                                .child(
+                                    div()
+                                        .id(("import-name", slot))
+                                        .test_support()
+                                        .aria_label(name_text.clone())
+                                        .w(px(IMPORT_NAME_W))
+                                        .flex_none()
+                                        .overflow_hidden()
+                                        .child(name_text),
+                                )
+                                .child(
+                                    div()
+                                        .id(("import-library", slot))
+                                        .test_support()
+                                        .aria_label(library_text.clone())
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_color(rgb(palette.muted))
+                                        .child(library_text),
+                                ),
+                        );
+                    }
+                    out
+                },
+            )
+            .h_full()
+            .w_full()
+            .into_any_element()
+        };
+        let footer = div()
+            .id("imports-line-count")
+            .test_support()
+            .aria_label(footer_text.clone())
+            .h(px(20.0))
+            .px_2()
+            .flex()
+            .items_center()
+            .bg(rgb(crate::theme::surface_1()))
+            .border_t_1()
+            .border_color(rgb(crate::theme::border()))
+            .text_size(px(11.0))
+            .text_color(rgb(crate::theme::muted()))
+            .child(footer_text);
+        let content = div()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(bar)
+            .child(header)
+            .child(div().flex_1().min_h_0().child(body))
+            .child(footer)
+            .into_any_element();
+        self.searchable("pane_imports", content)
+    }
+
     /// IDA's Strings window (egui's `strings_list`): quick-search box, a column header,
     /// the rows, and the minimum-length controls with `行 N / 总数`.
     ///
@@ -1875,14 +2136,9 @@ impl Render for PaneView {
                 lang,
                 self.workspace.clone(),
             ),
-            Pane::Imports => self.filtered_list(
-                "pane_imports",
-                "list-imports",
-                Pane::Imports.title(lang),
-                workspace.rows_for("pane_imports"),
-                workspace.total_rows("pane_imports"),
-                workspace.function_cursor,
-                workspace.lang,
+            Pane::Imports => self.imports_pane(
+                workspace.import_rows.clone(),
+                workspace.imports_selected,
                 workspace.filter_of("pane_imports").to_owned(),
                 search_active,
                 view.clone(),
@@ -2391,6 +2647,53 @@ fn split_function_row(text: &str) -> (String, String, String, String) {
         .unwrap_or_else(|| (middle.to_owned(), String::new()));
     (label, segment, offset, length)
 }
+/// IDA's Library column shows the module without its `.dll` suffix.
+fn import_library_label(library: &str) -> &str {
+    let bytes = library.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".dll") {
+        &library[..library.len() - 4]
+    } else {
+        library
+    }
+}
+
+/// The four IDA Imports columns for one row. A named import leaves Ordinal
+/// blank (PE's hint ordinal is not a real ordinal import); an ordinal-only
+/// import leaves Name blank and shows the number.
+fn import_cells(row: &ImportRow) -> (String, String, String, String) {
+    let address = format!("{:016X}", row.address);
+    let ordinal = if row.name.is_some() {
+        String::new()
+    } else {
+        row.ordinal
+            .map(|ordinal| ordinal.to_string())
+            .unwrap_or_default()
+    };
+    let name = row.name.clone().unwrap_or_default();
+    let library = import_library_label(&row.library).to_owned();
+    (address, ordinal, name, library)
+}
+
+fn import_row_matches(row: &ImportRow, filter: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    let needle = filter.to_lowercase();
+    let (address, ordinal, name, library) = import_cells(row);
+    [
+        address,
+        format!("{:#x}", row.address),
+        ordinal.clone(),
+        format!("#{ordinal}"),
+        name.clone(),
+        library,
+        row.library.clone(),
+        format!("{}!{}", row.library, name),
+    ]
+    .iter()
+    .any(|text| text.to_lowercase().contains(&needle))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn list_pane(
     id: &'static str,
@@ -6914,51 +7217,155 @@ mod tests {
         let _ = std::fs::remove_file(&project);
     }
 
-    /// The Imports tab shares the centre tab strip with the listing. Its rows
-    /// carry the IAT addresses; clicking one must navigate there and ask the
-    /// shell to raise the listing tab, otherwise the visible Imports tab stays
-    /// on screen and the click looks like it did nothing.
+    /// IDA's Imports table shows Address / Ordinal / Name / Library. Named
+    /// imports leave Ordinal blank; ordinal-only imports move the number into
+    /// the Ordinal column and leave Name blank.
+    #[test]
+    fn import_rows_show_idas_columns() {
+        use crate::workspace::ImportRow;
+        let named = ImportRow {
+            address: 0x1_4001_8268,
+            ordinal: Some(5),
+            name: Some("CreateFileW".to_owned()),
+            library: "KERNEL32.dll".to_owned(),
+        };
+        assert_eq!(
+            import_cells(&named),
+            (
+                "0000000140018268".to_owned(),
+                String::new(),
+                "CreateFileW".to_owned(),
+                "KERNEL32".to_owned(),
+            )
+        );
+        assert!(import_row_matches(&named, "createfilew"));
+        assert!(import_row_matches(&named, "kernel32.dll"));
+        let ordinal_only = ImportRow {
+            address: 0x1_4001_8000,
+            ordinal: Some(10),
+            name: None,
+            library: "OLEAUT32.dll".to_owned(),
+        };
+        assert_eq!(
+            import_cells(&ordinal_only),
+            (
+                "0000000140018000".to_owned(),
+                "10".to_owned(),
+                String::new(),
+                "OLEAUT32".to_owned(),
+            )
+        );
+        assert!(import_row_matches(&ordinal_only, "#10"));
+        assert_eq!(import_library_label("KERNEL32.dll"), "KERNEL32");
+        assert_eq!(
+            import_library_label("api-ms-win-crt-runtime.dll"),
+            "api-ms-win-crt-runtime"
+        );
+    }
+
+    /// The Imports tab is IDA-like: one click selects the row (footer shows its
+    /// line); a double click navigates to the IAT slot and raises the listing.
     #[gpui_kit::test]
-    fn imports_row_click_jumps_to_iat_and_raises_listing(cx: &mut TestAppContext) {
+    fn imports_pane_matches_ida_table_and_follows_on_double_click(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../corpus/build/real/crackme/crackme.exe");
         let bytes = std::fs::read(&fixture).expect("crackme fixture binary");
         let project = std::env::temp_dir().join(format!(
-            "recraft-pane-imports-click-{}.rcraft",
+            "recraft-pane-imports-table-{}.rcraft",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&project);
         recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
             .expect("create project");
         let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
-        let imports = cx.update(|cx| workspace.read(cx).imports.clone());
+        let rows = cx.update(|cx| workspace.read(cx).import_rows.clone());
         assert!(
-            !imports.is_empty(),
+            rows.len() > 1,
             "the crackme fixture must expose imported functions"
         );
-        let target = imports[0].0;
-        workspace.update(cx, |workspace, _| workspace.focus_request = None);
+        assert_eq!(rows[0].address, 0x1_4001_8000);
+        assert_eq!(
+            rows[0].name.as_deref(),
+            Some("QueryPerformanceCounter"),
+            "the first IDA import row is QueryPerformanceCounter from KERNEL32"
+        );
+        assert_eq!(rows[0].library, "KERNEL32.dll");
+        let target = rows[1].address;
+        let before = cx.update(|cx| workspace.read(cx).anchor_for_test());
+        workspace.update(cx, |workspace, _| {
+            workspace.lang = crate::i18n::Lang::Zh;
+            workspace
+                .lang_cell
+                .store(crate::i18n::Lang::Zh.code_u8(), Ordering::Relaxed);
+            workspace.focus_request = None;
+        });
         let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Imports);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click(("list-row", 0usize), cx);
+            for (id, expected) in [
+                ("imports-header-address", "地址"),
+                ("imports-header-ordinal", "序号"),
+                ("imports-header-name", "名称"),
+                ("imports-header-library", "库"),
+            ] {
+                assert_eq!(
+                    window.find(id).label(),
+                    Some(expected),
+                    "IDA-style Imports header {id}"
+                );
+            }
+            assert_eq!(
+                window.find(("import-address", 0usize)).label(),
+                Some("0000000140018000")
+            );
+            assert_eq!(
+                window.find(("import-name", 0usize)).label(),
+                Some("QueryPerformanceCounter")
+            );
+            assert_eq!(
+                window.find(("import-library", 0usize)).label(),
+                Some("KERNEL32")
+            );
+            assert_eq!(
+                window.find("imports-line-count").label(),
+                Some(format!("行 1 / {}", rows.len()).as_str()),
+                "the initial selection is the first import"
+            );
+
+            window.click(("import-row", 1usize), cx);
             window.render_frame(cx);
+            assert_eq!(workspace.read(cx).imports_selected, Some(target));
+            assert_eq!(
+                workspace.read(cx).anchor_for_test(),
+                before,
+                "a single click only selects, as IDA does"
+            );
+            assert_eq!(
+                workspace.read(cx).focus_request,
+                None,
+                "a single click must not leave the Imports tab"
+            );
+            assert_eq!(
+                window.find("imports-line-count").label(),
+                Some(format!("行 2 / {}", rows.len()).as_str()),
+                "the footer reports the selected line"
+            );
+
+            window.double_click(("import-row", 1usize), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                workspace.read(cx).anchor_for_test(),
+                recraft_common::Address(target),
+                "double-clicking the import opens its IAT slot"
+            );
+            assert_eq!(
+                workspace.read(cx).focus_request,
+                Some(Pane::View),
+                "double-clicking the import raises the listing tab"
+            );
         })
         .unwrap();
-        cx.update(|cx| {
-            let workspace = workspace.read(cx);
-            assert_eq!(
-                workspace.anchor_for_test(),
-                recraft_common::Address(target),
-                "clicking the import should jump to its IAT slot"
-            );
-            assert_eq!(
-                workspace.focus_request,
-                Some(Pane::View),
-                "clicking the import should raise the listing tab"
-            );
-        });
         let _ = std::fs::remove_file(&project);
     }
 }
