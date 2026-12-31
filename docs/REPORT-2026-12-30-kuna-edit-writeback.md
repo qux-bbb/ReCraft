@@ -350,3 +350,13 @@ S0 与 S1 已落地，产品代码改动在 `crates/recraft-kuna-decomp/src/lib.
    跳转。新增 `output_and_struct_rows_do_not_navigate_to_row_keys` 回归测试：先验证
    输出第 20 行（日志序号 `0x13`）和结构体首行不会改变当前地址，再验证十六进制行仍能
    正常跳转到其地址。
+
+8. **导入窗口点击没有反应**：导入/导出/名称/段列表共用 `list_pane`。点击行时
+   `jump_to` 确实把地址改成了对应的 IAT 槽位，但这些面板与反汇编共用主区的标签页；
+   除了字符串面板，其余列表都没有设置 `focus_request = Some(Pane::View)`，所以界面
+   一直停在导入页，看起来像点击没有反应。现在 `list_pane` 的点击会请求切换到反汇编
+   标签页并通知工作区；函数列表和十六进制行的导航也补上同样的切换请求（字符串仍保持
+   单击选中、双击打开反汇编的既有语义）。新增
+   `imports_row_click_jumps_to_iat_and_raises_listing` 回归测试：点击真实 crackme
+   的第一条导入，断言当前地址变成其 IAT 地址且 `focus_request` 为
+   `Some(Pane::View)`；修复前该测试能稳定复现 `focus_request == None`。

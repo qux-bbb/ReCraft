@@ -2264,6 +2264,7 @@ fn functions_list(
                                             crate::shell::note_click();
                                             ws.update(cx, |workspace, cx| {
                                                 workspace.function_cursor = ix;
+                                                workspace.focus_request = Some(Pane::View);
                                                 workspace
                                                     .jump_to(recraft_common::Address(addr), cx);
                                                 cx.notify();
@@ -2464,7 +2465,13 @@ fn list_pane(
                             .cursor_pointer()
                             .on_click(move |_, _window, cx| {
                                 ws.update(cx, |workspace, cx| {
-                                    workspace.jump_to(recraft_common::Address(addr), cx)
+                                    workspace.jump_to(recraft_common::Address(addr), cx);
+                                    // The Imports/Exports/Names/Segments tabs share the
+                                    // centre tab strip with the listing. Without raising
+                                    // it, the click updates the hidden listing and looks
+                                    // like it did nothing.
+                                    workspace.focus_request = Some(Pane::View);
+                                    cx.notify();
                                 });
                             })
                             .when(show_addr, |row| {
@@ -2565,7 +2572,9 @@ fn text_pane(
                         let ws = workspace.clone();
                         row.cursor_pointer().on_click(move |_, _window, cx| {
                             ws.update(cx, |workspace, cx| {
-                                workspace.jump_to(recraft_common::Address(addr), cx)
+                                workspace.jump_to(recraft_common::Address(addr), cx);
+                                workspace.focus_request = Some(Pane::View);
+                                cx.notify();
                             });
                         })
                     } else {
@@ -6895,8 +6904,61 @@ mod tests {
                 recraft_common::Address(target),
                 "hex rows do carry real addresses and should still navigate"
             );
+            assert_eq!(
+                workspace.read(cx).focus_request,
+                Some(Pane::View),
+                "navigating from the hex pane should raise the listing tab"
+            );
         })
         .unwrap();
+        let _ = std::fs::remove_file(&project);
+    }
+
+    /// The Imports tab shares the centre tab strip with the listing. Its rows
+    /// carry the IAT addresses; clicking one must navigate there and ask the
+    /// shell to raise the listing tab, otherwise the visible Imports tab stays
+    /// on screen and the click looks like it did nothing.
+    #[gpui_kit::test]
+    fn imports_row_click_jumps_to_iat_and_raises_listing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/real/crackme/crackme.exe");
+        let bytes = std::fs::read(&fixture).expect("crackme fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-pane-imports-click-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        let imports = cx.update(|cx| workspace.read(cx).imports.clone());
+        assert!(
+            !imports.is_empty(),
+            "the crackme fixture must expose imported functions"
+        );
+        let target = imports[0].0;
+        workspace.update(cx, |workspace, _| workspace.focus_request = None);
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Imports);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("list-row", 0usize), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.update(|cx| {
+            let workspace = workspace.read(cx);
+            assert_eq!(
+                workspace.anchor_for_test(),
+                recraft_common::Address(target),
+                "clicking the import should jump to its IAT slot"
+            );
+            assert_eq!(
+                workspace.focus_request,
+                Some(Pane::View),
+                "clicking the import should raise the listing tab"
+            );
+        });
         let _ = std::fs::remove_file(&project);
     }
 }
