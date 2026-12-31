@@ -1825,6 +1825,7 @@ impl Render for PaneView {
                             workspace.struct_rows(),
                             lang,
                             self.workspace.clone(),
+                            false,
                         )))
                         .child(
                             div()
@@ -1904,6 +1905,7 @@ impl Render for PaneView {
                 workspace.log_rows(lang),
                 lang,
                 self.workspace.clone(),
+                false,
             ),
             Pane::Segments => self.filtered_list(
                 "pane_segments",
@@ -1924,6 +1926,7 @@ impl Render for PaneView {
                 workspace.hex.clone(),
                 lang,
                 self.workspace.clone(),
+                true,
             ),
         };
         content
@@ -2508,14 +2511,17 @@ fn row_colors(palette: crate::theme::Palette) -> RowColors {
     }
 }
 
-/// Full-width monospace text rows (pseudo-C, and later the hex dump): one
-/// clickable line per row, no address column.
+/// Full-width monospace text rows without an address column. `follow_rows`
+/// must be true only when the row key is a real code address (the hex dump):
+/// output rows are keyed by log index and struct rows by struct size or field
+/// offset, so following those keys would jump to a tiny bogus address.
 fn text_pane(
     id: &'static str,
     empty: &'static str,
     rows: Arc<Vec<(u64, String)>>,
     lang: crate::i18n::Lang,
     workspace: Entity<Workspace>,
+    follow_rows: bool,
 ) -> AnyElement {
     if rows.is_empty() {
         return div()
@@ -2541,30 +2547,31 @@ fn text_pane(
                 for ix in range {
                     let (addr, text) = &rows[ix];
                     let addr = *addr;
-                    let ws = workspace.clone();
-                    out.push(
-                        div()
-                            .id(("text-row", ix))
-                            .test_support()
-                            .h(px(17.0))
-                            .w(px(0.0))
-                            .min_w_full()
-                            .px_2()
-                            .text_size(px(12.5))
-                            .line_height(px(17.0))
-                            .font_family("Consolas")
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_color(rgb(colors.text))
-                            .hover(|style| style.bg(rgb(crate::theme::surface_2())))
-                            .cursor_pointer()
-                            .on_click(move |_, _window, cx| {
-                                ws.update(cx, |workspace, cx| {
-                                    workspace.jump_to(recraft_common::Address(addr), cx)
-                                });
-                            })
-                            .child(text.clone()),
-                    );
+                    let row = div()
+                        .id(("text-row", ix))
+                        .test_support()
+                        .h(px(17.0))
+                        .w(px(0.0))
+                        .min_w_full()
+                        .px_2()
+                        .text_size(px(12.5))
+                        .line_height(px(17.0))
+                        .font_family("Consolas")
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_color(rgb(colors.text))
+                        .hover(|style| style.bg(rgb(crate::theme::surface_2())));
+                    let row = if follow_rows {
+                        let ws = workspace.clone();
+                        row.cursor_pointer().on_click(move |_, _window, cx| {
+                            ws.update(cx, |workspace, cx| {
+                                workspace.jump_to(recraft_common::Address(addr), cx)
+                            });
+                        })
+                    } else {
+                        row
+                    };
+                    out.push(row.child(text.clone()));
                 }
                 out
             })
@@ -6825,5 +6832,71 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Output rows are keyed by log line index and local-type rows by a struct
+    /// size or field offset; neither is a code address. Double-clicking them
+    /// must not navigate to that small integer (which made Kuna try to
+    /// decompile address 0x13 and report it as unmapped).
+    #[gpui_kit::test]
+    fn output_and_struct_rows_do_not_navigate_to_row_keys(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../corpus/build/x64/corpus.exe");
+        let bytes = std::fs::read(&fixture).expect("fixture binary");
+        let project = std::env::temp_dir().join(format!(
+            "recraft-pane-non-address-rows-{}.rcraft",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&project);
+        recraft_core::Session::create(&project, &bytes, &mut |_, _| {}, &|| false)
+            .expect("create project");
+        let workspace = cx.update(|cx| cx.new(|cx| Workspace::open(&project, cx)));
+        workspace.update(cx, |workspace, _| {
+            for index in 0..20 {
+                workspace.push_log(format!("输出行 {index}"), format!("output row {index}"));
+            }
+            workspace.structs = std::sync::Arc::new(vec![recraft_core::StructDef {
+                name: "Probe".to_owned(),
+                size: 0x10,
+                fields: vec![recraft_core::StructField {
+                    offset: 8,
+                    name: "next".to_owned(),
+                    kind: "ptr".to_owned(),
+                }],
+            }]);
+        });
+        let before = cx.update(|cx| workspace.read(cx).anchor_for_test());
+        for (pane, row) in [(Pane::Output, 0x13usize), (Pane::Structs, 0)] {
+            let (handle, _pane) = open_pane(cx, workspace.clone(), pane);
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.double_click(("text-row", row), cx);
+                window.render_frame(cx);
+                assert_eq!(
+                    workspace.read(cx).anchor_for_test(),
+                    before,
+                    "double-clicking {pane:?} row {row} must not navigate to its row key"
+                );
+            })
+            .unwrap();
+        }
+        let target = 0x1_4000_1000u64;
+        workspace.update(cx, |workspace, _| {
+            workspace.hex = Arc::new(vec![(target, "48 89 5C 24 08".to_owned())]);
+        });
+        let (handle, _pane) = open_pane(cx, workspace.clone(), Pane::Hex);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.double_click(("text-row", 0usize), cx);
+            window.render_frame(cx);
+            assert_eq!(
+                workspace.read(cx).anchor_for_test(),
+                recraft_common::Address(target),
+                "hex rows do carry real addresses and should still navigate"
+            );
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&project);
     }
 }

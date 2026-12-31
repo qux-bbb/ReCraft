@@ -2314,6 +2314,11 @@ impl Workspace {
         self.kuna_job.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn anchor_for_test(&self) -> Address {
+        self.anchor
+    }
+
     /// Apply an instant token-level rename to the cached Kuna body and persist
     /// it. Returns false when the token map cannot prove the whole replacement;
     /// the caller then falls back to an edit + background Kuna rebuild.
